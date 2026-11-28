@@ -6,3 +6,4 @@ reviews:
     auto_incremental_review: true
     base_branches:
       - "^test$"
+      - "^main$"
