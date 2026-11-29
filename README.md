@@ -93,6 +93,23 @@ HTTP-сервером. Параметры — в `webapp_config.json` (host, por
 public_url). Test и prod используют разные порты. Публичный доступ —
 только через HTTPS reverse proxy.
 
+### Telegram webhook
+
+В файле `reminder_bot_credentials.env` нужного окружения задайте
+`TELEGRAM_WEBHOOK_URL` (публичный HTTPS URL, например
+`https://bot.example.org/telegram/test`), `TELEGRAM_WEBHOOK_PORT`
+(свободный локальный порт) и `TELEGRAM_WEBHOOK_SECRET` (например,
+результат `openssl rand -hex 32`). У test и prod должны быть свои пути,
+порты и секреты. В HTTPS-прокси направьте этот путь без переписывания
+на `http://127.0.0.1:<порт>` и пропустите заголовок
+`X-Telegram-Bot-Api-Secret-Token`.
+
+На старте бот откроет локальный обработчик, зарегистрирует URL в
+Telegram и сохранит ожидающие обновления. Для возврата к polling удалите
+три настройки и перезапустите бот. Бот снимет регистрацию webhook с
+сохранением очереди обновлений. При отсутствии всех трёх настроек
+используется polling.
+
 ### Логи, бэкапы, восстановление
 
 ```bash

@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -15,7 +15,7 @@ from bot.scheduler import (
 
 
 class ServiceReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
-    async def test_range_period_offsets_use_both_window_boundaries(self):
+    async def test_range_period_offsets_use_the_single_boundary_window(self):
         registry = MagicMock()
         reminder = {
             "service_id": "sound",
@@ -25,12 +25,62 @@ class ServiceReminderSchedulerTest(unittest.IsolatedAsyncioTestCase):
             "active_until": "2026-11-29",
         }
         with patch(
-            "bot.schedule_plan.approved_range_week",
-            return_value=((-3, -1), "звук", {}),
+            "bot.schedule_plan.approved_range_window",
+            return_value=((-3, -1), "звук"),
         ):
             self.assertEqual(
                 group_reminder_period_offsets(registry, reminder),
-                (-3, -1),
+                (0, -1),
+            )
+            self.assertEqual(
+                group_reminder_period_offsets(registry, {**reminder, "active_from": None}),
+                (0, -1),
+            )
+
+    async def test_range_period_offsets_use_the_latest_effective_end_across_weeks(
+        self,
+    ):
+        registry = MagicMock()
+        reminder = {
+            "service_id": "sound", "task": None,
+            "active_from": "2026-11-29", "active_until": "2026-12-06",
+        }
+
+        def ranges(_registry, _service_id, sunday):
+            if sunday == date(2026, 11, 29):
+                return ((5, 6), "звук")
+            if sunday == date(2026, 12, 6):
+                return ((-6, -5), "звук")
+            return None
+
+        with patch("bot.schedule_plan.approved_range_window", side_effect=ranges):
+            # December 6's window alone ends December 1; November 29's own
+            # window reaches December 5 — the later, governing date.
+            self.assertEqual(
+                group_reminder_period_offsets(registry, reminder),
+                (0, -1),
+            )
+
+    async def test_period_start_stays_on_first_ordinary_week_for_multi_week_period(
+        self,
+    ):
+        registry = MagicMock()
+        reminder = {
+            "service_id": "sound", "task": "звук", "task_day": 2,
+            "active_from": "2026-11-01", "active_until": "2026-11-08",
+        }
+
+        def ranges(_registry, _service_id, sunday):
+            if sunday == date(2026, 11, 8):
+                return ((-3, -1), "звук")
+            return None
+
+        with patch("bot.schedule_plan.approved_range_window", side_effect=ranges):
+            # The first week (November 1) is ordinary; only the last
+            # week's range may narrow the end, never the start boundary.
+            self.assertEqual(
+                group_reminder_period_offsets(registry, reminder),
+                (2, -1),
             )
 
     async def test_registers_each_reminder_and_preserves_unchanged_jobs(self):

@@ -47,7 +47,7 @@ def _is_range_assignments(assignments: dict) -> bool:
 
 def _report_storage_key(event_date: date, source_sunday: str | None,
                         assignments: dict) -> str:
-    if source_sunday is not None and _is_range_assignments(assignments):
+    if source_sunday is not None and (not assignments or _is_range_assignments(assignments)):
         return f"{source_sunday}#range"
     return event_date.isoformat()
 
@@ -334,7 +334,7 @@ async def send_admin_reports(
     limit: int,
     *,
     source_sunday: str | None = None,
-) -> None:
+) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
     Снятые с служения админы обновлений больше не получают."""
@@ -356,6 +356,7 @@ async def send_admin_reports(
         service.get("admin_report_template"), source_sunday=source_sunday,
     )
     recipients = report_recipients(registry, service["id"], admin_actor_id)
+    complete = True
     for admin_id in set(stored) - set(recipients):
         registry.delete_admin_report(service["id"], event_iso, admin_id)
     for admin_id in recipients:
@@ -385,6 +386,7 @@ async def send_admin_reports(
                         "Не удалось обновить отчёт админу %s по служению "
                         "%s: %s", admin_id, service["id"], type(exc).__name__,
                     )
+                    complete = False
                     continue
             if report is not None:
                 if report["assignments"] != assignments:
@@ -403,6 +405,7 @@ async def send_admin_reports(
                 "Не удалось отправить отчёт админу %s по служению %s: %s",
                 admin_id, service["id"], type(exc).__name__,
             )
+            complete = False
             continue
         message_id = getattr(sent, "message_id", None)
         if message_id is not None:
@@ -410,6 +413,9 @@ async def send_admin_reports(
                 service["id"], event_iso, admin_id, message_id, assignments,
                 source_sunday=source_sunday,
             )
+        else:
+            complete = False
+    return complete
 
 
 async def refresh_admin_reports(

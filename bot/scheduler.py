@@ -99,34 +99,50 @@ def reminder_period_status(
 
 
 def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
-    """Return effective start and end offsets for a group-reminder period."""
-    from .schedule_plan import approved_range_week
+    """Return effective start and end offsets for a group-reminder period.
+
+    A range may override only the end offset: the effective end is the
+    latest eligible actual end (the approved window, or the reminder's
+    default offset for an ordinary week). The start stays on the first
+    week's own day. A single-week range uses its own start when the
+    default start would invert the interval."""
+    from .schedule_plan import approved_range_window
 
     default_offset = reminder_day_offset(reminder)
-    windows = []
-    for boundary in (reminder.get("active_from"), reminder.get("active_until")):
-        snapshot = (
-            approved_range_week(
-                registry, reminder["service_id"], _period_bound(boundary),
-            )
-            if boundary is not None else None
-        )
+    active_from = _period_bound(reminder.get("active_from"))
+    active_until = _period_bound(reminder.get("active_until"))
+
+    def week_window(sunday):
+        snapshot = approved_range_window(registry, reminder["service_id"], sunday)
         if snapshot is None or (
             reminder.get("task") and reminder["task"] != snapshot[1]
         ):
-            windows.append(None)
-        else:
-            windows.append(snapshot[0])
+            return None
+        return snapshot[0]
 
-    end_window = windows[1]
-    end_offset = end_window[1] if end_window else default_offset
+    end_offset = default_offset
+    if active_until is not None:
+        # При смещениях от −6 до +6 неделя за две недели до конца
+        # заканчивается раньше даже самого раннего конца последней недели.
+        previous = active_until - timedelta(days=7)
+        final_window = week_window(active_until)
+        latest_end = active_until + timedelta(
+            days=final_window[1] if final_window is not None else default_offset,
+        )
+        if active_from is None or previous >= active_from:
+            window = week_window(previous)
+            week_end = window[1] if window is not None else default_offset
+            latest_end = max(latest_end, previous + timedelta(days=week_end))
+        end_offset = (latest_end - active_until).days
+
     start_offset = default_offset
     if (
-        reminder.get("active_until") is not None
-        and start_offset > end_offset
-        and end_window is not None
+        active_from is not None and active_until is not None
+        and active_from == active_until and start_offset > end_offset
     ):
-        start_offset = end_window[0]
+        same_week_window = week_window(active_from)
+        if same_week_window is not None:
+            start_offset = same_week_window[0]
     return start_offset, end_offset
 
 

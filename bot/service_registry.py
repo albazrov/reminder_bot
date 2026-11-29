@@ -590,6 +590,12 @@ class ServiceRegistry:
                     )
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_range_reports (
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    source_sunday TEXT NOT NULL,
+                    PRIMARY KEY (service_id, source_sunday)
+                );
+
                 CREATE TABLE IF NOT EXISTS group_reminder_message_expirations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     service_id TEXT NOT NULL,
@@ -4473,6 +4479,7 @@ class ServiceRegistry:
         message_refs: tuple[tuple[int, int], ...] = (),
         ttl_hours: int | None = None,
         sent_at: datetime | None = None,
+        queue_range_report: bool = False,
     ) -> None:
         _validate_positive_id(reminder_id, "reminder_id")
         self._validate_group_reminder_ttl(ttl_hours)
@@ -4497,6 +4504,12 @@ class ServiceRegistry:
                 "VALUES (?, ?, ?, ?)",
                 (reminder_id, event_date, recipient_key, _utc_now()),
             )
+            if queue_range_report:
+                connection.execute(
+                    "INSERT OR IGNORE INTO pending_range_reports "
+                    "(service_id, source_sunday) VALUES (?, ?)",
+                    (row["service_id"], event_date),
+                )
             if message_refs_json is not None:
                 connection.execute(
                     """
@@ -4516,6 +4529,22 @@ class ServiceRegistry:
                         ),
                     ),
                 )
+
+    def list_pending_range_reports(self) -> list[tuple[str, str]]:
+        with self._connection() as connection:
+            return [
+                (row["service_id"], row["source_sunday"])
+                for row in connection.execute(
+                    "SELECT service_id, source_sunday FROM pending_range_reports"
+                )
+            ]
+
+    def finish_pending_range_report(self, service_id: str, source_sunday: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM pending_range_reports WHERE service_id = ? AND source_sunday = ?",
+                (service_id, source_sunday),
+            )
 
     def record_group_reminder_messages(
         self,

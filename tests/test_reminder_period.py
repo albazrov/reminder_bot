@@ -143,6 +143,43 @@ class PeriodOverlapTest(PeriodRegistryTest):
             )
 
 
+class PeriodEndOffsetsIsolationTest(unittest.TestCase):
+    def test_one_failing_reminder_does_not_block_the_others(self):
+        from bot import app
+        from bot.service_registry import ReplacementResolutionError
+
+        registry = MagicMock()
+        registry.list_services.return_value = [{"id": "sound"}]
+        registry.list_group_reminders.return_value = [
+            {"id": 1, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": "2026-11-29"},
+            {"id": 2, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": "2026-12-06"},
+            {"id": 3, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": None},
+            {"id": 4, "service_id": "sound", "task": None,
+             "enabled": False, "active_until": "2026-11-29"},
+        ]
+        logger = MagicMock()
+
+        def offsets(_registry, reminder):
+            if reminder["id"] == 1:
+                raise ReplacementResolutionError(
+                    "Не удалось определить неделю сохранённой замены."
+                )
+            return (0, -2)
+
+        with patch.object(
+            app, "group_reminder_period_offsets", side_effect=offsets,
+        ):
+            result = app._group_reminder_period_end_offsets(registry, logger)
+
+        # Reminder 1 failed, 3 has no active_until, 4 is disabled: only 2
+        # contributes an offset, but all are still visited without aborting.
+        self.assertEqual(result, {2: -2})
+        logger.exception.assert_called_once()
+
+
 class PeriodScreenTest(unittest.TestCase):
     def setUp(self):
         temp_dir = tempfile.TemporaryDirectory()

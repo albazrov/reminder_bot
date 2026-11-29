@@ -61,7 +61,7 @@ if __package__:
         resolve_assignments,
     )
     from .admin_report import report_text, send_admin_reports
-    from .event_notes import EventNoteResolutionError, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
+    from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
     from .logger import setup_loggers
@@ -91,7 +91,7 @@ if __package__:
     from .personal_reminders import personal_reminder_block_reason
     from .readiness import run_readiness_tick
     from .schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, plan_events,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events,
     )
     from .scheduler import (
         add_service_reminder_jobs,
@@ -107,6 +107,7 @@ if __package__:
     )
     from .service_registry import DEFAULT_GROUP_TEMPLATE, ReplacementResolutionError, ServiceRegistry
     from .state import StateCache
+    from .telegram_webhook import run_webhook
     from .yandex_disk import RETRY_ATTEMPTS, RETRY_INTERVAL, download_public, source_version
     from .backup import (
         BackupManager,
@@ -115,6 +116,7 @@ if __package__:
     )
 else:  # pragma: no cover - поддержка запуска файла напрямую
     from bot.cli import CliArgs
+    from bot.telegram_webhook import run_webhook
     from bot.commands import sync_admin_commands
     from bot.config import (
         PROJECT_DIR,
@@ -139,7 +141,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         resolve_assignments,
     )
     from bot.admin_report import report_text, send_admin_reports
-    from bot.event_notes import EventNoteResolutionError, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
+    from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from bot.group_send import group_message_reference
     from bot.assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
@@ -162,6 +164,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         format_task_assignments,
         format_task_responsibles,
         person_label,
+        replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
     )
@@ -171,7 +174,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     from bot.personal_reminders import personal_reminder_block_reason
     from bot.readiness import run_readiness_tick
     from bot.schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, plan_events,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events,
     )
     from bot.scheduler import (
         add_service_reminder_jobs,
@@ -307,7 +310,7 @@ async def _retry_delays():
         yield
 
 
-async def _wait_for_telegram(bot: Bot, logger) -> bool:
+async def _wait_for_telegram(bot: Bot, logger, *, clear_webhook: bool = False) -> bool:
     """Ждёт, пока Telegram ответит на getMe.
 
     aiogram вызывает getMe в начале start_polling без повторов: сбой DNS после
@@ -318,6 +321,12 @@ async def _wait_for_telegram(bot: Bot, logger) -> bool:
     """
     if not callable(getattr(bot, "me", None)):
         return True
+
+    async def connect():
+        await bot.me()
+        if clear_webhook and not await bot.delete_webhook(drop_pending_updates=False):
+            raise RuntimeError("Telegram не отключил webhook для polling.")
+
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     installed = []
@@ -329,7 +338,7 @@ async def _wait_for_telegram(bot: Bot, logger) -> bool:
     delay = TELEGRAM_RETRY_FIRST_DELAY
     try:
         while True:
-            request = asyncio.create_task(bot.me())
+            request = asyncio.create_task(connect())
             await asyncio.wait({request, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
             if stop.is_set():
                 request.cancel()
@@ -751,6 +760,7 @@ async def _load_service_task_assignments(
     own_roster_only: bool = False,
     backup_manager: BackupManager | None = None,
     require_approved_plan: bool = False,
+    ordinary_only: bool = False,
 ) -> dict[str, dict[str, object]] | tuple[dict[str, dict[str, object]], bool]:
     """Назначения служения из графика; issues пополняется предупреждениями.
 
@@ -762,7 +772,8 @@ async def _load_service_task_assignments(
     covered: set = set()
     if registry is not None and only_date is not None:
         planned, covered = _bot_plan_events(
-            registry, only_date, only_date, service_id=service_id
+            registry, only_date, only_date, service_id=service_id,
+            ordinary_only=ordinary_only,
         )
     bot_plan = _covered(
         SimpleNamespace(service_id=service_id, event_date=only_date),
@@ -1001,7 +1012,8 @@ async def _load_upcoming_service_events(
 
 
 def _bot_plan_events(
-    registry, first: date, last: date, *, service_id: str | None = None
+    registry, first: date, last: date, *, service_id: str | None = None,
+    ordinary_only: bool = False,
 ) -> tuple[list, set]:
     """Утверждённые графики бота (решение 15) на месяцы окна: события и
     (служение, месяц) / (служение, дата), которые они заменяют в Excel."""
@@ -1023,6 +1035,9 @@ def _bot_plan_events(
         for key in months:
             plan = registry.get_schedule_plan(service["id"], key)
             if plan is None or plan["approved"] is None:
+                continue
+            tasks = plan.get("approved_tasks") or []
+            if ordinary_only and len(tasks) == 1 and "window" in tasks[0]:
                 continue
             if people is None:
                 people = registry.readiness_people(service["id"])
@@ -1235,19 +1250,33 @@ def _range_reminder_week(registry, service_id: str, reminder: dict,
     sunday = first + timedelta(days=(6 - first.weekday()) % 7)
     matches = []
     while sunday <= anchor + timedelta(days=6):
-        snapshot = approved_range_week(registry, service_id, sunday)
-        if snapshot is not None:
+        if in_reminder_period(sunday, {**reminder, "task_day": None}):
+            window = approved_range_window(registry, service_id, sunday)
             if (
-                (not reminder.get("task") or reminder["task"] == snapshot[1])
-                and sunday + timedelta(days=snapshot[0][0]) == anchor
+                window is not None
+                and (not reminder.get("task") or reminder["task"] == window[1])
+                and sunday + timedelta(days=window[0][0]) == anchor
             ):
-                matches.append((sunday, snapshot))
+                matches.append(sunday)
         sunday += timedelta(days=7)
     if len(matches) > 1:
         raise ReplacementResolutionError(
             "Начало диапазонов двух недель совпало. Проверьте график."
         )
-    return matches[0] if matches else None
+    if matches:
+        sunday = matches[0]
+        snapshot = approved_range_week(registry, service_id, sunday)
+        if snapshot is not None:
+            return sunday, snapshot
+    return None
+
+
+def _range_informational_notes(registry, public_url, service_id, anchor):
+    events = _saved_note_events(registry, public_url, anchor, anchor)
+    return format_informational_notes(
+        _service_event_assignments([event for event in events if event.service_id == service_id]),
+        service_id,
+    )
 
 
 def _range_group_assignments(snapshot: tuple) -> dict:
@@ -1288,6 +1317,36 @@ def _range_group_assignment_text(
             if replacement["task"] == task and replacement["old_name"] in names:
                 names.discard(replacement["old_name"])
                 names.add(replacement["new_name"])
+    # A fixed-day substitute may also be an independent flexible occupant of
+    # the same date (e.g. a window's default day coincides with the fixed
+    # day): resolve the flexible-only slots separately so both roles render.
+    flexible_names_by_day: dict[date, set[str]] = {}
+    fixed_keys = set(fixed)
+    flexible_keys = [
+        key for key in (plan or {}).get("approved", {})
+        .get(sunday.isoformat(), {}).get(task, [])
+        if key not in fixed_keys
+    ]
+    if flexible_keys:
+        flexible_sources = {
+            task: [
+                people_by_key.get(key, {}).get("name", key)
+                for key in flexible_keys
+            ],
+        }
+        flexible_plan = {
+            **plan,
+            "approved": {sunday.isoformat(): {task: flexible_keys}},
+        }
+        flexible_assignments = _effective_plan_assignments(
+            registry, flexible_plan, registry.readiness_people(service_id),
+            source_sunday=sunday.isoformat(),
+            replacement_sources=flexible_sources,
+        )
+        for event_date, tasks in flexible_assignments.items():
+            names = tasks.get(task)
+            if names:
+                flexible_names_by_day.setdefault(event_date, set()).update(names)
     start = sunday + timedelta(days=snapshot[0][0])
     end = sunday + timedelta(days=snapshot[0][1])
     range_label = (
@@ -1301,15 +1360,20 @@ def _range_group_assignment_text(
             continue
         for name in names:
             is_fixed_day = name in fixed_names_by_day.get(event_date, set())
-            day_label = (
-                f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
-                if is_fixed_day else range_label
-            )
-            label = person_label(
-                task, name, contacts_by_name, mark_unlinked=True,
-                display_names=display_names,
-            )
-            lines.append(f"• {label} — {day_label}")
+            is_flexible_day = name in flexible_names_by_day.get(event_date, set())
+            kinds = [True] if is_fixed_day else []
+            if is_flexible_day or not kinds:
+                kinds.append(False)
+            for day_kind in kinds:
+                day_label = (
+                    f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
+                    if day_kind else range_label
+                )
+                label = person_label(
+                    task, name, contacts_by_name, mark_unlinked=True,
+                    display_names=display_names,
+                )
+                lines.append(f"• {label} — {day_label}")
     return "\n".join(lines) or "⚪ Ответственные не указаны"
 
 
@@ -1366,6 +1430,7 @@ async def get_group_reminder_preview(
     if occurrence is None:
         raise ValueError("Период напоминания завершён.")
     event_date, send_date, source_sunday = occurrence
+    anchor = event_date
     source_day = (
         source_sunday if isinstance(source_sunday, date)
         else date.fromisoformat(source_sunday)
@@ -1497,6 +1562,13 @@ async def get_group_reminder_preview(
             template, reminder, service, assignments, contacts_by_name,
             date_text, registry.service_display_names(service["id"]),
             assignment_fields=field_values,
+            informational_notes=(
+                _range_informational_notes(
+                    registry, credentials.yandex_public_url, service["id"], anchor,
+                )
+                if range_snapshot is not None and "{informational_notes" in template
+                else None
+            ),
             task_assignments_text=(
                 _range_group_assignment_text(
                     registry, service["id"], source_day, range_snapshot,
@@ -1667,6 +1739,7 @@ def _render_group_reminder(
     event_notes: str = "",
     assignment_fields: AssignmentFields | None = None,
     task_assignments_text: str | None = None,
+    informational_notes: str | None = None,
 ) -> str:
     """Текст группового напоминания; для задачи — только её ответственные."""
     task = reminder.get("task") or ""
@@ -1687,7 +1760,10 @@ def _render_group_reminder(
                     service_id=service["id"],
                 )
             ),
-            informational_notes=format_informational_notes(assignments, service["id"]),
+            informational_notes=(
+                format_informational_notes(assignments, service["id"])
+                if informational_notes is None else informational_notes
+            ),
             event_notes=event_notes,
             week_task_assignments=assignment_fields.week if assignment_fields else "",
             service_assignments=assignment_fields.services if assignment_fields else {},
@@ -1773,6 +1849,30 @@ def _capture_and_schedule_group_reminder_messages(
     )
 
 
+def _group_reminder_period_end_offsets(
+    registry: ServiceRegistry, debug_logger: logging.Logger,
+) -> dict[int, int]:
+    """End offsets for disable_expired_group_reminders. A reminder whose
+    offset cannot be computed (e.g. an ambiguous stored replacement) is
+    skipped so the rest still reconcile with their real offsets."""
+    offsets: dict[int, int] = {}
+    for service in registry.list_services():
+        for reminder in registry.list_group_reminders(service["id"]):
+            if not (reminder["enabled"] and reminder.get("active_until")):
+                continue
+            try:
+                offsets[reminder["id"]] = group_reminder_period_offsets(
+                    registry, reminder,
+                )[1]
+            except Exception:
+                debug_logger.exception(
+                    "Не удалось вычислить срок периода напоминания %s "
+                    "служения %s; используется обычное смещение",
+                    reminder["id"], service["id"],
+                )
+    return offsets
+
+
 async def _process_service_reminder(
     bot: Bot,
     credentials,
@@ -1787,6 +1887,7 @@ async def _process_service_reminder(
     run_date: date | None = None,
     state_cache: StateCache | None = None,
     backup_manager: BackupManager | None = None,
+    _ordinary_only: bool = False,
 ) -> None:
     service = registry.get_service(service_id)
     if service is None or not service["enabled"]:
@@ -1801,23 +1902,41 @@ async def _process_service_reminder(
     event_date = (run_date or datetime.now(tz).date()) + timedelta(
         days=reminder["reminder_days"]
     )
+    anchor = event_date
+    ordinary_only = _ordinary_only
     try:
-        range_week = _range_reminder_week(registry, service_id, reminder, event_date)
+        range_week = (
+            None if _ordinary_only else
+            _range_reminder_week(registry, service_id, reminder, event_date)
+        )
         if range_week is None and event_date.weekday() == 6:
-            snapshot = approved_range_week(registry, service_id, event_date)
+            snapshot = approved_range_window(registry, service_id, event_date)
             if (
                 snapshot is not None and snapshot[0][0] != 0
                 and (not reminder.get("task") or reminder["task"] == snapshot[1])
             ):
                 return
-        if range_week is None and reminder.get("task"):
-            source = source_sunday_for_event(
+        if reminder.get("task"):
+            sources = _source_sundays_for_event(
                 registry, service_id, event_date, reminder["task"]
             )
-            if source and approved_range_week(
-                registry, service_id, date.fromisoformat(source)
-            ) is not None:
+            ordinary_sources = [
+                source for source in sources
+                if approved_range_window(
+                    registry, service_id, date.fromisoformat(source),
+                ) is None
+            ]
+            if range_week and ordinary_sources:
+                await _process_service_reminder(
+                    bot, credentials, shm_dir, tz, registry, service_id,
+                    reminder_id, interaction_logger, debug_logger,
+                    run_date=anchor - timedelta(days=reminder["reminder_days"]),
+                    state_cache=state_cache, backup_manager=backup_manager,
+                    _ordinary_only=True,
+                )
+            if range_week is None and sources and not ordinary_sources:
                 return
+            ordinary_only |= len(ordinary_sources) < len(sources)
     except (ValueError, sqlite3.Error, ReplacementResolutionError, EventNoteResolutionError) as exc:
         debug_logger.exception("Не удалось определить неделю диапазона для напоминания")
         await _notify_admin(
@@ -1893,9 +2012,6 @@ async def _process_service_reminder(
         if range_week:
             assignments = _range_group_assignments(range_snapshot)
             event_found = bool(assignments)
-            report_assignments = _range_report_assignments(
-                registry, service_id, event_date,
-            )
         else:
             assignments, event_found = await _load_service_task_assignments(
                 credentials,
@@ -1911,6 +2027,7 @@ async def _process_service_reminder(
                 raw_out=report_assignments,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
+                **({"ordinary_only": True} if ordinary_only else {}),
             )
     except Exception as exc:
         debug_logger.exception(
@@ -2027,6 +2144,12 @@ async def _process_service_reminder(
             group_template, reminder, service, assignments, contacts_by_name,
             date_text, registry.service_display_names(service_id),
             assignment_fields=field_values,
+            informational_notes=(
+                _range_informational_notes(
+                    registry, credentials.yandex_public_url, service_id, anchor,
+                )
+                if range_week and "{informational_notes" in group_template else None
+            ),
             task_assignments_text=(
                 _range_group_assignment_text(
                     registry, service_id, event_date, range_snapshot,
@@ -2241,6 +2364,7 @@ async def _process_service_reminder(
                         message_refs=tuple(message_refs),
                         ttl_hours=ttl_hours,
                         sent_at=sent_at,
+                        **({"queue_range_report": True} if range_week else {}),
                     )
                     if ttl_hours is not None and message_refs:
                         try:
@@ -2303,46 +2427,47 @@ async def _process_service_reminder(
         # Отчёт отдельно от группового сообщения: недоставленный ранее
         # отчёт отправится при следующем запуске, не повторяя группу.
         if range_week:
-            try:
-                report_assignments = _range_report_assignments(
-                    registry, service_id, event_date,
-                )
-            except Exception:
-                debug_logger.exception(
-                    "Не удалось обновить назначения для отчёта служения %s",
-                    service_id,
-                )
-                await _notify_admin(
-                    bot, credentials.admin_tg_id,
-                    f"Не удалось обновить отчёт «{service['name']}» на "
-                    f"{event_date:%d.%m.%Y}. Проверьте замены и график.",
-                    debug_logger,
-                )
-                return
-        reports = (
-            [(event_date, report_assignments)] if range_week
-            else [(event_date, report_assignments or assignments)]
+            await _send_range_report(
+                bot, registry, service_id, event_date.isoformat(),
+                credentials.admin_tg_id, debug_logger,
+            )
+            return
+        try:
+            await send_admin_reports(
+                bot, registry, service, event_date, report_assignments or assignments,
+                credentials.admin_tg_id, debug_logger, TELEGRAM_TEXT_LIMIT,
+            )
+        except Exception:
+            debug_logger.exception(
+                "Не удалось подготовить отчёт админам служения %s", service_id,
+            )
+
+
+_ACTIVE_RANGE_REPORTS: set[tuple[str, str]] = set()
+
+
+async def _send_range_report(bot, registry, service_id, source_sunday, admin_id, logger):
+    key = service_id, source_sunday
+    if key in _ACTIVE_RANGE_REPORTS:
+        return
+    _ACTIVE_RANGE_REPORTS.add(key)
+    try:
+        service = registry.get_service(service_id)
+        if service is None or not service["enabled"]:
+            return
+        day = date.fromisoformat(source_sunday)
+        assignments = _range_report_assignments(registry, service_id, day)
+        if await send_admin_reports(
+            bot, registry, service, day, assignments, admin_id, logger,
+            TELEGRAM_TEXT_LIMIT, source_sunday=source_sunday,
+        ):
+            registry.finish_pending_range_report(*key)
+    except Exception:
+        logger.exception(
+            "Не удалось обновить отчёт служения %s за %s", service_id, source_sunday,
         )
-        for report_day, report_assignments in reports:
-            try:
-                await send_admin_reports(
-                    bot, registry, service, report_day,
-                    report_assignments,
-                    credentials.admin_tg_id, debug_logger, TELEGRAM_TEXT_LIMIT,
-                    **({"source_sunday": event_date.isoformat()} if range_week else {}),
-                )
-            except Exception:  # noqa: BLE001
-                debug_logger.exception(
-                    "Не удалось подготовить отчёт админам служения %s",
-                    service_id,
-                )
-                if range_week:
-                    await _notify_admin(
-                        bot, credentials.admin_tg_id,
-                        f"Не удалось подготовить отчёт «{service['name']}» "
-                        f"на {report_day:%d.%m.%Y}. Проверьте график и отчёты.",
-                        debug_logger,
-                    )
+    finally:
+        _ACTIVE_RANGE_REPORTS.discard(key)
 
 
 async def _expire_group_reminder_messages(
@@ -3538,16 +3663,9 @@ async def _run_locked(args: CliArgs) -> None:
                 if service_registry is None or scheduler is None:
                     return
                 # Напоминания с завершённым периодом выключаются (этап 4.2).
-                period_end_offsets = {
-                    reminder["id"]: group_reminder_period_offsets(
-                        service_registry, reminder,
-                    )[1]
-                    for service in service_registry.list_services()
-                    for reminder in service_registry.list_group_reminders(
-                        service["id"],
-                    )
-                    if reminder["enabled"] and reminder.get("active_until")
-                }
+                period_end_offsets = _group_reminder_period_end_offsets(
+                    service_registry, debug_logger,
+                )
                 expired = service_registry.disable_expired_group_reminders(
                     datetime.now(tz).date(),
                     period_end_offsets=period_end_offsets,
@@ -3598,6 +3716,27 @@ async def _run_locked(args: CliArgs) -> None:
                 misfire_grace_time=None,
                 coalesce=True,
                 max_instances=1,
+            )
+
+            async def retry_range_reports() -> None:
+                task = asyncio.current_task()
+                if task is not None:
+                    active_jobs.add(task)
+                try:
+                    pending = service_registry.list_pending_range_reports()
+                    for service_id, source_sunday in pending:
+                        await _send_range_report(
+                            bot, service_registry, service_id, source_sunday,
+                            credentials.admin_tg_id, debug_logger,
+                        )
+                finally:
+                    if task is not None:
+                        active_jobs.discard(task)
+
+            scheduler.add_job(
+                retry_range_reports, "cron", minute="*/10",
+                id="range-report-retry", replace_existing=True,
+                coalesce=True, max_instances=1,
             )
 
             async def scheduled_user_reminder(schedule_id: int) -> None:
@@ -3915,7 +4054,14 @@ async def _run_locked(args: CliArgs) -> None:
                 backup_manager.run_nightly(),
                 name="reminder-bot-nightly-backup",
             )
-        if not await _wait_for_telegram(bot, debug_logger):
+        webhook = getattr(credentials, "telegram_webhook", None)
+        if webhook is not None:
+            await run_webhook(
+                bot, dp, webhook, debug_logger,
+                on_registered=lambda: _configure_webapp_menu(bot, PROJECT_DIR, debug_logger),
+            )
+            return
+        if not await _wait_for_telegram(bot, debug_logger, clear_webhook=True):
             debug_logger.info("Остановка до подключения к Telegram")
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)

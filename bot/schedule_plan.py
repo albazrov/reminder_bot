@@ -1528,9 +1528,13 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
     return assignments
 
 
-def approved_range_week(registry, service_id: str, sunday: date) -> tuple | None:
-    """Снимок диапазона и назначений одной утверждённой недели с заменами."""
+def approved_range_window(registry, service_id: str, sunday: date) -> tuple | None:
+    """Диапазон утверждённой недели без чтения замен и состава."""
     plan = registry.get_schedule_plan(service_id, sunday.strftime("%Y-%m"))
+    return _approved_range_window(plan, sunday)
+
+
+def _approved_range_window(plan: dict | None, sunday: date) -> tuple | None:
     if plan is None or plan.get("approved") is None:
         return None
     tasks = plan.get("approved_tasks") or []
@@ -1545,11 +1549,20 @@ def approved_range_week(registry, service_id: str, sunday: date) -> tuple | None
         or window[0] > window[1]
     ):
         raise ValueError("Некорректный диапазон утверждённого графика.")
+    return tuple(window), tasks[0]["name"]
+
+
+def approved_range_week(registry, service_id: str, sunday: date) -> tuple | None:
+    """Снимок диапазона и назначений одной утверждённой недели с заменами."""
+    plan = registry.get_schedule_plan(service_id, sunday.strftime("%Y-%m"))
+    window = _approved_range_window(plan, sunday)
+    if window is None:
+        return None
     people = registry.readiness_people(service_id)
     assignments = _effective_plan_assignments(
         registry, plan, people, source_sunday=sunday.isoformat(),
     )
-    return tuple(window), tasks[0]["name"], assignments
+    return (*window, assignments)
 
 
 def month_overview(
@@ -1629,6 +1642,7 @@ def month_overview(
                     keys: list[str] = []
                     days = {}
                     represented: dict[date, set[tuple]] = {}
+                    rendered_keys: dict[tuple, str] = {}
                     source_plan = {
                         **plan,
                         "slots": original_slots,
@@ -1706,17 +1720,23 @@ def month_overview(
                                 }
                             )
                         key = f"\x1foverview:{sunday}:{task}:{index}"
-                        keys.append(key)
-                        people_by_key[key] = {
-                            **final_person, "key": key, "day_offset": None,
-                        }
                         identity = (
                             ("telegram", final_person["telegram_id"])
                             if final_person.get("telegram_id")
                             else ("key", final_person["key"])
                         )
-                        represented.setdefault(moment, set()).add(identity)
                         offset = explicit.get(original_key)
+                        previous = rendered_keys.get((moment, identity))
+                        if previous is not None:
+                            if offset is not None:
+                                days[task_day_key(previous, task)] = offset
+                            continue
+                        keys.append(key)
+                        people_by_key[key] = {
+                            **final_person, "key": key, "day_offset": None,
+                        }
+                        represented.setdefault(moment, set()).add(identity)
+                        rendered_keys[moment, identity] = key
                         if offset is not None:
                             days[task_day_key(str(key), task)] = offset
                     if not draft:
@@ -1989,6 +2009,9 @@ def excel_text(registry, service: dict, plan: dict, people: list[dict]) -> str:
             for task in display_tasks(plan)
             for moment, key in task_moments(plan, by_key, day, task["name"])
             if (moment.year, moment.month) != (year, month)
+            and specified_slot_offset(
+                plan, by_key.get(key) or {"key": key}, day, task["name"],
+            ) is not None
         ]
         if has_unresolved_range(plan, people):
             lines += [

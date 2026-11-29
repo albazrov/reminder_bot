@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -49,12 +50,47 @@ def _first_existing(*paths: Path) -> Path | None:
 # Credentials
 # ----------------------------
 @dataclass(frozen=True)
+class TelegramWebhookConfig:
+    url: str
+    port: int
+    secret: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Credentials:
     bot_token: str
     admin_tg_id: int
     group_chat_id: int
     timezone: str
     yandex_public_url: str
+    telegram_webhook: TelegramWebhookConfig | None = None
+
+
+def _telegram_webhook_config(url, port, secret) -> TelegramWebhookConfig | None:
+    if not any((url, port, secret)):
+        return None
+    if not all((url, port, secret)):
+        raise RuntimeError("Задайте все три параметра TELEGRAM_WEBHOOK_*.")
+    try:
+        parsed = urlsplit(url)
+        public_port = parsed.port
+        local_port = int(port)
+    except ValueError:
+        raise RuntimeError("Некорректный URL или порт Telegram webhook.") from None
+    if (
+        parsed.scheme != "https" or not parsed.hostname
+        or parsed.username is not None or parsed.password is not None
+        or public_port not in (None, 443, 80, 88, 8443)
+        or parsed.query or parsed.fragment
+        or not re.fullmatch(r"/[A-Za-z0-9_/-]+", parsed.path)
+        or any(character.isspace() for character in url)
+    ):
+        raise RuntimeError("TELEGRAM_WEBHOOK_URL должен быть HTTPS URL с отдельным путём.")
+    if not 1 <= local_port <= 65535:
+        raise RuntimeError("TELEGRAM_WEBHOOK_PORT должен быть в диапазоне 1–65535.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", secret):
+        raise RuntimeError("Некорректный TELEGRAM_WEBHOOK_SECRET.")
+    return TelegramWebhookConfig(url, local_port, secret)
 
 
 def load_credentials() -> Credentials:
@@ -87,6 +123,11 @@ def load_credentials() -> Credentials:
         group_chat_id=int(group),
         timezone=get("TIMEZONE", "Europe/Moscow"),
         yandex_public_url=yandex,
+        telegram_webhook=_telegram_webhook_config(
+            get("TELEGRAM_WEBHOOK_URL"),
+            get("TELEGRAM_WEBHOOK_PORT"),
+            get("TELEGRAM_WEBHOOK_SECRET"),
+        ),
     )
 
 
