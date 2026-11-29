@@ -106,7 +106,7 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
     default offset for an ordinary week). The start stays on the first
     week's own day. A single-week range uses its own start when the
     default start would invert the interval."""
-    from .schedule_plan import approved_range_window
+    from .schedule_plan import approved_range_window, plan_events
 
     default_offset = reminder_day_offset(reminder)
     active_from = _period_bound(reminder.get("active_from"))
@@ -120,6 +120,29 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
             return None
         return snapshot[0]
 
+    def week_end_offset(sunday, window):
+        if window is not None:
+            return window[1]
+        task = reminder.get("task")
+        if not task:
+            return default_offset
+        plan = registry.get_schedule_plan(reminder["service_id"], sunday.strftime("%Y-%m"))
+        day = sunday.isoformat()
+        if plan is None or day not in (plan.get("approved") or {}):
+            return default_offset
+        week = {**plan, "approved": {day: plan["approved"][day]}}
+        people = registry.readiness_people(reminder["service_id"])
+        return max(
+            default_offset,
+            max(
+                (
+                    (event.event_date - sunday).days for event in plan_events(week, people)
+                    if any(item.task == task for item in event.assignments)
+                ),
+                default=default_offset,
+            ),
+        )
+
     end_offset = default_offset
     if active_until is not None:
         # При смещениях от −6 до +6 неделя за две недели до конца
@@ -127,11 +150,10 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
         previous = active_until - timedelta(days=7)
         final_window = week_window(active_until)
         latest_end = active_until + timedelta(
-            days=final_window[1] if final_window is not None else default_offset,
+            days=week_end_offset(active_until, final_window),
         )
         if active_from is None or previous >= active_from:
-            window = week_window(previous)
-            week_end = window[1] if window is not None else default_offset
+            week_end = week_end_offset(previous, week_window(previous))
             latest_end = max(latest_end, previous + timedelta(days=week_end))
         end_offset = (latest_end - active_until).days
 

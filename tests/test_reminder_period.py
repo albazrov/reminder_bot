@@ -106,6 +106,13 @@ class PeriodRegistryTest(unittest.TestCase):
             self.registry.disable_expired_group_reminders(date(2026, 11, 29)), []
         )
         self.assertEqual(
+            self.registry.disable_expired_group_reminders(
+                date(2026, 11, 30), {self.reminder_id: None},
+            ),
+            [],
+        )
+        self.assertTrue(self.registry.get_group_reminder(self.reminder_id)["enabled"])
+        self.assertEqual(
             self.registry.disable_expired_group_reminders(date(2026, 11, 30)),
             [self.reminder_id],
         )
@@ -174,9 +181,7 @@ class PeriodEndOffsetsIsolationTest(unittest.TestCase):
         ):
             result = app._group_reminder_period_end_offsets(registry, logger)
 
-        # Reminder 1 failed, 3 has no active_until, 4 is disabled: only 2
-        # contributes an offset, but all are still visited without aborting.
-        self.assertEqual(result, {2: -2})
+        self.assertEqual(result, {1: None, 2: -2})
         logger.exception.assert_called_once()
 
 

@@ -1661,7 +1661,7 @@ def month_overview(
                         for moment, original_key in moments
                     ):
                         continue
-                    for index, (moment, original_key) in enumerate(moments):
+                    for moment, original_key in moments:
                         original_person = people_by_key.get(
                             original_key,
                             {"key": original_key, "name": original_key},
@@ -1719,7 +1719,6 @@ def month_overview(
                                     "username": "",
                                 }
                             )
-                        key = f"\x1foverview:{sunday}:{task}:{index}"
                         identity = (
                             ("telegram", final_person["telegram_id"])
                             if final_person.get("telegram_id")
@@ -1731,6 +1730,7 @@ def month_overview(
                             if offset is not None:
                                 days[task_day_key(previous, task)] = offset
                             continue
+                        key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
                         keys.append(key)
                         people_by_key[key] = {
                             **final_person, "key": key, "day_offset": None,

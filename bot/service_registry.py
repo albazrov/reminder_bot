@@ -593,6 +593,7 @@ class ServiceRegistry:
                 CREATE TABLE IF NOT EXISTS pending_range_reports (
                     service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
                     source_sunday TEXT NOT NULL,
+                    generation INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (service_id, source_sunday)
                 );
 
@@ -1029,6 +1030,12 @@ class ServiceRegistry:
                 (secrets.randbelow(2**30) + 2**30,),
             )
             now = _utc_now()
+            if "generation" not in {
+                row["name"] for row in connection.execute("PRAGMA table_info(pending_range_reports)")
+            }:
+                connection.execute(
+                    "ALTER TABLE pending_range_reports ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
+                )
             reminder_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -4073,9 +4080,10 @@ class ServiceRegistry:
     def disable_expired_group_reminders(
         self,
         today: date,
-        period_end_offsets: dict[int, int] | None = None,
+        period_end_offsets: dict[int, int | None] | None = None,
     ) -> list[int]:
-        """Выключает напоминания после дня события последней недели."""
+        """Выключает завершённые напоминания. Смещение None откладывает проверку."""
+        offsets = period_end_offsets or {}
         with self._connection() as connection:
             ids = [
                 row["id"]
@@ -4084,8 +4092,9 @@ class ServiceRegistry:
                     f"FROM {_GROUP_REMINDER_SOURCE} WHERE g.enabled = 1 "
                     "AND g.active_until IS NOT NULL",
                 )
-                if date.fromisoformat(row["active_until"]) + timedelta(
-                    days=(period_end_offsets or {}).get(
+                if offsets.get(row["id"], 0) is not None
+                and date.fromisoformat(row["active_until"]) + timedelta(
+                    days=offsets.get(
                         row["id"], reminder_day_offset(dict(row)),
                     )
                 ) < today
@@ -4506,8 +4515,9 @@ class ServiceRegistry:
             )
             if queue_range_report:
                 connection.execute(
-                    "INSERT OR IGNORE INTO pending_range_reports "
-                    "(service_id, source_sunday) VALUES (?, ?)",
+                    "INSERT INTO pending_range_reports (service_id, source_sunday) "
+                    "VALUES (?, ?) ON CONFLICT(service_id, source_sunday) DO UPDATE "
+                    "SET generation = generation + 1",
                     (row["service_id"], event_date),
                 )
             if message_refs_json is not None:
@@ -4539,11 +4549,23 @@ class ServiceRegistry:
                 )
             ]
 
-    def finish_pending_range_report(self, service_id: str, source_sunday: str) -> None:
+    def pending_range_report_generation(self, service_id: str, source_sunday: str) -> int | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT generation FROM pending_range_reports "
+                "WHERE service_id = ? AND source_sunday = ?",
+                (service_id, source_sunday),
+            ).fetchone()
+        return row["generation"] if row is not None else None
+
+    def finish_pending_range_report(
+        self, service_id: str, source_sunday: str, generation: int,
+    ) -> None:
         with self._connection() as connection:
             connection.execute(
-                "DELETE FROM pending_range_reports WHERE service_id = ? AND source_sunday = ?",
-                (service_id, source_sunday),
+                "DELETE FROM pending_range_reports "
+                "WHERE service_id = ? AND source_sunday = ? AND generation = ?",
+                (service_id, source_sunday, generation),
             )
 
     def record_group_reminder_messages(

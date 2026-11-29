@@ -1569,6 +1569,36 @@ class SchedulePlanTest(unittest.TestCase):
         ))
         self.assertNotIn("Виктор", text)
 
+    def test_range_overview_keeps_all_names_after_dedup_and_extra_replacement(self):
+        from bot.ui import plain_text
+
+        service = "sound"
+        sunday = "2026-11-01"
+        names = ["Альфа", "Бета", "Гамма"]
+        for user_id, name in enumerate([*names, "Дельта"], start=601):
+            self.registry.set_responsible_contact(1001, service, "звук", name, user_id)
+        slots = {sunday: {"звук": names}}
+        self.registry.save_schedule_draft(
+            service, "2026-11", run_id=None, dates=[sunday],
+            tasks=[{
+                "name": "звук", "needed": 1, "max": 4,
+                "window": [-3, 1], "default_day": -3,
+            }],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, service, "2026-11", slots, chat_id=None, message_id=None,
+        )
+        for before, after, user_id in (("Альфа", "Бета", 602), ("Старый", "Дельта", 604)):
+            self.registry.set_replacement(
+                service, "2026-10-29", "звук", before, after, user_id, "", "admin", 1001,
+            )
+        text = plain_text(schedule_plan.month_overview(
+            self.registry, 1001, service, date(2026, 11, 1),
+        ))
+        for name in ("Бета", "Гамма", "Дельта"):
+            self.assertEqual(text.count(name), 1, text)
+
     def test_range_excel_requires_real_dates_and_uses_approved_snapshot(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
         self.registry.set_readiness_settings(1001, "sound", day_from=-3, day_to=1)

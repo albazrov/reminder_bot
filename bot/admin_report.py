@@ -6,9 +6,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from datetime import date, timedelta
+from weakref import WeakValueDictionary
 
 from aiogram.types import LinkPreviewOptions
 
@@ -35,6 +37,7 @@ _CONFIRMATION_LABELS = {
     "confirmed": "✅ подтвердил(а)",
     "declined": "🚫 не сможет",
 }
+_REPORT_LOCKS: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
 
 
 def _is_range_assignments(assignments: dict) -> bool:
@@ -343,11 +346,32 @@ async def send_admin_reports(
 
         source_sunday = validate_event_sunday(source_sunday).isoformat()
     event_iso = _report_storage_key(event_date, source_sunday, assignments)
+    key = registry, service["id"], event_iso
+    lock = _REPORT_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        return await _send_admin_reports_locked(
+            bot, registry, service, event_date, assignments, admin_actor_id,
+            logger, limit, event_iso, source_sunday,
+        )
+
+
+async def _send_admin_reports_locked(
+    bot, registry, service: dict, event_date: date, assignments: dict,
+    admin_actor_id: int, logger: logging.Logger, limit: int,
+    event_iso: str, source_sunday: str | None,
+) -> bool:
     stored = {
         report["admin_id"]: report
         for report in registry.list_admin_reports(service["id"], event_iso)
     }
-    if any(report.get("source_sunday") != source_sunday for report in stored.values()):
+    if any(
+        report.get("source_sunday") != source_sunday
+        and not (
+            event_iso == event_date.isoformat()
+            and (source_sunday is None or report.get("source_sunday") is None)
+        )
+        for report in stored.values()
+    ):
         raise ValueError(
             "На эту дату уже есть отчёт другой недели; проверьте график."
         )
@@ -389,7 +413,10 @@ async def send_admin_reports(
                     complete = False
                     continue
             if report is not None:
-                if report["assignments"] != assignments:
+                if (
+                    report["assignments"] != assignments
+                    or report.get("source_sunday") != source_sunday
+                ):
                     registry.save_admin_report(
                         service["id"], event_iso, admin_id,
                         report["message_id"], assignments,
@@ -435,12 +462,11 @@ async def refresh_admin_reports(
     if service is None:
         return
     if task is not None:
-        from .event_notes import source_sunday_for_event
+        from .event_notes import _source_sundays_for_event
 
-        source_sunday = source_sunday_for_event(
-            registry, service_id, event_date, task,
-        )
-        if source_sunday is not None:
+        for source_sunday in dict.fromkeys(
+            _source_sundays_for_event(registry, service_id, event_date, task),
+        ):
             reports = registry.list_admin_reports(
                 service_id, f"{source_sunday}#range",
             )
@@ -456,7 +482,7 @@ async def refresh_admin_reports(
                         "утверждённый диапазон больше не найден",
                         service_id, source_sunday,
                     )
-                    return
+                    continue
                 assignments = {
                     event_day.isoformat(): {
                         range_task: {
@@ -473,9 +499,8 @@ async def refresh_admin_reports(
                     assignments, admin_actor_id, logger, limit,
                     source_sunday=source_sunday,
                 )
-                return
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
-    if service is None or not reports:
+    if not reports:
         return
     await send_admin_reports(
         bot, registry, service, event_date, reports[0]["assignments"],
