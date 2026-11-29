@@ -1,3 +1,4 @@
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -24,7 +25,7 @@ class TelegramWebhookTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_header_guards_dispatch(self):
         dispatcher = SimpleNamespace(feed_webhook_update=AsyncMock(return_value=None))
-        bot = SimpleNamespace(session=MagicMock())
+        bot = SimpleNamespace(session=SimpleNamespace(json_loads=json.loads))
         handler = UpdateHandler(
             dispatcher, bot, handle_in_background=False, secret_token="secret",
         )
@@ -37,7 +38,7 @@ class TelegramWebhookTest(unittest.IsolatedAsyncioTestCase):
 
         request = make_mocked_request("POST", path, headers={header: "secret"})
         update = {"update_id": 123}
-        request.json = AsyncMock(return_value=update)
+        request.read = AsyncMock(return_value=json.dumps(update).encode())
         self.assertEqual((await handler.handle(request)).status, 200)
         dispatcher.feed_webhook_update.assert_awaited_once_with(bot, update)
 
