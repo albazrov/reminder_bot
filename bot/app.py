@@ -1912,6 +1912,8 @@ async def _process_service_reminder(
     )
     anchor = event_date
     selected_sources = None
+    report_source = None
+    shared_ordinary_report = False
     ordinary_sources: set[str] = set()
     source_period = {**reminder, "task_day": None}
     try:
@@ -1948,15 +1950,21 @@ async def _process_service_reminder(
                 return
             if ordinary_sources and range_week is None:
                 all_sources = set(_source_sundays_for_event(registry, service_id, event_date))
-                eligible_sources = {
+                date_report_sources = {
                     source for source in all_sources
-                    if in_reminder_period(date.fromisoformat(source), source_period)
-                    and approved_range_window(
+                    if approved_range_window(
                         registry, service_id, date.fromisoformat(source),
                     ) is None
                 }
+                shared_ordinary_report = len(date_report_sources) > 1
+                eligible_sources = {
+                    source for source in date_report_sources
+                    if in_reminder_period(date.fromisoformat(source), source_period)
+                }
                 if eligible_sources != all_sources:
                     selected_sources = eligible_sources
+                    if len(date_report_sources) == 1:
+                        report_source = next(iter(date_report_sources))
     except (ValueError, sqlite3.Error, ReplacementResolutionError, EventNoteResolutionError) as exc:
         debug_logger.exception("Не удалось определить неделю диапазона для напоминания")
         await _notify_admin(
@@ -2458,15 +2466,11 @@ async def _process_service_reminder(
             )
             return
         try:
-            report_source = (
-                next(iter(selected_sources))
-                if selected_sources is not None and len(selected_sources) == 1
-                else None
-            )
             await send_admin_reports(
                 bot, registry, service, event_date, report_assignments or assignments,
                 credentials.admin_tg_id, debug_logger, TELEGRAM_TEXT_LIMIT,
                 **({"source_sunday": report_source} if report_source else {}),
+                **({"shared_ordinary": True} if shared_ordinary_report else {}),
             )
         except Exception:
             debug_logger.exception(

@@ -783,6 +783,7 @@ class ServiceRegistry:
                     message_id INTEGER NOT NULL,
                     assignments_json TEXT NOT NULL,
                     source_sunday TEXT,
+                    shared_ordinary INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (service_id, event_date, admin_id)
                 );
@@ -1123,6 +1124,7 @@ class ServiceRegistry:
                 ("schedule_plans", "thread_id", "INTEGER"),
                 ("schedule_plans", "target_thread_id", "INTEGER"),
                 ("admin_report_messages", "source_sunday", "TEXT"),
+                ("admin_report_messages", "shared_ordinary", "INTEGER NOT NULL DEFAULT 0"),
                 ("service_members", "tasks_manual",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "poll_stopped", "INTEGER NOT NULL DEFAULT 0"),
@@ -3226,6 +3228,7 @@ class ServiceRegistry:
         assignments: dict,
         *,
         source_sunday: str | None = None,
+        shared_ordinary: bool = False,
     ) -> None:
         if source_sunday is not None:
             source_sunday = self._event_note_sunday(source_sunday)
@@ -3234,18 +3237,20 @@ class ServiceRegistry:
                 """
                 INSERT INTO admin_report_messages (
                     service_id, event_date, admin_id, message_id,
-                    assignments_json, source_sunday, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    assignments_json, source_sunday, shared_ordinary, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service_id, event_date, admin_id) DO UPDATE SET
                     message_id = excluded.message_id,
                     assignments_json = excluded.assignments_json,
                     source_sunday = excluded.source_sunday,
+                    shared_ordinary = excluded.shared_ordinary,
                     updated_at = excluded.updated_at
                 """,
                 (
                     service_id, event_date, admin_id, message_id,
                     json.dumps(assignments, ensure_ascii=False, sort_keys=True),
                     source_sunday,
+                    int(shared_ordinary),
                     _utc_now(),
                 ),
             )
@@ -3263,7 +3268,7 @@ class ServiceRegistry:
     def list_admin_reports(self, service_id: str, event_date: str) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT admin_id, message_id, assignments_json, source_sunday "
+                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary "
                 "FROM admin_report_messages "
                 "WHERE service_id = ? AND event_date = ? ORDER BY admin_id",
                 (service_id, event_date),
@@ -3275,6 +3280,7 @@ class ServiceRegistry:
                 "assignments": json.loads(row["assignments_json"]),
                 **({"source_sunday": row["source_sunday"]}
                    if row["source_sunday"] is not None else {}),
+                **({"shared_ordinary": True} if row["shared_ordinary"] else {}),
             }
             for row in rows
         ]

@@ -567,6 +567,88 @@ class TaskDayProcessingTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_ordinary_reminders_from_two_weeks_share_one_admin_report(self):
+        from bot import app
+        from bot.admin_report import refresh_admin_reports
+        from bot.ui import plain_text
+
+        anchor = date(2026, 12, 4)
+        credentials = SimpleNamespace(admin_tg_id=SUPER, yandex_public_url="unused")
+        bot = SimpleNamespace(
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=99)),
+            edit_message_text=AsyncMock(),
+        )
+        logger = MagicMock()
+        weeks = [("2026-11-29", 5, "Анна"), ("2026-12-06", -2, "Борис")]
+        for sunday, offset, name in weeks:
+            month = sunday[:7]
+            slots = {sunday: {"звук": [name]}}
+            self.registry.save_schedule_draft(
+                "sound", month, run_id=None, dates=[sunday],
+                tasks=[{"name": "звук", "needed": 1, "max": 1, "day": offset}],
+                slots=slots, last_served={},
+            )
+            self.registry.approve_schedule_plan(
+                SUPER, "sound", month, slots, chat_id=None, message_id=None,
+            )
+        self.registry.set_replacement(
+            "sound", anchor.isoformat(), "звук", "Борис", "Катя",
+            505, "", "admin", SUPER,
+        )
+
+        async def run():
+            for sunday, _, _ in weeks:
+                reminder_id = self.reminder("звук")
+                self.registry.update_group_reminder(
+                    SUPER, reminder_id, body="{task_assignments}",
+                )
+                end = date.fromisoformat(sunday)
+                self.registry.set_group_reminder_period(
+                    SUPER, reminder_id, end, end, today=date(2026, 11, 20),
+                )
+                await app._process_service_reminder(
+                    bot, credentials, self.tmp, TZ, self.registry, "sound",
+                    reminder_id, logger, logger, run_date=anchor,
+                )
+                self.assertTrue(self.registry.is_group_reminder_delivered(
+                    reminder_id, anchor.isoformat(), "group:-20002",
+                ))
+                self.registry.delete_group_reminder(SUPER, reminder_id)
+            await refresh_admin_reports(
+                bot, self.registry, "sound", anchor, SUPER, logger, 4096, task="звук",
+            )
+            self.registry.approve_schedule_plan(
+                SUPER, "sound", "2026-12", {"2026-12-06": {"звук": []}},
+                chat_id=None, message_id=None,
+            )
+            await refresh_admin_reports(
+                bot, self.registry, "sound", anchor, SUPER, logger, 4096, task="звук",
+            )
+
+        asyncio.run(run())
+        messages = [
+            plain_text(call.args[1]) for call in bot.send_message.await_args_list
+            if call.args[0] == -20002
+        ]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("Анна", messages[0])
+        self.assertNotIn("Катя", messages[0])
+        self.assertIn("Катя", messages[1])
+        self.assertNotIn("Анна", messages[1])
+        self.assertEqual(bot.send_message.await_count, 3)
+        self.assertEqual(bot.edit_message_text.await_count, 3)
+        for call in bot.edit_message_text.await_args_list[:2]:
+            report = plain_text(call.args[0])
+            self.assertIn("Анна", report)
+            self.assertIn("Катя", report)
+            self.assertNotIn("Борис", report)
+        updated = plain_text(bot.edit_message_text.await_args.args[0])
+        self.assertIn("Анна", updated)
+        self.assertNotIn("Катя", updated)
+        stored = self.registry.list_admin_reports("sound", anchor.isoformat())
+        self.assertEqual(stored[0]["assignments"]["звук"]["names"], ["Анна"])
+        logger.exception.assert_not_called()
+
     def test_range_group_text_keeps_both_roles_for_same_substitute(self):
         from bot import app, schedule_plan
 

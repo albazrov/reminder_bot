@@ -192,10 +192,37 @@ def report_recipients(registry, service_id: str, fallback_admin_id: int) -> list
     return registry.list_service_admins(service_id) or [fallback_admin_id]
 
 
+def _ordinary_assignments_for_shared_date(
+    registry, service_id: str, event_date: date,
+) -> dict:
+    from .event_notes import _source_sundays_for_event
+    from .schedule_plan import _effective_plan_assignments, approved_range_window
+
+    sources = [
+        source for source in dict.fromkeys(
+            _source_sundays_for_event(registry, service_id, event_date),
+        )
+        if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+    ]
+    people = registry.readiness_people(service_id)
+    combined = {}
+    for source in sources:
+        plan = registry.get_schedule_plan(service_id, source[:7])
+        if plan is None or source not in (plan.get("approved") or {}):
+            continue
+        tasks = _effective_plan_assignments(
+            registry, plan, people, source_sunday=source,
+        ).get(event_date, {})
+        for task, names in tasks.items():
+            item = combined.setdefault(task, {"names": [], "is_informational": False})
+            item["names"] = list(dict.fromkeys([*item["names"], *names]))
+    return combined
+
+
 def report_text(registry, service: dict, event_date: date, assignments: dict,
                 admin_actor_id: int, limit: int,
                 template: str | None = None, *,
-                source_sunday: str | None = None) -> str:
+                source_sunday: str | None = None, shared_ordinary: bool = False) -> str:
     """template — шаблон отчёта (черновик для предпросмотра); None —
     встроенный."""
     contacts = registry.list_responsible_contacts(admin_actor_id, service["id"])
@@ -298,15 +325,15 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
         assignments = {}
         confirmations = {}
     else:
-        # Замены на дату (этап 3.3) главнее назначений из графика.
-        assignments = apply_replacements(
-            assignments,
-            registry.list_replacements(
-                service["id"], event_date.isoformat(),
-                **({"source_sunday": source_sunday}
-                   if source_sunday is not None else {}),
-            ),
-        )
+        if not shared_ordinary:
+            assignments = apply_replacements(
+                assignments,
+                registry.list_replacements(
+                    service["id"], event_date.isoformat(),
+                    **({"source_sunday": source_sunday}
+                       if source_sunday is not None else {}),
+                ),
+            )
         confirmations = registry.list_confirmations(
             service["id"], event_date.isoformat(),
         )
@@ -337,6 +364,7 @@ async def send_admin_reports(
     limit: int,
     *,
     source_sunday: str | None = None,
+    shared_ordinary: bool = False,
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
@@ -351,7 +379,7 @@ async def send_admin_reports(
     async with lock:
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
-            logger, limit, event_iso, source_sunday,
+            logger, limit, event_iso, source_sunday, shared_ordinary,
         )
 
 
@@ -359,11 +387,18 @@ async def _send_admin_reports_locked(
     bot, registry, service: dict, event_date: date, assignments: dict,
     admin_actor_id: int, logger: logging.Logger, limit: int,
     event_iso: str, source_sunday: str | None,
+    shared_ordinary: bool,
 ) -> bool:
     stored = {
         report["admin_id"]: report
         for report in registry.list_admin_reports(service["id"], event_iso)
     }
+    if event_iso == event_date.isoformat() and (
+        shared_ordinary or any(report.get("shared_ordinary") for report in stored.values())
+    ):
+        shared_ordinary = True
+        source_sunday = None
+        assignments = _ordinary_assignments_for_shared_date(registry, service["id"], event_date)
     if any(
         report.get("source_sunday") != source_sunday
         and not (
@@ -378,6 +413,7 @@ async def _send_admin_reports_locked(
     text = report_text(
         registry, service, event_date, assignments, admin_actor_id, limit,
         service.get("admin_report_template"), source_sunday=source_sunday,
+        shared_ordinary=shared_ordinary,
     )
     recipients = report_recipients(registry, service["id"], admin_actor_id)
     complete = True
@@ -416,11 +452,13 @@ async def _send_admin_reports_locked(
                 if (
                     report["assignments"] != assignments
                     or report.get("source_sunday") != source_sunday
+                    or bool(report.get("shared_ordinary")) != shared_ordinary
                 ):
                     registry.save_admin_report(
                         service["id"], event_iso, admin_id,
                         report["message_id"], assignments,
                         source_sunday=source_sunday,
+                        shared_ordinary=shared_ordinary,
                     )
                 continue
         try:
@@ -439,6 +477,7 @@ async def _send_admin_reports_locked(
             registry.save_admin_report(
                 service["id"], event_iso, admin_id, message_id, assignments,
                 source_sunday=source_sunday,
+                shared_ordinary=shared_ordinary,
             )
         else:
             complete = False
