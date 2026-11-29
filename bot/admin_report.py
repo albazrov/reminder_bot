@@ -234,30 +234,13 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
         from .event_notes import validate_event_sunday
 
         source_day = validate_event_sunday(source_sunday)
-        from .schedule_plan import approved_range_week
+        from .schedule_plan import approved_range_week, range_assignment_roles
 
         snapshot = approved_range_week(registry, service["id"], source_day)
         if snapshot is None:
             raise ValueError("Утверждённый диапазон изменился.")
-        plan = registry.get_schedule_plan(
-            service["id"], source_day.strftime("%Y-%m"),
-        )
         task = snapshot[1]
-        fixed_names_by_day: dict[date, set[str]] = {}
-        people_by_key = {
-            person["key"]: person
-            for person in registry.readiness_people(service["id"])
-        }
-        fixed = (
-            (plan or {}).get("approved_fixed_days", {})
-            .get(source_day.isoformat(), {}).get(task, {})
-        )
-        for key, offset in fixed.items():
-            person = people_by_key.get(key)
-            if person is not None:
-                fixed_names_by_day.setdefault(
-                    source_day + timedelta(days=offset), set(),
-                ).add(person["name"])
+        roles = range_assignment_roles(registry, service["id"], source_day, snapshot)
         range_start = source_day + timedelta(days=snapshot[0][0])
         range_end = source_day + timedelta(days=snapshot[0][1])
         weekdays = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
@@ -281,38 +264,35 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
                             "username": replacement.get("username") or "",
                         },
                     )
-                names = fixed_names_by_day.get(actual_day, set())
-                if (
-                    replacement["task"] == task
-                    and replacement["old_name"] in names
-                ):
-                    names.discard(replacement["old_name"])
-                    names.add(replacement["new_name"])
             for task_name, task_info in day_assignments.items():
                 for name in task_assignment_names(task_info):
-                    is_fixed = name in fixed_names_by_day.get(actual_day, set())
-                    label = (
-                        f"{actual_day:%d.%m} "
-                        f"({weekdays[actual_day.weekday()]})"
-                        if is_fixed else range_label
+                    person_roles = (
+                        roles.get((actual_day, name), (False,))
+                        if task_name == task else (False,)
                     )
-                    key = (actual_day, label, not is_fixed)
-                    entry = grouped.setdefault(
-                        key, {"assignments": {}, "confirmations": {}},
-                    )
-                    item = entry["assignments"].setdefault(
-                        task_name, {"names": [], "is_informational": False},
-                    )
-                    if name not in item["names"]:
-                        item["names"].append(name)
-                    contact = contacts_by_name.get((task_name, name))
-                    telegram_id = contact.get("telegram_id") if contact else None
-                    if telegram_id:
-                        entry["confirmations"].update(
-                            registry.list_confirmations(
-                                service["id"], day_text,
-                            )
+                    for is_fixed in person_roles:
+                        label = (
+                            f"{actual_day:%d.%m} "
+                            f"({weekdays[actual_day.weekday()]})"
+                            if is_fixed else range_label
                         )
+                        key = (actual_day, label, not is_fixed)
+                        entry = grouped.setdefault(
+                            key, {"assignments": {}, "confirmations": {}},
+                        )
+                        item = entry["assignments"].setdefault(
+                            task_name, {"names": [], "is_informational": False},
+                        )
+                        if name not in item["names"]:
+                            item["names"].append(name)
+                        contact = contacts_by_name.get((task_name, name))
+                        telegram_id = contact.get("telegram_id") if contact else None
+                        if telegram_id:
+                            entry["confirmations"].update(
+                                registry.list_confirmations(
+                                    service["id"], day_text,
+                                )
+                            )
         range_entries = [
             (
                 day, label, is_range, value["assignments"],

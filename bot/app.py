@@ -91,7 +91,7 @@ if __package__:
     from .personal_reminders import personal_reminder_block_reason
     from .readiness import run_readiness_tick
     from .schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events, range_assignment_roles,
     )
     from .scheduler import (
         add_service_reminder_jobs,
@@ -107,7 +107,6 @@ if __package__:
     )
     from .service_registry import DEFAULT_GROUP_TEMPLATE, ReplacementResolutionError, ServiceRegistry
     from .state import StateCache
-    from .telegram_webhook import run_webhook
     from .yandex_disk import RETRY_ATTEMPTS, RETRY_INTERVAL, download_public, source_version
     from .backup import (
         BackupManager,
@@ -116,7 +115,6 @@ if __package__:
     )
 else:  # pragma: no cover - поддержка запуска файла напрямую
     from bot.cli import CliArgs
-    from bot.telegram_webhook import run_webhook
     from bot.commands import sync_admin_commands
     from bot.config import (
         PROJECT_DIR,
@@ -174,7 +172,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     from bot.personal_reminders import personal_reminder_block_reason
     from bot.readiness import run_readiness_tick
     from bot.schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events, range_assignment_roles,
     )
     from bot.scheduler import (
         add_service_reminder_jobs,
@@ -310,7 +308,7 @@ async def _retry_delays():
         yield
 
 
-async def _wait_for_telegram(bot: Bot, logger, *, clear_webhook: bool = False) -> bool:
+async def _wait_for_telegram(bot: Bot, logger) -> bool:
     """Ждёт, пока Telegram ответит на getMe.
 
     aiogram вызывает getMe в начале start_polling без повторов: сбой DNS после
@@ -321,11 +319,6 @@ async def _wait_for_telegram(bot: Bot, logger, *, clear_webhook: bool = False) -
     """
     if not callable(getattr(bot, "me", None)):
         return True
-
-    async def connect():
-        await bot.me()
-        if clear_webhook and not await bot.delete_webhook(drop_pending_updates=False):
-            raise RuntimeError("Telegram не отключил webhook для polling.")
 
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -338,7 +331,7 @@ async def _wait_for_telegram(bot: Bot, logger, *, clear_webhook: bool = False) -
     delay = TELEGRAM_RETRY_FIRST_DELAY
     try:
         while True:
-            request = asyncio.create_task(connect())
+            request = asyncio.create_task(bot.me())
             await asyncio.wait({request, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
             if stop.is_set():
                 request.cancel()
@@ -1304,58 +1297,7 @@ def _range_group_assignment_text(
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
 ) -> str:
     task = snapshot[1]
-    plan = registry.get_schedule_plan(service_id, sunday.strftime("%Y-%m"))
-    fixed = (
-        (plan or {}).get("approved_fixed_days", {})
-        .get(sunday.isoformat(), {}).get(task, {})
-    )
-    fixed_names_by_day: dict[date, set[str]] = {}
-    people_by_key = {
-        person["key"]: person for person in registry.readiness_people(service_id)
-    }
-    for key, offset in fixed.items():
-        person = people_by_key.get(key)
-        if person is not None and type(offset) is int:
-            fixed_names_by_day.setdefault(
-                sunday + timedelta(days=offset), set(),
-            ).add(person["name"])
-    for fixed_day, names in fixed_names_by_day.items():
-        for replacement in registry.list_replacements(
-            service_id, fixed_day.isoformat(), source_sunday=sunday.isoformat(),
-        ):
-            if replacement["task"] == task and replacement["old_name"] in names:
-                names.discard(replacement["old_name"])
-                names.add(replacement["new_name"])
-    # A fixed-day substitute may also be an independent flexible occupant of
-    # the same date (e.g. a window's default day coincides with the fixed
-    # day): resolve the flexible-only slots separately so both roles render.
-    flexible_names_by_day: dict[date, set[str]] = {}
-    fixed_keys = set(fixed)
-    flexible_keys = [
-        key for key in (plan or {}).get("approved", {})
-        .get(sunday.isoformat(), {}).get(task, [])
-        if key not in fixed_keys
-    ]
-    if flexible_keys:
-        flexible_sources = {
-            task: [
-                people_by_key.get(key, {}).get("name", key)
-                for key in flexible_keys
-            ],
-        }
-        flexible_plan = {
-            **plan,
-            "approved": {sunday.isoformat(): {task: flexible_keys}},
-        }
-        flexible_assignments = _effective_plan_assignments(
-            registry, flexible_plan, registry.readiness_people(service_id),
-            source_sunday=sunday.isoformat(),
-            replacement_sources=flexible_sources,
-        )
-        for event_date, tasks in flexible_assignments.items():
-            names = tasks.get(task)
-            if names:
-                flexible_names_by_day.setdefault(event_date, set()).update(names)
+    roles = range_assignment_roles(registry, service_id, sunday, snapshot)
     start = sunday + timedelta(days=snapshot[0][0])
     end = sunday + timedelta(days=snapshot[0][1])
     range_label = (
@@ -1368,12 +1310,7 @@ def _range_group_assignment_text(
         if not names:
             continue
         for name in names:
-            is_fixed_day = name in fixed_names_by_day.get(event_date, set())
-            is_flexible_day = name in flexible_names_by_day.get(event_date, set())
-            kinds = [True] if is_fixed_day else []
-            if is_flexible_day or not kinds:
-                kinds.append(False)
-            for day_kind in kinds:
+            for day_kind in roles[event_date, name]:
                 day_label = (
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
                     if day_kind else range_label
@@ -4091,14 +4028,7 @@ async def _run_locked(args: CliArgs) -> None:
                 backup_manager.run_nightly(),
                 name="reminder-bot-nightly-backup",
             )
-        webhook = getattr(credentials, "telegram_webhook", None)
-        if webhook is not None:
-            await run_webhook(
-                bot, dp, webhook, debug_logger,
-                on_registered=lambda: _configure_webapp_menu(bot, PROJECT_DIR, debug_logger),
-            )
-            return
-        if not await _wait_for_telegram(bot, debug_logger, clear_webhook=True):
+        if not await _wait_for_telegram(bot, debug_logger):
             debug_logger.info("Остановка до подключения к Telegram")
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)

@@ -690,6 +690,16 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn(
             "B — 29.10 (чт) – 02.11 (пн)", text,
         )
+        from bot.admin_report import report_text
+
+        report = plain_text(report_text(
+            self.registry, self.registry.get_service("sound"), sunday,
+            app._range_report_assignments(self.registry, "sound", sunday),
+            SUPER, 4096, "{task_assignments}", source_sunday=sunday.isoformat(),
+        ))
+        self.assertIn("📅 29.10 (чт)", report)
+        self.assertIn("📆 29.10 (чт) – 02.11 (пн)", report)
+        self.assertEqual(report.splitlines().count("• B"), 2)
 
     def test_empty_range_does_not_send_group_reminder(self):
         from bot import app

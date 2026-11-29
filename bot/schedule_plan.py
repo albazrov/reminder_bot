@@ -1565,6 +1565,71 @@ def approved_range_week(registry, service_id: str, sunday: date) -> tuple | None
     return (*window, assignments)
 
 
+def range_assignment_roles(
+    registry, service_id: str, sunday: date, snapshot: tuple,
+) -> dict[tuple[date, str], tuple[bool, ...]]:
+    """Fixed and flexible roles by actual date and name, including replacements."""
+    task = snapshot[1]
+    plan = registry.get_schedule_plan(service_id, sunday.strftime("%Y-%m"))
+    fixed = (
+        (plan or {}).get("approved_fixed_days", {})
+        .get(sunday.isoformat(), {}).get(task, {})
+    )
+    fixed_names_by_day: dict[date, set[str]] = {}
+    people = registry.readiness_people(service_id)
+    people_by_key = {person["key"]: person for person in people}
+    for key, offset in fixed.items():
+        person = people_by_key.get(key)
+        if person is not None and type(offset) is int:
+            fixed_names_by_day.setdefault(
+                sunday + timedelta(days=offset), set(),
+            ).add(person["name"])
+    for fixed_day, names in fixed_names_by_day.items():
+        for replacement in registry.list_replacements(
+            service_id, fixed_day.isoformat(), source_sunday=sunday.isoformat(),
+        ):
+            if replacement["task"] == task and replacement["old_name"] in names:
+                names.discard(replacement["old_name"])
+                names.add(replacement["new_name"])
+    # A fixed-day substitute may also be an independent flexible occupant of
+    # the same date (e.g. a window's default day coincides with the fixed
+    # day): resolve the flexible-only slots separately so both roles render.
+    flexible_names_by_day: dict[date, set[str]] = {}
+    fixed_keys = set(fixed)
+    flexible_keys = [
+        key for key in (plan or {}).get("approved", {})
+        .get(sunday.isoformat(), {}).get(task, [])
+        if key not in fixed_keys
+    ]
+    if flexible_keys:
+        flexible_sources = {
+            task: [
+                people_by_key.get(key, {}).get("name", key)
+                for key in flexible_keys
+            ],
+        }
+        flexible_plan = {
+            **plan,
+            "approved": {sunday.isoformat(): {task: flexible_keys}},
+        }
+        flexible_assignments = _effective_plan_assignments(
+            registry, flexible_plan, people,
+            source_sunday=sunday.isoformat(),
+            replacement_sources=flexible_sources,
+        )
+        for event_date, tasks in flexible_assignments.items():
+            names = tasks.get(task)
+            if names:
+                flexible_names_by_day.setdefault(event_date, set()).update(names)
+    roles = {}
+    for actual_day, tasks in snapshot[2].items():
+        for name in tasks.get(task, ()):
+            fixed_day = name in fixed_names_by_day.get(actual_day, set())
+            flexible_day = name in flexible_names_by_day.get(actual_day, set())
+            roles[actual_day, name] = (True, False) if fixed_day and flexible_day else (fixed_day,)
+    return roles
+
+
 def month_overview(
     registry, actor_id: int, service_id: str, month: date, *, include_load: bool = False,
 ) -> str:
