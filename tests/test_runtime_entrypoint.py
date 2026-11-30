@@ -2029,6 +2029,8 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 bot.session.close.assert_awaited_once()
                 self.assertFalse((shm_dir / "reminder_bot_bot.pid").exists())
 
+        asyncio.run(run_bot())
+
     def test_corrected_schedule_retries_only_new_deliveries(self):
         from bot import app
         from bot.service_registry import ServiceRegistry
