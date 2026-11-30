@@ -745,14 +745,22 @@ class BackupDebounceTest(unittest.IsolatedAsyncioTestCase):
                 backup_base=Path(tmp) / "backups",
                 mount_point=Path(tmp),
                 require_mount=False,
-                debounce_seconds=0.03,
+                debounce_seconds=60,
             )
             manager._run_background_backup = AsyncMock()
-            manager.mark_dirty()
-            await asyncio.sleep(0.015)
-            manager.mark_dirty()
-            await asyncio.sleep(0.04)
-            self.assertEqual(manager._run_background_backup.await_count, 1)
+            loop = asyncio.get_running_loop()
+            try:
+                manager.mark_dirty()
+                first = manager._debounce_handle
+                with patch.object(loop, "call_later", wraps=loop.call_later) as schedule:
+                    manager.mark_dirty()
+                schedule.assert_called_once_with(60, manager._start_background_backup)
+                self.assertTrue(first.cancelled())
+                self.assertIsNot(manager._debounce_handle, first)
+                self.assertFalse(manager._debounce_handle.cancelled())
+                manager._run_background_backup.assert_not_awaited()
+            finally:
+                await manager.close()
 
     async def test_close_cancels_debounce_and_waits_for_started_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:

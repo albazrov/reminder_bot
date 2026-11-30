@@ -4312,6 +4312,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "snapshot": snapshot,
                 "event_date": result.get("event_date"),
                 "source_sunday": result.get("source_sunday"),
+                "assignment_source_sunday": result.get(
+                    "assignment_source_sunday", result.get("source_sunday"),
+                ),
                 "period": result.get("period"),
                 "ttl_hours": ttl_hours,
                 "schedule_state": result.get("schedule_state"),
@@ -11137,7 +11140,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if field_state is None or field_state(
                             service_id, prepared["event_date"],
                             prepared["template"], prepared["task"],
-                            prepared.get("source_sunday"),
+                            prepared.get("assignment_source_sunday", prepared.get("source_sunday")),
                         ) != prepared["assignment_state"]:
                             await _answer_callback(
                                 callback,

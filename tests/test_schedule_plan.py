@@ -1472,6 +1472,35 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(text.count("Виктор"), 1)
         self.assertEqual(text.count("Борис"), 1)
 
+    def test_month_overview_dedupes_replacement_into_already_assigned_person(self):
+        from bot.ui import plain_text
+
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.set_readiness_settings(1001, "sound", day_from=-3, day_to=1)
+        plan = asyncio.run(schedule_plan.build_draft(
+            self.registry, schedule_plan.free_run("sound", 2026, 11), None, LOG,
+        ))
+        slots = {day: {"звук": []} for day in plan["dates"]}
+        slots["2026-11-01"]["звук"] = ["Алексей", "Борис"]
+        plan = self.registry.set_schedule_slots(1001, "sound", "2026-11", slots)
+        people = self.people()
+        self.registry.approve_schedule_plan(
+            1001, "sound", "2026-11", slots, chat_id=None, message_id=None,
+            days=plan["days"],
+            approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+            approved_fixed_days=schedule_plan.approved_fixed_days(plan, people),
+        )
+        self.registry.set_replacement(
+            "sound", "2026-10-29", "звук", "Алексей", "Борис",
+            502, "", "admin", 1001,
+        )
+
+        text = plain_text(schedule_plan.month_overview(
+            self.registry, 1001, "sound", date(2026, 10, 1),
+        ))
+
+        self.assertEqual(text.count("Борис"), 1)
+
     def test_month_overview_includes_fixed_date_outside_task_window(self):
         from bot.ui import plain_text
 
@@ -1540,6 +1569,36 @@ class SchedulePlanTest(unittest.TestCase):
         ))
         self.assertNotIn("Виктор", text)
 
+    def test_range_overview_keeps_all_names_after_dedup_and_extra_replacement(self):
+        from bot.ui import plain_text
+
+        service = "sound"
+        sunday = "2026-11-01"
+        names = ["Альфа", "Бета", "Гамма"]
+        for user_id, name in enumerate([*names, "Дельта"], start=601):
+            self.registry.set_responsible_contact(1001, service, "звук", name, user_id)
+        slots = {sunday: {"звук": names}}
+        self.registry.save_schedule_draft(
+            service, "2026-11", run_id=None, dates=[sunday],
+            tasks=[{
+                "name": "звук", "needed": 1, "max": 4,
+                "window": [-3, 1], "default_day": -3,
+            }],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, service, "2026-11", slots, chat_id=None, message_id=None,
+        )
+        for before, after, user_id in (("Альфа", "Бета", 602), ("Старый", "Дельта", 604)):
+            self.registry.set_replacement(
+                service, "2026-10-29", "звук", before, after, user_id, "", "admin", 1001,
+            )
+        text = plain_text(schedule_plan.month_overview(
+            self.registry, 1001, service, date(2026, 11, 1),
+        ))
+        for name in ("Бета", "Гамма", "Дельта"):
+            self.assertEqual(text.count(name), 1, text)
+
     def test_range_excel_requires_real_dates_and_uses_approved_snapshot(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
         self.registry.set_readiness_settings(1001, "sound", day_from=-3, day_to=1)
@@ -1585,6 +1644,27 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("06.11 (пт)", text)
         self.assertNotIn("Файл Excel не создан", text)
         self.assertTrue(schedule_plan.excel_file(self.registry, self.service(), plan, people))
+
+    def test_range_excel_outside_month_warning_skips_unresolved_default_day(self):
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=1)
+        plan = asyncio.run(schedule_plan.build_draft(
+            self.registry, schedule_plan.free_run("sound", 2026, 11), None, LOG,
+        ))
+        slots = {day: {"звук": []} for day in plan["dates"]}
+        slots["2026-11-01"]["звук"] = ["Борис"]
+        plan = self.registry.set_schedule_slots(1001, "sound", "2026-11", slots)
+        people = self.people()
+        plan = self.registry.approve_schedule_plan(
+            1001, "sound", "2026-11", slots, chat_id=None, message_id=None,
+            days=plan["days"],
+            approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+            approved_fixed_days=schedule_plan.approved_fixed_days(plan, people),
+        )
+        self.assertTrue(schedule_plan.has_unresolved_range(plan, people))
+        text = schedule_plan.excel_text(self.registry, self.service(), plan, people)
+        self.assertIn("Файл Excel не создан", text)
+        self.assertNotIn("это лист «ОКТЯБРЬ26»", text)
 
     def test_approved_range_week_keeps_offsets_and_replacements(self):
         from bot.app import _range_reminder_week
@@ -1674,6 +1754,40 @@ class SchedulePlanTest(unittest.TestCase):
             )
         self.assertIn("29.11", str(raised.exception))
         self.assertIn("06.12", str(raised.exception))
+
+    def test_range_reminder_anchor_filters_matches_by_period_before_raising(self):
+        from bot.app import _range_reminder_week
+
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        later = {"2026-12-06": {"звук": ["Борис"]}}
+        self.registry.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(later),
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-6, -5],
+                    "default_day": -6}],
+            slots=later, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, "sound", "2026-12", later, chat_id=None, message_id=None,
+        )
+        earlier = {"2026-11-29": {"звук": ["Алексей"]}}
+        self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=None, dates=list(earlier),
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [1, 2],
+                    "default_day": 1}],
+            slots=earlier, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, "sound", "2026-11", earlier, chat_id=None, message_id=None,
+        )
+        reminder = {
+            "task": None, "active_from": None, "active_until": "2026-11-29",
+        }
+        # December's week is outside the period; only November remains, so
+        # delivery must not abort with a spurious ambiguity error.
+        resolved = _range_reminder_week(
+            self.registry, "sound", reminder, date(2026, 11, 30),
+        )
+        self.assertEqual(resolved[0], date(2026, 11, 29))
 
     def test_group_occurrence_uses_approved_range_not_current_settings(self):
         from bot.scheduler import group_reminder_occurrence

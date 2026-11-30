@@ -99,34 +99,72 @@ def reminder_period_status(
 
 
 def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
-    """Return effective start and end offsets for a group-reminder period."""
-    from .schedule_plan import approved_range_week
+    """Return effective start and end offsets for a group-reminder period.
+
+    A range may override only the end offset: the effective end is the
+    latest eligible actual end (the approved window, or the reminder's
+    default offset for an ordinary week). The start stays on the first
+    week's own day. A single-week range uses its own start when the
+    default start would invert the interval."""
+    from .schedule_plan import approved_range_window, plan_events
 
     default_offset = reminder_day_offset(reminder)
-    windows = []
-    for boundary in (reminder.get("active_from"), reminder.get("active_until")):
-        snapshot = (
-            approved_range_week(
-                registry, reminder["service_id"], _period_bound(boundary),
-            )
-            if boundary is not None else None
-        )
+    active_from = _period_bound(reminder.get("active_from"))
+    active_until = _period_bound(reminder.get("active_until"))
+
+    def week_window(sunday):
+        snapshot = approved_range_window(registry, reminder["service_id"], sunday)
         if snapshot is None or (
             reminder.get("task") and reminder["task"] != snapshot[1]
         ):
-            windows.append(None)
-        else:
-            windows.append(snapshot[0])
+            return None
+        return snapshot[0]
 
-    end_window = windows[1]
-    end_offset = end_window[1] if end_window else default_offset
+    def week_end_offset(sunday, window):
+        if window is not None:
+            return window[1]
+        task = reminder.get("task")
+        if not task:
+            return default_offset
+        plan = registry.get_schedule_plan(reminder["service_id"], sunday.strftime("%Y-%m"))
+        day = sunday.isoformat()
+        if plan is None or day not in (plan.get("approved") or {}):
+            return default_offset
+        week = {**plan, "approved": {day: plan["approved"][day]}}
+        people = registry.readiness_people(reminder["service_id"])
+        return max(
+            default_offset,
+            max(
+                (
+                    (event.event_date - sunday).days for event in plan_events(week, people)
+                    if any(item.task == task for item in event.assignments)
+                ),
+                default=default_offset,
+            ),
+        )
+
+    end_offset = default_offset
+    if active_until is not None:
+        # При смещениях от −6 до +6 неделя за две недели до конца
+        # заканчивается раньше даже самого раннего конца последней недели.
+        previous = active_until - timedelta(days=7)
+        final_window = week_window(active_until)
+        latest_end = active_until + timedelta(
+            days=week_end_offset(active_until, final_window),
+        )
+        if active_from is None or previous >= active_from:
+            week_end = week_end_offset(previous, week_window(previous))
+            latest_end = max(latest_end, previous + timedelta(days=week_end))
+        end_offset = (latest_end - active_until).days
+
     start_offset = default_offset
     if (
-        reminder.get("active_until") is not None
-        and start_offset > end_offset
-        and end_window is not None
+        active_from is not None and active_until is not None
+        and active_from == active_until and start_offset > end_offset
     ):
-        start_offset = end_window[0]
+        same_week_window = week_window(active_from)
+        if same_week_window is not None:
+            start_offset = same_week_window[0]
     return start_offset, end_offset
 
 

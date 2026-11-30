@@ -56,15 +56,16 @@ def validate_event_sunday(value: str | date) -> date:
     return result
 
 
-def source_sunday_for_event(
+def _source_sundays_for_event(
     registry,
     service_id: str,
     event_day: date,
     task: str | None = None,
     *,
     telegram_id: int | None = None,
-) -> str | None:
-    """Find the approved Sunday whose snapshot places this task on event_day."""
+) -> list[str]:
+    """All approved Sundays whose snapshot places this task on event_day,
+    without requiring the result to be unique."""
     people = registry.readiness_people(service_id)
     by_key = {person["key"]: person for person in people}
     months = {
@@ -130,6 +131,21 @@ def source_sunday_for_event(
                     if not is_assigned:
                         continue
                 matches.append(sunday)
+    return matches
+
+
+def source_sunday_for_event(
+    registry,
+    service_id: str,
+    event_day: date,
+    task: str | None = None,
+    *,
+    telegram_id: int | None = None,
+) -> str | None:
+    """Find the approved Sunday whose snapshot places this task on event_day."""
+    matches = _source_sundays_for_event(
+        registry, service_id, event_day, task, telegram_id=telegram_id,
+    )
     if len(set(matches)) > 1:
         raise EventNoteResolutionError(
             "На эту дату приходятся разные воскресные события. "
