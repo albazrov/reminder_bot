@@ -1577,13 +1577,12 @@ def range_assignment_roles(
     )
     fixed_names_by_day: dict[date, set[str]] = {}
     people = registry.readiness_people(service_id)
-    people_by_key = {person["key"]: person for person in people}
+    names_by_key = _names(people)
     for key, offset in fixed.items():
-        person = people_by_key.get(key)
-        if person is not None and type(offset) is int:
+        if type(offset) is int:
             fixed_names_by_day.setdefault(
                 sunday + timedelta(days=offset), set(),
-            ).add(person["name"])
+            ).add(names_by_key.get(key, key))
     for fixed_day, names in fixed_names_by_day.items():
         for replacement in registry.list_replacements(
             service_id, fixed_day.isoformat(), source_sunday=sunday.isoformat(),
@@ -1604,7 +1603,7 @@ def range_assignment_roles(
     if flexible_keys:
         flexible_sources = {
             task: [
-                people_by_key.get(key, {}).get("name", key)
+                names_by_key.get(key, key)
                 for key in flexible_keys
             ],
         }
