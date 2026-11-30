@@ -19,6 +19,7 @@ from typing import Any
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramAPIError,
@@ -29,7 +30,9 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods.base import TelegramMethod, TelegramType
 from aiogram.types import MenuButtonWebApp, WebAppInfo
+from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from apscheduler.jobstores.base import JobLookupError
 
 if __package__:
@@ -306,6 +309,18 @@ async def _retry_delays():
         await asyncio.sleep(delay)
         delay = min(delay * 2, TELEGRAM_RETRY_MAX_DELAY)
         yield
+
+
+class _TelegramProxySession(AiohttpSession):
+    async def make_request(
+        self, bot: Bot, method: TelegramMethod[TelegramType], timeout: int | None = None
+    ) -> TelegramType:
+        try:
+            return await super().make_request(bot, method, timeout=timeout)
+        except (ProxyConnectionError, ProxyError, ProxyTimeoutError) as exc:
+            raise TelegramNetworkError(
+                method=method, message=f"Ошибка соединения с прокси ({type(exc).__name__})"
+            ) from None
 
 
 async def _wait_for_telegram(bot: Bot, logger) -> bool:
@@ -3279,6 +3294,10 @@ async def _run_locked(args: CliArgs) -> None:
     try:
         bot = Bot(
             token=credentials.bot_token,
+            session=(
+                _TelegramProxySession(proxy=credentials.telegram_proxy_url)
+                if credentials.telegram_proxy_url is not None else None
+            ),
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
         )
         dp = Dispatcher(storage=MemoryStorage())

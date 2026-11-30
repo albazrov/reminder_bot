@@ -68,6 +68,21 @@ openpyxl 3.1+. Raspberry Pi OS (Bookworm, 64-bit).
 
 ### Бот
 
+Режим подключения к Telegram задаётся отдельно в `reminder_bot_credentials.env`
+для каждого окружения. По умолчанию `TELEGRAM_PROXY_MODE=direct`. Для прокси
+Mihomo на Raspberry Pi используйте:
+
+```dotenv
+TELEGRAM_PROXY_MODE=proxy
+TELEGRAM_PROXY_URL=http://127.0.0.1:7897
+```
+
+Поддерживаются `http://`, `socks4://` и `socks5://` с явным портом.
+При необходимости укажите логин и пароль в URL. Прокси используется для
+polling и остальных запросов Telegram Bot API. Изменения применяются после
+`./manage.sh restart`. Чтобы вернуться к прямому подключению, задайте
+`TELEGRAM_PROXY_MODE=direct` и перезапустите бота.
+
 ```bash
 ./manage.sh start
 ./manage.sh status

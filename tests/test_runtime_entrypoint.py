@@ -1943,6 +1943,25 @@ class ReminderBotEntrypointTest(unittest.TestCase):
 
         asyncio.run(process())
 
+    def test_proxy_connection_errors_are_retryable_without_logging_proxy_details(self):
+        from aiogram.exceptions import TelegramNetworkError
+        from aiogram.methods import GetMe
+        from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
+
+        from bot import app
+
+        async def run_request():
+            session = app._TelegramProxySession(proxy="http://127.0.0.1:7897")
+            for error in (ProxyConnectionError, ProxyError, ProxyTimeoutError):
+                with self.subTest(error=error), patch.object(
+                    app.AiohttpSession, "make_request", side_effect=error("private details")
+                ):
+                    with self.assertRaises(TelegramNetworkError) as exc:
+                        await session.make_request(MagicMock(), GetMe())
+                    self.assertNotIn("private details", str(exc.exception))
+
+        asyncio.run(run_request())
+
     def test_scheduler_initialization_failure_closes_bot_without_pid(self):
         from bot import app
 
@@ -1968,6 +1987,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                             return_value=SimpleNamespace(
                                 timezone="UTC",
                                 bot_token="token",
+                                telegram_proxy_url="http://127.0.0.1:7897",
                                 group_chat_id=1,
                                 admin_tg_id=2,
                             ),
@@ -1984,7 +2004,10 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                     stack.enter_context(patch.object(app, "get_tz", return_value=ZoneInfo("UTC")))
                     stack.enter_context(patch.object(app, "StateCache"))
                     stack.enter_context(patch.object(app, "load_schedule", return_value=[]))
-                    stack.enter_context(patch.object(app, "Bot", return_value=bot))
+                    bot_factory = stack.enter_context(patch.object(app, "Bot", return_value=bot))
+                    session_factory = stack.enter_context(
+                        patch.object(app, "_TelegramProxySession", return_value=bot.session)
+                    )
                     stack.enter_context(patch.object(app, "Dispatcher"))
                     stack.enter_context(patch.object(app, "register"))
                     stack.enter_context(
@@ -2001,6 +2024,8 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                             )
                         )
 
+                session_factory.assert_called_once_with(proxy="http://127.0.0.1:7897")
+                self.assertIs(bot_factory.call_args.kwargs["session"], bot.session)
                 bot.session.close.assert_awaited_once()
                 self.assertFalse((shm_dir / "reminder_bot_bot.pid").exists())
 
@@ -2346,6 +2371,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                             return_value=SimpleNamespace(
                                 timezone="UTC",
                                 bot_token="token",
+                                telegram_proxy_url=None,
                                 group_chat_id=1,
                                 admin_tg_id=2,
                             ),
@@ -2460,6 +2486,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                         return_value=SimpleNamespace(
                             timezone="UTC",
                             bot_token="token",
+                            telegram_proxy_url=None,
                             group_chat_id=1,
                             admin_tg_id=2,
                         ),
@@ -2605,6 +2632,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                         return_value=SimpleNamespace(
                             timezone="UTC",
                             bot_token="token",
+                            telegram_proxy_url=None,
                             group_chat_id=1,
                             admin_tg_id=2,
                         ),

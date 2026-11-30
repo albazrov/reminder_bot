@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -55,6 +55,32 @@ class Credentials:
     group_chat_id: int
     timezone: str
     yandex_public_url: str
+    telegram_proxy_url: str | None = field(default=None, repr=False)
+
+
+def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
+    if mode == "direct":
+        return None
+    if mode != "proxy":
+        raise RuntimeError("TELEGRAM_PROXY_MODE: укажите direct или proxy")
+    if not url:
+        raise RuntimeError("В режиме proxy задайте TELEGRAM_PROXY_URL")
+    try:
+        proxy = urlsplit(url)
+        if (
+            proxy.scheme in {"http", "socks4", "socks5"}
+            and proxy.hostname
+            and proxy.port is not None and proxy.port > 0
+            and proxy.path in {"", "/"}
+            and not proxy.query and not proxy.fragment
+            and not any(character.isspace() or ord(character) < 32 for character in url)
+        ):
+            return url
+    except ValueError:
+        pass
+    raise RuntimeError(
+        "TELEGRAM_PROXY_URL: укажите http://, socks4:// или socks5:// с хостом и портом"
+    )
 
 
 def load_credentials() -> Credentials:
@@ -87,6 +113,9 @@ def load_credentials() -> Credentials:
         group_chat_id=int(group),
         timezone=get("TIMEZONE", "Europe/Moscow"),
         yandex_public_url=yandex,
+        telegram_proxy_url=_telegram_proxy_url(
+            get("TELEGRAM_PROXY_MODE", "direct"), get("TELEGRAM_PROXY_URL")
+        ),
     )
 
 
