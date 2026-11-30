@@ -32,11 +32,16 @@ class TelegramProxyConfigTest(unittest.TestCase):
             ("proxy", None, "TELEGRAM_PROXY_URL"),
             ("proxy", "http://user:secret@host:70000", "TELEGRAM_PROXY_URL"),
             ("proxy", "https://user:secret@host:7897", "TELEGRAM_PROXY_URL"),
+            ("proxy", "socks4://secret@host:1080", "TELEGRAM_PROXY_URL"),
         ):
             with self.subTest(mode=mode, error_key=error_key):
                 with self.assertRaisesRegex(RuntimeError, error_key) as exc:
                     config._telegram_proxy_url(mode, url)
                 self.assertNotIn("secret", str(exc.exception))
+
+    def test_socks4_user_id_accepts_an_explicit_empty_password(self):
+        url = "socks4://user:@host:1080"
+        self.assertEqual(config._telegram_proxy_url("proxy", url), url)
 
 
 class ServiceRegistryPathTest(unittest.TestCase):

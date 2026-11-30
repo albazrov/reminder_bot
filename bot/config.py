@@ -73,13 +73,15 @@ def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
             and proxy.port is not None and proxy.port > 0
             and proxy.path in {"", "/"}
             and not proxy.query and not proxy.fragment
+            and (proxy.username is None or proxy.password is not None)
             and not any(character.isspace() or ord(character) < 32 for character in url)
         ):
             return url
     except ValueError:
         pass
     raise RuntimeError(
-        "TELEGRAM_PROXY_URL: укажите http://, socks4:// или socks5:// с хостом и портом"
+        "TELEGRAM_PROXY_URL: укажите http://, socks4:// или socks5:// с хостом и портом. "
+        "Для авторизации используйте формат логин:пароль@хост:порт"
     )
 
 
