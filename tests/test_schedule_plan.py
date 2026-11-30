@@ -623,6 +623,69 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertNotEqual(schedule_plan.plan_events(november, self.people()), [])
         self.bot.unpin_chat_message.assert_not_awaited()
 
+    def test_manual_publication_keeps_approval_and_updates_reimported_excel(self):
+        from bot.ui import plain_text, render_screen_chunks
+
+        def import_month(name):
+            loaded = schedule_plan.excel_plan(
+                self.registry, "sound", 2026, 11,
+                [event(date(2026, 11, 1), ("звук", name)),
+                 event(date(2026, 11, 29), ("звук", "Борис"))],
+            )
+            return self.registry.import_excel_plan(
+                1001, "sound", "2026-11", dates=loaded["dates"], tasks=loaded["tasks"],
+                slots=loaded["slots"], days=loaded["days"],
+                approved_slot_days=schedule_plan.approved_slot_days(loaded, self.people()),
+            )
+
+        approved = import_month("Алексей")
+        changed = {
+            day: {task: list(names) for task, names in tasks.items()}
+            for day, tasks in approved["slots"].items()
+        }
+        changed["2026-11-01"]["звук"] = ["Борис"]
+        approved = self.registry.set_schedule_slots(1001, "sound", "2026-11", changed)
+        preview = schedule_plan.approved_publication_preview(self.registry, self.service(), approved)
+        self.assertIn("Алексей", plain_text(preview))
+        self.assertIn("29.11", preview)
+        self.bot.send_message.reset_mock()
+        sent = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), approved, 1001, LOG, 4096,
+            approved_only=True, expected_text=preview,
+        ))
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[1], render_screen_chunks(preview)[0])
+        self.assertEqual(sent["approved"], approved["approved"])
+        self.assertEqual(sent["approved_at"], approved["approved_at"])
+        self.assertTrue(sent["dirty"])
+        self.assertEqual(sent["message_ids"], [11])
+
+        reimported = import_month("Борис")
+        self.assertEqual(reimported["message_ids"], [11])
+        self.bot.send_message.reset_mock()
+        updated = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), reimported, 1001, LOG, 4096,
+            approved_only=True,
+        ))
+        self.assertTrue(updated["publication_edited"])
+        self.assertEqual(updated["message_ids"], [11])
+        self.bot.send_message.assert_not_awaited()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 11)
+
+        from aiogram.exceptions import TelegramBadRequest
+
+        self.bot.edit_message_text.side_effect = TelegramBadRequest(
+            method=None, message="message to edit not found",
+        )
+        self.bot.send_message.return_value = SimpleNamespace(message_id=51)
+        recreated = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), self.registry.get_schedule_plan("sound", "2026-11"),
+            1001, LOG, 4096, approved_only=True,
+        ))
+        self.assertFalse(recreated["publication_edited"])
+        self.assertEqual(recreated["message_ids"], [51])
+
     def test_topic_change_republishes_in_new_topic(self):
         """Ревью greptile к PR #88: тему чата сменили (/here) — график не
         правится в старой теме, а публикуется в новой; старый удаляется."""

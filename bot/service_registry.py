@@ -7898,10 +7898,7 @@ class ServiceRegistry:
                 "slots_json = excluded.slots_json, last_served_json = '{}', "
                 "note = NULL, edited = 0, approved_json = excluded.approved_json, "
                 "approved_by = excluded.approved_by, "
-                "approved_at = excluded.approved_at, chat_id = NULL, "
-                "message_id = NULL, message_ids_json = NULL, "
-                "thread_id = NULL, target_thread_id = NULL, "
-                "baseline_json = NULL, republish = 0, "
+                "approved_at = excluded.approved_at, republish = 0, "
                 "days_json = excluded.days_json, "
                 "approved_days_json = excluded.approved_days_json, "
                 "served_offsets_json = excluded.served_offsets_json, "
@@ -8033,6 +8030,39 @@ class ServiceRegistry:
                 {"month": month, "warnings": warnings},
             )
         return self.get_schedule_plan(service_id, month)
+
+    def save_schedule_publication(
+        self, actor_id: int, service_id: str, plan: dict, *, chat_id: int,
+        message_ids: list[int], thread_id: int | None,
+        target_thread_id: int | None, baseline: dict,
+    ) -> dict:
+        """Store Telegram references without changing the approved schedule."""
+        publication_fields = (
+            "approved", "approved_at", "approved_tasks", "approved_days",
+            "approved_slot_days", "approved_fixed_days", "approval_warnings",
+            "chat_id", "message_ids", "thread_id", "target_thread_id", "baseline",
+        )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(connection, actor_id, service_id)
+            row = connection.execute(
+                "SELECT * FROM schedule_plans WHERE service_id = ? AND month = ?",
+                (service_id, plan["month"]),
+            ).fetchone()
+            current = self._schedule_plan(row)
+            if (current is None or current["approved"] is None
+                    or any(current[key] != plan[key] for key in publication_fields)):
+                raise ValueError("График изменился. Откройте предпросмотр заново.")
+            connection.execute(
+                "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "
+                "message_ids_json = ?, thread_id = ?, target_thread_id = ?, "
+                "baseline_json = ? WHERE service_id = ? AND month = ?",
+                (chat_id, message_ids[0], json.dumps(message_ids), thread_id, target_thread_id,
+                 json.dumps(baseline, ensure_ascii=False), service_id, plan["month"]),
+            )
+            self._audit(connection, actor_id, "schedule_plan_published", service_id,
+                        {"month": plan["month"]})
+        return self.get_schedule_plan(service_id, plan["month"])
 
     def reminded_readiness_ids(self, run_id: int) -> set[int]:
         with self._connection() as connection:
