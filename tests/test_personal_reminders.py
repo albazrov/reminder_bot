@@ -523,20 +523,13 @@ class PersonalReminderForecastTest(unittest.TestCase):
                         sunday: {"Микшер": {"Алексей": window[0]}},
                     },
                 )
-            assignments = {"Микшер": ["Алексей"]}
             bot = SimpleNamespace(send_message=AsyncMock())
-            with patch(
-                "bot.app._has_approved_schedule_for_event", return_value=True,
-            ), patch(
-                "bot.app._load_service_task_assignments",
-                new=AsyncMock(return_value=(assignments, True)),
-            ):
-                await _process_user_reminder_schedule(
-                    bot,
-                    SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused"),
-                    Path(self.tmp.name), self.now.tzinfo, self.registry, rule["id"],
-                    MagicMock(), MagicMock(), run_date=date(2026, 11, 29),
-                )
+            await _process_user_reminder_schedule(
+                bot,
+                SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused"),
+                Path(self.tmp.name), self.now.tzinfo, self.registry, rule["id"],
+                MagicMock(), MagicMock(), run_date=date(2026, 11, 29),
+            )
 
             self.assertTrue(
                 self.registry.is_user_reminder_delivered(

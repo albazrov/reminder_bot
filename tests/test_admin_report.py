@@ -196,6 +196,38 @@ class FitOneScreenTest(unittest.TestCase):
 
 
 class ReportDeliveryTest(RegistryTestCase):
+    def test_concurrent_report_refresh_sends_one_message(self):
+        async def run():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def send(*args, **kwargs):
+                started.set()
+                await release.wait()
+                return SimpleNamespace(message_id=5)
+
+            bot = SimpleNamespace(
+                send_message=AsyncMock(side_effect=send), edit_message_text=AsyncMock(),
+            )
+            service = self.registry.get_service("sound")
+
+            async def deliver():
+                await send_admin_reports(
+                    bot, self.registry, service, FUTURE, ASSIGNMENTS,
+                    SUPER, MagicMock(), 4096,
+                )
+
+            first = asyncio.create_task(deliver())
+            await started.wait()
+            second = asyncio.create_task(deliver())
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(first, second)
+            bot.send_message.assert_awaited_once()
+            bot.edit_message_text.assert_awaited_once()
+
+        asyncio.run(run())
+
     def test_range_report_preserves_source_week_on_refresh(self):
         async def run():
             bot = SimpleNamespace(

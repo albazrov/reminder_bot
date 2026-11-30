@@ -106,6 +106,13 @@ class PeriodRegistryTest(unittest.TestCase):
             self.registry.disable_expired_group_reminders(date(2026, 11, 29)), []
         )
         self.assertEqual(
+            self.registry.disable_expired_group_reminders(
+                date(2026, 11, 30), {self.reminder_id: None},
+            ),
+            [],
+        )
+        self.assertTrue(self.registry.get_group_reminder(self.reminder_id)["enabled"])
+        self.assertEqual(
             self.registry.disable_expired_group_reminders(date(2026, 11, 30)),
             [self.reminder_id],
         )
@@ -141,6 +148,41 @@ class PeriodOverlapTest(PeriodRegistryTest):
                 SUPER, self.reminder_id, expected_slot=(2, "07:15"),
                 source_id=other, source_slot=(2, "07:15"),
             )
+
+
+class PeriodEndOffsetsIsolationTest(unittest.TestCase):
+    def test_one_failing_reminder_does_not_block_the_others(self):
+        from bot import app
+        from bot.service_registry import ReplacementResolutionError
+
+        registry = MagicMock()
+        registry.list_services.return_value = [{"id": "sound"}]
+        registry.list_group_reminders.return_value = [
+            {"id": 1, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": "2026-11-29"},
+            {"id": 2, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": "2026-12-06"},
+            {"id": 3, "service_id": "sound", "task": None,
+             "enabled": True, "active_until": None},
+            {"id": 4, "service_id": "sound", "task": None,
+             "enabled": False, "active_until": "2026-11-29"},
+        ]
+        logger = MagicMock()
+
+        def offsets(_registry, reminder):
+            if reminder["id"] == 1:
+                raise ReplacementResolutionError(
+                    "Не удалось определить неделю сохранённой замены."
+                )
+            return (0, -2)
+
+        with patch.object(
+            app, "group_reminder_period_offsets", side_effect=offsets,
+        ):
+            result = app._group_reminder_period_end_offsets(registry, logger)
+
+        self.assertEqual(result, {1: None, 2: -2})
+        logger.exception.assert_called_once()
 
 
 class PeriodScreenTest(unittest.TestCase):
