@@ -225,6 +225,14 @@ class ReportDeliveryTest(RegistryTestCase):
             await asyncio.gather(first, second)
             bot.send_message.assert_awaited_once()
             bot.edit_message_text.assert_awaited_once()
+            self.assertEqual(bot.send_message.await_args.args[0], SUPER)
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["chat_id"], SUPER)
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 5)
+            self.assertEqual(
+                [(report["admin_id"], report["message_id"]) for report in
+                 self.registry.list_admin_reports("sound", FUTURE.isoformat())],
+                [(SUPER, 5)],
+            )
 
         asyncio.run(run())
 

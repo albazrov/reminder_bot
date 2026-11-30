@@ -1288,6 +1288,36 @@ def _range_reminder_week(registry, service_id: str, reminder: dict,
     return None
 
 
+def _ordinary_reminder_sources(
+    registry, service_id: str, reminder: dict, event_date: date,
+) -> tuple[set[str], set[str] | None]:
+    """Ordinary report weeks and the source filter for the reminder."""
+    all_sources = set(_source_sundays_for_event(registry, service_id, event_date))
+    ordinary_sources = {
+        source for source in all_sources
+        if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+    }
+    source_period = {**reminder, "task_day": None}
+    eligible_sources = {
+        source for source in ordinary_sources
+        if in_reminder_period(date.fromisoformat(source), source_period)
+    }
+    return ordinary_sources, eligible_sources if eligible_sources != all_sources else None
+
+
+def _ordinary_task_sources(
+    registry, service_id: str, reminder: dict, event_date: date,
+) -> tuple[list[str], set[str]]:
+    sources = _source_sundays_for_event(registry, service_id, event_date, reminder["task"])
+    period = {**reminder, "task_day": None}
+    eligible = {
+        source for source in sources
+        if in_reminder_period(date.fromisoformat(source), period)
+        and approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+    }
+    return sources, eligible
+
+
 def _range_informational_notes(registry, public_url, service_id, anchor):
     events = _saved_note_events(registry, public_url, anchor, anchor)
     return format_informational_notes(
@@ -1428,6 +1458,7 @@ async def get_group_reminder_preview(
         "has_data": False,
         "error": None,
     }
+    assignment_source_sunday = source_day.isoformat() if source_day else None
     try:
         if range_snapshot is not None:
             assignments = _range_group_assignments(range_snapshot)
@@ -1437,6 +1468,16 @@ async def get_group_reminder_preview(
                 if not task_is_informational(info)
             )
         else:
+            selected_sources = None
+            if reminder.get("task"):
+                _, task_sources = _ordinary_task_sources(
+                    registry, service["id"], reminder, event_date,
+                )
+                if len(task_sources) == 1:
+                    assignment_source_sunday = next(iter(task_sources))
+                _, selected_sources = _ordinary_reminder_sources(
+                    registry, service["id"], reminder, event_date,
+                )
             assignments, event_found = await _load_service_task_assignments(
                 credentials,
                 shm_dir,
@@ -1449,6 +1490,7 @@ async def get_group_reminder_preview(
                 registry=registry,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
+                **({"source_sundays": selected_sources} if selected_sources is not None else {}),
             )
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
@@ -1492,7 +1534,9 @@ async def get_group_reminder_preview(
     }
     result["event_date"] = event_date.isoformat()
     result["source_sunday"] = source_day.isoformat() if source_day else None
+    result["assignment_source_sunday"] = assignment_source_sunday
     result["period"] = period_label
+    source_context = {"source_sunday": assignment_source_sunday} if assignment_source_sunday else {}
     try:
         result["schedule_state"] = _group_preview_state(
             registry, credentials.yandex_public_url, service["id"], event_date,
@@ -1515,7 +1559,7 @@ async def get_group_reminder_preview(
             registry, service["id"], event_date, template,
             datetime.now(tz).date() if manual else send_date,
             reminder.get("task"),
-            **({"source_sunday": source_day.isoformat()} if source_day else {}),
+            **source_context,
         )
         result["assignment_state"] = field_values.state
         result["warnings"] = field_values.warnings
@@ -1542,7 +1586,7 @@ async def get_group_reminder_preview(
                 template=template,
                 include_scheduled=False,
                 public_url=credentials.yandex_public_url if "{event_notes" in template else None,
-                **({"source_sunday": source_day.isoformat()} if source_day else {}),
+                **source_context,
             ),
         )
     except (AssignmentFieldResolutionError, ReplacementResolutionError) as exc:
@@ -1867,7 +1911,6 @@ async def _process_service_reminder(
     report_source = None
     shared_ordinary_report = False
     ordinary_sources: set[str] = set()
-    source_period = {**reminder, "task_day": None}
     try:
         range_week = (
             None if _ordinary_only else
@@ -1880,16 +1923,9 @@ async def _process_service_reminder(
             ):
                 return
         if reminder.get("task"):
-            sources = _source_sundays_for_event(
-                registry, service_id, event_date, reminder["task"]
+            sources, ordinary_sources = _ordinary_task_sources(
+                registry, service_id, reminder, event_date,
             )
-            ordinary_sources = {
-                source for source in sources
-                if in_reminder_period(date.fromisoformat(source), source_period)
-                and approved_range_window(
-                    registry, service_id, date.fromisoformat(source),
-                ) is None
-            }
             if range_week and ordinary_sources:
                 await _process_service_reminder(
                     bot, credentials, shm_dir, tz, registry, service_id,
@@ -1901,22 +1937,12 @@ async def _process_service_reminder(
             if range_week is None and sources and not ordinary_sources:
                 return
             if ordinary_sources and range_week is None:
-                all_sources = set(_source_sundays_for_event(registry, service_id, event_date))
-                date_report_sources = {
-                    source for source in all_sources
-                    if approved_range_window(
-                        registry, service_id, date.fromisoformat(source),
-                    ) is None
-                }
+                date_report_sources, selected_sources = _ordinary_reminder_sources(
+                    registry, service_id, reminder, event_date,
+                )
                 shared_ordinary_report = len(date_report_sources) > 1
-                eligible_sources = {
-                    source for source in date_report_sources
-                    if in_reminder_period(date.fromisoformat(source), source_period)
-                }
-                if eligible_sources != all_sources:
-                    selected_sources = eligible_sources
-                    if len(date_report_sources) == 1:
-                        report_source = next(iter(date_report_sources))
+                if selected_sources is not None and len(date_report_sources) == 1:
+                    report_source = next(iter(date_report_sources))
     except (ValueError, sqlite3.Error, ReplacementResolutionError, EventNoteResolutionError) as exc:
         debug_logger.exception("Не удалось определить неделю диапазона для напоминания")
         await _notify_admin(

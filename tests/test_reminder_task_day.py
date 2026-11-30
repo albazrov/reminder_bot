@@ -7,7 +7,7 @@ import unittest
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from bot.scheduler import (
@@ -554,7 +554,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             queue(first)
             with patch.object(
                 app, "_range_report_assignments", side_effect=[old, new],
-            ), patch.object(app, "send_admin_reports", side_effect=send) as deliver:
+            ) as load, patch.object(app, "send_admin_reports", side_effect=send) as deliver:
                 await app._send_range_report(
                     bot, self.registry, service, sunday, SUPER, logger,
                 )
@@ -564,6 +564,16 @@ class TaskDayProcessingTest(unittest.TestCase):
                 )
                 self.assertEqual(self.registry.list_pending_range_reports(), [])
                 self.assertEqual([call.args[4] for call in deliver.await_args_list], [old, new])
+                day = date.fromisoformat(sunday)
+                self.assertEqual(load.call_args_list, [call(self.registry, service, day)] * 2)
+                self.assertEqual(deliver.await_args_list, [
+                    call(
+                        bot, self.registry, self.registry.get_service(service), day,
+                        payload, SUPER, logger, app.TELEGRAM_TEXT_LIMIT,
+                        source_sunday=sunday,
+                    )
+                    for payload in (old, new)
+                ])
 
         asyncio.run(run())
 
@@ -579,6 +589,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             edit_message_text=AsyncMock(),
         )
         logger = MagicMock()
+        self.registry.set_service_task_day(SUPER, "sound", "звук", 5)
         weeks = [("2026-11-29", 5, "Анна"), ("2026-12-06", -2, "Борис")]
         for sunday, offset, name in weeks:
             month = sunday[:7]
@@ -597,7 +608,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         )
 
         async def run():
-            for sunday, _, _ in weeks:
+            for sunday, _, name in weeks:
                 reminder_id = self.reminder("звук")
                 self.registry.update_group_reminder(
                     SUPER, reminder_id, body="{task_assignments}",
@@ -606,6 +617,36 @@ class TaskDayProcessingTest(unittest.TestCase):
                 self.registry.set_group_reminder_period(
                     SUPER, reminder_id, end, end, today=date(2026, 11, 20),
                 )
+                if name == "Анна":
+                    with patch("bot.app.datetime", wraps=datetime) as clock:
+                        clock.now.return_value = datetime(2026, 12, 4, 9, tzinfo=TZ)
+                        preview = await app.get_group_reminder_preview(
+                            reminder_id, credentials, self.tmp, TZ, self.registry, logger,
+                        )
+                        self.assertTrue(preview["has_data"], preview["error"])
+                        preview_text = plain_text(preview["text"])
+                        self.assertIn("Анна", preview_text)
+                        self.assertNotIn("Катя", preview_text)
+                        fields_preview = await app.get_group_reminder_preview(
+                            reminder_id, credentials, self.tmp, TZ, self.registry, logger,
+                            body="{week_task_assignments}",
+                        )
+                        self.assertTrue(fields_preview["has_data"], fields_preview["error"])
+                        self.assertIsNone(fields_preview["source_sunday"])
+                        self.assertEqual(fields_preview["assignment_source_sunday"], sunday)
+                        self.assertIn("Анна", plain_text(fields_preview["text"]))
+                        self.assertNotIn("Катя", plain_text(fields_preview["text"]))
+                        self.registry.set_group_reminder_period(
+                            SUPER, reminder_id, end, None, today=date(2026, 11, 20),
+                        )
+                        preview = await app.get_group_reminder_preview(
+                            reminder_id, credentials, self.tmp, TZ, self.registry, logger,
+                        )
+                        self.assertIn("Анна", plain_text(preview["text"]))
+                        self.assertIn("Катя", plain_text(preview["text"]))
+                        self.registry.set_group_reminder_period(
+                            SUPER, reminder_id, end, end, today=date(2026, 11, 20),
+                        )
                 await app._process_service_reminder(
                     bot, credentials, self.tmp, TZ, self.registry, "sound",
                     reminder_id, logger, logger, run_date=anchor,
@@ -686,9 +727,8 @@ class TaskDayProcessingTest(unittest.TestCase):
         text = plain_text(app._range_group_assignment_text(
             self.registry, "sound", sunday, snapshot, contacts_by_name,
         ))
-        self.assertIn("B — 29.10 (чт)", text)
-        self.assertIn(
-            "B — 29.10 (чт) – 02.11 (пн)", text,
+        self.assertEqual(
+            text.splitlines(), ["• B — 29.10 (чт)", "• B — 29.10 (чт) – 02.11 (пн)"],
         )
         from bot.admin_report import report_text
 
@@ -700,6 +740,36 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn("📅 29.10 (чт)", report)
         self.assertIn("📆 29.10 (чт) – 02.11 (пн)", report)
         self.assertEqual(report.splitlines().count("• B"), 2)
+
+    def test_removed_member_keeps_fixed_date_in_approved_range(self):
+        from bot import app, schedule_plan
+        from bot.ui import plain_text
+
+        self.registry.set_responsible_contact(SUPER, "sound", "звук", "Анна", 501)
+        sunday = date(2026, 11, 1)
+        sunday_iso = sunday.isoformat()
+        slots = {sunday_iso: {"звук": ["Анна"]}}
+        self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=None, dates=[sunday_iso],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-3, 1]}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            SUPER, "sound", "2026-11", slots, chat_id=None, message_id=None,
+            approved_slot_days={sunday_iso: {"звук": {"Анна": -5}}},
+            approved_fixed_days={sunday_iso: {"звук": {"Анна": -5}}},
+        )
+        self.registry.remove_service_member(SUPER, "sound", "Анна")
+        self.assertNotIn("Анна", {person["key"] for person in self.registry.readiness_people("sound")})
+        snapshot = schedule_plan.approved_range_week(self.registry, "sound", sunday)
+        self.assertEqual(
+            schedule_plan.range_assignment_roles(self.registry, "sound", sunday, snapshot),
+            {(date(2026, 10, 27), "Анна"): (True,)},
+        )
+        text = plain_text(app._range_group_assignment_text(
+            self.registry, "sound", sunday, snapshot, {},
+        ))
+        self.assertTrue(text.endswith(" — 27.10 (вт)"), text)
 
     def test_empty_range_does_not_send_group_reminder(self):
         from bot import app
