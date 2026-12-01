@@ -7440,6 +7440,90 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_graph_publication_previews_approved_month_and_requires_fresh_confirmation(self):
+        async def press(data, handler="on_schedule_publication", actor=67890, *, answer_errors=None):
+            callback = SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=actor),
+                message=self.message(actor, ""), answer=AsyncMock(),
+            )
+            if answer_errors is not None:
+                callback.message.answer.side_effect = answer_errors
+            await self.callback_handler(handler)(callback)
+            return callback
+
+        def buttons(callback):
+            markup = callback.message.answer.await_args.kwargs["reply_markup"]
+            return {button.text: button.callback_data for row in markup.inline_keyboard for button in row}
+
+        async def run():
+            self.registry.set_group_chat(67890, "sound", -20002, enabled=True)
+            self.context.bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=31))
+            self.context.bot.pin_chat_message = AsyncMock()
+            self.context.bot.edit_message_text = AsyncMock()
+            screen = await press("rdy:month:sound", "on_readiness")
+            actions = buttons(screen)
+            current = actions["📤 Отправить ноябрь"]
+            self.assertEqual(actions["📤 Отправить декабрь"], "spub:open:sound:202612")
+            empty = await press(current)
+            self.assertIn("Утверждённого графика", empty.message.answer.await_args.args[0])
+            self.assertNotIn("📤 Отправить", buttons(empty))
+
+            dates = ["2026-11-01", "2026-11-29"]
+            tasks = [{"name": "звук", "needed": 1, "max": 1}]
+            for name in ("Алексей", "Борис"):
+                self.registry.set_responsible_contact(67890, "sound", "звук", name, 501 if name == "Алексей" else 502)
+            def approve(name, month="2026-11", month_dates=None):
+                month_dates = month_dates or dates
+                slots = {day: {"звук": [name]} for day in month_dates}
+                self.registry.import_excel_plan(
+                    67890, "sound", month, dates=month_dates, tasks=tasks, slots=slots, days={},
+                )
+            approve("Алексей")
+            preview = await press(current)
+            self.assertIn("29.11", preview.message.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+            self.context.bot.pin_chat_message.assert_not_awaited()
+            denied = await press(buttons(preview)["📤 Отправить"], actor=24680)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+            approve("Борис")
+            await press(buttons(preview)["📤 Отправить"])
+            self.context.bot.send_message.assert_not_awaited()
+            preview = await press(current)
+            self.assertIn("Борис", preview.message.answer.await_args.args[0])
+            confirm = buttons(preview)["📤 Отправить"]
+            await press(confirm)
+            await press(confirm)
+            self.context.bot.send_message.assert_awaited_once()
+            self.assertEqual(self.context.bot.send_message.await_args.args[0], -20002)
+            updated = await press(current)
+            await press(buttons(updated)["🔄 Обновить в чате"])
+            self.context.bot.send_message.assert_awaited_once()
+            self.assertEqual(self.context.bot.edit_message_text.await_args.kwargs["message_id"], 31)
+            approve("Алексей", "2026-12", ["2026-12-06", "2026-12-27"])
+            december = await press(actions["📤 Отправить декабрь"])
+            self.assertIn("27.12", december.message.answer.await_args.args[0])
+            self.assertIn("📤 Отправить", buttons(december))
+            self.context.bot.send_message.assert_awaited_once()
+            sent = await press(buttons(december)["📤 Отправить"])
+            self.assertIn("декабрь 2026", sent.message.answer.await_args.args[0])
+
+            december = await press(actions["📤 Отправить декабрь"])
+            fallback = await press(
+                buttons(december)["🔄 Обновить в чате"],
+                answer_errors=[RuntimeError("admin dialog failed"), None],
+            )
+            self.context.debug_logger.exception.assert_any_call(
+                "Не удалось открыть график после публикации",
+            )
+            result = fallback.message.answer.await_args.args[0]
+            self.assertIn("График обновлён в чате служения", result)
+            self.assertIn("Не удалось открыть график", result)
+            self.assertEqual(self.context.bot.send_message.await_count, 2)
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
     def test_auto_button_builds_current_month_without_poll_or_excel(self):
         from bot.excel_parser import RosterMember
 

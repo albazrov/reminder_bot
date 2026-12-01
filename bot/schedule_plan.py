@@ -1088,12 +1088,17 @@ def _people_lines(head: str, keys: list[str], indent: str, empty: str,
 
 def publication_text(service: dict, plan: dict, people: list[dict],
                      window: tuple[int, int] = (0, 0),
-                     settings: dict | None = None) -> str:
+                     settings: dict | None = None, *,
+                     update: bool | None = None, display_days: dict | None = None) -> str:
     """Утверждённый график для чата служения (с упоминаниями): дата, под
     ней задачи, под задачей — каждый человек на своей строке. При
     обновлении под графиком — все изменения с первой публикации."""
     by_key = {person["key"]: person for person in people}
-    update = plan["approved"] is not None
+    if update is None:
+        update = plan["approved"] is not None
+    change_plan = plan
+    if display_days is not None:
+        plan = {**plan, "days": display_days}
     empty = phrase(settings, "empty")
 
     def link(key: str) -> str:
@@ -1171,11 +1176,11 @@ def publication_text(service: dict, plan: dict, people: list[dict],
     if plan.get("approval_warnings"):
         lines += ["", "⚠️ Утверждено с предупреждениями:"] + plan["approval_warnings"]
     if update:
-        baseline = published_baseline(plan)
+        baseline = published_baseline(change_plan)
         changes = change_lines(
-            plan, people, baseline["slots"], baseline["days"], settings,
+            change_plan, people, baseline["slots"], baseline["days"], settings,
             days_changed=bool(
-                plan.get("republish") or baseline.get("days_changed")
+                change_plan.get("republish") or baseline.get("days_changed")
             ),
         )
         if changes:
@@ -2178,10 +2183,61 @@ async def _edit_publication(bot, chat_id: int, message_ids: list[int],
     return True
 
 
+def publication_in_current_chat(service: dict, plan: dict) -> bool:
+    return bool(plan.get("message_ids")) and (
+        plan.get("chat_id") == service.get("group_chat_id")
+        and (plan_target_thread(plan) or None) == (service.get("group_thread_id") or None)
+    )
+
+
+def _publication_chat(service: dict) -> int:
+    if not service.get("group_chat_id"):
+        raise ValueError("Чат служения не привязан — график не опубликован.")
+    if not service.get("enabled", True):
+        raise ValueError("Служение выключено — график не опубликован.")
+    return service["group_chat_id"]
+
+
+def approved_publication_preview(registry, service: dict, plan: dict | None) -> str:
+    """Render the approved month without applying the working copy."""
+    if plan is None or not plan.get("approved"):
+        raise ValueError("Утверждённого графика за этот месяц нет. Сначала утвердите график.")
+    _publication_chat(service)
+    tasks = plan.get("approved_tasks") or plan["tasks"]
+    known = {task["name"] for task in tasks}
+    tasks = [*tasks, *({"name": name} for name in dict.fromkeys(
+        name for slots in plan["approved"].values() for name in slots if name not in known
+    ))]
+    snapshot = {
+        **plan, "slots": plan["approved"], "tasks": tasks,
+        "dates": sorted(plan["approved"]), "days": plan.get("approved_days") or {},
+        "republish": False,
+    }
+    people = registry.readiness_people(service["id"])
+    ranged = len(tasks) == 1 and "window" in tasks[0]
+    offsets = plan.get("approved_fixed_days" if ranged else "approved_slot_days") or {}
+    display_days = {} if ranged else {day: dict(days) for day, days in snapshot["days"].items()}
+    for day, by_task in offsets.items():
+        for task, by_person in by_task.items():
+            for person, offset in by_person.items():
+                original = slot_offset(snapshot, {"key": person}, day, task)
+                if ranged or original != offset:
+                    display_days.setdefault(day, {})[task_day_key(person, task)] = offset
+    if ranged or offsets:
+        people = [{**person, "day_offset": None} for person in people]
+    return publication_text(
+        service, snapshot, people, window_of(registry, service["id"]),
+        registry.get_readiness_settings(service["id"]),
+        update=bool(plan.get("message_ids")), display_days=display_days,
+    )
+
+
 async def publish(
     bot, registry, service: dict, plan: dict, actor_id: int,
     logger: logging.Logger, text_limit: int, *,
     acknowledged_warnings: list[str] | None = None,
+    approved_only: bool = False,
+    expected_text: str | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2189,30 +2245,28 @@ async def publish(
     правится — новая публикация, закреплённая. ValueError — публиковать
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
-    chat_id = service.get("group_chat_id")
-    if not chat_id:
-        raise ValueError("Чат служения не привязан — график не опубликован.")
-    if not service.get("enabled", True):
-        raise ValueError("Служение выключено — график не опубликован.")
-    people = registry.readiness_people(service["id"])
-    warnings = registry.validate_task_assignments(
-        service["id"], plan["slots"], complete=True, month=plan["month"],
-        days=plan.get("days"),
-        acknowledged_warnings=acknowledged_warnings,
-    )
-    plan = {**plan, "approval_warnings": warnings}
-    settings = registry.get_readiness_settings(service["id"])
-    text = publication_text(
-        service, plan, people, window_of(registry, service["id"]), settings,
-    )
+    chat_id = _publication_chat(service)
+    if approved_only:
+        text = approved_publication_preview(registry, service, plan)
+        if expected_text is not None and text != expected_text:
+            raise ValueError("График изменился. Откройте предпросмотр заново.")
+    else:
+        people = registry.readiness_people(service["id"])
+        warnings = registry.validate_task_assignments(
+            service["id"], plan["slots"], complete=True, month=plan["month"],
+            days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
+        )
+        plan = {**plan, "approval_warnings": warnings}
+        settings = registry.get_readiness_settings(service["id"])
+        text = publication_text(
+            service, plan, people, window_of(registry, service["id"]), settings,
+        )
     # Прежняя публикация правится, только если она в том же чате и той же
     # теме (/here могли сменить тему — тогда новая в выбранной).
     thread_id = service.get("group_thread_id") or None
     # Сравнивается выбранная тема (закрытая остаётся выбранной, а
     # сообщение лежит в общей — это то же место).
-    same_place = plan.get("chat_id") == chat_id and (
-        plan_target_thread(plan) or None
-    ) == thread_id
+    same_place = publication_in_current_chat(service, plan)
     old_ids = list(plan.get("message_ids") or []) if same_place else []
     # Сменилась только тема — прежнюю публикацию в старой теме убрать.
     stale_ids = (
@@ -2232,7 +2286,7 @@ async def publish(
     sent: list[int] = []
     if edited:
         message_ids = old_ids
-        notice = update_notice(service, plan, people, settings)
+        notice = None if approved_only else update_notice(service, plan, people, settings)
         if notice:
             try:
                 await send_to_service_group(
@@ -2297,7 +2351,7 @@ async def publish(
             {"slots": plan["slots"], "days": plan.get("days", {})}
             if plan["approved"] is None else published_baseline(plan)
         )
-    if plan["approved"] is not None and plan.get("republish"):
+    if not approved_only and plan["approved"] is not None and plan.get("republish"):
         baseline = {
             **(baseline or plan["baseline"]), "days_changed": True,
         }
@@ -2318,6 +2372,13 @@ async def publish(
         target_thread = None
     for attempt in range(2):
         try:
+            if approved_only:
+                result = registry.save_schedule_publication(
+                    actor_id, service["id"], plan, chat_id=chat_id, message_ids=message_ids,
+                    baseline=baseline or published_baseline(plan),
+                    thread_id=published_thread, target_thread_id=target_thread,
+                )
+                break
             result = registry.approve_schedule_plan(
                 actor_id, service["id"], plan["month"], plan["slots"],
                 chat_id=chat_id,
@@ -2355,7 +2416,10 @@ async def publish(
                     )
                 except Exception:  # noqa: BLE001
                     logger.info("Прежний график не откреплён", exc_info=True)
-    return {**result, "pinned": pinned, "unsent_notice": unsent_notice}
+    result = {**result, "pinned": pinned, "unsent_notice": unsent_notice}
+    if approved_only:
+        result["publication_edited"] = edited
+    return result
 
 
 def excel_filled(events, service_id: str, year: int, month: int) -> bool:

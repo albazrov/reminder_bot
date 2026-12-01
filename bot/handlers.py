@@ -5956,7 +5956,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_month_graph(
         message: Message, actor_id: int, service_id: str, page: int = 0,
-        *, summary: bool = False, month: date | None = None,
+        *, summary: bool = False, month: date | None = None, notice: str | None = None,
     ) -> None:
         registry = service_registry()
         service = registry.get_service(service_id)
@@ -6005,7 +6005,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         action = "summary" if summary else "month"
 
         def page_arg(number):
-            return f"{month:%Y%m}.{number}" if summary else str(number)
+            return f"{month:%Y%m}.{number}" if summary or month != current_month else str(number)
 
         if page:
             paging.append(readiness_button(
@@ -6025,6 +6025,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         else:
             rows.append([
                 InlineKeyboardButton(
+                    text=f"📤 Отправить {month_title(year, number).split()[0].lower()}",
+                    callback_data=f"spub:open:{service_id}:{year:04d}{number:02d}",
+                )
+                for year, number in excel_months()
+            ])
+            rows.append([
+                InlineKeyboardButton(
                     text="⬅️ К служению",
                     callback_data=f"service:service_settings:{service_id}",
                 ),
@@ -6034,13 +6041,175 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             f"📅 {service_label(service)} › График"
             + (" › Сводка" if summary else "") + "\n"
-            f"{month_title(month.year, month.month)}\n\n{chunks[page]}"
+            f"{month_title(month.year, month.month)}\n\n"
+            + (f"{notice}\n\n" if notice else "") + chunks[page]
             + (f"\n\nСтраница {page + 1}/{len(chunks)}" if len(chunks) > 1 else ""),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             parse_mode=None, _dialog_text_limit=4000,
             _dialog_keyboard_limit=max(6, sum(len(row) for row in rows)),
             _dialog_keep_rows=True,
         )
+
+    async def show_schedule_publication_preview(message, pending: dict, page: int) -> None:
+        service_id, token = pending["service_id"], pending["token"]
+        chunks = screen_text_chunks(pending["text"], 3000)
+        if not 0 <= page < len(chunks):
+            raise ValueError("Страница больше не доступна. Откройте предпросмотр заново.")
+        rows = []
+        paging = [
+            InlineKeyboardButton(text=label, callback_data=f"spub:page:{service_id}:{token}.{index}")
+            for index, label in ((page - 1, "⬅️ Предыдущее"), (page + 1, "➡️ Далее"))
+            if 0 <= index < len(chunks)
+        ]
+        if paging:
+            rows.append(paging)
+        rows.extend([
+            [InlineKeyboardButton(
+                text="🔄 Обновить в чате" if pending["update"] else "📤 Отправить",
+                callback_data=f"spub:send:{service_id}:{token}",
+            )],
+            [readiness_button("⬅️ К графику", "month", service_id)],
+        ])
+        text = f"{pending['header']}\n\n{chunks[page]}"
+        if len(chunks) > 1:
+            text += f"\n\nСтраница {page + 1}/{len(chunks)}"
+        await _send_dialog(
+            message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_keep_rows=True, _dialog_text_limit=4000,
+        )
+
+    @admin_router.callback_query(F.data.startswith("spub:"))
+    async def on_schedule_publication(callback: CallbackQuery) -> None:
+        message = callback.message
+        if not callback.from_user or not message or message.chat.type != ChatType.PRIVATE:
+            await _answer_callback(callback)
+            return
+        parts = callback.data.split(":")
+        if len(parts) != 4:
+            await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
+            return
+        _, action, service_id, arg = parts
+        actor_id = callback.from_user.id
+        registry = service_registry()
+        if registry is None or not is_service_admin(actor_id, service_id):
+            await _answer_callback(callback, "❌ Недостаточно прав.")
+            return
+        pending = pending_inputs.get(actor_id)
+        result = None
+        try:
+            if action == "open":
+                month = next((
+                    date(year, number, 1) for year, number in excel_months()
+                    if arg == f"{year:04d}{number:02d}"
+                ), None)
+                if month is None:
+                    await _answer_callback(
+                        callback, "⚠️ Выберите текущий или следующий месяц в разделе «График».",
+                    )
+                    return
+                service = registry.get_service(service_id)
+                if service is None:
+                    raise ValueError("Служение больше не существует.")
+                await clean_and_clear_pending_actor(actor_id)
+                await clean_previous_menu(message, debug)
+                key = month.strftime("%Y-%m")
+                plan = registry.get_schedule_plan(service_id, key)
+                text = schedule_plan.approved_publication_preview(registry, service, plan)
+                update = schedule_plan.publication_in_current_chat(service, plan)
+                pending = {
+                    "operation": "schedule_publication", "service_id": service_id,
+                    "token": secrets.token_hex(4), "month": key, "text": text,
+                    "version": plan_version(plan), "update": update,
+                    "target": (service.get("group_chat_id"), service.get("group_thread_id")),
+                }
+                pending_inputs[actor_id] = pending
+                title = await group_chat_title(service.get("group_chat_id"))
+                if pending_inputs.get(actor_id) is not pending:
+                    await _answer_callback(callback)
+                    return
+                pending["header"] = (
+                    f"📤 {service_label(service)} › График › {month_title(month.year, month.month)}"
+                    "\n\nЧат служения" + (f" · «{title}»" if title else "")
+                    + ("\nОбновится сообщение в чате" if update else "")
+                )
+                await show_schedule_publication_preview(message, pending, 0)
+            elif (action in {"page", "send"} and pending
+                  and pending.get("operation") == "schedule_publication"
+                  and pending.get("service_id") == service_id
+                  and arg.split(".", 1)[0] == pending.get("token")):
+                if action == "page":
+                    raw_page = arg.partition(".")[2]
+                    if not raw_page.isdecimal():
+                        raise ValueError("Откройте предпросмотр заново.")
+                    await clean_previous_menu(message, debug)
+                    if pending_inputs.get(actor_id) is pending:
+                        await show_schedule_publication_preview(message, pending, int(raw_page))
+                else:
+                    await _answer_callback(callback)
+                    if arg != pending["token"]:
+                        raise ValueError("Откройте предпросмотр заново.")
+                    async with readiness.service_lock(service_id):
+                        if pending_inputs.get(actor_id) is not pending:
+                            return
+                        if not is_service_admin(actor_id, service_id):
+                            raise PermissionError("Недостаточно прав.")
+                        service = registry.get_service(service_id)
+                        plan = registry.get_schedule_plan(service_id, pending["month"])
+                        if (service is None or plan_version(plan) != pending["version"]
+                                or (service.get("group_chat_id"), service.get("group_thread_id"))
+                                != pending["target"]):
+                            raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        pending_inputs.pop(actor_id, None)
+                        result = await schedule_plan.publish(
+                            context.bot, registry, service, plan, actor_id, debug,
+                            TELEGRAM_TEXT_LIMIT, approved_only=True, expected_text=pending["text"],
+                        )
+            else:
+                await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
+                return
+        except (PermissionError, ValueError) as exc:
+            notice = f"⚠️ {exc}"
+        except schedule_plan.PublishedNotSaved:
+            debug.exception("Сведения о публикации графика не сохранены")
+            notice = "⚠️ График отправлен, но связь с сообщением не сохранилась. Обратитесь к суперадмину."
+        except Exception:
+            debug.exception("Не удалось опубликовать месячный график")
+            notice = "❌ График не удалось отправить. Проверьте доступ бота к чату и повторите."
+        else:
+            if result is None:
+                await _answer_callback(callback)
+                return
+            if actor_id in pending_inputs:
+                return
+            notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
+                      else "✅ График отправлен в чат служения")
+            if not result["pinned"]:
+                notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
+            try:
+                await clean_previous_menu(message, debug)
+                if actor_id in pending_inputs:
+                    return
+                await show_month_graph(
+                    message, actor_id, service_id,
+                    month=date.fromisoformat(pending["month"] + "-01"), notice=notice,
+                )
+            except Exception:
+                debug.exception("Не удалось открыть график после публикации")
+                await message.answer(
+                    f"{notice}\n⚠️ Не удалось открыть график. Откройте раздел «График» повторно.",
+                )
+            return
+        active = pending_inputs.get(actor_id)
+        if active is None or active is pending:
+            pending_inputs.pop(actor_id, None)
+            await clean_previous_menu(message, debug)
+            await _send_dialog(
+                message, notice, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    readiness_button("⬅️ К графику", "month", service_id),
+                ]]),
+            )
+        if action != "send":
+            await _answer_callback(callback)
 
     async def show_readiness(
         message: Message, service_id: str, notice: str | None = None
@@ -8878,10 +9047,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             if action == "month":
-                if arg is not None and not arg.isdecimal():
+                raw_month, separator, raw_page = (arg or "0").partition(".")
+                month = None
+                if separator:
+                    month = next((
+                        date(year, number, 1) for year, number in excel_months()
+                        if raw_month == f"{year:04d}{number:02d}"
+                    ), None)
+                    if month is None:
+                        raise ValueError("График доступен только за текущий и следующий месяц.")
+                else:
+                    raw_page = raw_month
+                if not raw_page.isdecimal():
                     raise ValueError("Некорректная страница графика.")
                 await show_month_graph(
-                    callback.message, actor_id, service_id, int(arg or 0),
+                    callback.message, actor_id, service_id, int(raw_page), month=month,
                 )
                 await _answer_callback(callback)
                 return
@@ -8898,7 +9078,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
                     "🧮 Авто — составить черновик текущего месяца без опроса.\n\n"
                     "📊 Сводка — посмотреть график и нагрузку участников "
-                    "за текущий или следующий месяц.",
+                    "за текущий или следующий месяц.\n\n"
+                    "📤 Отправить месяц — проверить и отправить утверждённый график в чат.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         readiness_button("⬅️ К графику", "month", service_id, arg),
                     ]]),
