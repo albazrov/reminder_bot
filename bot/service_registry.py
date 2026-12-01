@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -8042,7 +8043,7 @@ class ServiceRegistry:
             "approved_slot_days", "approved_fixed_days", "approval_warnings",
             "chat_id", "message_ids", "thread_id", "target_thread_id", "baseline",
         )
-        with self._connection() as connection:
+        with self._connection(notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
@@ -8062,6 +8063,13 @@ class ServiceRegistry:
             )
             self._audit(connection, actor_id, "schedule_plan_published", service_id,
                         {"month": plan["month"]})
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "График сохранён, но уведомление об изменении не обработано"
+                )
         return self.get_schedule_plan(service_id, plan["month"])
 
     def reminded_readiness_ids(self, run_id: int) -> set[int]:

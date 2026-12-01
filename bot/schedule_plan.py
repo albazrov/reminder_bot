@@ -2216,7 +2216,10 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     people = registry.readiness_people(service["id"])
     ranged = len(tasks) == 1 and "window" in tasks[0]
     offsets = plan.get("approved_fixed_days" if ranged else "approved_slot_days") or {}
-    display_days = {} if ranged else {day: dict(days) for day, days in snapshot["days"].items()}
+    # Older approvals can contain exact dates only in approved_days.
+    display_days = {} if ranged and offsets else {
+        day: dict(days) for day, days in snapshot["days"].items()
+    }
     for day, by_task in offsets.items():
         for task, by_person in by_task.items():
             for person, offset in by_person.items():

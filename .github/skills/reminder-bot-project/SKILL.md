@@ -66,11 +66,23 @@ Raspberry Pi specifics:
   production deployment. A successful Greptile check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
-- Commit, push, open/merge PRs, and deploy only when the user explicitly asks.
-  Approval for a previous release is not standing approval for future releases.
-  Never assume who must merge a PR; follow the current user instruction.
-- Before a requested commit/push, review the complete diff independently for
-  correctness issues, verify any findings, and report confirmed fixes.
+- After opening or updating a PR, check whether CodeRabbit started a review
+  for the latest commit. If it did not start automatically, post
+  `@coderabbitai review` as a PR comment. Verify the review ran for that commit
+  and read the summary and inline findings.
+- If CodeRabbit reports a rate limit, read the reset time or calculate it
+  from the bot comment's last update (or creation time) and its stated wait.
+  Leave room for countdown rounding. Monitor the PR until
+  that window opens. Recheck that the PR is open and the latest commit still
+  needs review, then post `@coderabbitai review` once. If CodeRabbit reports
+  another window, use the new time. Verify that the review starts and covers
+  the latest commit.
+- After fixing a bug and passing local tests, review the complete fix diff,
+  commit and push it to `dev`, and check CI and review findings on the PR for
+  the pushed commit. Use the existing `dev → test` PR or open one if needed.
+  Keep unrelated local changes outside the commit.
+- Merge PRs and deploy only when the user explicitly asks. Approval for a
+  previous release is not standing approval for future releases.
 - Do not begin another PLAN/backlog task unless the user asks.
 - Record user suggestions for functional improvements in GitHub Issues when
   they are not implemented in the current work. Check for duplicates first;
