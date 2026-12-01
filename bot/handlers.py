@@ -6005,7 +6005,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         action = "summary" if summary else "month"
 
         def page_arg(number):
-            return f"{month:%Y%m}.{number}" if summary else str(number)
+            return f"{month:%Y%m}.{number}" if summary or month != current_month else str(number)
 
         if page:
             paging.append(readiness_button(
@@ -6095,6 +6095,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
         pending = pending_inputs.get(actor_id)
+        result = None
         try:
             if action == "open":
                 month = next((
@@ -6163,15 +6164,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             context.bot, registry, service, plan, actor_id, debug,
                             TELEGRAM_TEXT_LIMIT, approved_only=True, expected_text=pending["text"],
                         )
-                    if actor_id in pending_inputs:
-                        return
-                    notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
-                              else "✅ График отправлен в чат служения")
-                    if not result["pinned"]:
-                        notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
-                    await clean_previous_menu(message, debug)
-                    await show_month_graph(message, actor_id, service_id, notice=notice)
-                    return
             else:
                 await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                 return
@@ -6184,7 +6176,28 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             debug.exception("Не удалось опубликовать месячный график")
             notice = "❌ График не удалось отправить. Проверьте доступ бота к чату и повторите."
         else:
-            await _answer_callback(callback)
+            if result is None:
+                await _answer_callback(callback)
+                return
+            if actor_id in pending_inputs:
+                return
+            notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
+                      else "✅ График отправлен в чат служения")
+            if not result["pinned"]:
+                notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
+            try:
+                await clean_previous_menu(message, debug)
+                if actor_id in pending_inputs:
+                    return
+                await show_month_graph(
+                    message, actor_id, service_id,
+                    month=date.fromisoformat(pending["month"] + "-01"), notice=notice,
+                )
+            except Exception:
+                debug.exception("Не удалось открыть график после публикации")
+                await message.answer(
+                    f"{notice}\n⚠️ Не удалось открыть график. Откройте раздел «График» повторно.",
+                )
             return
         active = pending_inputs.get(actor_id)
         if active is None or active is pending:
@@ -9034,10 +9047,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             if action == "month":
-                if arg is not None and not arg.isdecimal():
+                raw_month, separator, raw_page = (arg or "0").partition(".")
+                month = None
+                if separator:
+                    month = next((
+                        date(year, number, 1) for year, number in excel_months()
+                        if raw_month == f"{year:04d}{number:02d}"
+                    ), None)
+                    if month is None:
+                        raise ValueError("График доступен только за текущий и следующий месяц.")
+                else:
+                    raw_page = raw_month
+                if not raw_page.isdecimal():
                     raise ValueError("Некорректная страница графика.")
                 await show_month_graph(
-                    callback.message, actor_id, service_id, int(arg or 0),
+                    callback.message, actor_id, service_id, int(raw_page), month=month,
                 )
                 await _answer_callback(callback)
                 return

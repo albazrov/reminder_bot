@@ -7441,11 +7441,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         asyncio.run(run())
 
     def test_graph_publication_previews_approved_month_and_requires_fresh_confirmation(self):
-        async def press(data, handler="on_schedule_publication", actor=67890):
+        async def press(data, handler="on_schedule_publication", actor=67890, *, answer_errors=None):
             callback = SimpleNamespace(
                 data=data, from_user=SimpleNamespace(id=actor),
                 message=self.message(actor, ""), answer=AsyncMock(),
             )
+            if answer_errors is not None:
+                callback.message.answer.side_effect = answer_errors
             await self.callback_handler(handler)(callback)
             return callback
 
@@ -7502,6 +7504,21 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("27.12", december.message.answer.await_args.args[0])
             self.assertIn("📤 Отправить", buttons(december))
             self.context.bot.send_message.assert_awaited_once()
+            sent = await press(buttons(december)["📤 Отправить"])
+            self.assertIn("декабрь 2026", sent.message.answer.await_args.args[0])
+
+            december = await press(actions["📤 Отправить декабрь"])
+            fallback = await press(
+                buttons(december)["🔄 Обновить в чате"],
+                answer_errors=[RuntimeError("admin dialog failed"), None],
+            )
+            self.context.debug_logger.exception.assert_any_call(
+                "Не удалось открыть график после публикации",
+            )
+            result = fallback.message.answer.await_args.args[0]
+            self.assertIn("График обновлён в чате служения", result)
+            self.assertIn("Не удалось открыть график", result)
+            self.assertEqual(self.context.bot.send_message.await_count, 2)
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))

@@ -2220,7 +2220,7 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     for day, by_task in offsets.items():
         for task, by_person in by_task.items():
             for person, offset in by_person.items():
-                original = slot_offset(snapshot, {"key": person}, day, task) or 0
+                original = slot_offset(snapshot, {"key": person}, day, task)
                 if ranged or original != offset:
                     display_days.setdefault(day, {})[task_day_key(person, task)] = offset
     if ranged or offsets:

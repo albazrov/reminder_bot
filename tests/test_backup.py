@@ -549,7 +549,10 @@ class BackupManagerTest(unittest.TestCase):
         with (invalid_snapshot / "database.sql").open("ab") as stream:
             stream.write(b"-- tampered\n")
 
-        with self.assertLogs("test.backup", level="WARNING"):
+        with (
+            patch("bot.backup.shutil.disk_usage", return_value=SimpleNamespace(total=100 << 30, free=50 << 30)),
+            self.assertLogs("test.backup", level="WARNING"),
+        ):
             self.manager._prune_old_snapshots(backup_dir, committed_snapshot)
 
         remaining_valid = [
@@ -599,7 +602,10 @@ class BackupManagerTest(unittest.TestCase):
         )
         self.assertEqual(target.stat().st_size, len(original))
 
-        with self.assertLogs("test.backup", level="WARNING"):
+        with (
+            patch("bot.backup.shutil.disk_usage", return_value=SimpleNamespace(total=100 << 30, free=50 << 30)),
+            self.assertLogs("test.backup", level="WARNING"),
+        ):
             self.manager._prune_old_snapshots(backup_dir, committed)
 
         self.assertTrue(all(path.exists() for path in valid_snapshots))

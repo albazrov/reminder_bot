@@ -686,6 +686,18 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertFalse(recreated["publication_edited"])
         self.assertEqual(recreated["message_ids"], [51])
 
+    def test_manual_publication_keeps_saved_sunday_after_window_change(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+            approved_slot_days={day: {"звук": {"Алексей": 0}}},
+        )
+        self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=1)
+        preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
+        self.assertIn("🗓 01.11 (вс 01.11)", preview)
+
     def test_topic_change_republishes_in_new_topic(self):
         """Ревью greptile к PR #88: тему чата сменили (/here) — график не
         правится в старой теме, а публикуется в новой; старый удаляется."""
@@ -2168,7 +2180,8 @@ class SchedulePlanTest(unittest.TestCase):
             [(date(2026, 11, 8), "Незнакомец")],
         )
 
-    def test_task_day_shows_plan_by_weeks(self):
+    @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
+    def test_task_day_shows_plan_by_weeks(self, _current_month):
         plan = self.draft()
         plan["slots"]["2026-11-01"] = {"звук": ["Алексей"], "сборка": ["Борис"]}
         plan = self.registry.set_schedule_slots(
