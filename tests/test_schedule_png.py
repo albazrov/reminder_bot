@@ -8,6 +8,31 @@ from bot.schedule_png import render_month_png
 
 
 class SchedulePngTest(unittest.TestCase):
+    def test_week_column_merges_date_blocks_and_centers_the_heading(self):
+        labels = []
+        draw_text = ImageDraw.ImageDraw.text
+
+        def capture(draw, position, text, **kwargs):
+            labels.append((text, position))
+            return draw_text(draw, position, text, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", capture):
+            png = render_month_png(
+                "ДЕКАБРЬ 2026", [("УБОРКА В ОФИСЕ", 1)],
+                [(["30 нояб. – 6 дек."], [["Анна"]]),
+                 (["5 дек."], [["Борис"]]), (["7–13 дек."], [["Вера"]])],
+                week_labels=["49 нед.", "49 нед.", "50 нед."],
+            )
+        self.assertEqual([label for label, _ in labels].count("49 нед."), 1)
+        positions = dict(labels)
+        week_x, week_y = positions["49 нед."]
+        first_date_x, first_date_y = positions["30 нояб. – 6 дек."]
+        self.assertLess(week_x, first_date_x)
+        self.assertLess(first_date_y, week_y)
+        self.assertLess(week_y, positions["5 дек."][1])
+        with Image.open(BytesIO(png)) as image:
+            self.assertEqual(positions["УБОРКА В ОФИСЕ"][0], image.width // 2)
+
     def test_date_stays_on_one_line_and_assignment_row_doubles(self):
         calls = []
         draw_text = ImageDraw.ImageDraw.text

@@ -355,6 +355,17 @@ def _weekday_date(day: date) -> str:
     return f"{WEEKDAYS[day.weekday()]} {day:%d.%m}"
 
 
+def _cleaning_date(start: date, end: date | None = None) -> str:
+    months = ("янв.", "февр.", "мар.", "апр.", "мая", "июня", "июля",
+              "авг.", "сент.", "окт.", "нояб.", "дек.")
+    first = f"{start.day} {months[start.month - 1]}"
+    if end is None or end == start:
+        return first
+    if start.month == end.month and start.year == end.year:
+        return f"{start.day}–{end.day} {months[end.month - 1]}"
+    return f"{first} – {end.day} {months[end.month - 1]}"
+
+
 def day_label(day: str, window: tuple[int, int] = (0, 0)) -> str:
     """Дата графика; с окном дней служения — «01.11 (сб 31.10 – пн 02.11)»."""
     sunday = date.fromisoformat(day)
@@ -1802,19 +1813,22 @@ def _range_overview_entries(
             for key, person in people_by_key.items()
             if key in keys
         }
-        if separate_date_groups and keys:
+        if separate_date_groups:
             groups: dict[int | None, list[str]] = {}
             for key in keys:
                 offset = specified_slot_offset(view_plan, people_by_key[key], sunday, task)
                 groups.setdefault(offset, []).append(names[key])
+            if not groups:
+                groups[None] = []
             ordered = sorted(groups, key=lambda offset: window[0] if offset is None else offset)
             for offset in ordered:
                 label = (
-                    f"{_weekday_date(start)} – {_weekday_date(end)}" if offset is None
-                    else _weekday_date(source_day + timedelta(days=offset))
+                    _cleaning_date(start, end) if offset is None
+                    else _cleaning_date(source_day + timedelta(days=offset))
                 )
-                lines = [f"🗓 {label}", *(f"• {name}" for name in groups[offset])]
-                if offset == ordered[-1] and len(keys) < shown_tasks[0]["needed"]:
+                names_for_date = [f"• {name}" for name in groups[offset]]
+                lines = [f"🗓 {label}", *(names_for_date or ["⚠️ никого"])]
+                if offset == ordered[-1] and 0 < len(keys) < shown_tasks[0]["needed"]:
                     lines.append(f"⚠️ {len(keys)} из {shown_tasks[0]['needed']}")
                 yield source_day, lines
             continue
@@ -2128,6 +2142,7 @@ def plan_png(
     office_single_task = service_id == "office_cleaning" and len(shown_tasks) == 1
     double_assignment_rows = len(task_names) == 1 or office_single_task
     title = month_title(year, month).upper()
+    week_labels = [] if office_single_task else None
     if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
         blocks = []
         for day, lines in _range_overview_entries(
@@ -2140,9 +2155,12 @@ def plan_png(
                 for label, value in notes_by_day.get(day.isoformat(), ())
             )
             blocks.append(([lines[0].removeprefix("🗓 ")], rows))
+            if week_labels is not None:
+                week_labels.append(f"{day.isocalendar().week} нед.")
         return render_month_png(
             title, [(columns[primary].headers[0].upper(), 1)], blocks,
             double_assignment_rows=True, fit_dates_on_one_line=True,
+            week_labels=week_labels,
         )
     blocks = []
     for day in sorted(slots):
@@ -2150,13 +2168,14 @@ def plan_png(
         assignments = _effective_plan_assignments(
             registry, plan, people, draft=draft, source_sunday=day,
         )
-        if office_single_task:
+        if week_labels is not None:
             for moment, tasks in sorted(assignments.items()):
                 names = [
                     [display_names.get(name, name)]
                     for values in tasks.values() for name in values
                 ]
-                blocks.append(([_weekday_date(moment)], names or [[""]]))
+                blocks.append(([_cleaning_date(moment)], names or [[""]]))
+                week_labels.append(f"{source_day.isocalendar().week} нед.")
             continue
         dates = [set() for _ in columns]
         dates[primary].add(source_day)
@@ -2205,6 +2224,7 @@ def plan_png(
     return render_month_png(
         title, headers, blocks, double_assignment_rows=double_assignment_rows,
         fit_dates_on_one_line=office_single_task,
+        week_labels=week_labels,
     )
 
 

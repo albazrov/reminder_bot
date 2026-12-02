@@ -825,8 +825,11 @@ class SchedulePlanTest(unittest.TestCase):
         _, columns, blocks = render.call_args.args
         self.assertEqual(columns, [(task.upper(), 1)])
         self.assertEqual(blocks, [
-            (["сб 05.12"], [["Анна"]]), (["чт 10.12"], [["Борис"]]),
-            (["сб 19.12"], [["Вера"]]), (["сб 26.12"], [["Галина"]]),
+            (["5 дек."], [["Анна"]]), (["10 дек."], [["Борис"]]),
+            (["19 дек."], [["Вера"]]), (["26 дек."], [["Галина"]]),
+        ])
+        self.assertEqual(render.call_args.kwargs["week_labels"], [
+            "49 нед.", "50 нед.", "51 нед.", "52 нед.",
         ])
         self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
 
@@ -849,9 +852,10 @@ class SchedulePlanTest(unittest.TestCase):
             schedule_plan.month_png(self.registry, service_id, date(2026, 12, 1))
         _, _, blocks = render.call_args.args
         self.assertEqual(blocks, [
-            (["пн 30.11 – вс 06.12"], [["Борис"]]),
-            (["сб 05.12"], [["Анна"]]),
+            (["30 нояб. – 6 дек."], [["Борис"]]),
+            (["5 дек."], [["Анна"]]),
         ])
+        self.assertEqual(render.call_args.kwargs["week_labels"], ["49 нед.", "49 нед."])
         self.assertTrue(render.call_args.kwargs["fit_dates_on_one_line"])
 
     def test_month_png_labels_shifted_single_task_assignment(self):
