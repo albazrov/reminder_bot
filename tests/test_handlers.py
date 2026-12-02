@@ -7467,6 +7467,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             empty = await press(current)
             self.assertIn("Утверждённого графика", empty.message.answer.await_args.args[0])
             self.assertNotIn("📤 Отправить", buttons(empty))
+            empty_next = await press(actions["📤 Отправить декабрь"])
+            self.assertEqual(buttons(empty_next)["⬅️ К графику"], "rdy:month:sound:202612.0")
 
             dates = ["2026-11-01", "2026-11-29"]
             tasks = [{"name": "звук", "needed": 1, "max": 1}]
@@ -7503,9 +7505,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             december = await press(actions["📤 Отправить декабрь"])
             self.assertIn("27.12", december.message.answer.await_args.args[0])
             self.assertIn("📤 Отправить", buttons(december))
+            self.assertEqual(buttons(december)["⬅️ К графику"], "rdy:month:sound:202612.0")
             self.context.bot.send_message.assert_awaited_once()
             sent = await press(buttons(december)["📤 Отправить"])
             self.assertIn("декабрь 2026", sent.message.answer.await_args.args[0])
+            help_screen = await press(buttons(sent)["❓ Справка"], "on_readiness")
+            returned = await press(buttons(help_screen)["⬅️ К графику"], "on_readiness")
+            self.assertIn("декабрь 2026", returned.message.answer.await_args.args[0])
 
             december = await press(actions["📤 Отправить декабрь"])
             fallback = await press(
@@ -7519,6 +7525,37 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("График обновлён в чате служения", result)
             self.assertIn("Не удалось открыть график", result)
             self.assertEqual(self.context.bot.send_message.await_count, 2)
+
+            december = await press(actions["📤 Отправить декабрь"])
+            newer = None
+
+            async def open_newer_screen(message, logger, **kwargs):
+                nonlocal newer
+                if message.chat.id == 67890 and newer is None:
+                    with patch("bot.handlers.clean_previous_message", new=AsyncMock()):
+                        newer = await press("rdy:graphhelp:sound:202612.0", "on_readiness")
+
+            with (
+                patch("bot.handlers.schedule_plan.publish", side_effect=ValueError("old failure")),
+                patch("bot.handlers.clean_previous_message", side_effect=open_newer_screen),
+            ):
+                failed = await press(buttons(december)["🔄 Обновить в чате"])
+            failed.message.answer.assert_awaited_once_with("⚠️ old failure", parse_mode=None)
+            self.assertIn("Справка", newer.message.answer.await_args.args[0])
+
+            december = await press(actions["📤 Отправить декабрь"])
+
+            async def publish_and_leave(*args, **kwargs):
+                nonlocal newer
+                newer = await press("rdy:graphhelp:sound:202612.0", "on_readiness")
+                return {"publication_edited": True, "pinned": True}
+
+            with patch("bot.handlers.schedule_plan.publish", side_effect=publish_and_leave):
+                sent = await press(buttons(december)["🔄 Обновить в чате"])
+            sent.message.answer.assert_awaited_once_with(
+                "✅ График обновлён в чате служения", parse_mode=None,
+            )
+            self.assertIn("Справка", newer.message.answer.await_args.args[0])
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))

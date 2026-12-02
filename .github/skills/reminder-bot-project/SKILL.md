@@ -33,7 +33,7 @@ current environment.
 | Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | `/dev/shm/app/reminder_bot/src/.tmp` (RAM, not the SD card) |
 | Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | `/dev/shm/reminder_bot/debug/` (dir 700, files 600) |
 | Role | write code, run tests, open PRs | run the bot (test/prod); code arrives only through GitHub |
-| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `manage.sh` / cron watchdog; do not stop, restart or deploy without an explicit request |
+| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `manage.sh` / cron watchdog; manual stops, restarts and deployments require an explicit request |
 | Tests | `TMPDIR=… $PY -m unittest discover -s tests -q > <tmp>/full.log 2>&1` in the background; some tests are skipped on macOS (POSIX-only) | run in the background too: a heavy foreground run can be killed (exit 137) |
 
 Mac specifics:
@@ -66,11 +66,28 @@ Raspberry Pi specifics:
   production deployment. A successful Greptile check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
-- Commit, push, open/merge PRs, and deploy only when the user explicitly asks.
-  Approval for a previous release is not standing approval for future releases.
-  Never assume who must merge a PR; follow the current user instruction.
-- Before a requested commit/push, review the complete diff independently for
-  correctness issues, verify any findings, and report confirmed fixes.
+- After opening or updating a PR, check whether CodeRabbit started a review
+  for the latest commit. If it did not start automatically, post
+  `@coderabbitai review` as a PR comment. Verify the review ran for that commit
+  and read the summary and inline findings.
+- If CodeRabbit reports a rate limit, read the reset time or calculate it
+  from the bot comment's last update (or creation time) and its stated wait.
+  Leave room for countdown rounding. Monitor the PR until
+  that window opens. Recheck that the PR is open and the latest commit still
+  needs review, then post `@coderabbitai review` once. If CodeRabbit reports
+  another window, use the new time. Verify that the review starts and covers
+  the latest commit.
+- After fixing a bug and passing local tests, review the complete fix diff,
+  commit and push it to `dev`, and check CI and review findings on the PR for
+  the pushed commit. Use the existing `dev → test` PR or open one if needed.
+  Opening or updating this PR triggers automatic deployment to `test`.
+  The standing bug-fix workflow authorizes this automatic test deployment.
+  Keep unrelated local changes outside the commit.
+- For changes outside the bug-fix workflow, commit and push only on explicit
+  request.
+- Merge PRs, run manual deployments or restarts, and deploy to production
+  only when the user explicitly asks. Approval for a previous release
+  applies only to that release.
 - Do not begin another PLAN/backlog task unless the user asks.
 - Record user suggestions for functional improvements in GitHub Issues when
   they are not implemented in the current work. Check for duplicates first;
@@ -146,8 +163,8 @@ Raspberry Pi specifics:
 - Run project Python commands with `$PY` (see the environment table).
 - Put temporary files (test `TMPDIR`, scratch worktrees) in the temp folder of
   the current environment (table above).
-- Start by checking `git status --short`. Preserve existing user changes; never
-  revert unrelated edits or commit/push unless asked.
+- Start by checking `git status --short`. Preserve existing user changes,
+  and follow the Git flow above for commit and push authorization.
 - Never print `BOT_TOKEN`, credential files, full participant records, or
   private message contents. Debug logs and schedule workbooks may contain names,
   usernames, Telegram IDs, assignments, and rendered message text; treat them
@@ -158,8 +175,8 @@ Raspberry Pi specifics:
   workbooks/logs in the debug folder of the current environment (table above)
   with directory mode 700 and file mode 600; these artifacts are not
   automatically removed.
-- Do not stop, restart, deploy, restore, or mutate a live environment unless
-  explicitly requested. For restore operations, the bot must be stopped and
+- Manually stop, restart, deploy, restore, or mutate a live environment only
+  when explicitly requested. For restore operations, the bot must be stopped and
   the snapshot environment must match the target.
 - Prefer focused unit tests first, then the complete suite when a code change
   is ready. Report warnings separately from test failures.

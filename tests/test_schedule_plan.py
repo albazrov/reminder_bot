@@ -679,12 +679,20 @@ class SchedulePlanTest(unittest.TestCase):
             method=None, message="message to edit not found",
         )
         self.bot.send_message.return_value = SimpleNamespace(message_id=51)
-        recreated = asyncio.run(schedule_plan.publish(
-            self.bot, self.registry, self.service(), self.registry.get_schedule_plan("sound", "2026-11"),
-            1001, LOG, 4096, approved_only=True,
-        ))
+        callback = unittest.mock.Mock(side_effect=RuntimeError("notification failed"))
+        with (
+            unittest.mock.patch.object(self.registry, "on_change", callback),
+            self.assertLogs("bot.service_registry", level="ERROR"),
+        ):
+            recreated = asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), updated, 1001, LOG, 4096,
+                approved_only=True,
+            ))
+        callback.assert_called_once_with()
         self.assertFalse(recreated["publication_edited"])
         self.assertEqual(recreated["message_ids"], [51])
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
+        self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
 
     def test_manual_publication_keeps_saved_sunday_after_window_change(self):
         day = "2026-11-01"
@@ -697,6 +705,17 @@ class SchedulePlanTest(unittest.TestCase):
         self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=1)
         preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
         self.assertIn("🗓 01.11 (вс 01.11)", preview)
+
+    def test_manual_publication_restores_legacy_fixed_day_in_range(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-3, 1]}],
+            slots={day: {"звук": ["Алексей"]}}, days={day: {"Алексей": -2}},
+        )
+        self.assertEqual(plan["approved_fixed_days"], {})
+        preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
+        self.assertIn("🗓 30.10 (пт)", preview)
 
     def test_topic_change_republishes_in_new_topic(self):
         """Ревью greptile к PR #88: тему чата сменили (/here) — график не

@@ -6035,7 +6035,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     text="⬅️ К служению",
                     callback_data=f"service:service_settings:{service_id}",
                 ),
-                readiness_button("❓ Справка", "graphhelp", service_id, str(page)),
+                readiness_button("❓ Справка", "graphhelp", service_id, page_arg(page)),
             ])
         await _send_dialog(
             message,
@@ -6068,7 +6068,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 text="🔄 Обновить в чате" if pending["update"] else "📤 Отправить",
                 callback_data=f"spub:send:{service_id}:{token}",
             )],
-            [readiness_button("⬅️ К графику", "month", service_id)],
+            [readiness_button(
+                "⬅️ К графику", "month", service_id,
+                f"{pending['month'].replace('-', '')}.0",
+            )],
         ])
         text = f"{pending['header']}\n\n{chunks[page]}"
         if len(chunks) > 1:
@@ -6095,6 +6098,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
         pending = pending_inputs.get(actor_id)
+        publication_screen = (nav_state.get(actor_id) or {}).get("screen")
+
+        def publication_screen_is_current() -> bool:
+            return (nav_state.get(actor_id) or {}).get("screen") == publication_screen
+
+        publication_month = None
         result = None
         try:
             if action == "open":
@@ -6107,18 +6116,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         callback, "⚠️ Выберите текущий или следующий месяц в разделе «График».",
                     )
                     return
+                publication_month = month.strftime("%Y-%m")
                 service = registry.get_service(service_id)
                 if service is None:
                     raise ValueError("Служение больше не существует.")
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(message, debug)
-                key = month.strftime("%Y-%m")
-                plan = registry.get_schedule_plan(service_id, key)
+                plan = registry.get_schedule_plan(service_id, publication_month)
                 text = schedule_plan.approved_publication_preview(registry, service, plan)
                 update = schedule_plan.publication_in_current_chat(service, plan)
                 pending = {
                     "operation": "schedule_publication", "service_id": service_id,
-                    "token": secrets.token_hex(4), "month": key, "text": text,
+                    "token": secrets.token_hex(4), "month": publication_month, "text": text,
                     "version": plan_version(plan), "update": update,
                     "target": (service.get("group_chat_id"), service.get("group_thread_id")),
                 }
@@ -6137,6 +6146,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                   and pending.get("operation") == "schedule_publication"
                   and pending.get("service_id") == service_id
                   and arg.split(".", 1)[0] == pending.get("token")):
+                publication_month = pending["month"]
                 if action == "page":
                     raw_page = arg.partition(".")[2]
                     if not raw_page.isdecimal():
@@ -6179,15 +6189,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if result is None:
                 await _answer_callback(callback)
                 return
-            if actor_id in pending_inputs:
-                return
             notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
                       else "✅ График отправлен в чат служения")
             if not result["pinned"]:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
+            if actor_id in pending_inputs or not publication_screen_is_current():
+                await message.answer(notice, parse_mode=None)
+                return
             try:
                 await clean_previous_menu(message, debug)
-                if actor_id in pending_inputs:
+                if actor_id in pending_inputs or not publication_screen_is_current():
+                    await message.answer(notice, parse_mode=None)
                     return
                 await show_month_graph(
                     message, actor_id, service_id,
@@ -6200,14 +6212,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         active = pending_inputs.get(actor_id)
-        if active is None or active is pending:
+        shown = False
+        if (active is None or active is pending) and publication_screen_is_current():
             pending_inputs.pop(actor_id, None)
             await clean_previous_menu(message, debug)
-            await _send_dialog(
-                message, notice, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                    readiness_button("⬅️ К графику", "month", service_id),
-                ]]),
-            )
+            async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
+                if actor_id not in pending_inputs and publication_screen_is_current():
+                    back_arg = (
+                        f"{publication_month.replace('-', '')}.0" if publication_month else None
+                    )
+                    await _send_dialog_locked(
+                        message, notice, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            readiness_button("⬅️ К графику", "month", service_id, back_arg),
+                        ]]),
+                    )
+                    shown = True
+        if action == "send" and not shown:
+            await message.answer(notice, parse_mode=None)
         if action != "send":
             await _answer_callback(callback)
 
@@ -9046,7 +9067,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 await _answer_callback(callback)
                 return
-            if action == "month":
+            if action in {"month", "graphhelp"}:
                 raw_month, separator, raw_page = (arg or "0").partition(".")
                 month = None
                 if separator:
@@ -9060,14 +9081,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     raw_page = raw_month
                 if not raw_page.isdecimal():
                     raise ValueError("Некорректная страница графика.")
-                await show_month_graph(
-                    callback.message, actor_id, service_id, int(raw_page), month=month,
-                )
-                await _answer_callback(callback)
-                return
+                if action == "month":
+                    await show_month_graph(
+                        callback.message, actor_id, service_id, int(raw_page), month=month,
+                    )
+                    await _answer_callback(callback)
+                    return
             if action == "graphhelp":
-                if arg is not None and not arg.isdecimal():
-                    raise ValueError("Некорректная страница графика.")
                 await _send_dialog(
                     callback.message,
                     f"❓ {service_label(service)} › График › Справка\n\n"
