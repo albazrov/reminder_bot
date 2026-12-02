@@ -10189,6 +10189,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         except Exception:  # noqa: BLE001
             debug.exception("Не удалось показать экран опроса готовности")
 
+    def excel_roster_lines(changes: list[dict], *, applied: bool = False) -> list[str]:
+        if not changes:
+            return []
+        new_tasks = {change["task"] for change in changes if change["kind"] == "task"}
+        lines = ["", "Справочник обновлён" if applied else "При подтверждении обновится справочник"]
+        for change in changes:
+            task = change["task"]
+            if change["kind"] == "task":
+                names = [
+                    item["name"] for item in changes
+                    if item["kind"] == "assignment" and item["task"] == task
+                ]
+                label = "Добавлена задача" if applied else "Новая задача"
+                lines.append(f"• {label} «{task}»" + (" — " + ", ".join(names) if names else ""))
+            elif task not in new_tasks:
+                label = "Восстановлено назначение" if applied else "Восстановится назначение"
+                lines.append(f"• {label} «{task}» — {change['name']}")
+        return lines
+
     @admin_router.callback_query(F.data.startswith("xls:"))
     async def on_excel_schedule(callback: CallbackQuery) -> None:
         """«📊 График Excel»: «📥 Загрузить» месяц → предпросмотр →
@@ -10246,7 +10265,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         force=True, since=first - timedelta(days=6),
                         until=month_end(year, month) + timedelta(days=6),
                         with_replacements=False, excel_only=True,
-                        source_out=source,
+                        source_out=source, excel_candidate=True,
                     )
                 except Exception:  # noqa: BLE001 — показать и не упасть
                     debug.exception("Не удалось прочитать график Excel")
@@ -10264,8 +10283,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not is_service_admin(actor_id, service_id):
                     pending_inputs.pop(actor_id, None)
                     raise PermissionError("Недостаточно прав.")
+                pending["catalog"] = registry.list_service_tasks(service_id)
                 loaded = schedule_plan.excel_plan(
-                    registry, service_id, year, month, events
+                    registry, service_id, year, month, events, discover_tasks=True,
                 )
                 if not any(
                     people for tasks in loaded["slots"].values()
@@ -10278,6 +10298,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "служения нет назначений.",
                     )
                     return
+                changes = registry.excel_roster_changes(
+                    service_id, loaded["new_tasks"], loaded["roster_assignments"],
+                )
+                pending["roster_changes"] = changes
                 pending["loaded"] = loaded
                 pending["candidate_version"] = source.get("digest")
                 people = registry.readiness_people(service_id)
@@ -10313,27 +10337,24 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     ) + " Вернуть — «🔄 Пересчитать» в «📅 График»."]
                 lines += ["", "«✅ Подтвердить» — этот график станет итоговым "
                           "в боте: по нему напоминания и замены."]
+                lines += excel_roster_lines(changes)
                 rows = [[
                     InlineKeyboardButton(
-                        text="✅ Подтвердить",
+                        text="✅ Подтвердить график и изменения" if changes else "✅ Подтвердить",
                         callback_data=f"xls:ok:{service_id}:{token}",
                     ),
                     InlineKeyboardButton(
-                        text="❌ Отмена",
+                        text="⬅️ К загрузке графика" if changes else "❌ Отмена",
                         callback_data=f"xls:no:{service_id}:{token}",
                     ),
                 ]]
-                for chunk_index, chunk in enumerate(
-                    chunks := _telegram_text_chunks("\n".join(lines))
-                ):
-                    if pending_inputs.get(actor_id) is not pending:
-                        return
+                if changes:
+                    rows = [[button] for button in rows[0]]
+                if pending_inputs.get(actor_id) is pending:
                     await _send_dialog(
-                        message, chunk, parse_mode=None,
-                        reply_markup=(
-                            InlineKeyboardMarkup(inline_keyboard=rows)
-                            if chunk_index == len(chunks) - 1 else None
-                        ),
+                        message, "\n".join(lines), parse_mode=None,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                        _dialog_keep_rows=bool(changes), _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                     )
                 return
             pending = pending_inputs.get(actor_id)
@@ -10354,6 +10375,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 return
             loaded = pending["loaded"]
+            changes = pending["roster_changes"]
             async with readiness.service_lock(service_id):
                 if pending_inputs.get(actor_id) is not pending:
                     return
@@ -10385,7 +10407,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 warnings = registry.task_assignment_warnings(
                     service_id, loaded["slots"], tasks=loaded["tasks"],
                     complete=True, month=pending["month"], days=loaded["days"],
-                    approved_slot_days=approved_days,
+                    approved_slot_days=approved_days, excel_roster_changes=changes,
                 )
                 acknowledged = (
                     warnings if action == "warnok"
@@ -10400,9 +10422,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "Ответственные сохранятся как в Excel. "
                         "Утвердить график с этими предупреждениями?",
                     ]
+                    lines += excel_roster_lines(changes)
                     rows = [
                         [InlineKeyboardButton(
-                            text="⚠️ Утвердить с предупреждениями",
+                            text=("⚠️ Утвердить с предупреждениями и обновить справочник"
+                                  if changes else "⚠️ Утвердить с предупреждениями"),
                             callback_data=f"xls:warnok:{service_id}:{token}",
                         )],
                         [InlineKeyboardButton(
@@ -10410,17 +10434,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             callback_data=f"xls:no:{service_id}:{token}",
                         )],
                     ]
-                    chunks = _telegram_text_chunks("\n".join(lines))
-                    for index, chunk in enumerate(chunks):
-                        if pending_inputs.get(actor_id) is not pending:
-                            return
+                    if pending_inputs.get(actor_id) is pending:
                         await _send_dialog(
-                            message, chunk, parse_mode=None,
-                            reply_markup=(
-                                InlineKeyboardMarkup(inline_keyboard=rows)
-                                if index == len(chunks) - 1 else None
-                            ),
-                            _dialog_keep_rows=True,
+                            message, "\n".join(lines), parse_mode=None,
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                            _dialog_keep_rows=True, _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                         )
                     return
                 registry.import_excel_plan(
@@ -10431,13 +10449,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     approved_slot_days=approved_days,
                     expected_version=pending["version"],
                     acknowledged_warnings=acknowledged,
+                    excel_new_tasks=loaded["new_tasks"],
+                    excel_roster_assignments=loaded["roster_assignments"],
+                    expected_roster_changes=changes, expected_catalog=pending["catalog"],
                 )
                 pending_inputs.pop(actor_id, None)
             year, month = map(int, pending["month"].split("-"))
             await show_excel_schedule(
-                message, actor_id, service,
+                message, actor_id, registry.get_service(service_id),
                 f"✅ График на {month_title(year, month)} из Excel — итоговый "
-                "в боте: по нему напоминания и замены.",
+                "в боте: по нему напоминания и замены."
+                + "\n".join(excel_roster_lines(changes, applied=True)),
                 publication_month=pending["month"],
             )
         except (PermissionError, ValueError) as exc:

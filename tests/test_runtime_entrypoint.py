@@ -1047,6 +1047,48 @@ class ReminderBotEntrypointTest(unittest.TestCase):
             )
             self.assertEqual(tasks, ["звук", "сборка"])
 
+    def test_excel_candidate_reads_unknown_tasks_without_refreshing_reference_data(self):
+        from bot import app
+        from bot.excel_parser import _schedule_sheet_name
+        from bot.service_registry import ServiceRegistry
+        from openpyxl import Workbook
+
+        async def load():
+            tz = ZoneInfo("UTC")
+            today = datetime.now(tz).date()
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                registry = ServiceRegistry(root / "registry.sqlite3")
+                registry.initialize(1001, -10001)
+                registry.set_service_task_enabled(1001, "sound", "сборка", False)
+
+                async def download(url, path, logger, **kwargs):
+                    workbook = Workbook()
+                    sheet = workbook.active
+                    sheet.title = _schedule_sheet_name(today)
+                    for row in (["ЗВУК"], [today], ["Запись", "Анна"], ["сборка", "Борис"]):
+                        sheet.append(row)
+                    roster = workbook.create_sheet("Списки")
+                    for row in (["ЗВУК"], ["звук"], ["Вера"]):
+                        roster.append(row)
+                    workbook.save(path)
+                    workbook.close()
+
+                with patch.object(app, "_download_schedule", side_effect=download):
+                    events = await app._load_upcoming_service_events(
+                        SimpleNamespace(yandex_public_url="https://example.invalid"),
+                        root, tz, MagicMock(), services=registry.service_catalog(),
+                        registry=registry, excel_candidate=True,
+                    )
+                self.assertEqual(
+                    [(item.task, item.name) for event in events for item in event.assignments],
+                    [("Запись", "Анна")],
+                )
+                self.assertEqual(registry.readiness_people("sound"), [])
+                self.assertNotIn("Запись", [task["name"] for task in registry.list_service_tasks("sound")])
+
+        asyncio.run(load())
+
     def test_upcoming_events_skip_empty_later_sheet(self):
         from bot import app
         from bot.excel_parser import ServiceEvent, SheetEmptyError

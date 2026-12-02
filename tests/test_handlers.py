@@ -9808,6 +9808,73 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_excel_import_applies_only_disclosed_roster_changes_after_confirmation(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+
+        actor = 67890
+        self.registry.bind_service_member(actor, "sound", "Анна", 11111, tasks=("звук",))
+        self.registry.set_service_member_tasks(actor, "sound", "Анна", ("звук",))
+        self.registry.bind_service_member(actor, "sound", "Борис", 22222, tasks=("звук",))
+        self.registry.remove_service_member(actor, "sound", "Борис")
+        self.registry.set_service_task_enabled(actor, "sound", "сборка", False)
+        self.context.load_upcoming_service_events = AsyncMock(return_value=[
+            ServiceEvent("sound", date(2026, 11, 1), (
+                ServiceAssignment("Запись", "Анна"),
+                ServiceAssignment("звук", "Борис"),
+                ServiceAssignment("сборка", "Анна"),
+                ServiceAssignment("Заметка", "", is_informational=True),
+            )),
+            ServiceEvent("sound", date(2026, 12, 6), (
+                ServiceAssignment("Чужая задача", "Анна"),
+            )),
+            ServiceEvent("kitchen", date(2026, 11, 1), (
+                ServiceAssignment("Другая задача", "Вера"),
+            )),
+        ])
+
+        async def press(data):
+            message = self.message(actor, "")
+            await self.callback_handler("on_excel_schedule")(SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=actor),
+                message=message, answer=AsyncMock(),
+            ))
+            return message
+
+        async def run():
+            preview = await press("xls:load:sound:202611")
+            text = preview.answer.await_args.args[0]
+            self.assertIn("Новая задача «Запись» — Анна", text)
+            self.assertIn("Восстановится назначение «звук» — Борис", text)
+            self.assertNotIn("Чужая задача", text)
+            self.assertNotIn("Другая задача", text)
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11111, "sound"))
+            self.assertNotIn("Борис", [p["name"] for p in self.registry.readiness_people("sound")])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            await press(next(data for data in self.callback_data_list(preview) if data.startswith("xls:no:")))
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11111, "sound"))
+
+            preview = await press("xls:load:sound:202611")
+            confirm = next(data for data in self.callback_data_list(preview) if data.startswith("xls:ok:"))
+            self.registry.bind_service_member(actor, "sound", "Анна", 11112, tasks=("звук",))
+            stale = await press(confirm)
+            self.assertIn("загрузите Excel заново", stale.answer.await_args.args[0])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11112, "sound"))
+
+            preview = await press("xls:load:sound:202611")
+            done = await press(next(
+                data for data in self.callback_data_list(preview) if data.startswith("xls:ok:")
+            ))
+            self.assertIn("Справочник обновлён", "\n".join(call.args[0] for call in done.answer.await_args_list))
+            people = {person["name"]: person for person in self.registry.readiness_people("sound")}
+            self.assertEqual(people["Анна"]["tasks"], ["Запись", "звук"])
+            self.assertEqual(people["Борис"]["tasks"], ["звук"])
+            self.assertIsNone(people["Борис"]["telegram_id"])
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["approved"]["2026-11-01"], {"звук": ["Борис"], "Запись": ["Анна"]})
+
+        asyncio.run(run())
+
     def test_excel_schedule_loads_month_as_final_plan(self):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
 
