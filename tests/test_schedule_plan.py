@@ -805,6 +805,55 @@ class SchedulePlanTest(unittest.TestCase):
             ["Алексей (04.11)", "Борис (04.11)", "Дмитрий (08.11)"],
         )
 
+    def test_office_png_shows_only_actual_days_from_excel(self):
+        service_id, month = "office_cleaning", "2026-12"
+        task = self.registry.get_service(service_id)["name"]
+        roster = [
+            ("2026-12-06", "Анна", -1), ("2026-12-13", "Борис", -3),
+            ("2026-12-20", "Вера", -1), ("2026-12-27", "Галина", -1),
+        ]
+        self.registry.import_excel_plan(
+            1001, service_id, month, dates=[day for day, _, _ in roster],
+            tasks=[{"name": task, "needed": 1, "max": 1}],
+            slots={day: {task: [person]} for day, person, _ in roster}, days={},
+            approved_slot_days={
+                day: {task: {person: offset}} for day, person, offset in roster
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, date(2026, 12, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [(task.upper(), 1)])
+        self.assertEqual(blocks, [
+            (["сб 05.12"], [["Анна"]]), (["чт 10.12"], [["Борис"]]),
+            (["сб 19.12"], [["Вера"]]), (["сб 26.12"], [["Галина"]]),
+        ])
+        self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
+
+    def test_office_png_groups_fixed_date_and_range_without_name_suffixes(self):
+        service_id, month, day = "office_cleaning", "2026-12", "2026-12-06"
+        task = self.registry.get_service(service_id)["name"]
+        self.registry.set_readiness_settings(1001, service_id, people_needed=1, people_max=2)
+        slots = {day: {task: ["Анна", "Борис"]}}
+        self.registry.save_schedule_draft(
+            service_id, month, run_id=None, dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 2, "window": [-6, 0]}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, service_id, month, slots, chat_id=None, message_id=None,
+            approved_slot_days={day: {task: {"Анна": -1, "Борис": 0}}},
+            approved_fixed_days={day: {task: {"Анна": -1}}},
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, date(2026, 12, 1))
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks, [
+            (["пн 30.11 – вс 06.12"], [["Борис"]]),
+            (["сб 05.12"], [["Анна"]]),
+        ])
+        self.assertTrue(render.call_args.kwargs["fit_dates_on_one_line"])
+
     def test_month_png_labels_shifted_single_task_assignment(self):
         day = "2026-11-08"
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
@@ -819,6 +868,7 @@ class SchedulePlanTest(unittest.TestCase):
         _, columns, blocks = render.call_args.args
         self.assertEqual(columns, [("ЗВУК", 1)])
         self.assertEqual(blocks, [(["пт 06.11\nвс 08.11"], [["Алексей (06.11)"]])])
+        self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
 
     def test_month_png_omits_disabled_dedicated_column(self):
         day = "2026-11-01"

@@ -1,12 +1,46 @@
 import unittest
 from io import BytesIO
+from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from bot.schedule_png import render_month_png
 
 
 class SchedulePngTest(unittest.TestCase):
+    def test_date_stays_on_one_line_and_assignment_row_doubles(self):
+        calls = []
+        draw_text = ImageDraw.ImageDraw.text
+
+        def capture(draw, position, text, **kwargs):
+            calls.append((text, kwargs["font"]))
+            return draw_text(draw, position, text, **kwargs)
+
+        period = "понедельник 30.11 — воскресенье 06.12"
+        columns = [("УБОРКА В ОФИСЕ", 1)]
+        blocks = [([period], [["Анна"]])]
+        with patch.object(ImageDraw.ImageDraw, "text", capture):
+            one_line = render_month_png("ДЕКАБРЬ 2026", columns, blocks, fit_dates_on_one_line=True)
+        font, = [font for text, font in calls if text == period]
+        self.assertLess(font.size, 30)
+        self.assertLessEqual(font.getlength(period), 316)
+
+        doubled = render_month_png(
+            "ДЕКАБРЬ 2026", columns, blocks,
+            fit_dates_on_one_line=True, double_assignment_rows=True,
+        )
+        header_only = render_month_png(
+            "ДЕКАБРЬ 2026", columns, [([period], [])], fit_dates_on_one_line=True,
+        )
+        with (
+            Image.open(BytesIO(doubled)) as tall,
+            Image.open(BytesIO(one_line)) as normal,
+            Image.open(BytesIO(header_only)) as header,
+        ):
+            self.assertEqual(tall.width, normal.width)
+            self.assertGreater(normal.height, header.height)
+            self.assertEqual(tall.height - header.height, 2 * (normal.height - header.height))
+
     def test_columns_grow_to_fit_and_long_values_wrap(self):
         def image_size(name):
             png = render_month_png(

@@ -48,6 +48,9 @@ def render_month_png(
     title: str,
     columns: Sequence[tuple[str, int]],
     blocks: Sequence[tuple[Sequence[str], Sequence[Sequence[str]]]],
+    *,
+    double_assignment_rows: bool = False,
+    fit_dates_on_one_line: bool = False,
 ) -> bytes:
     """Render headings and week blocks.
 
@@ -88,10 +91,21 @@ def render_month_png(
         line_height = sum(face.getmetrics()) + 2
         for value, span in zip(values, row_spans):
             width = sum(widths[start:start + span])
-            cells.append((width, _wrap(value, face, width - 2 * _PADDING)))
+            available = width - 2 * _PADDING
+            cell_font = face
+            if fit_dates_on_one_line and fill == "#FFF2CC":
+                value = " ".join(value.splitlines())
+                while cell_font.size > 1 and cell_font.getlength(value) > available:
+                    cell_font = _font(cell_font.size - 1, bold=True)
+                lines = [value]
+            else:
+                lines = _wrap(value, face, available)
+            cells.append((width, lines, cell_font))
             start += span
-        height = max(len(lines) for _, lines in cells) * line_height + _PADDING
-        layout.append((cells, face, fill, centered, line_height, height))
+        height = max(len(lines) for _, lines, _ in cells) * line_height + _PADDING
+        if double_assignment_rows and not centered:
+            height *= 2
+        layout.append((cells, fill, centered, height))
 
     title_font = _font(32, True)
     width = max(sum(widths), ceil(title_font.getlength(title)))
@@ -102,10 +116,11 @@ def render_month_png(
     draw = ImageDraw.Draw(image)
     draw.text((_MARGIN, _MARGIN), title, font=title_font, fill="black", anchor="lt")
     y = _MARGIN + header
-    for cells, face, fill, centered, line_height, height in layout:
+    for cells, fill, centered, height in layout:
         x = _MARGIN
-        for cell_width, lines in cells:
+        for cell_width, lines, face in cells:
             draw.rectangle((x, y, x + cell_width, y + height), fill=fill, outline="black", width=2)
+            line_height = sum(face.getmetrics()) + 2
             text_y = y + (height - len(lines) * line_height) // 2
             for line in lines:
                 text_x = x + (cell_width // 2 if centered else _PADDING)

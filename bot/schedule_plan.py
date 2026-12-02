@@ -1637,6 +1637,7 @@ def range_assignment_roles(
 def _range_overview_entries(
     registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
     draft: bool, bounds: tuple[date, date] | None = None,
+    separate_date_groups: bool = False,
 ) -> Iterator[tuple[date, list[str]]]:
     """Render saved weekly ranges with the same replacements for text and PNG."""
     task = shown_tasks[0]["name"]
@@ -1801,6 +1802,22 @@ def _range_overview_entries(
             for key, person in people_by_key.items()
             if key in keys
         }
+        if separate_date_groups and keys:
+            groups: dict[int | None, list[str]] = {}
+            for key in keys:
+                offset = specified_slot_offset(view_plan, people_by_key[key], sunday, task)
+                groups.setdefault(offset, []).append(names[key])
+            ordered = sorted(groups, key=lambda offset: window[0] if offset is None else offset)
+            for offset in ordered:
+                label = (
+                    f"{_weekday_date(start)} – {_weekday_date(end)}" if offset is None
+                    else _weekday_date(source_day + timedelta(days=offset))
+                )
+                lines = [f"🗓 {label}", *(f"• {name}" for name in groups[offset])]
+                if offset == ordered[-1] and len(keys) < shown_tasks[0]["needed"]:
+                    lines.append(f"⚠️ {len(keys)} из {shown_tasks[0]['needed']}")
+                yield source_day, lines
+            continue
         yield source_day, plan_day_lines(
             view_plan, sunday, people_by_key, names, window, lambda *_: "",
         )
@@ -2108,23 +2125,39 @@ def plan_png(
             if owner == service_id and day in slots:
                 notes_by_day.setdefault(day, []).append((label, value))
     shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
+    office_single_task = service_id == "office_cleaning" and len(shown_tasks) == 1
+    double_assignment_rows = len(task_names) == 1 or office_single_task
     title = month_title(year, month).upper()
     if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
         blocks = []
-        for day, lines in _range_overview_entries(registry, plan, people, shown_tasks, draft=draft):
+        for day, lines in _range_overview_entries(
+            registry, plan, people, shown_tasks, draft=draft,
+            separate_date_groups=office_single_task,
+        ):
             rows = [[plain_text(line).strip().removeprefix("• ")] for line in lines[1:]]
             rows.extend(
                 [" ".join(filter(None, (f"* {label}", value)))]
                 for label, value in notes_by_day.get(day.isoformat(), ())
             )
             blocks.append(([lines[0].removeprefix("🗓 ")], rows))
-        return render_month_png(title, [(columns[primary].headers[0].upper(), 1)], blocks)
+        return render_month_png(
+            title, [(columns[primary].headers[0].upper(), 1)], blocks,
+            double_assignment_rows=True, fit_dates_on_one_line=True,
+        )
     blocks = []
     for day in sorted(slots):
         source_day = date.fromisoformat(day)
         assignments = _effective_plan_assignments(
             registry, plan, people, draft=draft, source_sunday=day,
         )
+        if office_single_task:
+            for moment, tasks in sorted(assignments.items()):
+                names = [
+                    [display_names.get(name, name)]
+                    for values in tasks.values() for name in values
+                ]
+                blocks.append(([_weekday_date(moment)], names or [[""]]))
+            continue
         dates = [set() for _ in columns]
         dates[primary].add(source_day)
         for moment, tasks in assignments.items():
@@ -2164,10 +2197,14 @@ def plan_png(
             for days in dates
         ]
         blocks.append((date_labels, rows))
+    headers = (
+        [(columns[primary].headers[0].upper(), 1)]
+        if office_single_task else
+        [(column.headers[0].upper(), span) for column, span in zip(columns, spans)]
+    )
     return render_month_png(
-        title,
-        [(column.headers[0].upper(), span) for column, span in zip(columns, spans)],
-        blocks,
+        title, headers, blocks, double_assignment_rows=double_assignment_rows,
+        fit_dates_on_one_line=office_single_task,
     )
 
 
