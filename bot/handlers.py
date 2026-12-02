@@ -6099,6 +6099,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         pending = pending_inputs.get(actor_id)
         publication_screen = (nav_state.get(actor_id) or {}).get("screen")
+
+        def publication_screen_is_current() -> bool:
+            return (nav_state.get(actor_id) or {}).get("screen") == publication_screen
+
         publication_month = None
         result = None
         try:
@@ -6185,17 +6189,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if result is None:
                 await _answer_callback(callback)
                 return
-            if (actor_id in pending_inputs
-                    or (nav_state.get(actor_id) or {}).get("screen") != publication_screen):
-                return
             notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
                       else "✅ График отправлен в чат служения")
             if not result["pinned"]:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
+            if actor_id in pending_inputs or not publication_screen_is_current():
+                await message.answer(notice, parse_mode=None)
+                return
             try:
                 await clean_previous_menu(message, debug)
-                if (actor_id in pending_inputs
-                        or (nav_state.get(actor_id) or {}).get("screen") != publication_screen):
+                if actor_id in pending_inputs or not publication_screen_is_current():
+                    await message.answer(notice, parse_mode=None)
                     return
                 await show_month_graph(
                     message, actor_id, service_id,
@@ -6208,14 +6212,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         active = pending_inputs.get(actor_id)
-        if (active is None or active is pending) and (
-            (nav_state.get(actor_id) or {}).get("screen") == publication_screen
-        ):
+        shown = False
+        if (active is None or active is pending) and publication_screen_is_current():
             pending_inputs.pop(actor_id, None)
             await clean_previous_menu(message, debug)
             async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
-                if (actor_id not in pending_inputs
-                        and (nav_state.get(actor_id) or {}).get("screen") == publication_screen):
+                if actor_id not in pending_inputs and publication_screen_is_current():
                     back_arg = (
                         f"{publication_month.replace('-', '')}.0" if publication_month else None
                     )
@@ -6224,6 +6226,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             readiness_button("⬅️ К графику", "month", service_id, back_arg),
                         ]]),
                     )
+                    shown = True
+        if action == "send" and not shown:
+            await message.answer(notice, parse_mode=None)
         if action != "send":
             await _answer_callback(callback)
 

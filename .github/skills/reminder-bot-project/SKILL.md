@@ -83,6 +83,8 @@ Raspberry Pi specifics:
   Opening or updating this PR triggers automatic deployment to `test`.
   The standing bug-fix workflow authorizes this automatic test deployment.
   Keep unrelated local changes outside the commit.
+- For changes outside the bug-fix workflow, commit and push only on explicit
+  request.
 - Merge PRs, run manual deployments or restarts, and deploy to production
   only when the user explicitly asks. Approval for a previous release
   applies only to that release.

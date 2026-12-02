@@ -7540,7 +7540,21 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 patch("bot.handlers.clean_previous_message", side_effect=open_newer_screen),
             ):
                 failed = await press(buttons(december)["🔄 Обновить в чате"])
-            failed.message.answer.assert_not_awaited()
+            failed.message.answer.assert_awaited_once_with("⚠️ old failure", parse_mode=None)
+            self.assertIn("Справка", newer.message.answer.await_args.args[0])
+
+            december = await press(actions["📤 Отправить декабрь"])
+
+            async def publish_and_leave(*args, **kwargs):
+                nonlocal newer
+                newer = await press("rdy:graphhelp:sound:202612.0", "on_readiness")
+                return {"publication_edited": True, "pinned": True}
+
+            with patch("bot.handlers.schedule_plan.publish", side_effect=publish_and_leave):
+                sent = await press(buttons(december)["🔄 Обновить в чате"])
+            sent.message.answer.assert_awaited_once_with(
+                "✅ График обновлён в чате служения", parse_mode=None,
+            )
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
