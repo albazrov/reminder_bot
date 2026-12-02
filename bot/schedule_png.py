@@ -53,7 +53,7 @@ def render_month_png(
     *,
     double_assignment_rows: bool = False,
     fit_dates_on_one_line: bool = False,
-    week_labels: Sequence[str] | None = None,
+    week_numbers: Sequence[int] | None = None,
 ) -> bytes:
     """Render headings and week blocks.
 
@@ -65,14 +65,18 @@ def render_month_png(
     spans = [span for _, span in columns]
     if not spans or any(span < 1 for span in spans):
         raise ValueError("У графика должны быть колонки.")
-    if week_labels is not None and (spans != [1] or len(week_labels) != len(blocks)):
+    if week_numbers is not None and (spans != [1] or len(week_numbers) != len(blocks)):
         raise ValueError("Номер недели нужен для каждого блока графика с одной колонкой.")
     count = sum(spans)
     normal, bold = _font(27), _font(30, True)
     week_width = 0
-    if week_labels:
+    if week_numbers:
         week_font = _font(23, True)
-        week_width = ceil(max(map(week_font.getlength, week_labels))) + 2 * _PADDING
+        week_suffix_font = _font(17, True)
+        week_width = ceil(max(
+            max(week_font.getlength(f"{week:02d}") for week in week_numbers),
+            week_suffix_font.getlength("нед"),
+        )) + 2 * _PADDING
     rows = [([title for title, _ in columns], spans, bold, "#D9EAD3")]
     for dates, assignments in blocks:
         if len(dates) != len(spans) or any(len(row) != count for row in assignments):
@@ -142,18 +146,22 @@ def render_month_png(
                 text_y += line_height
             x += cell_width
         y += height
-    if week_labels:
+    if week_numbers:
         row_index = 1
         y = _MARGIN + header + layout[0][-1]
-        for label, grouped in groupby(zip(week_labels, blocks), key=itemgetter(0)):
+        number_height = sum(week_font.getmetrics())
+        badge_height = number_height + sum(week_suffix_font.getmetrics())
+        text_x = _MARGIN + week_width // 2
+        for week, grouped in groupby(zip(week_numbers, blocks), key=itemgetter(0)):
             row_count = sum(1 + len(assignments) for _, (_, assignments) in grouped)
             height = sum(row[-1] for row in layout[row_index:row_index + row_count])
             draw.rectangle(
                 (_MARGIN, y, _MARGIN + week_width, y + height),
                 fill="#FFF2CC", outline="black", width=2,
             )
-            text_y = y + (height - sum(week_font.getmetrics())) // 2
-            draw.text((_MARGIN + week_width // 2, text_y), label, font=week_font,
+            text_y = y + (height - badge_height) // 2
+            draw.text((text_x, text_y), f"{week:02d}", font=week_font, fill="black", anchor="mt")
+            draw.text((text_x, text_y + number_height), "нед", font=week_suffix_font,
                       fill="black", anchor="mt")
             row_index += row_count
             y += height

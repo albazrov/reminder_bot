@@ -21,15 +21,19 @@ class SchedulePngTest(unittest.TestCase):
                 "ДЕКАБРЬ 2026", [("УБОРКА В ОФИСЕ", 1)],
                 [(["30 нояб. – 6 дек."], [["Анна"]]),
                  (["5 дек."], [["Борис"]]), (["7–13 дек."], [["Вера"]])],
-                week_labels=["49 нед.", "49 нед.", "50 нед."],
+                week_numbers=[49, 49, 1],
             )
-        self.assertEqual([label for label, _ in labels].count("49 нед."), 1)
+        self.assertEqual([label for label, _ in labels].count("49"), 1)
         positions = dict(labels)
-        week_x, week_y = positions["49 нед."]
+        self.assertIn("01", positions)
+        week_x, week_y = positions["49"]
         first_date_x, first_date_y = positions["30 нояб. – 6 дек."]
         self.assertLess(week_x, first_date_x)
         self.assertLess(first_date_y, week_y)
         self.assertLess(week_y, positions["5 дек."][1])
+        first_suffix_x, first_suffix_y = next(position for label, position in labels if label == "нед")
+        self.assertEqual(first_suffix_x, week_x)
+        self.assertGreater(first_suffix_y, week_y)
         with Image.open(BytesIO(png)) as image:
             self.assertEqual(positions["УБОРКА В ОФИСЕ"][0], image.width // 2)
 

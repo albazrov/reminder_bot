@@ -7115,12 +7115,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         notice: str | None = None,
     ) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
+        registry = service_registry()
         summary = await asyncio.to_thread(
-            schedule_plan.plan_summary, service_registry(), plan, run
+            schedule_plan.plan_summary, registry, plan, run
         )
         text = schedule_plan.plan_text(
-            service_label(service), plan, summary, context.timezone,
-            schedule_plan.window_of(service_registry(), service["id"]),
+            service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
+            context.timezone, schedule_plan.window_of(registry, service["id"]),
         )
         if notice:
             text = f"{notice}\n\n{text}"
@@ -8897,8 +8898,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 warnings = registry.task_assignment_warnings(
                     service_id, plan["slots"], complete=True, month=key, days=plan.get("days"),
                 )
+                display_plan = schedule_plan.visible_schedule(
+                    registry, {**plan, "approval_warnings": warnings},
+                )
                 preview["text"] = schedule_plan.publication_text(
-                    service, {**plan, "approval_warnings": warnings},
+                    service, display_plan,
                     registry.readiness_people(service_id), schedule_plan.window_of(registry, service_id),
                     registry.get_readiness_settings(service_id),
                 )

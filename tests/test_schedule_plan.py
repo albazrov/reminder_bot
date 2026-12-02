@@ -807,12 +807,13 @@ class SchedulePlanTest(unittest.TestCase):
 
     def test_office_png_shows_only_actual_days_from_excel(self):
         service_id, month = "office_cleaning", "2026-12"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
         task = self.registry.get_service(service_id)["name"]
         roster = [
             ("2026-12-06", "Анна", -1), ("2026-12-13", "Борис", -3),
             ("2026-12-20", "Вера", -1), ("2026-12-27", "Галина", -1),
         ]
-        self.registry.import_excel_plan(
+        plan = self.registry.import_excel_plan(
             1001, service_id, month, dates=[day for day, _, _ in roster],
             tasks=[{"name": task, "needed": 1, "max": 1}],
             slots={day: {task: [person]} for day, person, _ in roster}, days={},
@@ -828,35 +829,86 @@ class SchedulePlanTest(unittest.TestCase):
             (["5 дек."], [["Анна"]]), (["10 дек."], [["Борис"]]),
             (["19 дек."], [["Вера"]]), (["26 дек."], [["Галина"]]),
         ])
-        self.assertEqual(render.call_args.kwargs["week_labels"], [
-            "49 нед.", "50 нед.", "51 нед.", "52 нед.",
-        ])
+        self.assertEqual(render.call_args.kwargs["week_numbers"], [49, 50, 51, 52])
         self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
+        text = schedule_plan.approved_publication_preview(
+            self.registry, self.registry.get_service(service_id), plan,
+        )
+        self.assertIn("🗓 10 дек.\n   • Борис", text)
+        self.assertNotIn("13.12", text)
 
-    def test_office_png_groups_fixed_date_and_range_without_name_suffixes(self):
-        service_id, month, day = "office_cleaning", "2026-12", "2026-12-06"
+    def test_office_text_and_png_group_personal_date_and_range_in_january(self):
+        service_id, month, day = "office_cleaning", "2027-01", "2027-01-10"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        self.registry.sync_service_rosters({service_id: [
+            RosterMember("Анна", ()), RosterMember("Борис", ()),
+        ]})
+        self.registry.set_service_member_day(1001, service_id, "Анна", -3)
         task = self.registry.get_service(service_id)["name"]
         self.registry.set_readiness_settings(1001, service_id, people_needed=1, people_max=2)
         slots = {day: {task: ["Анна", "Борис"]}}
-        self.registry.save_schedule_draft(
+        plan = self.registry.save_schedule_draft(
             service_id, month, run_id=None, dates=[day],
-            tasks=[{"name": task, "needed": 1, "max": 2, "window": [-6, 0]}],
+            tasks=[{"name": task, "needed": 1, "max": 2, "window": [-1, 1], "default_day": -1}],
             slots=slots, last_served={},
         )
+        service = self.registry.get_service(service_id)
+        people = self.registry.readiness_people(service_id)
+        opened_month = date(2027, 1, 1)
+
+        def verify(text: str):
+            self.assertIn("🗓 7 янв.\n   • Анна", text)
+            self.assertIn("🗓 9–11 янв.\n   • Борис", text)
+            self.assertNotIn("Анна —", text)
+
+        verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
+        verify(schedule_plan.publication_text(service, plan, people))
         self.registry.approve_schedule_plan(
             1001, service_id, month, slots, chat_id=None, message_id=None,
-            approved_slot_days={day: {task: {"Анна": -1, "Борис": 0}}},
-            approved_fixed_days={day: {task: {"Анна": -1}}},
+            approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+            approved_fixed_days=schedule_plan.approved_fixed_days(plan, people),
         )
+        approved = self.registry.get_schedule_plan(service_id, month)
+        verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
+        verify(schedule_plan.approved_publication_preview(self.registry, service, approved))
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
-            schedule_plan.month_png(self.registry, service_id, date(2026, 12, 1))
+            schedule_plan.month_png(self.registry, service_id, opened_month)
         _, _, blocks = render.call_args.args
         self.assertEqual(blocks, [
-            (["30 нояб. – 6 дек."], [["Борис"]]),
-            (["5 дек."], [["Анна"]]),
+            (["7 янв."], [["Анна"]]),
+            (["9–11 янв."], [["Борис"]]),
         ])
-        self.assertEqual(render.call_args.kwargs["week_labels"], ["49 нед.", "49 нед."])
+        self.assertEqual(render.call_args.kwargs["week_numbers"], [1, 1])
         self.assertTrue(render.call_args.kwargs["fit_dates_on_one_line"])
+
+    def test_disabled_task_is_hidden_in_month_text_and_png_with_approved_assignment(self):
+        service_id, month, day = "broadcast", "2027-01", "2027-01-10"
+        hidden_task = "Аудиоверсия проповеди"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        self.registry.import_excel_plan(
+            1001, service_id, month, dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 1} for task in ("Компьютер", hidden_task)],
+            slots={day: {"Компьютер": ["Анна"], hidden_task: ["Борис"]}}, days={},
+        )
+        self.registry.set_service_task_enabled(1001, service_id, hidden_task, False)
+        opened_month = date(2027, 1, 1)
+        service = self.registry.get_service(service_id)
+        approved = self.registry.get_schedule_plan(service_id, month)
+        self.assertEqual(approved["approved"][day][hidden_task], ["Борис"])
+        for text in (
+            schedule_plan.month_overview(self.registry, 1001, service_id, opened_month),
+            schedule_plan.approved_publication_preview(self.registry, service, approved),
+        ):
+            self.assertIn("Анна", text)
+            self.assertNotIn(hidden_task, text)
+            self.assertNotIn("Борис", text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, opened_month)
+        _, _, blocks = render.call_args.args
+        cells = [cell for _, rows in blocks for row in rows for cell in row]
+        self.assertIn("Анна", cells)
+        self.assertNotIn(hidden_task, cells)
+        self.assertNotIn("Борис", cells)
 
     def test_month_png_labels_shifted_single_task_assignment(self):
         day = "2026-11-08"

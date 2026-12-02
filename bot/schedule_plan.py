@@ -188,6 +188,45 @@ def display_tasks(plan: dict) -> list[dict]:
     )
 
 
+def visible_schedule(registry, plan: dict) -> dict:
+    """Keep disabled tasks out of rendered schedules without changing saved assignments."""
+    hidden = {
+        normalized_name(name)
+        for task in registry.list_service_tasks(plan["service_id"]) if not task["enabled"]
+        for name in (task["name"], *task["aliases"])
+    }
+    if not hidden:
+        return plan
+
+    def visible(task: str) -> bool:
+        return normalized_name(task) not in hidden
+
+    def filter_slots(slots: dict) -> dict:
+        return {day: {task: names for task, names in tasks.items() if visible(task)}
+                for day, tasks in slots.items()}
+
+    def filter_days(days: dict) -> dict:
+        return {day: {key: value for key, value in offsets.items()
+                      if (task := split_day_key(key)[1]) is None or visible(task)}
+                for day, offsets in days.items()}
+
+    result = dict(plan)
+    for field in ("tasks", "approved_tasks"):
+        if plan.get(field) is not None:
+            result[field] = [task for task in plan[field] if visible(task["name"])]
+    for field in ("slots", "approved", "approved_slot_days", "approved_fixed_days"):
+        if plan.get(field) is not None:
+            result[field] = filter_slots(plan[field])
+    for field in ("days", "approved_days"):
+        if plan.get(field) is not None:
+            result[field] = filter_days(plan[field])
+    if baseline := plan.get("baseline"):
+        result["baseline"] = {
+            **baseline, "slots": filter_slots(baseline["slots"]), "days": filter_days(baseline["days"]),
+        }
+    return result
+
+
 def free_run(service_id: str, year: int, month: int) -> dict:
     """Опрос-заглушка графика без опроса: все воскресенья месяца."""
     return {
@@ -675,9 +714,46 @@ def window_of(registry, service_id: str) -> tuple[int, int]:
     return settings["day_from"], settings["day_to"]
 
 
+def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
+                         empty: str) -> Iterator[list[str]]:
+    task = plan["tasks"][0]
+    sunday = date.fromisoformat(day)
+    window = task.get("window")
+    start, end = window or (0, 0)
+    keys = plan["slots"].get(day, {}).get(task["name"], [])
+    groups: dict[int | None, list[str]] = {}
+    for key in keys:
+        person = by_key.get(key) or {"key": key}
+        offset = (
+            specified_slot_offset(plan, person, day, task["name"]) if window
+            else slot_offset(plan, person, day, task["name"]) or 0
+        )
+        groups.setdefault(offset, []).append(names.get(key, key) + mark(key, day, task["name"]))
+    if not groups:
+        groups[None if window else 0] = []
+    ordered = sorted(groups, key=lambda offset: start if offset is None else offset)
+    for offset in ordered:
+        label = (
+            _cleaning_date(sunday + timedelta(days=start), sunday + timedelta(days=end))
+            if offset is None else _cleaning_date(sunday + timedelta(days=offset))
+        )
+        if not window and offset == 0:
+            label = _short(day)
+        lines = [f"🗓 {label}"]
+        lines.extend([f"   • {name}" for name in groups[offset]] or [f"   {empty}"])
+        if offset == ordered[-1] and 0 < len(keys) < task["needed"]:
+            lines.append(f"   ⚠️ {len(keys)} из {task['needed']}")
+        yield lines
+
+
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
                    empty: str = "⚠️ никого") -> list[str]:
+    if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
+        return [
+            line for block in _cleaning_day_blocks(plan, day, by_key, names, mark, empty)
+            for line in block
+        ]
     if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
         task = plan["tasks"][0]
         keys = plan["slots"].get(day, {}).get(task["name"], [])
@@ -1125,7 +1201,9 @@ def publication_text(service: dict, plan: dict, people: list[dict],
         task.get("default_day") is not None for task in plan["tasks"]
     )
     for day in plan["dates"]:
-        if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
+        if len(plan["tasks"]) == 1 and (
+            "window" in plan["tasks"][0] or plan.get("service_id") == "office_cleaning"
+        ):
             links = {key: link(key) for key in by_key}
             lines += ["", *plan_day_lines(
                 plan, day, by_key, links, window, lambda *_: "", empty=empty,
@@ -1648,7 +1726,6 @@ def range_assignment_roles(
 def _range_overview_entries(
     registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
     draft: bool, bounds: tuple[date, date] | None = None,
-    separate_date_groups: bool = False,
 ) -> Iterator[tuple[date, list[str]]]:
     """Render saved weekly ranges with the same replacements for text and PNG."""
     task = shown_tasks[0]["name"]
@@ -1813,24 +1890,11 @@ def _range_overview_entries(
             for key, person in people_by_key.items()
             if key in keys
         }
-        if separate_date_groups:
-            groups: dict[int | None, list[str]] = {}
-            for key in keys:
-                offset = specified_slot_offset(view_plan, people_by_key[key], sunday, task)
-                groups.setdefault(offset, []).append(names[key])
-            if not groups:
-                groups[None] = []
-            ordered = sorted(groups, key=lambda offset: window[0] if offset is None else offset)
-            for offset in ordered:
-                label = (
-                    _cleaning_date(start, end) if offset is None
-                    else _cleaning_date(source_day + timedelta(days=offset))
-                )
-                names_for_date = [f"• {name}" for name in groups[offset]]
-                lines = [f"🗓 {label}", *(names_for_date or ["⚠️ никого"])]
-                if offset == ordered[-1] and 0 < len(keys) < shown_tasks[0]["needed"]:
-                    lines.append(f"⚠️ {len(keys)} из {shown_tasks[0]['needed']}")
-                yield source_day, lines
+        if plan["service_id"] == "office_cleaning":
+            for block in _cleaning_day_blocks(
+                view_plan, sunday, people_by_key, names, lambda *_: "", "⚠️ никого",
+            ):
+                yield source_day, block
             continue
         yield source_day, plan_day_lines(
             view_plan, sunday, people_by_key, names, window, lambda *_: "",
@@ -1876,6 +1940,7 @@ def month_overview(
         if draft and cursor != first:
             plan = None
         if plan is not None:
+            plan = visible_schedule(registry, plan)
             if include_load:
                 for moment, current in _effective_plan_assignments(
                     registry, plan, people, draft=draft, keyed=True,
@@ -1897,7 +1962,7 @@ def month_overview(
             for moment, current in _effective_plan_assignments(
                 registry, plan, people, draft=draft,
             ).items():
-                if not first <= moment <= last:
+                if not current or not first <= moment <= last:
                     continue
                 day = assignments.setdefault(moment, {})
                 for task, values in current.items():
@@ -2111,6 +2176,7 @@ def plan_png(
 ) -> bytes:
     from .schedule_png import render_month_png
 
+    plan = visible_schedule(registry, plan)
     service_id = plan["service_id"]
     year, month = map(int, plan["month"].split("-"))
     task_names = {task["name"] for task in registry.plan_tasks(service_id)}
@@ -2142,12 +2208,11 @@ def plan_png(
     office_single_task = service_id == "office_cleaning" and len(shown_tasks) == 1
     double_assignment_rows = len(task_names) == 1 or office_single_task
     title = month_title(year, month).upper()
-    week_labels = [] if office_single_task else None
+    week_numbers = [] if office_single_task else None
     if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
         blocks = []
         for day, lines in _range_overview_entries(
             registry, plan, people, shown_tasks, draft=draft,
-            separate_date_groups=office_single_task,
         ):
             rows = [[plain_text(line).strip().removeprefix("• ")] for line in lines[1:]]
             rows.extend(
@@ -2155,12 +2220,12 @@ def plan_png(
                 for label, value in notes_by_day.get(day.isoformat(), ())
             )
             blocks.append(([lines[0].removeprefix("🗓 ")], rows))
-            if week_labels is not None:
-                week_labels.append(f"{day.isocalendar().week} нед.")
+            if week_numbers is not None:
+                week_numbers.append(day.isocalendar().week)
         return render_month_png(
             title, [(columns[primary].headers[0].upper(), 1)], blocks,
             double_assignment_rows=True, fit_dates_on_one_line=True,
-            week_labels=week_labels,
+            week_numbers=week_numbers,
         )
     blocks = []
     for day in sorted(slots):
@@ -2168,14 +2233,14 @@ def plan_png(
         assignments = _effective_plan_assignments(
             registry, plan, people, draft=draft, source_sunday=day,
         )
-        if week_labels is not None:
+        if week_numbers is not None:
             for moment, tasks in sorted(assignments.items()):
                 names = [
                     [display_names.get(name, name)]
                     for values in tasks.values() for name in values
                 ]
                 blocks.append(([_cleaning_date(moment)], names or [[""]]))
-                week_labels.append(f"{source_day.isocalendar().week} нед.")
+                week_numbers.append(source_day.isocalendar().week)
             continue
         dates = [set() for _ in columns]
         dates[primary].add(source_day)
@@ -2224,7 +2289,7 @@ def plan_png(
     return render_month_png(
         title, headers, blocks, double_assignment_rows=double_assignment_rows,
         fit_dates_on_one_line=office_single_task,
-        week_labels=week_labels,
+        week_numbers=week_numbers,
     )
 
 
@@ -2418,7 +2483,7 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     if ranged or offsets:
         people = [{**person, "day_offset": None} for person in people]
     return publication_text(
-        service, snapshot, people, window_of(registry, service["id"]),
+        service, visible_schedule(registry, snapshot), people, window_of(registry, service["id"]),
         registry.get_readiness_settings(service["id"]),
         update=bool(plan.get("message_ids")), display_days=display_days,
     )
@@ -2459,8 +2524,9 @@ async def publish(
             days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
         )
         plan = {**plan, "approval_warnings": warnings}
+        display_plan = visible_schedule(registry, plan)
         text = publication_text(
-            service, plan, people, window_of(registry, service["id"]), settings,
+            service, display_plan, people, window_of(registry, service["id"]), settings,
         )
     if expected_text is not None and text != expected_text:
         raise ValueError("График изменился. Откройте предпросмотр заново.")
@@ -2494,7 +2560,7 @@ async def publish(
     sent: list[int] = []
     if edited:
         message_ids = old_ids
-        notice = None if approved_only else update_notice(service, plan, people, settings)
+        notice = None if approved_only else update_notice(service, display_plan, people, settings)
         if notice:
             try:
                 await send_to_service_group(
