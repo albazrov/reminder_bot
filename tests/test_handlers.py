@@ -7533,7 +7533,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 nonlocal newer
                 if message.chat.id == 67890 and newer is None:
                     with patch("bot.handlers.clean_previous_message", new=AsyncMock()):
-                        newer = await press("rdy:month:sound:202612.0", "on_readiness")
+                        newer = await press("rdy:graphhelp:sound:202612.0", "on_readiness")
 
             with (
                 patch("bot.handlers.schedule_plan.publish", side_effect=ValueError("old failure")),
@@ -7541,7 +7541,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ):
                 failed = await press(buttons(december)["🔄 Обновить в чате"])
             failed.message.answer.assert_not_awaited()
-            self.assertIn("декабрь 2026", newer.message.answer.await_args.args[0])
+            self.assertIn("Справка", newer.message.answer.await_args.args[0])
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))

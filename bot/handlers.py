@@ -6098,6 +6098,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
         pending = pending_inputs.get(actor_id)
+        publication_screen = (nav_state.get(actor_id) or {}).get("screen")
         publication_month = None
         result = None
         try:
@@ -6184,7 +6185,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if result is None:
                 await _answer_callback(callback)
                 return
-            if actor_id in pending_inputs:
+            if (actor_id in pending_inputs
+                    or (nav_state.get(actor_id) or {}).get("screen") != publication_screen):
                 return
             notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
                       else "✅ График отправлен в чат служения")
@@ -6192,7 +6194,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
             try:
                 await clean_previous_menu(message, debug)
-                if actor_id in pending_inputs:
+                if (actor_id in pending_inputs
+                        or (nav_state.get(actor_id) or {}).get("screen") != publication_screen):
                     return
                 await show_month_graph(
                     message, actor_id, service_id,
@@ -6205,11 +6208,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         active = pending_inputs.get(actor_id)
-        if active is None or active is pending:
+        if (active is None or active is pending) and (
+            (nav_state.get(actor_id) or {}).get("screen") == publication_screen
+        ):
             pending_inputs.pop(actor_id, None)
             await clean_previous_menu(message, debug)
             async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
-                if actor_id not in pending_inputs:
+                if (actor_id not in pending_inputs
+                        and (nav_state.get(actor_id) or {}).get("screen") == publication_screen):
                     back_arg = (
                         f"{publication_month.replace('-', '')}.0" if publication_month else None
                     )
