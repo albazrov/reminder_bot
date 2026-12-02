@@ -1747,8 +1747,9 @@ def _range_overview_entries(
             offset = explicit.get(original_key)
             previous = rendered_keys.get((moment, identity))
             if previous is not None:
-                if offset is not None:
-                    days[task_day_key(previous, task)] = offset
+                # If both roles resolve to one person on this day, keep the full range.
+                if offset is None:
+                    days.pop(task_day_key(previous, task), None)
                 continue
             key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
             keys.append(key)
@@ -2132,18 +2133,16 @@ def plan_png(
                 index = task_columns.get(normalized_name(task), primary)
                 dates[index].add(moment)
                 names = [display_names.get(name, name) for name in tasks[task]]
+                suffix = f" ({moment:%d.%m})" if moment != source_day else ""
                 if spans[index] == 2:
-                    suffix = f" ({_short(moment)})" if moment != source_day else ""
                     cells[index].extend(
                         [task + suffix if offset == 0 else "", name]
                         for offset, name in enumerate(names or [""])
                     )
                 else:
-                    suffix = (
-                        f" ({_short(moment)})"
-                        if index == primary and moment != source_day else ""
+                    cells[index].extend(
+                        [name + (suffix if index == primary else "")] for name in names
                     )
-                    cells[index].extend([name + suffix] for name in names)
         for label, value in notes_by_day.get(day, ()):
             note = f"* {label}"
             if spans[primary] == 2:

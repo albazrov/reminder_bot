@@ -728,7 +728,7 @@ class SchedulePlanTest(unittest.TestCase):
             ],
             slots={day: {"звук": ["Алексей"], "спевка": ["Борис"]}},
             days={}, approved_slot_days={
-                day: {"звук": {"Алексей": 0}, "спевка": {"Борис": -4}},
+                day: {"звук": {"Алексей": -2}, "спевка": {"Борис": -4}},
             },
         )
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
@@ -736,7 +736,24 @@ class SchedulePlanTest(unittest.TestCase):
         title, columns, blocks = render.call_args.args
         self.assertEqual(title, "НОЯБРЬ 2026")
         self.assertEqual(columns, [("ЗВУК", 2), ("СПЕВКА", 1)])
-        self.assertEqual(blocks, [(["вс 01.11", "ср 28.10"], [["звук", "Алексей", "Борис"]])])
+        self.assertEqual(blocks, [
+            (["пт 30.10\nвс 01.11", "ср 28.10"], [["звук (30.10)", "Алексей", "Борис"]]),
+        ])
+
+    def test_month_png_labels_shifted_single_task_assignment(self):
+        day = "2026-11-08"
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+            approved_slot_days={day: {"звук": {"Алексей": -2}}},
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 1)])
+        self.assertEqual(blocks, [(["пт 06.11\nвс 08.11"], [["Алексей (06.11)"]])])
 
     def test_month_png_omits_disabled_dedicated_column(self):
         day = "2026-11-01"
@@ -1761,6 +1778,7 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.registry.approve_schedule_plan(
             1001, service, "2026-11", slots, chat_id=None, message_id=None,
+            approved_fixed_days={sunday: {"звук": {"Альфа": -3}}},
         )
         for before, after, user_id in (("Альфа", "Бета", 602), ("Старый", "Дельта", 604)):
             self.registry.set_replacement(
@@ -1771,6 +1789,13 @@ class SchedulePlanTest(unittest.TestCase):
         ))
         for name in ("Бета", "Гамма", "Дельта"):
             self.assertEqual(text.count(name), 1, text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service, date(2026, 11, 1))
+        _, _, blocks = render.call_args.args
+        rows = [row[0] for _, assignments in blocks for row in assignments]
+        expected = "Бета — 29.10 (чт) – 02.11 (пн)"
+        self.assertIn(expected, text)
+        self.assertIn(expected, rows)
 
     def test_range_excel_requires_real_dates_and_uses_approved_snapshot(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)

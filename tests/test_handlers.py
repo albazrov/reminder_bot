@@ -7599,7 +7599,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
             asyncio.run(run())
 
-    def test_auto_plan_publishes_the_selected_png_after_preview(self):
+    def test_auto_plan_previews_formats_and_publishes_selected_png(self):
         from bot.excel_parser import RosterMember
 
         self.registry.set_group_chat(67890, "sound", -20002, enabled=True)
@@ -7611,11 +7611,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         self.context.bot.send_document.return_value = SimpleNamespace(message_id=55)
         self.context.bot.pin_chat_message = AsyncMock()
 
-        async def press(data):
+        async def press(data, response_ids=()):
             callback = SimpleNamespace(
                 data=data, from_user=SimpleNamespace(id=67890),
                 message=self.message(67890, ""), answer=AsyncMock(),
             )
+            if response_ids:
+                callback.message.answer.side_effect = [
+                    SimpleNamespace(message_id=message_id) for message_id in response_ids
+                ]
             await self.callback_handler("on_readiness")(callback)
             return callback.message
 
@@ -7623,6 +7627,19 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             built = self.callback_data_list(await press("rdy:pfree:sound:202611"))
             choices = self.callback_data_list(
                 await press(next(data for data in built if data.startswith("rdy:pok:")))
+            )
+            text_button = next(data for data in choices if data.endswith(".text"))
+            with patch("bot.handlers.schedule_plan.publication_text", return_value="Имя\n" * 1500):
+                text_preview = await press(text_button, response_ids=(8101, 8102))
+            self.assertEqual(text_preview.answer.await_count, 2)
+            back = next(
+                data for data in self.callback_data_list(text_preview) if data.startswith("rdy:plan:")
+            )
+            with patch("bot.handlers.clean_previous_message_by_id", new=AsyncMock()) as clean:
+                await press(back)
+            self.assertEqual(
+                [call.args[2] for call in clean.await_args_list if call.args[2] in {8101, 8102}],
+                [8101, 8102],
             )
             preview = self.callback_data_list(
                 await press(next(data for data in choices if data.endswith(".png")))

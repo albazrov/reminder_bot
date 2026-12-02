@@ -8887,7 +8887,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 + ("\n\nЧат служения" + (f" · «{title}»" if title else "")
                    if service.get("group_chat_id") else "\n\nЧат служения не привязан.")
             )
-            chunks = ["График будет отправлен картинкой."]
+            body = "График будет отправлен картинкой."
             if mode == "png":
                 preview["png"] = await render_publication_png(registry, plan, working=True)
                 if pending_inputs.get(actor_id) is not pending:
@@ -8902,7 +8902,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     registry.readiness_people(service_id), schedule_plan.window_of(registry, service_id),
                     registry.get_readiness_settings(service_id),
                 )
-                chunks = screen_text_chunks(preview["text"], 3000)
+                body = preview["text"]
             update = (schedule_plan.publication_in_current_chat(service, plan)
                       and plan.get("publication_format", "text") == mode)
             rows = [
@@ -8912,14 +8912,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )],
                 [readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", ""))],
             ]
-            for index, chunk in enumerate(chunks):
-                if pending_inputs.get(actor_id) is not pending:
-                    return
+            if pending_inputs.get(actor_id) is pending:
                 await _send_dialog(
-                    callback.message, f"{header}\n\n{chunk}",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)
-                    if index == len(chunks) - 1 else None,
-                    clean_previous=False, _dialog_text_limit=4000,
+                    callback.message, f"{header}\n\n{body}",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    _dialog_text_limit=4000,
                 )
             return
         elif action == "pokok":
