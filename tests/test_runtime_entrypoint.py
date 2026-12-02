@@ -1988,6 +1988,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                                 timezone="UTC",
                                 bot_token="token",
                                 telegram_proxy_url="http://127.0.0.1:7897",
+                                yandex_public_url="https://example.invalid/schedule",
                                 group_chat_id=1,
                                 admin_tg_id=2,
                             ),

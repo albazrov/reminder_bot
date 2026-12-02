@@ -717,6 +717,67 @@ class SchedulePlanTest(unittest.TestCase):
         preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
         self.assertIn("🗓 30.10 (пт)", preview)
 
+    def test_month_png_keeps_rehearsal_from_previous_month_in_its_own_column(self):
+        day = "2026-11-01"
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[
+                {"name": "звук", "needed": 1, "max": 1},
+                {"name": "спевка", "needed": 1, "max": 1, "day": -4},
+            ],
+            slots={day: {"звук": ["Алексей"], "спевка": ["Борис"]}},
+            days={}, approved_slot_days={
+                day: {"звук": {"Алексей": 0}, "спевка": {"Борис": -4}},
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        title, columns, blocks = render.call_args.args
+        self.assertEqual(title, "НОЯБРЬ 2026")
+        self.assertEqual(columns, [("ЗВУК", 2), ("СПЕВКА", 1)])
+        self.assertEqual(blocks, [(["вс 01.11", "ср 28.10"], [["звук", "Алексей", "Борис"]])])
+
+    def test_month_png_omits_disabled_dedicated_column(self):
+        day = "2026-11-01"
+        assigned = {"пироги": ["Вера"], "скатерти": ["Анна"],
+                    "в смене": ["Ирина"], "старший": ["Ольга"]}
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2026-11", dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 1} for task in assigned],
+            slots={day: assigned}, days={},
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "kitchen", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("КУХНЯ", 2)])
+        self.assertEqual(blocks, [(["вс 01.11"], [
+            ["старший", "Ольга"], ["в смене", "Ирина"],
+            ["скатерти", "Анна"], ["пироги", "Вера"],
+        ])])
+
+    def test_month_png_uses_cached_assembly_notes_as_separate_rows(self):
+        day = "2026-11-01"
+        self.registry.import_excel_plan(
+            1001, "assembly", "2026-11", dates=[day],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1}],
+            slots={day: {"Ведущий": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_notes("current", "digest", [
+            ["assembly", day, "Причастие", "После проповеди"],
+            ["sound", day, "Проверка звука", ""],
+            ["assembly", "2026-12-06", "Другой месяц", ""],
+        ])
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(
+                self.registry, "assembly", date(2026, 11, 1),
+                schedule_source_key="current",
+            )
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks, [(["вс 01.11"], [
+            ["Ведущий", "Алексей"], ["* Причастие", "После проповеди"],
+        ])])
+
     def test_topic_change_republishes_in_new_topic(self):
         """Ревью greptile к PR #88: тему чата сменили (/here) — график не
         правится в старой теме, а публикуется в новой; старый удаляется."""
@@ -1232,6 +1293,16 @@ class SchedulePlanTest(unittest.TestCase):
             self.registry.readiness_people("office_cleaning"),
         )
         self.assertNotIn(f"{name}:", published)
+        overview = schedule_plan.month_overview(
+            self.registry, 1001, "office_cleaning", date(2026, 11, 1),
+        )
+        self.assertIn("🗓 01.11.2026\n• ", overview)
+        self.assertNotIn(name, overview)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "office_cleaning", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [(name.upper(), 1)])
+        self.assertTrue(all(name not in row for _, rows in blocks for row in rows))
         counts = [len(plan["slots"][day][name]) for day in plan["dates"]]
         # Без опроса свободны все: минимум закрыт везде, место сверх
         # минимума — только без служения подряд (трое на 2 места в неделю).
@@ -1529,6 +1600,14 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("🗓 27.10 (вт)", text)
         self.assertIn("🗓 05.11 (чт) – 09.11 (пн)", text)
         self.assertNotIn("🎚️ звук", text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 1)])
+        self.assertEqual(blocks[:2], [
+            (["27.10 (вт)"], [["Алексей"]]),
+            (["05.11 (чт) – 09.11 (пн)"], [["Борис"]]),
+        ])
 
     def test_neighbor_month_overview_keeps_replaced_fixed_and_range_assignments(self):
         from bot.ui import plain_text

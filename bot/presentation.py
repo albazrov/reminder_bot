@@ -115,6 +115,7 @@ def format_task_assignments(
     mark_unlinked: bool = False,
     display_names: Mapping[str, str] | None = None,
     service_id: str | None = None,
+    show_task_names: bool = True,
 ) -> str:
     if not assignments:
         return "⚪ Ответственные не указаны"
@@ -124,7 +125,7 @@ def format_task_assignments(
         if task_is_informational(task_info):
             continue
         names = task_assignment_names(task_info)
-        lines = [f"{task_emoji(task)} {task}"]
+        lines = [f"{task_emoji(task)} {task}"] if show_task_names else []
         if not names:
             lines.append("• Ответственные не указаны")
         for name in names:

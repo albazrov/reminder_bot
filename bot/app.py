@@ -3337,6 +3337,7 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger=debug_logger,
             confirmation_locks={},
             service_registry=service_registry,
+            schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
 
         async def prepare_test_previews() -> dict:

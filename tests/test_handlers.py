@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 
 from bot import readiness
@@ -661,7 +661,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             timezone=ZoneInfo("UTC"),
             service_registry=self.registry,
             bot=SimpleNamespace(
-                send_message=AsyncMock(), delete_message=AsyncMock()
+                send_message=AsyncMock(), delete_message=AsyncMock(), send_document=AsyncMock()
             ),
             load_service_task_assignments=AsyncMock(
                 return_value={"Микшер": ["Имя из расписания"]}
@@ -7461,7 +7461,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.pin_chat_message = AsyncMock()
             self.context.bot.edit_message_text = AsyncMock()
             screen = await press("rdy:month:sound", "on_readiness")
-            actions = buttons(screen)
+            publish_menu = await press(buttons(screen)["📤 Отправить график"])
+            actions = buttons(publish_menu)
             current = actions["📤 Отправить ноябрь"]
             self.assertEqual(actions["📤 Отправить декабрь"], "spub:open:sound:202612")
             empty = await press(current)
@@ -7556,9 +7557,87 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "✅ График обновлён в чате служения", parse_mode=None,
             )
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
+            newer = await press(buttons(newer)["⬅️ К графику"], "on_readiness")
+
+            settings = await press(buttons(newer)["⚙️ Вид отправки"])
+            self.assertIn("✅ Текстовый", buttons(settings))
+            changed = await press(next(data for data in buttons(settings).values()
+                                       if data.endswith(".png")))
+            self.assertIn("✅ Картинка", buttons(changed))
+            self.assertEqual(self.registry.get_service("sound")["schedule_publication_format"], "png")
+
+            self.context.bot.send_document.reset_mock()
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=55)
+            self.context.bot.edit_message_media = AsyncMock()
+            png_preview = await press(actions["📤 Отправить декабрь"])
+            destination, preview_file = self.context.bot.send_document.await_args.args
+            self.assertEqual(destination, 67890)
+            self.assertTrue(preview_file.data.startswith(b"\x89PNG\r\n\x1a\n"))
+            await press(buttons(png_preview)["📤 Отправить"])
+            group_files = [call.args[1] for call in self.context.bot.send_document.await_args_list
+                           if call.args[0] == -20002]
+            self.assertEqual([document.data for document in group_files], [preview_file.data])
+            self.context.bot.delete_message.assert_any_await(-20002, 31)
+            plan = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [55]))
+
+            png_preview = await press(actions["📤 Отправить декабрь"])
+            await press(buttons(png_preview)["🔄 Обновить в чате"])
+            edit = self.context.bot.edit_message_media.await_args.kwargs
+            self.assertEqual(edit["message_id"], 55)
+            self.assertEqual(edit["media"].media.data, preview_file.data)
+
+            self.context.bot.edit_message_media.side_effect = TelegramBadRequest(
+                method=None, message="message to edit not found",
+            )
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=56)
+            png_preview = await press(actions["📤 Отправить декабрь"])
+            await press(buttons(png_preview)["🔄 Обновить в чате"])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12")["message_ids"], [56])
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
+    def test_auto_plan_publishes_the_selected_png_after_preview(self):
+        from bot.excel_parser import RosterMember
+
+        self.registry.set_group_chat(67890, "sound", -20002, enabled=True)
+        self.registry.set_service_task_enabled(67890, "sound", "сборка", False)
+        self.registry.sync_service_rosters({"sound": [
+            RosterMember("Алексей", ("звук",)),
+            RosterMember("Борис", ("звук",)),
+        ]})
+        self.context.bot.send_document.return_value = SimpleNamespace(message_id=55)
+        self.context.bot.pin_chat_message = AsyncMock()
+
+        async def press(data):
+            callback = SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=67890),
+                message=self.message(67890, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(callback)
+            return self.callback_data_list(callback.message)
+
+        async def run():
+            built = await press("rdy:pfree:sound:202611")
+            choices = await press(next(data for data in built if data.startswith("rdy:pok:")))
+            preview = await press(next(data for data in choices if data.endswith(".png")))
+            private_chat, preview_file = self.context.bot.send_document.await_args.args
+            self.assertEqual(private_chat, 67890)
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            sent = [
+                call.args[1] for call in self.context.bot.send_document.await_args_list
+                if call.args[0] == -20002
+            ]
+            self.assertEqual([document.data for document in sent], [preview_file.data])
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["publication_format"], "png")
+            self.assertEqual(plan["message_ids"], [55])
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
             asyncio.run(run())
 
     def test_auto_button_builds_current_month_without_poll_or_excel(self):
@@ -7860,7 +7939,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(plan["approved"])
             shown = await press(f"rdy:plan:kitchen:{month}")
             ask = await press(button(shown, "rdy:pok:"))
-            warning = await press(button(ask, "rdy:pokok:"))
+            preview = await press(button(ask, "rdy:pformat:"))
+            warning = await press(button(preview, "rdy:pokok:"))
             self.assertIn("не входит в смену", "".join(
                 call.args[0] for call in warning.message.answer.await_args_list
             ))
@@ -7898,9 +7978,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
             built = await press(f"rdy:pfree:kitchen:{month}")
             ask = await press(button(built, "rdy:pok:"))
-            ordinary = button(ask, "rdy:pokok:")
+            async def preview_confirmation():
+                preview = await press(button(ask, "rdy:pformat:"))
+                return button(preview, "rdy:pokok:")
+
             with patch.object(schedule_plan, "publish", new=AsyncMock()) as publish:
-                warning = await press(ordinary)
+                warning = await press(await preview_confirmation())
                 self.assertIn("не назначен", "".join(
                     call.args[0] for call in warning.message.answer.await_args_list
                 ))
@@ -7910,7 +7993,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 await press(button(warning, "rdy:plan:"))
                 await press(confirm)
                 publish.assert_not_awaited()
-                warning = await press(ordinary)
+                warning = await press(await preview_confirmation())
                 current = self.registry.get_schedule_plan(
                     "kitchen", month[:4] + "-" + month[4:],
                 )
@@ -7921,7 +8004,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                                   return_value=changed_warnings):
                     await press(button(warning, "rdy:pokok:"))
                 publish.assert_not_awaited()
-                warning = await press(ordinary)
+                warning = await press(await preview_confirmation())
                 publish.return_value = {**current, "approval_warnings": ["saved"]}
                 self.context.bot.send_document = AsyncMock()
                 await press(button(warning, "rdy:pokok:"))
@@ -7987,7 +8070,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("menu:start", self.callback_data_list(error.message))
             self.assertIn("service:service_excel:kitchen",
                           self.callback_data_list(error.message))
-            await press(confirm)
+            imported = await press(confirm)
+            self.assertIn("spub:text:kitchen:202611", self.callback_data_list(imported.message))
+            self.assertIn("spub:png:kitchen:202611", self.callback_data_list(imported.message))
             saved = self.registry.get_schedule_plan("kitchen", "2026-11")
             self.assertIsNotNone(saved["approved"])
             self.assertTrue(saved["approval_warnings"])
@@ -8206,7 +8291,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
             plan_screen = await press(f"rdy:plan:sound:{month_arg}")
             ask = await press(data_of(plan_screen, "rdy:pok:"))
-            done = await press(data_of(ask, "rdy:pokok:"))
+            preview = await press(data_of(ask, "rdy:pformat:"))
+            done = await press(data_of(preview, "rdy:pokok:"))
             self.assertIn("✅ График утверждён", text_of(done))
 
         asyncio.run(run())
@@ -8730,7 +8816,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ask = await press(data_of(plan_screen, "rdy:pok:"))
             self.assertIn("Утвердить график", text_of(ask))
             self.context.bot.send_message.reset_mock()
-            done = await press(data_of(ask, "rdy:pokok:"))
+            preview = await press(data_of(ask, "rdy:pformat:"))
+            done = await press(data_of(preview, "rdy:pokok:"))
             self.assertIn("✅ График утверждён", text_of(done))
             chats = [
                 call.args[0]
@@ -8741,7 +8828,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_document.assert_awaited_once()
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertFalse(plan["dirty"])
-            again = await press(data_of(ask, "rdy:pokok:"))
+            again = await press(data_of(preview, "rdy:pokok:"))
             self.assertIn("Изменений нет", text_of(again))
             old = await press("rdy:plan:sound:200001")
             self.assertIn("Экран устарел", text_of(old))
