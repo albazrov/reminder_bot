@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 from openpyxl import load_workbook
+from PIL import Image
 
 from bot import readiness, schedule_plan
 from bot.presentation import task_emoji
@@ -708,11 +709,13 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
         self.bot.edit_message_media = AsyncMock()
+        buffer = BytesIO()
+        Image.new("RGB", (200, 300)).save(buffer, format="PNG")
 
         def publish(current):
             return asyncio.run(schedule_plan.publish(
                 self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
-                approved_only=True, png_data=b"png",
+                approved_only=True, png_data=buffer.getvalue(),
             ))
 
         self.bot.send_message.side_effect = RuntimeError("continuation unavailable")
@@ -735,6 +738,38 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot.edit_message_media.await_args.kwargs["media"].caption, "🔄" * 512,
         )
         self.assertIn("Уведомления обновлены.", self.bot.edit_message_text.await_args.args[0])
+
+    def test_oversized_png_is_published_and_updated_as_document(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.set_readiness_settings(
+            1001, "sound", plan_title_template="График\nУведомления настроены.",
+        )
+        self.bot.send_photo = AsyncMock()
+        self.bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.edit_message_media = AsyncMock()
+        buffer = BytesIO()
+        Image.new("RGB", (354, 10_000)).save(buffer, format="PNG")
+
+        def publish(current):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                approved_only=True, png_data=buffer.getvalue(),
+            ))
+
+        posted = publish(plan)
+        document = self.bot.send_document.await_args
+        self.assertEqual(document.args[1].data, buffer.getvalue())
+        self.assertEqual(document.kwargs["caption"], "График\nУведомления настроены.")
+        self.assertEqual(posted["publication_format"], "png")
+        self.assertTrue(publish(posted)["publication_edited"])
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["media"].type, "document")
+        self.bot.send_document.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
 
     def test_manual_publication_keeps_saved_sunday_after_window_change(self):
         day = "2026-11-01"

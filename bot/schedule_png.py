@@ -15,6 +15,14 @@ _MARGIN = 20
 _MAX_COLUMN_WIDTH = 340
 
 
+def fits_telegram_photo(png: bytes) -> bool:
+    if len(png) > 10_000_000:
+        return False
+    with Image.open(BytesIO(png)) as image:
+        width, height = image.size
+    return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
+
+
 def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     candidates = (
         ("DejaVuSans-Bold.ttf", "Arial Bold.ttf") if bold

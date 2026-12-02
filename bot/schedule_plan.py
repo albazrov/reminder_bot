@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from io import BytesIO
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BufferedInputFile, InputMediaPhoto, ReplyParameters
+from aiogram.types import BufferedInputFile, InputMediaDocument, InputMediaPhoto, ReplyParameters
 
 from .excel_parser import ServiceAssignment, ServiceEvent, _schedule_sheet_name
 from .group_send import send_to_service_group
@@ -2420,14 +2420,14 @@ async def _edit_publication(bot, chat_id: int, message_ids: list[int],
 
 
 async def _edit_png_publication(bot, chat_id: int, message_ids: list[int],
-                                image: BufferedInputFile, caption: str,
+                                media: InputMediaPhoto | InputMediaDocument,
                                 continuation: str, text_limit: int) -> bool:
     if not message_ids or bool(continuation) != (len(message_ids) > 1):
         return False
     try:
         await bot.edit_message_media(
             chat_id=chat_id, message_id=message_ids[0],
-            media=InputMediaPhoto(media=image, caption=caption, parse_mode=None),
+            media=media,
         )
     except TelegramBadRequest as exc:
         if "not modified" not in str(exc).lower():
@@ -2505,16 +2505,22 @@ async def publish(
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
     mode = "png" if png_data is not None else "text"
-    image = (
-        BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png")
-        if png_data is not None else None
-    )
+    media = None
     settings = registry.get_readiness_settings(service["id"])
-    if image is not None:
+    if png_data is not None:
+        from .schedule_png import fits_telegram_photo
+
+        if len(png_data) > 50_000_000:
+            raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
         update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
         title = publication_title(service, plan["month"], update, settings)
         caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
         continuation = "\n".join(rest)
+        media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
+        media = media_type(
+            media=BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png"),
+            caption=caption, parse_mode=None,
+        )
     if approved_only:
         text = approved_publication_preview(registry, service, plan)
     else:
@@ -2544,11 +2550,11 @@ async def publish(
     )
     edited = False
     if plan["approved"] is not None and plan.get("publication_format", "text") == mode:
-        if image is None:
+        if media is None:
             edited = await _edit_publication(bot, chat_id, old_ids, text, text_limit)
         else:
             edited = await _edit_png_publication(
-                bot, chat_id, old_ids, image, caption, continuation, text_limit,
+                bot, chat_id, old_ids, media, continuation, text_limit,
             )
     pinned = True
     # Тема, куда на самом деле ушла новая публикация (закрытая тема — в
@@ -2596,11 +2602,13 @@ async def publish(
             return message
 
         try:
-            if image is None:
+            if media is None:
                 await send_telegram_screen(send_chunk, chat_id, text, limit=text_limit)
             else:
                 await send_chunk(
-                    chat_id, image, send=bot.send_photo, caption=caption, parse_mode=None,
+                    chat_id, media.media,
+                    send=bot.send_photo if isinstance(media, InputMediaPhoto) else bot.send_document,
+                    caption=media.caption, parse_mode=None,
                 )
                 if continuation:
                     await send_telegram_screen(

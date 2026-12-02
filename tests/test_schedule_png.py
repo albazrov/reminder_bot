@@ -4,10 +4,21 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from bot.schedule_png import render_month_png
+from bot.schedule_png import fits_telegram_photo, render_month_png
 
 
 class SchedulePngTest(unittest.TestCase):
+    def test_photo_limits_include_dimensions_ratio_and_size(self):
+        for size, accepted in (
+            ((500, 9_500), True), ((500, 9_501), False),
+            ((200, 4_000), True), ((200, 4_001), False),
+        ):
+            with self.subTest(size=size):
+                buffer = BytesIO()
+                Image.new("1", size).save(buffer, format="PNG")
+                self.assertEqual(fits_telegram_photo(buffer.getvalue()), accepted)
+        self.assertFalse(fits_telegram_photo(buffer.getvalue().ljust(10_000_001, b"\0")))
+
     def test_week_column_merges_date_blocks_and_centers_the_heading(self):
         labels = []
         draw_text = ImageDraw.ImageDraw.text
