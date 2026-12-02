@@ -1073,6 +1073,8 @@ class ServiceRegistry:
                     "services", "group_reminder_ttl_hours",
                     "INTEGER CHECK (group_reminder_ttl_hours BETWEEN 1 AND 47)",
                 ),
+                ("services", "schedule_publication_format",
+                 "TEXT NOT NULL DEFAULT 'text' CHECK (schedule_publication_format IN ('text', 'png'))"),
                 (
                     "group_reminders", "ttl_hours",
                     "INTEGER CHECK (ttl_hours BETWEEN 1 AND 47)",
@@ -1121,6 +1123,8 @@ class ServiceRegistry:
                 ("schedule_plans", "approved_fixed_days_json", "TEXT"),
                 ("schedule_plans", "approval_warnings_json", "TEXT"),
                 ("schedule_plans", "message_ids_json", "TEXT"),
+                ("schedule_plans", "publication_format",
+                 "TEXT NOT NULL DEFAULT 'text' CHECK (publication_format IN ('text', 'png'))"),
                 ("schedule_plans", "baseline_json", "TEXT"),
                 ("schedule_plans", "thread_id", "INTEGER"),
                 ("schedule_plans", "target_thread_id", "INTEGER"),
@@ -1805,7 +1809,7 @@ class ServiceRegistry:
                 "SELECT id, name, aliases_json, assignment_layout, "
                 "group_chat_id, group_thread_id, enabled, reminder_days, "
                 "reminder_time, group_template, personal_templates_json, "
-                "group_reminder_ttl_hours, admin_report_template "
+                "group_reminder_ttl_hours, admin_report_template, schedule_publication_format "
                 "FROM services WHERE archived = 0 ORDER BY id"
             ).fetchall()
             reminders = connection.execute(
@@ -1858,6 +1862,20 @@ class ServiceRegistry:
             ),
             None,
         )
+
+    def set_schedule_publication_format(self, actor_id: int, service_id: str, mode: str) -> None:
+        _validate_positive_id(actor_id, "actor_id")
+        if mode not in {"text", "png"}:
+            raise ValueError("Неизвестный вид отправки графика.")
+        with self._connection() as connection:
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            connection.execute(
+                "UPDATE services SET schedule_publication_format = ? WHERE id = ?",
+                (mode, service_id),
+            )
+            self._audit(connection, actor_id, "schedule_publication_format", service_id,
+                        {"format": mode})
 
     def list_service_tasks(self, service_id: str, *, connection=None) -> list[dict]:
         """Задачи в порядке показа, включая выключенные для настройки."""
@@ -7979,6 +7997,7 @@ class ServiceRegistry:
         thread_id: int | None = None,
         target_thread_id: int | None = None,
         acknowledged_warnings: list[str] | None = None,
+        publication_format: str = "text",
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -8000,7 +8019,7 @@ class ServiceRegistry:
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
                 "approved_at = ?, chat_id = ?, message_id = ?, "
-                "message_ids_json = ?, thread_id = ?, target_thread_id = ?, "
+                "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
                 "baseline_json = COALESCE(?, baseline_json), "
                 "approved_days_json = ?, served_offsets_json = ?, "
                 "approved_slot_days_json = ?, "
@@ -8013,7 +8032,7 @@ class ServiceRegistry:
                     json.dumps(slots, ensure_ascii=False), actor_id,
                     _utc_now(), chat_id, message_id,
                     json.dumps(message_ids) if message_ids else None,
-                    thread_id, target_thread_id,
+                    thread_id, target_thread_id, publication_format,
                     json.dumps(baseline, ensure_ascii=False)
                     if baseline is not None else None,
                     json.dumps(days or {}, ensure_ascii=False),
@@ -8035,13 +8054,14 @@ class ServiceRegistry:
     def save_schedule_publication(
         self, actor_id: int, service_id: str, plan: dict, *, chat_id: int,
         message_ids: list[int], thread_id: int | None,
-        target_thread_id: int | None, baseline: dict,
+        target_thread_id: int | None, baseline: dict, publication_format: str = "text",
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
         publication_fields = (
             "approved", "approved_at", "approved_tasks", "approved_days",
             "approved_slot_days", "approved_fixed_days", "approval_warnings",
             "chat_id", "message_ids", "thread_id", "target_thread_id", "baseline",
+            "publication_format",
         )
         with self._connection(notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -8056,9 +8076,10 @@ class ServiceRegistry:
                 raise ValueError("График изменился. Откройте предпросмотр заново.")
             connection.execute(
                 "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "
-                "message_ids_json = ?, thread_id = ?, target_thread_id = ?, "
+                "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
                 "baseline_json = ? WHERE service_id = ? AND month = ?",
                 (chat_id, message_ids[0], json.dumps(message_ids), thread_id, target_thread_id,
+                 publication_format,
                  json.dumps(baseline, ensure_ascii=False), service_id, plan["month"]),
             )
             self._audit(connection, actor_id, "schedule_plan_published", service_id,

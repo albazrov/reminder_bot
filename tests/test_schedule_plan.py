@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 from openpyxl import load_workbook
+from PIL import Image
 
 from bot import readiness, schedule_plan
 from bot.presentation import task_emoji
@@ -694,6 +695,82 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
         self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
 
+    def test_photo_publication_keeps_long_notification_text_and_updates_all_parts(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.set_readiness_settings(
+            1001, "sound",
+            plan_title_template="📅" * 512 + "\nУведомления настроены.",
+            plan_update_template="🔄" * 512 + "\nУведомления обновлены.",
+        )
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.edit_message_media = AsyncMock()
+        buffer = BytesIO()
+        Image.new("RGB", (200, 300)).save(buffer, format="PNG")
+
+        def publish(current):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                approved_only=True, png_data=buffer.getvalue(),
+            ))
+
+        self.bot.send_message.side_effect = RuntimeError("continuation unavailable")
+        with self.assertRaisesRegex(RuntimeError, "continuation unavailable"):
+            publish(plan)
+        self.bot.delete_message.assert_awaited_once_with(self.service()["group_chat_id"], 16)
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [])
+        self.bot.send_message.side_effect = None
+
+        posted = publish(plan)
+        self.assertEqual(posted["message_ids"], [16, 11])
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"], "📅" * 512)
+        self.assertIn("Уведомления настроены.", self.bot.send_message.await_args.args[1])
+        self.bot.send_photo.reset_mock()
+        updated = publish(posted)
+        self.assertEqual(updated["message_ids"], [16, 11])
+        self.assertTrue(updated["publication_edited"])
+        self.bot.send_photo.assert_not_awaited()
+        self.assertEqual(
+            self.bot.edit_message_media.await_args.kwargs["media"].caption, "🔄" * 512,
+        )
+        self.assertIn("Уведомления обновлены.", self.bot.edit_message_text.await_args.args[0])
+
+    def test_oversized_png_is_published_and_updated_as_document(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.set_readiness_settings(
+            1001, "sound", plan_title_template="График\nУведомления настроены.",
+        )
+        self.bot.send_photo = AsyncMock()
+        self.bot.send_document = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.edit_message_media = AsyncMock()
+        buffer = BytesIO()
+        Image.new("RGB", (354, 10_000)).save(buffer, format="PNG")
+
+        def publish(current):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                approved_only=True, png_data=buffer.getvalue(),
+            ))
+
+        posted = publish(plan)
+        document = self.bot.send_document.await_args
+        self.assertEqual(document.args[1].data, buffer.getvalue())
+        self.assertEqual(document.kwargs["caption"], "График\nУведомления настроены.")
+        self.assertEqual(posted["publication_format"], "png")
+        self.assertTrue(publish(posted)["publication_edited"])
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["media"].type, "document")
+        self.bot.send_document.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+
     def test_manual_publication_keeps_saved_sunday_after_window_change(self):
         day = "2026-11-01"
         plan = self.registry.import_excel_plan(
@@ -716,6 +793,213 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(plan["approved_fixed_days"], {})
         preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
         self.assertIn("🗓 30.10 (пт)", preview)
+
+    def test_month_png_keeps_rehearsal_from_previous_month_in_its_own_column(self):
+        day = "2026-11-01"
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[
+                {"name": "звук", "needed": 1, "max": 1},
+                {"name": "спевка", "needed": 1, "max": 1, "day": -4},
+            ],
+            slots={day: {"звук": ["Алексей"], "спевка": ["Борис"]}},
+            days={}, approved_slot_days={
+                day: {"звук": {"Алексей": -2}, "спевка": {"Борис": -4}},
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        title, columns, blocks = render.call_args.args
+        self.assertEqual(title, "НОЯБРЬ 2026")
+        self.assertEqual(columns, [("ЗВУК", 2), ("СПЕВКА", 1)])
+        self.assertEqual(blocks, [
+            (["пт 30.10\nвс 01.11", "ср 28.10"], [["звук (30.10)", "Алексей", "Борис"]]),
+        ])
+
+    def test_month_png_identifies_each_date_in_multi_date_rehearsal_column(self):
+        day = "2026-11-08"
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[
+                {"name": "звук", "needed": 1, "max": 1},
+                {"name": "спевка", "needed": 1, "max": 3},
+            ],
+            slots={day: {"звук": ["Алексей"], "спевка": ["Алексей", "Борис", "Дмитрий"]}},
+            days={}, approved_slot_days={
+                day: {"спевка": {"Алексей": -4, "Борис": -4, "Дмитрий": 0}},
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks[0][0], ["вс 08.11", "ср 04.11\nвс 08.11"])
+        self.assertEqual(
+            [row[2] for row in blocks[0][1]],
+            ["Алексей (04.11)", "Борис (04.11)", "Дмитрий (08.11)"],
+        )
+
+    def test_office_png_shows_only_actual_days_from_excel(self):
+        service_id, month = "office_cleaning", "2026-12"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        task = self.registry.get_service(service_id)["name"]
+        roster = [
+            ("2026-12-06", "Анна", -1), ("2026-12-13", "Борис", -3),
+            ("2026-12-20", "Вера", -1), ("2026-12-27", "Галина", -1),
+        ]
+        plan = self.registry.import_excel_plan(
+            1001, service_id, month, dates=[day for day, _, _ in roster],
+            tasks=[{"name": task, "needed": 1, "max": 1}],
+            slots={day: {task: [person]} for day, person, _ in roster}, days={},
+            approved_slot_days={
+                day: {task: {person: offset}} for day, person, offset in roster
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, date(2026, 12, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [(task.upper(), 1)])
+        self.assertEqual(blocks, [
+            (["5 дек."], [["Анна"]]), (["10 дек."], [["Борис"]]),
+            (["19 дек."], [["Вера"]]), (["26 дек."], [["Галина"]]),
+        ])
+        self.assertEqual(render.call_args.kwargs["week_numbers"], [49, 50, 51, 52])
+        self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
+        text = schedule_plan.approved_publication_preview(
+            self.registry, self.registry.get_service(service_id), plan,
+        )
+        self.assertIn("🗓 10 дек.\n   • Борис", text)
+        self.assertNotIn("13.12", text)
+
+    def test_office_text_and_png_group_personal_date_and_range_in_january(self):
+        service_id, month, day = "office_cleaning", "2027-01", "2027-01-10"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        self.registry.sync_service_rosters({service_id: [
+            RosterMember("Анна", ()), RosterMember("Борис", ()),
+        ]})
+        self.registry.set_service_member_day(1001, service_id, "Анна", -3)
+        task = self.registry.get_service(service_id)["name"]
+        self.registry.set_readiness_settings(1001, service_id, people_needed=1, people_max=2)
+        slots = {day: {task: ["Анна", "Борис"]}}
+        plan = self.registry.save_schedule_draft(
+            service_id, month, run_id=None, dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 2, "window": [-1, 1], "default_day": -1}],
+            slots=slots, last_served={},
+        )
+        service = self.registry.get_service(service_id)
+        people = self.registry.readiness_people(service_id)
+        opened_month = date(2027, 1, 1)
+
+        def verify(text: str):
+            self.assertIn("🗓 7 янв.\n   • Анна", text)
+            self.assertIn("🗓 9–11 янв.\n   • Борис", text)
+            self.assertNotIn("Анна —", text)
+
+        verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
+        verify(schedule_plan.publication_text(service, plan, people))
+        self.registry.approve_schedule_plan(
+            1001, service_id, month, slots, chat_id=None, message_id=None,
+            approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+            approved_fixed_days=schedule_plan.approved_fixed_days(plan, people),
+        )
+        approved = self.registry.get_schedule_plan(service_id, month)
+        verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
+        verify(schedule_plan.approved_publication_preview(self.registry, service, approved))
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, opened_month)
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks, [
+            (["7 янв."], [["Анна"]]),
+            (["9–11 янв."], [["Борис"]]),
+        ])
+        self.assertEqual(render.call_args.kwargs["week_numbers"], [1, 1])
+        self.assertTrue(render.call_args.kwargs["fit_dates_on_one_line"])
+
+    def test_disabled_task_is_hidden_in_month_text_and_png_with_approved_assignment(self):
+        service_id, month, day = "broadcast", "2027-01", "2027-01-10"
+        hidden_task = "Аудиоверсия проповеди"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        self.registry.import_excel_plan(
+            1001, service_id, month, dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 1} for task in ("Компьютер", hidden_task)],
+            slots={day: {"Компьютер": ["Анна"], hidden_task: ["Борис"]}}, days={},
+        )
+        self.registry.set_service_task_enabled(1001, service_id, hidden_task, False)
+        opened_month = date(2027, 1, 1)
+        service = self.registry.get_service(service_id)
+        approved = self.registry.get_schedule_plan(service_id, month)
+        self.assertEqual(approved["approved"][day][hidden_task], ["Борис"])
+        for text in (
+            schedule_plan.month_overview(self.registry, 1001, service_id, opened_month),
+            schedule_plan.approved_publication_preview(self.registry, service, approved),
+        ):
+            self.assertIn("Анна", text)
+            self.assertNotIn(hidden_task, text)
+            self.assertNotIn("Борис", text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service_id, opened_month)
+        _, _, blocks = render.call_args.args
+        cells = [cell for _, rows in blocks for row in rows for cell in row]
+        self.assertIn("Анна", cells)
+        self.assertNotIn(hidden_task, cells)
+        self.assertNotIn("Борис", cells)
+
+    def test_month_png_labels_shifted_single_task_assignment(self):
+        day = "2026-11-08"
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+            approved_slot_days={day: {"звук": {"Алексей": -2}}},
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 1)])
+        self.assertEqual(blocks, [(["пт 06.11\nвс 08.11"], [["Алексей (06.11)"]])])
+        self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
+
+    def test_month_png_omits_disabled_dedicated_column(self):
+        day = "2026-11-01"
+        assigned = {"пироги": ["Вера"], "скатерти": ["Анна"],
+                    "в смене": ["Ирина"], "старший": ["Ольга"]}
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2026-11", dates=[day],
+            tasks=[{"name": task, "needed": 1, "max": 1} for task in assigned],
+            slots={day: assigned}, days={},
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "kitchen", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("КУХНЯ", 2)])
+        self.assertEqual(blocks, [(["вс 01.11"], [
+            ["старший", "Ольга"], ["в смене", "Ирина"],
+            ["скатерти", "Анна"], ["пироги", "Вера"],
+        ])])
+
+    def test_month_png_uses_cached_assembly_notes_as_separate_rows(self):
+        day = "2026-11-01"
+        self.registry.import_excel_plan(
+            1001, "assembly", "2026-11", dates=[day],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1}],
+            slots={day: {"Ведущий": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_notes("current", "digest", [
+            ["assembly", day, "Причастие", "После проповеди"],
+            ["sound", day, "Проверка звука", ""],
+            ["assembly", "2026-12-06", "Другой месяц", ""],
+        ])
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(
+                self.registry, "assembly", date(2026, 11, 1),
+                schedule_source_key="current",
+            )
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks, [(["вс 01.11"], [
+            ["Ведущий", "Алексей"], ["* Причастие", "После проповеди"],
+        ])])
 
     def test_topic_change_republishes_in_new_topic(self):
         """Ревью greptile к PR #88: тему чата сменили (/here) — график не
@@ -1232,6 +1516,16 @@ class SchedulePlanTest(unittest.TestCase):
             self.registry.readiness_people("office_cleaning"),
         )
         self.assertNotIn(f"{name}:", published)
+        overview = schedule_plan.month_overview(
+            self.registry, 1001, "office_cleaning", date(2026, 11, 1),
+        )
+        self.assertIn("🗓 01.11.2026\n• ", overview)
+        self.assertNotIn(name, overview)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "office_cleaning", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [(name.upper(), 1)])
+        self.assertTrue(all(name not in row for _, rows in blocks for row in rows))
         counts = [len(plan["slots"][day][name]) for day in plan["dates"]]
         # Без опроса свободны все: минимум закрыт везде, место сверх
         # минимума — только без служения подряд (трое на 2 места в неделю).
@@ -1529,6 +1823,14 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("🗓 27.10 (вт)", text)
         self.assertIn("🗓 05.11 (чт) – 09.11 (пн)", text)
         self.assertNotIn("🎚️ звук", text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 1)])
+        self.assertEqual(blocks[:2], [
+            (["27.10 (вт)"], [["Алексей"]]),
+            (["05.11 (чт) – 09.11 (пн)"], [["Борис"]]),
+        ])
 
     def test_neighbor_month_overview_keeps_replaced_fixed_and_range_assignments(self):
         from bot.ui import plain_text
@@ -1682,6 +1984,7 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.registry.approve_schedule_plan(
             1001, service, "2026-11", slots, chat_id=None, message_id=None,
+            approved_fixed_days={sunday: {"звук": {"Альфа": -3}}},
         )
         for before, after, user_id in (("Альфа", "Бета", 602), ("Старый", "Дельта", 604)):
             self.registry.set_replacement(
@@ -1692,6 +1995,13 @@ class SchedulePlanTest(unittest.TestCase):
         ))
         for name in ("Бета", "Гамма", "Дельта"):
             self.assertEqual(text.count(name), 1, text)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, service, date(2026, 11, 1))
+        _, _, blocks = render.call_args.args
+        rows = [row[0] for _, assignments in blocks for row in assignments]
+        expected = "Бета — 29.10 (чт) – 02.11 (пн)"
+        self.assertIn(expected, text)
+        self.assertIn(expected, rows)
 
     def test_range_excel_requires_real_dates_and_uses_approved_snapshot(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)

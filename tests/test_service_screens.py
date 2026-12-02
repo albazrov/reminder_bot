@@ -32,7 +32,9 @@ class ServiceScreensTest(unittest.TestCase):
             interaction_logger=MagicMock(), debug_logger=MagicMock(),
             admin_id=1001, group_chat_id=-10001, timezone=self.now.tzinfo,
             service_registry=self.registry,
-            bot=SimpleNamespace(send_message=AsyncMock(), delete_message=AsyncMock()),
+            bot=SimpleNamespace(
+                send_message=AsyncMock(), delete_message=AsyncMock(), send_document=AsyncMock(),
+            ),
             load_service_task_assignments=AsyncMock(return_value={}),
             load_upcoming_service_events=AsyncMock(return_value=[]),
         )
@@ -161,11 +163,16 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertNotIn("Алексей Полный", text)
             self.assertNotIn("Черновик", text)
             self.assertIn("неутверждённые правки", text)
+            self.context.bot.send_document.assert_awaited_once()
+            recipient, document = self.context.bot.send_document.await_args.args
+            self.assertEqual(recipient, 2001)
+            self.assertEqual(document.filename, "sound-2026-11.png")
+            self.assertTrue(document.data.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertEqual(
                 [item.text for item in self.buttons(shown)],
                 ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска",
                  "🗳 Опрос", "🧮 Авто", "📊 Сводка",
-                 "📤 Отправить ноябрь", "📤 Отправить декабрь",
+                 "📤 Отправить график", "⚙️ Вид отправки",
                  "⬅️ К служению", "❓ Справка"],
             )
             rows = shown.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
@@ -174,7 +181,7 @@ class ServiceScreensTest(unittest.TestCase):
                 [
                     ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска"],
                     ["🗳 Опрос", "🧮 Авто", "📊 Сводка"],
-                    ["📤 Отправить ноябрь", "📤 Отправить декабрь"],
+                    ["📤 Отправить график", "⚙️ Вид отправки"],
                     ["⬅️ К служению", "❓ Справка"],
                 ],
             )
@@ -1416,8 +1423,8 @@ class ServiceScreensTest(unittest.TestCase):
                 self.assertIn("rdy:open:sound", [b.callback_data for b in buttons])
                 self.assertIn("service:service_excel:sound", [b.callback_data for b in buttons])
                 self.assertIn("rdy:summary:sound", [b.callback_data for b in buttons])
-                self.assertIn("spub:open:sound:202611", [b.callback_data for b in buttons])
-                self.assertIn("spub:open:sound:202612", [b.callback_data for b in buttons])
+                self.assertIn("spub:months:sound:202611", [b.callback_data for b in buttons])
+                self.assertIn("spub:settings:sound:202611", [b.callback_data for b in buttons])
                 self.assertTrue(any(b.text == "❓ Справка" for b in buttons))
                 self.assertLessEqual(visible_units(self.text(shown)), 4096)
                 next_page = next((item for item in buttons if item.text == "➡️ Далее"), None)
