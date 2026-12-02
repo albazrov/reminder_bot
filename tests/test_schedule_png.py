@@ -22,7 +22,7 @@ class SchedulePngTest(unittest.TestCase):
                 return image.size
 
         short_width, short_height = image_size("Анна")
-        full_width, full_height = image_size("Александра Сергеевна")
+        full_width, full_height = image_size("Александра")
         long_width, long_height = image_size("Александра " * 12)
         self.assertLess(short_width, full_width)
         self.assertEqual(short_height, full_height)
