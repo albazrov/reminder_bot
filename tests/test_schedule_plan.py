@@ -694,6 +694,48 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
         self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
 
+    def test_photo_publication_keeps_long_notification_text_and_updates_all_parts(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.set_readiness_settings(
+            1001, "sound",
+            plan_title_template="📅" * 512 + "\nУведомления настроены.",
+            plan_update_template="🔄" * 512 + "\nУведомления обновлены.",
+        )
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.edit_message_media = AsyncMock()
+
+        def publish(current):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                approved_only=True, png_data=b"png",
+            ))
+
+        self.bot.send_message.side_effect = RuntimeError("continuation unavailable")
+        with self.assertRaisesRegex(RuntimeError, "continuation unavailable"):
+            publish(plan)
+        self.bot.delete_message.assert_awaited_once_with(self.service()["group_chat_id"], 16)
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [])
+        self.bot.send_message.side_effect = None
+
+        posted = publish(plan)
+        self.assertEqual(posted["message_ids"], [16, 11])
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"], "📅" * 512)
+        self.assertIn("Уведомления настроены.", self.bot.send_message.await_args.args[1])
+        self.bot.send_photo.reset_mock()
+        updated = publish(posted)
+        self.assertEqual(updated["message_ids"], [16, 11])
+        self.assertTrue(updated["publication_edited"])
+        self.bot.send_photo.assert_not_awaited()
+        self.assertEqual(
+            self.bot.edit_message_media.await_args.kwargs["media"].caption, "🔄" * 512,
+        )
+        self.assertIn("Уведомления обновлены.", self.bot.edit_message_text.await_args.args[0])
+
     def test_manual_publication_keeps_saved_sunday_after_window_change(self):
         day = "2026-11-01"
         plan = self.registry.import_excel_plan(

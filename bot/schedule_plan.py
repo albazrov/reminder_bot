@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from io import BytesIO
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BufferedInputFile, InputMediaDocument, ReplyParameters
+from aiogram.types import BufferedInputFile, InputMediaPhoto, ReplyParameters
 
 from .excel_parser import ServiceAssignment, ServiceEvent, _schedule_sheet_name
 from .group_send import send_to_service_group
@@ -49,7 +49,7 @@ from .services import (
     sort_tasks_for_display,
 )
 from .ui import (
-    plain_text, render_screen_chunks, send_telegram_screen, user_link,
+    plain_text, render_screen_chunks, screen_text_chunks, send_telegram_screen, user_link,
 )
 
 
@@ -2298,17 +2298,21 @@ async def _edit_publication(bot, chat_id: int, message_ids: list[int],
 
 
 async def _edit_png_publication(bot, chat_id: int, message_ids: list[int],
-                                image: BufferedInputFile, caption: str) -> bool:
-    if len(message_ids) != 1:
+                                image: BufferedInputFile, caption: str,
+                                continuation: str, text_limit: int) -> bool:
+    if not message_ids or bool(continuation) != (len(message_ids) > 1):
         return False
     try:
         await bot.edit_message_media(
             chat_id=chat_id, message_id=message_ids[0],
-            media=InputMediaDocument(media=image, caption=caption, parse_mode=None),
+            media=InputMediaPhoto(media=image, caption=caption, parse_mode=None),
         )
     except TelegramBadRequest as exc:
-        return "not modified" in str(exc).lower()
-    return True
+        if "not modified" not in str(exc).lower():
+            return False
+    return not continuation or await _edit_publication(
+        bot, chat_id, message_ids[1:], continuation, text_limit,
+    )
 
 
 def publication_in_current_chat(service: dict, plan: dict) -> bool:
@@ -2383,8 +2387,12 @@ async def publish(
         BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png")
         if png_data is not None else None
     )
-    year, month = map(int, plan["month"].split("-"))
-    caption = f"📅 {service['name']} · {month_title(year, month)}"
+    settings = registry.get_readiness_settings(service["id"])
+    if image is not None:
+        update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
+        title = publication_title(service, plan["month"], update, settings)
+        caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
+        continuation = "\n".join(rest)
     if approved_only:
         text = approved_publication_preview(registry, service, plan)
     else:
@@ -2394,7 +2402,6 @@ async def publish(
             days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
         )
         plan = {**plan, "approval_warnings": warnings}
-        settings = registry.get_readiness_settings(service["id"])
         text = publication_text(
             service, plan, people, window_of(registry, service["id"]), settings,
         )
@@ -2417,7 +2424,9 @@ async def publish(
         if image is None:
             edited = await _edit_publication(bot, chat_id, old_ids, text, text_limit)
         else:
-            edited = await _edit_png_publication(bot, chat_id, old_ids, image, caption)
+            edited = await _edit_png_publication(
+                bot, chat_id, old_ids, image, caption, continuation, text_limit,
+            )
     pinned = True
     # Тема, куда на самом деле ушла новая публикация (закрытая тема — в
     # общую): по ответу Telegram, не по настройке служения.
@@ -2450,9 +2459,9 @@ async def publish(
                                exc_info=True)
                 unsent_notice = plain_text(notice)
     else:
-        async def send_chunk(chat, body, **kwargs):
+        async def send_chunk(chat, body, *, send=bot.send_message, **kwargs):
             message = await send_to_service_group(
-                bot.send_message if image is None else bot.send_document, chat, body, service,
+                send, chat, body, service,
                 registry=registry, logger=logger, **kwargs,
             )
             sent.append(message.message_id)
@@ -2467,7 +2476,13 @@ async def publish(
             if image is None:
                 await send_telegram_screen(send_chunk, chat_id, text, limit=text_limit)
             else:
-                await send_chunk(chat_id, image, caption=caption, parse_mode=None)
+                await send_chunk(
+                    chat_id, image, send=bot.send_photo, caption=caption, parse_mode=None,
+                )
+                if continuation:
+                    await send_telegram_screen(
+                        send_chunk, chat_id, continuation, limit=text_limit,
+                    )
         except BaseException:
             # Длинный график ушёл не целиком — убрать отправленные части,
             # иначе повторное «Утвердить» продублировало бы их.

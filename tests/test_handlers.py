@@ -7566,17 +7566,26 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("✅ Картинка", buttons(changed))
             self.assertEqual(self.registry.get_service("sound")["schedule_publication_format"], "png")
 
+            self.registry.set_readiness_settings(
+                67890, "sound",
+                plan_update_template="График на {month} обновлён\nУведомления настроены.",
+            )
             self.context.bot.send_document.reset_mock()
-            self.context.bot.send_document.return_value = SimpleNamespace(message_id=55)
+            self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
             self.context.bot.edit_message_media = AsyncMock()
             png_preview = await press(actions["📤 Отправить декабрь"])
             destination, preview_file = self.context.bot.send_document.await_args.args
             self.assertEqual(destination, 67890)
             self.assertTrue(preview_file.data.startswith(b"\x89PNG\r\n\x1a\n"))
             await press(buttons(png_preview)["📤 Отправить"])
-            group_files = [call.args[1] for call in self.context.bot.send_document.await_args_list
-                           if call.args[0] == -20002]
-            self.assertEqual([document.data for document in group_files], [preview_file.data])
+            photo = self.context.bot.send_photo.await_args
+            self.assertEqual((photo.args[0], photo.args[1].data), (-20002, preview_file.data))
+            self.assertEqual(
+                photo.kwargs["caption"], "График на декабрь 2026 обновлён\nУведомления настроены.",
+            )
+            self.assertTrue(all(
+                call.args[0] == 67890 for call in self.context.bot.send_document.await_args_list
+            ))
             self.context.bot.delete_message.assert_any_await(-20002, 31)
             plan = self.registry.get_schedule_plan("sound", "2026-12")
             self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [55]))
@@ -7585,15 +7594,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             edit = self.context.bot.edit_message_media.await_args.kwargs
             self.assertEqual(edit["message_id"], 55)
+            self.assertEqual(edit["media"].type, "photo")
             self.assertEqual(edit["media"].media.data, preview_file.data)
+            self.assertEqual(edit["media"].caption, photo.kwargs["caption"])
 
             self.context.bot.edit_message_media.side_effect = TelegramBadRequest(
                 method=None, message="message to edit not found",
             )
-            self.context.bot.send_document.return_value = SimpleNamespace(message_id=56)
+            self.context.bot.send_photo.return_value = SimpleNamespace(message_id=56)
             png_preview = await press(actions["📤 Отправить декабрь"])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12")["message_ids"], [56])
+            self.assertEqual(self.context.bot.send_photo.await_count, 2)
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
@@ -7603,6 +7615,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         from bot.excel_parser import RosterMember
 
         self.registry.set_group_chat(67890, "sound", -20002, enabled=True)
+        self.registry.set_readiness_settings(
+            67890, "sound",
+            plan_title_template="График на {month} утверждён\nУведомления настроены.",
+        )
         self.registry.set_service_task_enabled(67890, "sound", "сборка", False)
         self.registry.sync_service_rosters({"sound": [
             RosterMember("Алексей", ("звук",)),
@@ -7648,22 +7664,25 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
 
-            async def send_and_open_help(chat_id, document, **kwargs):
-                if chat_id == -20002:
-                    help_screen = await press("rdy:graphhelp:sound:202611.0")
-                    self.assertIn("Справка", help_screen.answer.await_args.args[0])
+            async def send_and_open_help(chat_id, image, **kwargs):
+                help_screen = await press("rdy:graphhelp:sound:202611.0")
+                self.assertIn("Справка", help_screen.answer.await_args.args[0])
                 return SimpleNamespace(message_id=55)
 
-            self.context.bot.send_document.side_effect = send_and_open_help
+            self.context.bot.send_photo = AsyncMock(side_effect=send_and_open_help)
             confirmed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
             confirmed.answer.assert_awaited_once_with(
                 "✅ График утверждён и опубликован в чате служения", parse_mode=None,
             )
-            sent = [
-                call.args[1] for call in self.context.bot.send_document.await_args_list
-                if call.args[0] == -20002
-            ]
-            self.assertEqual([document.data for document in sent], [preview_file.data])
+            self.context.bot.send_photo.assert_awaited_once()
+            photo = self.context.bot.send_photo.await_args
+            self.assertEqual((photo.args[0], photo.args[1].data), (-20002, preview_file.data))
+            self.assertEqual(
+                photo.kwargs["caption"], "График на ноябрь 2026 утверждён\nУведомления настроены.",
+            )
+            self.assertTrue(all(
+                call.args[0] == 67890 for call in self.context.bot.send_document.await_args_list
+            ))
             plan = self.registry.get_schedule_plan("sound", "2026-11")
             self.assertEqual(plan["publication_format"], "png")
             self.assertEqual(plan["message_ids"], [55])
