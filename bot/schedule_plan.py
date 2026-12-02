@@ -2127,11 +2127,13 @@ def plan_png(
         )
         dates = [set() for _ in columns]
         dates[primary].add(source_day)
+        for moment, tasks in assignments.items():
+            for task in tasks:
+                dates[task_columns.get(normalized_name(task), primary)].add(moment)
         cells = [[] for _ in columns]
         for moment, tasks in sorted(assignments.items()):
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
-                dates[index].add(moment)
                 names = [display_names.get(name, name) for name in tasks[task]]
                 suffix = f" ({moment:%d.%m})" if moment != source_day else ""
                 if spans[index] == 2:
@@ -2140,9 +2142,9 @@ def plan_png(
                         for offset, name in enumerate(names or [""])
                     )
                 else:
-                    cells[index].extend(
-                        [name + (suffix if index == primary else "")] for name in names
-                    )
+                    if index != primary:
+                        suffix = f" ({moment:%d.%m})" if len(dates[index]) > 1 else ""
+                    cells[index].extend([name + suffix] for name in names)
         for label, value in notes_by_day.get(day, ()):
             note = f"* {label}"
             if spans[primary] == 2:

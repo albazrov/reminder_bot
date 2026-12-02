@@ -740,6 +740,29 @@ class SchedulePlanTest(unittest.TestCase):
             (["пт 30.10\nвс 01.11", "ср 28.10"], [["звук (30.10)", "Алексей", "Борис"]]),
         ])
 
+    def test_month_png_identifies_each_date_in_multi_date_rehearsal_column(self):
+        day = "2026-11-08"
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+        self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[
+                {"name": "звук", "needed": 1, "max": 1},
+                {"name": "спевка", "needed": 1, "max": 3},
+            ],
+            slots={day: {"звук": ["Алексей"], "спевка": ["Алексей", "Борис", "Дмитрий"]}},
+            days={}, approved_slot_days={
+                day: {"спевка": {"Алексей": -4, "Борис": -4, "Дмитрий": 0}},
+            },
+        )
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks[0][0], ["вс 08.11", "ср 04.11\nвс 08.11"])
+        self.assertEqual(
+            [row[2] for row in blocks[0][1]],
+            ["Алексей (04.11)", "Борис (04.11)", "Дмитрий (08.11)"],
+        )
+
     def test_month_png_labels_shifted_single_task_assignment(self):
         day = "2026-11-08"
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
