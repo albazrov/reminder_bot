@@ -7575,6 +7575,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.edit_message_media = AsyncMock()
             png_preview = await press(actions["📤 Отправить декабрь"])
             destination, preview_file = self.context.bot.send_document.await_args.args
+            state = inspect.getclosurevars(self.callback_handler("on_schedule_publication")).nonlocals
+            preview_state = state["pending_inputs"][67890]
+            self.assertNotIn(preview_file.data, preview_state.values())
+            self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(destination, 67890)
             self.assertTrue(preview_file.data.startswith(b"\x89PNG\r\n\x1a\n"))
             await press(buttons(png_preview)["📤 Отправить"])
@@ -7609,6 +7613,48 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
+    def test_repeated_graph_settings_transitions_remove_preview_files(self):
+        async def run():
+            actor = 67890
+            menu_ids = iter(range(1000, 1100))
+            file_ids = iter(range(2000, 2100))
+            self.context.bot.send_document.side_effect = lambda *a, **kw: SimpleNamespace(
+                message_id=next(file_ids)
+            )
+
+            async def press(handler, data, source_id):
+                message = self.message(actor, "")
+                message.message_id = source_id
+                message.delete = AsyncMock()
+                message.answer.return_value = SimpleNamespace(message_id=next(menu_ids))
+                await self.callback_handler(handler)(SimpleNamespace(
+                    data=data, from_user=SimpleNamespace(id=actor),
+                    message=message, answer=AsyncMock(),
+                ))
+                return message.answer.return_value.message_id
+
+            month = datetime.now(self.context.timezone).strftime("%Y%m")
+            source = 100
+            for index in range(12):
+                graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+                source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+                mode = "png" if index % 2 else "text"
+                source = await press("on_schedule_publication", f"spub:set:sound:{month}.{mode}", source)
+                self.assertEqual(self.registry.get_service("sound")["schedule_publication_format"], mode)
+                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2000 + index)
+            self.assertEqual(self.context.bot.send_document.await_count, 12)
+
+            # Two taps from the same settings screen can both finish sending a menu.
+            data = f"spub:settings:sound:{month}"
+            first, second = await asyncio.gather(*(
+                press("on_schedule_publication", data, source) for _ in range(2)
+            ))
+            removed = {call.kwargs.get("message_id") for call in self.context.bot.delete_message.await_args_list}
+            self.assertEqual(len({first, second} - removed), 1)
+
+        with patch("bot.handlers.schedule_plan.month_png", return_value=b"preview"):
             asyncio.run(run())
 
     def test_auto_plan_previews_formats_and_publishes_selected_png(self):
@@ -7661,6 +7707,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 await press(next(data for data in choices if data.endswith(".png")))
             )
             private_chat, preview_file = self.context.bot.send_document.await_args.args
+            state = inspect.getclosurevars(self.callback_handler("on_readiness")).nonlocals
+            preview_state = state["pending_inputs"][67890]["publication"]
+            self.assertNotIn(preview_file.data, preview_state.values())
+            self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
 

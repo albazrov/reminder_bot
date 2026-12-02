@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import logging
 import re
@@ -778,6 +779,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         text_limit = kwargs.pop("_dialog_text_limit", 500)
         error_navigation = kwargs.pop("_dialog_error_navigation", True)
         markup = kwargs.pop("reply_markup", None)
+        document = kwargs.pop("_dialog_document", None)
         sent_ids = kwargs.pop("_dialog_sent_ids", None)
         actor_id = getattr(getattr(target, "chat", None), "id", None)
         chat_type = getattr(getattr(target, "chat", None), "type", None)
@@ -1002,6 +1004,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         parts = []
         completed = False
         try:
+            if document is not None:
+                attachment = await context.bot.send_document(actor_id, document)
+                parts.append(attachment.message_id)
+                if pending_inputs.get(actor_id) is not pending:
+                    return None
             for index, chunk in enumerate(chunks):
                 sent_message = await target.answer(
                     chunk,
@@ -1022,8 +1029,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         context.bot, target.chat.id, part, debug
                     )
         if len(parts) > 1 and nav_actor is not None:
-            for part in parts:
-                screen_parts[(actor_id, part)] = tuple(parts)
+            group = tuple(parts)
+            for part in group:
+                screen_parts[(actor_id, part)] = group
         if sent_message is not None and late_command():
             # Пока отправлялся этот экран, более поздняя команда показала
             # свой — этот лишний.
@@ -1042,13 +1050,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 state.get("menu")
                 or (target.chat.id, state.get("screen")) in screen_parts
             ) else None
+            source_id = getattr(target, "message_id", None)
+            same_source = isinstance(source_id, int) and source_id == state.get("menu_source")
+            state["menu_source"] = source_id
             state["menu"] = isinstance(markup, InlineKeyboardMarkup)
             # Сразу, до await: параллельный обработчик увидит этот экран.
             state["screen"] = sent_message.message_id
             if (
                 clean_previous
                 and previous_menu is not None
-                and (command or (target.chat.id, previous_menu) in screen_parts)
+                and (command or same_source or (target.chat.id, previous_menu) in screen_parts)
                 and previous_menu != sent_message.message_id
             ):
                 # Экран команды заменяет прежнее меню. Удаление — после
@@ -5977,10 +5988,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             schedule_source_key=getattr(context, "schedule_source_key", None),
         )
 
-    async def send_publication_png(actor_id, service_id, month, data):
-        await context.bot.send_document(
-            actor_id, BufferedInputFile(data, filename=f"{service_id}-{month}.png")
-        )
+    def publication_document(service_id, month, data):
+        return BufferedInputFile(data, filename=f"{service_id}-{month}.png")
 
     async def show_month_graph(
         message: Message, actor_id: int, service_id: str, page: int = 0,
@@ -6062,7 +6071,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ),
                 readiness_button("❓ Справка", "graphhelp", service_id, page_arg(page)),
             ])
-        await _send_dialog(
+        screen = await _send_dialog(
             message,
             f"📅 {service_label(service)} › График"
             + (" › Сводка" if summary else "") + "\n"
@@ -6074,21 +6083,33 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             _dialog_keyboard_limit=max(6, sum(len(row) for row in rows)),
             _dialog_keep_rows=True,
         )
-        if not summary and page == 0 and pending_inputs.get(actor_id) is request:
+        if not summary and page == 0 and screen and pending_inputs.get(actor_id) is request:
+            screen_key = (actor_id, screen.message_id)
             try:
                 data = await asyncio.to_thread(
                     schedule_plan.month_png, registry, service_id, month,
                     schedule_source_key=getattr(context, "schedule_source_key", None),
                 )
                 if data and pending_inputs.get(actor_id) is request:
-                    await send_publication_png(actor_id, service_id, f"{month:%Y-%m}", data)
+                    screen_parts.setdefault(screen_key, (screen.message_id,))
+                    attachment = await context.bot.send_document(
+                        actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
+                    )
+                    if (screen_key in screen_parts and pending_inputs.get(actor_id) is request
+                            and nav_state.get(actor_id, {}).get("screen") == screen.message_id):
+                        parts = (*take_screen_parts(actor_id, screen.message_id), attachment.message_id)
+                        for part in parts:
+                            screen_parts[(actor_id, part)] = parts
+                    else:
+                        await delete_quietly(actor_id, [attachment.message_id])
             except (TelegramAPIError, sqlite3.Error, OSError, RuntimeError, ValueError):
                 debug.exception("Не удалось приложить PNG к месячному графику")
 
-    async def show_schedule_publication_preview(message, actor_id: int, pending: dict, page: int) -> None:
+    async def show_schedule_publication_preview(
+        message, actor_id: int, pending: dict, page: int, *, png: bytes | None = None,
+    ) -> None:
         service_id, token = pending["service_id"], pending["token"]
-        png = pending.get("png")
-        chunks = ["График будет отправлен картинкой."] if png else screen_text_chunks(pending["text"], 3000)
+        chunks = ["График будет отправлен картинкой."] if "png_digest" in pending else screen_text_chunks(pending["text"], 3000)
         if not 0 <= page < len(chunks):
             raise ValueError("Страница больше не доступна. Откройте предпросмотр заново.")
         rows = []
@@ -6112,12 +6133,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         text = f"{pending['header']}\n\n{chunks[page]}"
         if len(chunks) > 1:
             text += f"\n\nСтраница {page + 1}/{len(chunks)}"
-        if png:
-            await send_publication_png(actor_id, service_id, pending["month"], png)
-            if pending_inputs.get(actor_id) is not pending:
-                return
         await _send_dialog(
             message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_document=publication_document(service_id, pending["month"], png) if png else None,
             _dialog_keep_rows=True, _dialog_text_limit=4000,
         )
 
@@ -6211,8 +6229,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "target": (service.get("group_chat_id"), service.get("group_thread_id")),
                 }
                 pending_inputs[actor_id] = pending
+                png = None
                 if mode == "png":
-                    pending["png"] = await render_publication_png(registry, plan)
+                    png = await render_publication_png(registry, plan)
+                    pending["png_digest"] = hashlib.sha256(png).digest()
                 title = await group_chat_title(service.get("group_chat_id"))
                 if pending_inputs.get(actor_id) is not pending:
                     await _answer_callback(callback)
@@ -6222,7 +6242,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "\n\nЧат служения" + (f" · «{title}»" if title else "")
                     + ("\nОбновится сообщение в чате" if update else "")
                 )
-                await show_schedule_publication_preview(message, actor_id, pending, 0)
+                await show_schedule_publication_preview(message, actor_id, pending, 0, png=png)
             elif (action in {"page", "send"} and pending
                   and pending.get("operation") == "schedule_publication"
                   and pending.get("service_id") == service_id
@@ -6250,12 +6270,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 or (service.get("group_chat_id"), service.get("group_thread_id"))
                                 != pending["target"]):
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
-                        png = pending.get("png")
-                        if png is not None:
-                            fresh_png = await render_publication_png(registry, plan)
+                        png = None
+                        if "png_digest" in pending:
+                            png = await render_publication_png(registry, plan)
                             if pending_inputs.get(actor_id) is not pending:
                                 return
-                            if fresh_png != png or plan_version(
+                            if hashlib.sha256(png).digest() != pending["png_digest"] or plan_version(
                                 registry.get_schedule_plan(service_id, pending["month"])
                             ) != pending["version"]:
                                 raise ValueError("График изменился. Откройте предпросмотр заново.")
@@ -8889,11 +8909,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                    if service.get("group_chat_id") else "\n\nЧат служения не привязан.")
             )
             body = "График будет отправлен картинкой."
+            document = None
             if mode == "png":
-                preview["png"] = await render_publication_png(registry, plan, working=True)
+                png = await render_publication_png(registry, plan, working=True)
+                preview["png_digest"] = hashlib.sha256(png).digest()
                 if pending_inputs.get(actor_id) is not pending:
                     return
-                await send_publication_png(actor_id, service_id, key, preview["png"])
+                document = publication_document(service_id, key, png)
             else:
                 warnings = registry.task_assignment_warnings(
                     service_id, plan["slots"], complete=True, month=key, days=plan.get("days"),
@@ -8919,7 +8941,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if pending_inputs.get(actor_id) is pending:
                 await _send_dialog(
                     callback.message, f"{header}\n\n{body}",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    _dialog_document=document, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                     _dialog_text_limit=4000,
                 )
             return
@@ -9000,12 +9022,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 parse_mode=None,
                             )
                             return
-                        png = preview.get("png") if preview else None
-                        if png is not None:
-                            fresh_png = await render_publication_png(registry, plan, working=True)
+                        png = None
+                        if preview and "png_digest" in preview:
+                            png = await render_publication_png(registry, plan, working=True)
                             if pending_inputs.get(actor_id) is not pending:
                                 return
-                            if fresh_png != png or plan_version(
+                            if hashlib.sha256(png).digest() != preview["png_digest"] or plan_version(
                                 registry.get_schedule_plan(service_id, key)
                             ) != preview["version"] or registry.get_service(service_id) != service:
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
