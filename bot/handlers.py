@@ -8923,6 +8923,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         elif action == "pokok":
+            publication_screen = (nav_state.get(actor_id) or {}).get("screen")
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
             preview_confirmed = False
@@ -9058,7 +9059,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         except Exception:  # noqa: BLE001
                             debug.exception("Не удалось отправить блок для Excel")
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
-            if preview_confirmed and actor_id in pending_inputs:
+            if preview_confirmed and (
+                actor_id in pending_inputs
+                or (nav_state.get(actor_id) or {}).get("screen") != publication_screen
+            ):
+                await callback.message.answer(notice, parse_mode=None)
                 return
             if not plan_current(run, plan):
                 await show_readiness(callback.message, service_id, notice)

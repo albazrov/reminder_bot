@@ -7617,16 +7617,31 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 message=self.message(67890, ""), answer=AsyncMock(),
             )
             await self.callback_handler("on_readiness")(callback)
-            return self.callback_data_list(callback.message)
+            return callback.message
 
         async def run():
-            built = await press("rdy:pfree:sound:202611")
-            choices = await press(next(data for data in built if data.startswith("rdy:pok:")))
-            preview = await press(next(data for data in choices if data.endswith(".png")))
+            built = self.callback_data_list(await press("rdy:pfree:sound:202611"))
+            choices = self.callback_data_list(
+                await press(next(data for data in built if data.startswith("rdy:pok:")))
+            )
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
             private_chat, preview_file = self.context.bot.send_document.await_args.args
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
-            await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+
+            async def send_and_open_help(chat_id, document, **kwargs):
+                if chat_id == -20002:
+                    help_screen = await press("rdy:graphhelp:sound:202611.0")
+                    self.assertIn("Справка", help_screen.answer.await_args.args[0])
+                return SimpleNamespace(message_id=55)
+
+            self.context.bot.send_document.side_effect = send_and_open_help
+            confirmed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            confirmed.answer.assert_awaited_once_with(
+                "✅ График утверждён и опубликован в чате служения", parse_mode=None,
+            )
             sent = [
                 call.args[1] for call in self.context.bot.send_document.await_args_list
                 if call.args[0] == -20002
