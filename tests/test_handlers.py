@@ -7754,6 +7754,28 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
             self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2101)
 
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2102)
+            uploads = self.context.bot.send_document.await_count
+            delete_attempts = iter((False, False, True))
+
+            async def delete_with_retry(*, chat_id, message_id):
+                if message_id == 2102 and not next(delete_attempts):
+                    raise TelegramAPIError(method=None, message="try again later")
+
+            with patch.object(self.context.bot, "delete_message", side_effect=delete_with_retry):
+                with patch.object(self.registry, "is_super_admin", side_effect=[
+                    True, True, sqlite3.OperationalError("database unavailable"),
+                ]):
+                    await press("on_graph_png", f"gpng:sound:{month}", graph)
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)
+                self.context.bot.send_document.return_value = SimpleNamespace(message_id=2103)
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads + 2)
+                source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2103)
+
             # Two taps from the same settings screen can both finish sending a menu.
             data = f"spub:settings:sound:{month}"
             first, second = await asyncio.gather(*(

@@ -6157,6 +6157,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⏳ Готовлю картинку…")
             if not owns_graph():
                 return
+            cleanup_id = request.get("png_cleanup_id")
+            if cleanup_id is not None:
+                if await delete_quietly(actor_id, [cleanup_id]):
+                    if owns_graph():
+                        await message.answer(
+                            "⚠️ Предыдущая картинка ещё в чате. Повторите попытку позже.",
+                            parse_mode=None,
+                        )
+                    return
+                request.pop("png_cleanup_id", None)
+                queued = late_schedule_files.get(actor_id)
+                if queued and cleanup_id in queued:
+                    queued.remove(cleanup_id)
+                    if not queued:
+                        late_schedule_files.pop(actor_id, None)
+                if not owns_graph():
+                    return
             month = date(int(month_key[:4]), int(month_key[4:]), 1)
             data = await asyncio.to_thread(
                 schedule_plan.month_png, service_registry(), service_id, month,
@@ -6188,6 +6205,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     failed = await delete_quietly(actor_id, [unattached_file_id])
                     if failed:
                         late_schedule_files.setdefault(actor_id, []).extend(failed)
+                        request["png_cleanup_id"] = unattached_file_id
             finally:
                 request.pop("png_loading", None)
 
