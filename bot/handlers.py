@@ -10480,9 +10480,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     lines += ["", "⚪ Не привязаны к Telegram (напоминание "
                               "не получат): " + ", ".join(loaded["unbound"])]
                 if loaded["skipped"]:
-                    lines += ["", "⚠️ Не воскресенье — пропущено (задайте "
-                              "задаче «📅 Дни задач»): "
+                    lines += ["", "⚠️ Не воскресенье — пропущено в графике "
+                              "(задайте задаче «📅 Дни задач»): "
                               + ", ".join(loaded["skipped"])]
+                    if changes:
+                        lines.append("Изменения справочника в списке ниже сохранятся при подтверждении.")
                 current = registry.get_schedule_plan(service_id, key)
                 # Версия графика месяца на момент предпросмотра: если его
                 # успели поправить или утвердить — подтвердить нельзя.

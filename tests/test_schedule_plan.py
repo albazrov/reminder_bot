@@ -1207,6 +1207,24 @@ class SchedulePlanTest(unittest.TestCase):
             ["• 08.11 «звук»: никого → Филипп", "• 08.11 «сборка»: Анна → никого"],
         )
 
+    def test_excel_missing_sunday_counts_headers_before_grouping_shifted_tasks(self):
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+        self.registry.set_service_task_day(1001, "sound", "спевка", -4)
+        rehearsal = event(date(2026, 10, 28), ("спевка", "Алексей"))
+        sunday = "2026-11-01"
+        loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, [rehearsal])
+        self.assertIn(sunday, loaded["missing_dates"])
+        self.assertEqual(loaded["slots"][sunday]["спевка"], ["Алексей"])
+        loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, [
+            rehearsal, event(date(2026, 11, 1)),
+        ])
+        self.assertNotIn(sunday, loaded["missing_dates"])
+
+        for task in ("звук", "сборка"):
+            self.registry.set_service_task_enabled(1001, "sound", task, False)
+        loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, [rehearsal])
+        self.assertNotIn(sunday, loaded["missing_dates"])
+
     def test_excel_plan_round_trip_with_task_day(self):
         self.registry.set_service_task_day(1001, "sound", "сборка", -4)
         events = [
