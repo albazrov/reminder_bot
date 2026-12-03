@@ -728,6 +728,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     dialog_locks: dict[int, asyncio.Lock] = {}
     screen_parts: dict[tuple[int, int], tuple[int, ...]] = {}
+    late_schedule_files: dict[int, list[int]] = {}
 
     def take_screen_parts(chat_id: int, message_id: int) -> tuple[int, ...]:
         parts = screen_parts.get((chat_id, message_id), (message_id,))
@@ -773,6 +774,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         **kwargs,
     ) -> Message | None:
         kwargs.pop("parse_mode", None)
+        chat = getattr(target, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        if chat_id is not None and chat.type == ChatType.PRIVATE and (
+            stale := late_schedule_files.pop(chat_id, None)
+        ):
+            failed = await delete_quietly(chat_id, stale)
+            if failed:
+                late_schedule_files.setdefault(chat_id, []).extend(failed)
+        guard = kwargs.pop("_dialog_guard", None)
+        if guard is not None and not guard():
+            fallback = kwargs.pop("_dialog_fallback", None)
+            if fallback:
+                await target.answer(fallback, parse_mode=None)
+            return None
+        kwargs.pop("_dialog_fallback", None)
         kwargs.setdefault("link_preview_options", LinkPreviewOptions(is_disabled=True))
         keyboard_limit = kwargs.pop("_dialog_keyboard_limit", 6)
         keep_rows = kwargs.pop("_dialog_keep_rows", False)
@@ -2041,6 +2057,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         if publication_month is not None:
+            service = registry.get_service(service_id) or service
             lines += ["", "График сохранён. Если нужно, выберите вид отправки в чат."]
             mode = service.get("schedule_publication_format", "text")
             rows.append([
@@ -6042,7 +6059,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         action = "summary" if summary else "month"
 
         def page_arg(number):
-            return f"{month:%Y%m}.{number}" if summary or month != current_month else str(number)
+            return f"{month:%Y%m}.{number}"
 
         if page:
             paging.append(readiness_button(
@@ -6101,7 +6118,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         for part in parts:
                             screen_parts[(actor_id, part)] = parts
                     else:
-                        await delete_quietly(actor_id, [attachment.message_id])
+                        failed = await delete_quietly(actor_id, [attachment.message_id])
+                        if failed:
+                            late_schedule_files.setdefault(actor_id, []).extend(failed)
             except (TelegramAPIError, sqlite3.Error, OSError, RuntimeError, ValueError):
                 debug.exception("Не удалось приложить PNG к месячному графику")
 
@@ -7132,7 +7151,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_plan(
         message: Message, service: dict, run: dict, plan: dict,
-        notice: str | None = None,
+        notice: str | None = None, *, owns_screen=None,
     ) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
         registry = service_registry()
@@ -7192,7 +7211,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             service_id,
         )])
         await _send_dialog(
-            message, text,
+            message, text, _dialog_guard=owns_screen, _dialog_fallback=notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -8947,9 +8966,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         elif action == "pokok":
             publication_screen = (nav_state.get(actor_id) or {}).get("screen")
+            publication_pending = pending_inputs.get(actor_id)
+
+            def owns_screen():
+                return (
+                    pending_inputs.get(actor_id) is publication_pending
+                    and (nav_state.get(actor_id) or {}).get("screen") == publication_screen
+                )
+
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
-            preview_confirmed = False
             async with readiness.service_lock(service_id):
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
@@ -8967,39 +8993,40 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     notice = "ℹ️ Изменений нет — график уже опубликован"
                 else:
                     try:
-                        warnings = registry.task_assignment_warnings(
-                            service_id, plan["slots"], complete=True, month=key,
-                            days=plan.get("days"),
-                        )
-                        pending = pending_inputs.get(actor_id) or {}
+                        pending = publication_pending or {}
                         warning_token = parts[1] if len(parts) == 2 else None
                         valid_token = (
-                            pending.get("operation") == "plan_warning"
+                            warning_token is not None
+                            and pending.get("operation") == "plan_warning"
                             and pending.get("service_id") == service_id
                             and pending.get("month") == key
                             and pending.get("revision") == rev
                             and pending.get("token") == warning_token
+                            and pending.get("publication")
                         )
-                        if warning_token and not valid_token:
+                        if not valid_token:
                             raise ValueError("Экран устарел — откройте предпросмотр заново.")
-                        preview = pending.get("publication") if valid_token else None
-                        if preview:
-                            service = registry.get_service(service_id)
-                            target = (service.get("group_chat_id"), service.get("group_thread_id"))
-                            if target != preview["target"] or plan_version(plan) != preview["version"]:
-                                raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
-                        acknowledged = (
-                            warnings if warning_token and pending.get("warnings") == warnings
-                            else None
+                        preview = pending["publication"]
+                        if not owns_screen():
+                            return
+                        service = registry.get_service(service_id)
+                        target = (service.get("group_chat_id"), service.get("group_thread_id"))
+                        if target != preview["target"] or plan_version(plan) != preview["version"]:
+                            raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        warnings = registry.task_assignment_warnings(
+                            service_id, plan["slots"], complete=True, month=key,
+                            days=plan.get("days"),
                         )
+                        acknowledged = warnings if pending.get("warnings") == warnings else None
                         if warnings and acknowledged is None:
                             token = secrets.token_hex(4)
-                            pending_inputs[actor_id] = {
+                            publication_pending = {
                                 "operation": "plan_warning", "service_id": service_id,
                                 "month": key, "revision": rev, "token": token,
                                 "warnings": warnings,
                                 "publication": preview,
                             }
+                            pending_inputs[actor_id] = publication_pending
                             await _send_dialog(
                                 callback.message,
                                 "⚠️ График требует внимания\n\n"
@@ -9017,15 +9044,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                         key.replace("-", ""),
                                     )],
                                 ]),
-                                _dialog_keep_rows=True,
+                                _dialog_guard=owns_screen, _dialog_keep_rows=True,
                                 _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                                 parse_mode=None,
                             )
                             return
                         png = None
-                        if preview and "png_digest" in preview:
+                        if "png_digest" in preview:
                             png = await render_publication_png(registry, plan, working=True)
-                            if pending_inputs.get(actor_id) is not pending:
+                            if not owns_screen():
                                 return
                             if hashlib.sha256(png).digest() != preview["png_digest"] or plan_version(
                                 registry.get_schedule_plan(service_id, key)
@@ -9033,16 +9060,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
-                        if preview:
-                            if pending_inputs.get(actor_id) is not pending:
-                                return
-                            pending_inputs.pop(actor_id, None)
-                            preview_confirmed = True
+                        if not owns_screen():
+                            return
+                        pending_inputs.pop(actor_id, None)
+                        publication_pending = None
                         plan = await schedule_plan.publish(
                             context.bot, registry, service, plan, actor_id,
                             debug, TELEGRAM_TEXT_LIMIT,
                             acknowledged_warnings=acknowledged,
-                            png_data=png, expected_text=preview.get("text") if preview else None,
+                            png_data=png, expected_text=preview.get("text"),
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
@@ -9058,9 +9084,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         debug.exception("Не удалось опубликовать график")
                         notice = "❌ Не удалось опубликовать график в чате"
                     else:
-                        if (pending.get("operation") == "plan_warning"
-                                and pending_inputs.get(actor_id) is pending):
-                            pending_inputs.pop(actor_id, None)
                         notice = "✅ График утверждён и опубликован в чате служения"
                         if plan.get("approval_warnings"):
                             notice += "\n⚠️ Предупреждения сохранены вместе с графиком."
@@ -9082,16 +9105,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         except Exception:  # noqa: BLE001
                             debug.exception("Не удалось отправить блок для Excel")
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
-            if preview_confirmed and (
-                actor_id in pending_inputs
-                or (nav_state.get(actor_id) or {}).get("screen") != publication_screen
-            ):
+            if not owns_screen():
                 await callback.message.answer(notice, parse_mode=None)
                 return
             if not plan_current(run, plan):
                 await show_readiness(callback.message, service_id, notice)
             else:
-                await show_plan(callback.message, service, run, plan, notice)
+                await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_screen)
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")
@@ -9304,6 +9324,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _answer_callback(callback)
                     return
             if action == "graphhelp":
+                displayed_month = month or now.date()
                 await _send_dialog(
                     callback.message,
                     f"❓ {service_label(service)} › График › Справка\n\n"
@@ -9317,7 +9338,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "за текущий или следующий месяц.\n\n"
                     "📤 Отправить месяц — проверить и отправить утверждённый график в чат.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        readiness_button("⬅️ К графику", "month", service_id, arg),
+                        readiness_button(
+                            "⬅️ К графику", "month", service_id,
+                            f"{displayed_month:%Y%m}.{raw_page}",
+                        ),
                     ]]),
                     _dialog_keep_rows=True, parse_mode=None,
                 )

@@ -663,12 +663,18 @@ class SchedulePlanTest(unittest.TestCase):
 
         reimported = import_month("Борис")
         self.assertEqual(reimported["message_ids"], [11])
+        self.assertTrue(reimported["dirty"])
+        self.assertTrue(import_month("Борис")["dirty"])
+        reimported = self.registry.get_schedule_plan("sound", "2026-11")
         self.bot.send_message.reset_mock()
         updated = asyncio.run(schedule_plan.publish(
             self.bot, self.registry, self.service(), reimported, 1001, LOG, 4096,
             approved_only=True,
         ))
         self.assertTrue(updated["publication_edited"])
+        self.assertFalse(updated["dirty"])
+        self.assertFalse(import_month("Борис")["dirty"])
+        updated = self.registry.get_schedule_plan("sound", "2026-11")
         self.assertEqual(updated["message_ids"], [11])
         self.bot.send_message.assert_not_awaited()
         self.bot.edit_message_text.assert_awaited_once()
@@ -839,6 +845,27 @@ class SchedulePlanTest(unittest.TestCase):
             [row[2] for row in blocks[0][1]],
             ["Алексей (04.11)", "Борис (04.11)", "Дмитрий (08.11)"],
         )
+
+    def test_month_png_preserves_two_people_with_the_same_name(self):
+        day = "2026-11-01"
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        people = [
+            {**person, "name": "Тёзка", "key": f"Тёзка · {person['telegram_id']}"}
+            for person in self.people() if person["telegram_id"] in {501, 502}
+        ]
+        keys = [person["key"] for person in people]
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 2}],
+            slots={day: {"звук": keys}}, days={},
+        )
+        with (
+            unittest.mock.patch.object(self.registry, "readiness_people", return_value=people),
+            unittest.mock.patch("bot.schedule_png.render_month_png") as render,
+        ):
+            schedule_plan.plan_png(self.registry, plan)
+        _, _, blocks = render.call_args.args
+        self.assertEqual(blocks[0][1], [["Тёзка"], ["Тёзка"]])
 
     def test_office_png_shows_only_actual_days_from_excel(self):
         service_id, month = "office_cleaning", "2026-12"

@@ -447,6 +447,7 @@ class ServiceRegistry:
                     message_id INTEGER,
                     -- После утверждения сменились дни служения.
                     republish INTEGER NOT NULL DEFAULT 0,
+                    publication_stale INTEGER NOT NULL DEFAULT 0,
                     -- День на дату для человека: дата → ключ → сдвиг от вс;
                     -- approved_days_json — как опубликовано.
                     days_json TEXT NOT NULL DEFAULT '{}',
@@ -1116,6 +1117,7 @@ class ServiceRegistry:
                 ("readiness_settings", "month_min", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_settings", "month_max", "INTEGER"),
                 ("schedule_plans", "republish", "INTEGER NOT NULL DEFAULT 0"),
+                ("schedule_plans", "publication_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "days_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("schedule_plans", "approved_days_json", "TEXT"),
                 ("schedule_plans", "served_offsets_json", "TEXT"),
@@ -7575,7 +7577,7 @@ class ServiceRegistry:
 
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["dirty"] = bool(plan.get("republish")) or plan["moved"] or (
+        plan["dirty"] = bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None
@@ -7978,18 +7980,20 @@ class ServiceRegistry:
                     if task["name"] in current_rules else {})}
                 for task in tasks
             ]
-            if expected_version is not None:
-                row = connection.execute(
-                    "SELECT p.*, s.group_chat_id AS service_chat, "
-                    "s.group_thread_id AS service_thread FROM schedule_plans p "
-                    "JOIN services s ON s.id=p.service_id "
-                    "WHERE p.service_id=? AND p.month=?", (service_id, month),
-                ).fetchone()
-                if self.schedule_plan_version(self._schedule_plan(row)) != expected_version:
-                    raise ValueError(
-                        "График месяца изменился после предпросмотра — "
-                        "загрузите Excel заново."
-                    )
+            row = connection.execute(
+                "SELECT p.*, s.group_chat_id AS service_chat, "
+                "s.group_thread_id AS service_thread FROM schedule_plans p "
+                "JOIN services s ON s.id=p.service_id "
+                "WHERE p.service_id=? AND p.month=?", (service_id, month),
+            ).fetchone()
+            current = self._schedule_plan(row)
+            if (expected_version is not None
+                    and self.schedule_plan_version(current) != expected_version):
+                raise ValueError(
+                    "График месяца изменился после предпросмотра — "
+                    "загрузите Excel заново."
+                )
+
             if expected_roster_changes is not None:
                 changes = self.excel_roster_changes(
                     service_id, excel_new_tasks, excel_roster_assignments, connection=connection,
@@ -8008,6 +8012,21 @@ class ServiceRegistry:
                 connection=connection, tasks=tasks, approved_slot_days=approved_slot_days,
                 acknowledged_warnings=acknowledged_warnings,
             )
+
+            def assignments_by_slot(assignments):
+                return {
+                    (day, task): sorted(people)
+                    for day, task_slots in (assignments or {}).items()
+                    for task, people in task_slots.items() if people
+                }
+
+            publication_stale = bool(current and current["message_ids"] and (
+                current["republish"] or current["publication_stale"]
+                or assignments_by_slot(current["approved"]) != assignments_by_slot(slots)
+                or current["approved_days"] != days
+                or current["approved_slot_days"] != (approved_slot_days or {})
+                or current["approved_fixed_days"]
+            ))
             values = (
                 json.dumps(dates), json.dumps(tasks, ensure_ascii=False),
                 json.dumps(slots, ensure_ascii=False),
@@ -8017,11 +8036,11 @@ class ServiceRegistry:
                 "INSERT INTO schedule_plans (service_id, month, run_id, "
                 "source, dates_json, tasks_json, slots_json, "
                 "last_served_json, note, edited, approved_json, approved_by, "
-                "approved_at, chat_id, message_id, republish, days_json, "
+                "approved_at, chat_id, message_id, publication_stale, days_json, "
                 "approved_days_json, served_offsets_json, approved_tasks_json, "
                 "approved_slot_days_json, approval_warnings_json, updated_at) "
                 "VALUES (?, ?, NULL, 'excel', ?, ?, ?, '{}', NULL, 0, ?, ?, ?, "
-                "NULL, NULL, 0, ?, ?, ?, ?, ?, ?, ?) "
+                "NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(service_id, month) DO UPDATE SET run_id = NULL, "
                 "source = 'excel', dates_json = excluded.dates_json, "
                 "tasks_json = excluded.tasks_json, "
@@ -8029,6 +8048,7 @@ class ServiceRegistry:
                 "note = NULL, edited = 0, approved_json = excluded.approved_json, "
                 "approved_by = excluded.approved_by, "
                 "approved_at = excluded.approved_at, republish = 0, "
+                "publication_stale = excluded.publication_stale, "
                 "days_json = excluded.days_json, "
                 "approved_days_json = excluded.approved_days_json, "
                 "served_offsets_json = excluded.served_offsets_json, "
@@ -8039,7 +8059,7 @@ class ServiceRegistry:
                 "updated_at = excluded.updated_at",
                 (
                     service_id, month, values[0], values[1], values[2],
-                    values[2], actor_id, now, values[3], values[3],
+                    values[2], actor_id, now, int(publication_stale), values[3], values[3],
                     json.dumps(served_offsets or {}, ensure_ascii=False),
                     values[1],
                     json.dumps(approved_slot_days or {}, ensure_ascii=False),
@@ -8080,7 +8100,7 @@ class ServiceRegistry:
                 # Загруженный из Excel перестаёт быть итоговым: дальше
                 # график — по новому опросу.
                 "source = 'poll', "
-                "republish = 0 WHERE service_id = ? AND month = ?",
+                "republish = 0, publication_stale = 0 WHERE service_id = ? AND month = ?",
                 (service_id, month),
             )
         ids = (
@@ -8137,7 +8157,8 @@ class ServiceRegistry:
                 "approved_fixed_days_json = ?, "
                 "approval_warnings_json = ?, "
                 "republish = CASE WHEN ? IS NULL OR updated_at = ? THEN 0 "
-                "ELSE republish END "
+                "ELSE republish END, publication_stale = CASE WHEN ? IS NULL OR updated_at = ? "
+                "THEN 0 ELSE publication_stale END "
                 "WHERE service_id = ? AND month = ?",
                 (
                     json.dumps(slots, ensure_ascii=False), actor_id,
@@ -8151,7 +8172,7 @@ class ServiceRegistry:
                     json.dumps(approved_slot_days or {}, ensure_ascii=False),
                     json.dumps(approved_fixed_days or {}, ensure_ascii=False),
                     json.dumps(warnings, ensure_ascii=False),
-                    updated_at, updated_at, service_id, month,
+                    updated_at, updated_at, updated_at, updated_at, service_id, month,
                 ),
             )
             if cursor.rowcount == 0:
@@ -8188,10 +8209,12 @@ class ServiceRegistry:
             connection.execute(
                 "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "
                 "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
-                "baseline_json = ? WHERE service_id = ? AND month = ?",
+                "baseline_json = ?, publication_stale = CASE WHEN updated_at = ? "
+                "THEN 0 ELSE publication_stale END "
+                "WHERE service_id = ? AND month = ?",
                 (chat_id, message_ids[0], json.dumps(message_ids), thread_id, target_thread_id,
                  publication_format,
-                 json.dumps(baseline, ensure_ascii=False), service_id, plan["month"]),
+                 json.dumps(baseline, ensure_ascii=False), plan["updated_at"], service_id, plan["month"]),
             )
             self._audit(connection, actor_id, "schedule_plan_published", service_id,
                         {"month": plan["month"]})

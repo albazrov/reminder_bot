@@ -17,7 +17,11 @@ class SchedulePngTest(unittest.TestCase):
                 buffer = BytesIO()
                 Image.new("1", size).save(buffer, format="PNG")
                 self.assertEqual(fits_telegram_photo(buffer.getvalue()), accepted)
-        self.assertFalse(fits_telegram_photo(buffer.getvalue().ljust(10_000_001, b"\0")))
+        buffer = BytesIO()
+        Image.new("1", (200, 200)).save(buffer, format="PNG")
+        png = buffer.getvalue()
+        self.assertTrue(fits_telegram_photo(png.ljust(10_000_000, b"\0")))
+        self.assertFalse(fits_telegram_photo(png.ljust(10_000_001, b"\0")))
 
     def test_week_column_merges_date_blocks_and_centers_the_heading(self):
         labels = []
