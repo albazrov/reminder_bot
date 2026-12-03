@@ -1515,12 +1515,18 @@ class ServiceScreensTest(unittest.TestCase):
         self.plan({"2026-12-06": {"Микшер": ["A"]}}, month="2026-12")
 
         async def run():
+            chooser = await self.press("rdy:automonths:sound:202612")
+            choices = {b.text: b.callback_data for b in self.buttons(chooser)}
+            self.assertEqual(choices["🧮 Авто янв (след)"], "rdy:pfree:sound:202701")
             shown = await self.press("rdy:pfree:sound:202612")
             button = next(b for b in self.buttons(shown) if b.text == "🧮 Авто янв")
             self.assertEqual(button.callback_data, "rdy:pfree:sound:202701")
             self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in self.buttons(shown)))
             await self.press("rdy:pfree:sound:202702")
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-02"))
+            expired = await self.press("rdy:pfree:sound:202611")
+            self.assertIn("текущий или следующий месяц", expired.answer.await_args.args[0])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
         asyncio.run(run())
 
     def test_auto_layout_and_breadcrumb_preserve_draft_and_approved_data(self):

@@ -8389,6 +8389,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             key = plan_month((pending.get("month") or "").replace("-", ""), now)
         else:
             key = plan_month(arg, now)
+        if action == "pfree" and key not in {
+            f"{year:04d}-{number:02d}" for year, number in excel_months()
+        }:
+            await _answer_callback(callback, "⚠️ Выберите текущий или следующий месяц.")
+            return
         if key is None:
             await show_readiness(
                 callback.message, service_id, "⚠️ Экран устарел — откройте график заново",
