@@ -1252,6 +1252,15 @@ class SchedulePlanTest(unittest.TestCase):
         loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, [rehearsal])
         self.assertNotIn(sunday, loaded["missing_dates"])
 
+        new_task = "новая задача"
+        loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, [
+            rehearsal, event(date(2026, 11, 8), (new_task, "Борис")),
+        ], discover_tasks=True)
+        self.assertIn(sunday, loaded["missing_dates"])
+        self.assertNotIn("2026-11-08", loaded["missing_dates"])
+        self.assertEqual(loaded["slots"][sunday]["спевка"], ["Алексей"])
+        self.assertEqual(loaded["slots"]["2026-11-08"][new_task], ["Борис"])
+
     def test_excel_plan_round_trip_with_task_day(self):
         self.registry.set_service_task_day(1001, "sound", "сборка", -4)
         events = [
