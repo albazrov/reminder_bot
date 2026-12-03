@@ -221,6 +221,21 @@ def plan_target_thread(plan: dict) -> int | None:
     return target if target is not None else plan.get("thread_id")
 
 
+def schedule_publications(plan: dict) -> dict[str, dict]:
+    """Return publication references keyed by format, including legacy rows."""
+    publications = {}
+    if plan.get("message_ids") and plan.get("chat_id") is not None:
+        publications[plan.get("publication_format", "text")] = {
+            "message_ids": plan["message_ids"],
+            "chat_id": plan["chat_id"],
+            "thread_id": plan.get("thread_id"),
+            "target_thread_id": plan.get("target_thread_id"),
+        }
+    if additional := plan.get("additional_publication"):
+        publications[additional["format"]] = additional
+    return publications
+
+
 class ReplacementResolutionError(ValueError):
     """Невозможно безопасно сопоставить замену с утверждённым графиком."""
 
@@ -1079,6 +1094,10 @@ class ServiceRegistry:
                  "TEXT NOT NULL DEFAULT 'text' CHECK (schedule_publication_format IN ('text', 'png'))"),
                 ("services", "schedule_publication_show_changes",
                  "INTEGER NOT NULL DEFAULT 1 CHECK (schedule_publication_show_changes IN (0, 1))"),
+                ("services", "schedule_publication_update",
+                 "TEXT NOT NULL DEFAULT 'edit' CHECK (schedule_publication_update IN ('edit', 'new'))"),
+                ("services", "schedule_publication_switch",
+                 "TEXT NOT NULL DEFAULT 'replace' CHECK (schedule_publication_switch IN ('replace', 'add'))"),
                 (
                     "group_reminders", "ttl_hours",
                     "INTEGER CHECK (ttl_hours BETWEEN 1 AND 47)",
@@ -1130,6 +1149,7 @@ class ServiceRegistry:
                 ("schedule_plans", "message_ids_json", "TEXT"),
                 ("schedule_plans", "publication_format",
                  "TEXT NOT NULL DEFAULT 'text' CHECK (publication_format IN ('text', 'png'))"),
+                ("schedule_plans", "additional_publication_json", "TEXT"),
                 ("schedule_plans", "baseline_json", "TEXT"),
                 ("schedule_plans", "thread_id", "INTEGER"),
                 ("schedule_plans", "target_thread_id", "INTEGER"),
@@ -1815,7 +1835,7 @@ class ServiceRegistry:
                 "group_chat_id, group_thread_id, enabled, reminder_days, "
                 "reminder_time, group_template, personal_templates_json, "
                 "group_reminder_ttl_hours, admin_report_template, schedule_publication_format, "
-                "schedule_publication_show_changes "
+                "schedule_publication_show_changes, schedule_publication_update, schedule_publication_switch "
                 "FROM services WHERE archived = 0 ORDER BY id"
             ).fetchall()
             reminders = connection.execute(
@@ -1899,6 +1919,24 @@ class ServiceRegistry:
             if connection.total_changes:
                 self._audit(connection, actor_id, "schedule_publication_show_changes", service_id,
                             {"enabled": enabled})
+
+    def set_schedule_publication_policy(
+        self, actor_id: int, service_id: str, setting: str, value: str,
+    ) -> None:
+        _validate_positive_id(actor_id, "actor_id")
+        allowed = {"update": {"edit", "new"}, "switch": {"replace", "add"}}
+        if value not in allowed.get(setting, ()):
+            raise ValueError("Неизвестный способ обновления графика.")
+        column = f"schedule_publication_{setting}"
+        with self._connection() as connection:
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            cursor = connection.execute(
+                f"UPDATE services SET {column} = ? WHERE id = ? AND {column} != ?",
+                (value, service_id, value),
+            )
+            if cursor.rowcount:
+                self._audit(connection, actor_id, column, service_id, {"value": value})
 
     def list_service_tasks(self, service_id: str, *, connection=None) -> list[dict]:
         """Задачи в порядке показа, включая выключенные для настройки."""
@@ -7573,6 +7611,9 @@ class ServiceRegistry:
             json.loads(message_ids) if message_ids
             else [plan["message_id"]] if plan.get("message_id") else []
         )
+        additional = plan.pop("additional_publication_json", None)
+        if additional is not None:
+            plan["additional_publication"] = json.loads(additional)
         baseline = plan.pop("baseline_json", None)
         plan["baseline"] = json.loads(baseline) if baseline else None
         # Чат или тема служения сменились (/here) — опубликованный график
@@ -8119,7 +8160,8 @@ class ServiceRegistry:
         {chat_id, message_ids}; None — утверждённого не было."""
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT chat_id, message_id, message_ids_json "
+                "SELECT chat_id, message_id, message_ids_json, publication_format, "
+                "additional_publication_json "
                 "FROM schedule_plans WHERE service_id = ? AND month = ? "
                 "AND approved_json IS NOT NULL",
                 (service_id, month),
@@ -8144,7 +8186,11 @@ class ServiceRegistry:
             json.loads(row["message_ids_json"]) if row["message_ids_json"]
             else [row["message_id"]] if row["message_id"] else []
         )
-        return {"chat_id": row["chat_id"], "message_ids": ids}
+        previous = {"chat_id": row["chat_id"], "message_ids": ids}
+        if row["additional_publication_json"]:
+            previous["publication_format"] = row["publication_format"]
+            previous["additional_publication"] = json.loads(row["additional_publication_json"])
+        return previous
 
     def approve_schedule_plan(
         self,
@@ -8166,6 +8212,7 @@ class ServiceRegistry:
         target_thread_id: int | None = None,
         acknowledged_warnings: list[str] | None = None,
         publication_format: str = "text",
+        additional_publication: dict | None = None,
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -8188,6 +8235,7 @@ class ServiceRegistry:
                 "approved_tasks_json = tasks_json, "
                 "approved_at = ?, chat_id = ?, message_id = ?, "
                 "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
+                "additional_publication_json = ?, "
                 "baseline_json = COALESCE(?, baseline_json), "
                 "approved_days_json = ?, served_offsets_json = ?, "
                 "approved_slot_days_json = ?, "
@@ -8202,6 +8250,7 @@ class ServiceRegistry:
                     _utc_now(), chat_id, message_id,
                     json.dumps(message_ids) if message_ids else None,
                     thread_id, target_thread_id, publication_format,
+                    json.dumps(additional_publication) if additional_publication else None,
                     json.dumps(baseline, ensure_ascii=False)
                     if baseline is not None else None,
                     json.dumps(days or {}, ensure_ascii=False),
@@ -8224,13 +8273,14 @@ class ServiceRegistry:
         self, actor_id: int, service_id: str, plan: dict, *, chat_id: int,
         message_ids: list[int], thread_id: int | None,
         target_thread_id: int | None, baseline: dict, publication_format: str = "text",
+        additional_publication: dict | None = None,
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
         publication_fields = (
             "approved", "approved_at", "approved_tasks", "approved_days",
             "approved_slot_days", "approved_fixed_days", "approval_warnings",
             "chat_id", "message_ids", "thread_id", "target_thread_id", "baseline",
-            "publication_format",
+            "publication_format", "additional_publication",
         )
         with self._connection(notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -8241,16 +8291,18 @@ class ServiceRegistry:
             ).fetchone()
             current = self._schedule_plan(row)
             if (current is None or current["approved"] is None
-                    or any(current[key] != plan[key] for key in publication_fields)):
+                    or any(current.get(key) != plan.get(key) for key in publication_fields)):
                 raise ValueError("График изменился. Откройте предпросмотр заново.")
             connection.execute(
                 "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "
                 "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
+                "additional_publication_json = ?, "
                 "baseline_json = ?, publication_stale = CASE WHEN updated_at = ? "
                 "THEN 0 ELSE publication_stale END "
                 "WHERE service_id = ? AND month = ?",
                 (chat_id, message_ids[0], json.dumps(message_ids), thread_id, target_thread_id,
                  publication_format,
+                 json.dumps(additional_publication) if additional_publication else None,
                  json.dumps(baseline, ensure_ascii=False), plan["updated_at"], service_id, plan["month"]),
             )
             self._audit(connection, actor_id, "schedule_plan_published", service_id,
