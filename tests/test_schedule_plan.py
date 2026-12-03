@@ -867,6 +867,29 @@ class SchedulePlanTest(unittest.TestCase):
         _, _, blocks = render.call_args.args
         self.assertEqual(blocks[0][1], [["Тёзка"], ["Тёзка"]])
 
+    def test_reimport_marks_cleaning_post_stale_when_staffing_requirement_changes(self):
+        service_id, month, day = "office_cleaning", "2026-12", "2026-12-06"
+        self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
+        service = self.registry.get_service(service_id)
+        task = service["name"]
+
+        def import_plan(needed):
+            return self.registry.import_excel_plan(
+                1001, service_id, month, dates=[day],
+                tasks=[{"name": task, "needed": needed, "max": 2}],
+                slots={day: {task: ["Анна"]}}, days={},
+            )
+
+        plan = import_plan(1)
+        asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, service, plan, 1001, LOG, 4096, approved_only=True,
+        ))
+        self.assertFalse(import_plan(1)["dirty"])
+        changed = import_plan(2)
+        self.assertTrue(changed["dirty"])
+        self.assertEqual(changed["message_ids"], [11])
+        self.assertIn("1 из 2", schedule_plan.approved_publication_preview(self.registry, service, changed))
+
     def test_office_png_shows_only_actual_days_from_excel(self):
         service_id, month = "office_cleaning", "2026-12"
         self.registry.set_group_chat(1001, service_id, -1005556, enabled=True)
