@@ -690,12 +690,28 @@ def person_day(person: dict | None, day: str, plan: dict | None = None,
     )
 
 
+def _sunday_only(plan: dict, by_key: dict, day: str, window: tuple[int, int]) -> bool:
+    """A Sunday-only schedule needs a date heading even with explicit zero offsets."""
+    if window != (0, 0) or date.fromisoformat(day).weekday() != 6:
+        return False
+    own = task_days(plan)
+    return (
+        all(own.get(task["name"], task.get("default_day")) in (None, 0) for task in plan["tasks"])
+        and all(
+            slot_offset(plan, by_key.get(key) or {"key": key}, day, task) in (None, 0)
+            for task, keys in plan["slots"].get(day, {}).items() for key in keys
+        )
+    )
+
+
 def date_header(plan: dict, by_key: dict, day: str,
                 window: tuple[int, int]) -> tuple[str, bool]:
-    """Заголовок даты и скрывать ли дни у людей. У всех поставленных один
-    и тот же свой день — он в скобках у даты («29.11 (чт 26.11)»), у имён
+    """Заголовок даты и скрывать ли дни у людей. Для общего воскресенья
+    показывается одна дата. У всех поставленных один и тот же свой день — он в скобках у даты («29.11 (чт 26.11)»), у имён
     не повторяется; у всех свои, но разные — дата без периода; иначе —
     дата с окном служения."""
+    if _sunday_only(plan, by_key, day, window):
+        return _weekday_date(date.fromisoformat(day)), True
     offsets = {
         slot_offset(plan, by_key.get(key) or {"key": key}, day, task)
         for task, keys in plan["slots"].get(day, {}).items() for key in keys
@@ -790,7 +806,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
     )
-    if weekly:
+    if weekly and not _sunday_only(plan, by_key, day, window):
         title, groups = week_groups(plan, day, window)
         lines = [f"🗓 {title}"]
         for label, offset, tasks in groups:
@@ -1183,6 +1199,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
     by_key = {person["key"]: person for person in people}
     if update is None:
         update = plan["approved"] is not None
+    update = update and service.get("schedule_publication_show_changes", True)
     change_plan = plan
     if display_days is not None:
         plan = {**plan, "days": display_days}
@@ -1209,7 +1226,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
                 plan, day, by_key, links, window, lambda *_: "", empty=empty,
             )]
             continue
-        if weekly:
+        if weekly and not _sunday_only(plan, by_key, day, window):
             # У задач свои дни (спевка — ср): неделя, под ней дни и задачи.
             title, groups = week_groups(plan, day, window)
             lines += ["", f"🗓 {title}"]
@@ -2548,6 +2565,7 @@ async def publish(
     approved_only: bool = False,
     expected_text: str | None = None,
     png_data: bytes | None = None,
+    expected_png_title: str | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2559,13 +2577,16 @@ async def publish(
     mode = "png" if png_data is not None else "text"
     media = None
     settings = registry.get_readiness_settings(service["id"])
+    show_changes = service.get("schedule_publication_show_changes", True)
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
         if len(png_data) > 50_000_000:
             raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
         update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
-        title = publication_title(service, plan["month"], update, settings)
+        title = publication_title(service, plan["month"], update and show_changes, settings)
+        if expected_png_title is not None and title != expected_png_title:
+            raise ValueError("Заголовок изменился. Откройте предпросмотр заново.")
         caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
         continuation = "\n".join(rest)
         media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
@@ -2618,7 +2639,10 @@ async def publish(
     sent: list[int] = []
     if edited:
         message_ids = old_ids
-        notice = None if approved_only else update_notice(service, display_plan, people, settings)
+        notice = (
+            update_notice(service, display_plan, people, settings)
+            if not approved_only and show_changes else None
+        )
         if notice:
             try:
                 await send_to_service_group(

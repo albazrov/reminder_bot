@@ -1077,6 +1077,8 @@ class ServiceRegistry:
                 ),
                 ("services", "schedule_publication_format",
                  "TEXT NOT NULL DEFAULT 'text' CHECK (schedule_publication_format IN ('text', 'png'))"),
+                ("services", "schedule_publication_show_changes",
+                 "INTEGER NOT NULL DEFAULT 1 CHECK (schedule_publication_show_changes IN (0, 1))"),
                 (
                     "group_reminders", "ttl_hours",
                     "INTEGER CHECK (ttl_hours BETWEEN 1 AND 47)",
@@ -1812,7 +1814,8 @@ class ServiceRegistry:
                 "SELECT id, name, aliases_json, assignment_layout, "
                 "group_chat_id, group_thread_id, enabled, reminder_days, "
                 "reminder_time, group_template, personal_templates_json, "
-                "group_reminder_ttl_hours, admin_report_template, schedule_publication_format "
+                "group_reminder_ttl_hours, admin_report_template, schedule_publication_format, "
+                "schedule_publication_show_changes "
                 "FROM services WHERE archived = 0 ORDER BY id"
             ).fetchall()
             reminders = connection.execute(
@@ -1848,6 +1851,7 @@ class ServiceRegistry:
                 # Compatibility alias; both keys use the canonical table.
                 "reminders": group_reminders,
                 "enabled": bool(row["enabled"]),
+                "schedule_publication_show_changes": bool(row["schedule_publication_show_changes"]),
                 "personal_templates": (
                     json.loads(row["personal_templates_json"])
                     if row["personal_templates_json"]
@@ -1879,6 +1883,22 @@ class ServiceRegistry:
             )
             self._audit(connection, actor_id, "schedule_publication_format", service_id,
                         {"format": mode})
+
+    def set_schedule_publication_show_changes(
+        self, actor_id: int, service_id: str, enabled: bool,
+    ) -> None:
+        _validate_positive_id(actor_id, "actor_id")
+        with self._connection() as connection:
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            connection.execute(
+                "UPDATE services SET schedule_publication_show_changes = ? "
+                "WHERE id = ? AND schedule_publication_show_changes != ?",
+                (enabled, service_id, enabled),
+            )
+            if connection.total_changes:
+                self._audit(connection, actor_id, "schedule_publication_show_changes", service_id,
+                            {"enabled": enabled})
 
     def list_service_tasks(self, service_id: str, *, connection=None) -> list[dict]:
         """Задачи в порядке показа, включая выключенные для настройки."""

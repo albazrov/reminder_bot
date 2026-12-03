@@ -7465,14 +7465,22 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.pin_chat_message = AsyncMock()
             self.context.bot.edit_message_text = AsyncMock()
             screen = await press("rdy:month:sound", "on_readiness")
-            publish_menu = await press(buttons(screen)["📤 Отправить график"])
+            publish_menu = await press(buttons(screen)["📤 Отправить"])
             actions = buttons(publish_menu)
-            current = actions["📤 Отправить ноябрь"]
-            self.assertEqual(actions["📤 Отправить декабрь"], "spub:open:sound:202612")
+            self.assertIn("› График › Отправить", publish_menu.message.answer.await_args.args[0])
+            markup = publish_menu.message.answer.await_args.kwargs["reply_markup"]
+            self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
+                ["Ноябрь", "Декабрь"], ["⬅️ Назад", "❓ Справка"],
+            ])
+            help_screen = await press(actions["❓ Справка"])
+            self.assertIn("› Отправить › Справка", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(buttons(help_screen)["⬅️ Назад"], buttons(screen)["📤 Отправить"])
+            current = actions["Ноябрь"]
+            self.assertEqual(actions["Декабрь"], "spub:open:sound:202612")
             empty = await press(current)
             self.assertIn("Утверждённого графика", empty.message.answer.await_args.args[0])
             self.assertNotIn("📤 Отправить", buttons(empty))
-            empty_next = await press(actions["📤 Отправить декабрь"])
+            empty_next = await press(actions["Декабрь"])
             self.assertEqual(buttons(empty_next)["⬅️ К графику"], "rdy:month:sound:202612.0")
 
             dates = ["2026-11-01", "2026-11-29"]
@@ -7507,7 +7515,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_message.assert_awaited_once()
             self.assertEqual(self.context.bot.edit_message_text.await_args.kwargs["message_id"], 31)
             approve("Алексей", "2026-12", ["2026-12-06", "2026-12-27"])
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             self.assertIn("27.12", december.message.answer.await_args.args[0])
             self.assertIn("📤 Отправить", buttons(december))
             self.assertEqual(buttons(december)["⬅️ К графику"], "rdy:month:sound:202612.0")
@@ -7518,7 +7526,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             returned = await press(buttons(help_screen)["⬅️ К графику"], "on_readiness")
             self.assertIn("декабрь 2026", returned.message.answer.await_args.args[0])
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             fallback = await press(
                 buttons(december)["🔄 Обновить в чате"],
                 answer_errors=[RuntimeError("admin dialog failed"), None],
@@ -7531,7 +7539,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Не удалось открыть график", result)
             self.assertEqual(self.context.bot.send_message.await_count, 2)
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             newer = None
 
             async def open_newer_screen(message, logger, **kwargs):
@@ -7548,7 +7556,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             failed.message.answer.assert_awaited_once_with("⚠️ old failure", parse_mode=None)
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
 
             async def publish_and_leave(*args, **kwargs):
                 nonlocal newer
@@ -7563,8 +7571,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
             newer = await press(buttons(newer)["⬅️ К графику"], "on_readiness")
 
-            settings = await press(buttons(newer)["⚙️ Вид отправки"])
-            self.assertIn("✅ Текстовый", buttons(settings))
+            settings = await press(buttons(newer)["⚙️ Вид"])
+            markup = settings.message.answer.await_args.kwargs["reply_markup"]
+            self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
+                ["✅ Текст", "Картинка"],
+                ["Показать изменения · да"],
+                ["⬅️ Назад", "❓ Справка"],
+            ])
+            help_screen = await press(buttons(settings)["❓ Справка"])
+            self.assertIn("› Вид отправки › Справка", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(buttons(help_screen)["⬅️ Назад"], buttons(newer)["⚙️ Вид"])
             changed = await press(next(data for data in buttons(settings).values()
                                        if data.endswith(".png")))
             self.assertIn("✅ Картинка", buttons(changed))
@@ -7577,7 +7593,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_document.reset_mock()
             self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
             self.context.bot.edit_message_media = AsyncMock()
-            closed = await press(actions["📤 Отправить декабрь"], message_id=9300)
+            closed = await press(actions["Декабрь"], message_id=9300)
             services = self.message(67890, "/services")
             services.answer.return_value = SimpleNamespace(message_id=9301)
             await self.message_handler("on_services")(services)
@@ -7587,7 +7603,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 stale.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
 
-            active = await press(actions["📤 Отправить декабрь"], message_id=9302)
+            active = await press(actions["Декабрь"], message_id=9302)
 
             @asynccontextmanager
             async def navigate_while_waiting(service_id):
@@ -7604,7 +7620,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 delayed.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
 
-            png_preview = await press(actions["📤 Отправить декабрь"], message_id=9304)
+            png_preview = await press(actions["Декабрь"], message_id=9304)
             destination, preview_file = self.context.bot.send_document.await_args.args
             state = inspect.getclosurevars(self.callback_handler("on_schedule_publication")).nonlocals
             preview_state = state["pending_inputs"][67890]
@@ -7625,7 +7641,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             plan = self.registry.get_schedule_plan("sound", "2026-12")
             self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [55]))
 
-            png_preview = await press(actions["📤 Отправить декабрь"])
+            png_preview = await press(actions["Декабрь"])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             edit = self.context.bot.edit_message_media.await_args.kwargs
             self.assertEqual(edit["message_id"], 55)
@@ -7637,10 +7653,34 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 method=None, message="message to edit not found",
             )
             self.context.bot.send_photo.return_value = SimpleNamespace(message_id=56)
-            png_preview = await press(actions["📤 Отправить декабрь"])
+            self.registry.set_readiness_settings(
+                67890, "sound", plan_title_template="График на {month}\nУведомления настроены.",
+            )
+            settings = await press(buttons(newer)["⚙️ Вид"], message_id=9401)
+            disable_changes = buttons(settings)["Показать изменения · да"]
+            settings = await press(disable_changes, source_id=9401, message_id=9402)
+            self.assertIn("Показать изменения · нет", buttons(settings))
+            self.assertTrue(self.registry.get_service("kitchen")["schedule_publication_show_changes"])
+            png_preview = await press(actions["Декабрь"])
+            self.assertIn("График на декабрь 2026\nУведомления настроены.",
+                          png_preview.message.answer.await_args.args[0])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12")["message_ids"], [56])
             self.assertEqual(self.context.bot.send_photo.await_count, 2)
+            self.assertEqual(self.context.bot.send_photo.await_args.kwargs["caption"],
+                             "График на декабрь 2026\nУведомления настроены.")
+            settings = await press(buttons(newer)["⚙️ Вид"], message_id=9403)
+            await press(buttons(settings)["Показать изменения · нет"], source_id=9403)
+            await press("rdy:month:sound:202612.0", "on_readiness", message_id=9404)
+            active_graph = state["pending_inputs"][67890]
+            stale = await press(disable_changes, source_id=9401)
+            self.assertIn("Откройте настройки отправки заново", stale.answer.await_args.args[0])
+            self.assertTrue(self.registry.get_service("sound")["schedule_publication_show_changes"])
+            self.assertIs(state["pending_inputs"][67890], active_graph)
+            with patch("bot.handlers.datetime", wraps=datetime) as december_clock:
+                december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
+                december_menu = await press("spub:months:sound:202612")
+                self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
@@ -7669,13 +7709,95 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             month = datetime.now(self.context.timezone).strftime("%Y%m")
             source = 100
             for index in range(12):
-                graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
-                source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+                service = ("sound", "kitchen", "office_cleaning")[index % 3]
+                graph = await press("on_readiness", f"rdy:month:{service}:{month}.0", source)
+                self.assertEqual(self.context.bot.send_document.await_count, index)
+                await asyncio.gather(*(
+                    press("on_graph_png", f"gpng:{service}:{month}", graph) for _ in range(2)
+                ))
+                self.assertEqual(self.context.bot.send_document.await_count, index + 1)
+                source = await press("on_schedule_publication", f"spub:settings:{service}:{month}", graph)
                 mode = "png" if index % 2 else "text"
-                source = await press("on_schedule_publication", f"spub:set:sound:{month}.{mode}", source)
-                self.assertEqual(self.registry.get_service("sound")["schedule_publication_format"], mode)
+                source = await press("on_schedule_publication", f"spub:set:{service}:{month}.{mode}", source)
+                self.assertEqual(self.registry.get_service(service)["schedule_publication_format"], mode)
                 self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2000 + index)
-            self.assertEqual(self.context.bot.send_document.await_count, 12)
+                await press("on_graph_png", f"gpng:{service}:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, index + 1)
+
+            started = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def upload_then_leave(*args, **kwargs):
+                started.set()
+                await finish.wait()
+                return SimpleNamespace(message_id=2099)
+
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.side_effect = upload_then_leave
+            upload = asyncio.create_task(press("on_graph_png", f"gpng:sound:{month}", graph))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            uploads = self.context.bot.send_document.await_count
+            deletion_allowed = False
+
+            async def delete_late(*, chat_id, message_id):
+                if message_id == 2099 and not deletion_allowed:
+                    raise TelegramAPIError(method=None, message="try again later")
+
+            with patch.object(self.context.bot, "delete_message", side_effect=delete_late):
+                source = await press("on_service_selected", "service:service_settings:sound", graph)
+                reopened = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+                await press("on_graph_png", f"gpng:sound:{month}", reopened)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads)
+                finish.set()
+                await upload
+                source = await press("on_service_selected", "service:service_settings:sound", reopened)
+                reopened = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+                await press("on_graph_png", f"gpng:sound:{month}", reopened)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads)
+
+                deletion_allowed = True
+                self.context.bot.send_document.side_effect = None
+                self.context.bot.send_document.return_value = SimpleNamespace(message_id=2104)
+                await press("on_graph_png", f"gpng:sound:{month}", reopened)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)
+                source = await press("on_service_selected", "service:service_settings:sound", reopened)
+                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2099)
+                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2104)
+
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.side_effect = None
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2100)
+            with patch.object(self.registry, "is_super_admin", side_effect=[
+                True, True, sqlite3.OperationalError("database unavailable"),
+            ]):
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+            self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2100)
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2101)
+            await press("on_graph_png", f"gpng:sound:{month}", graph)
+            source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+            self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2101)
+
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2102)
+            uploads = self.context.bot.send_document.await_count
+            delete_attempts = iter((False, False, True))
+
+            async def delete_with_retry(*, chat_id, message_id):
+                if message_id == 2102 and not next(delete_attempts):
+                    raise TelegramAPIError(method=None, message="try again later")
+
+            with patch.object(self.context.bot, "delete_message", side_effect=delete_with_retry):
+                with patch.object(self.registry, "is_super_admin", side_effect=[
+                    True, True, sqlite3.OperationalError("database unavailable"),
+                ]):
+                    await press("on_graph_png", f"gpng:sound:{month}", graph)
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)
+                self.context.bot.send_document.return_value = SimpleNamespace(message_id=2103)
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads + 2)
+                source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2103)
 
             # Two taps from the same settings screen can both finish sending a menu.
             data = f"spub:settings:sound:{month}"
@@ -7870,7 +7992,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             screen = await press("rdy:month:sound")
             rows = screen.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
-            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📊 Сводка"])
+            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
             self.assertEqual(auto, f"rdy:pfree:sound:{month}")
             built = await press(auto)

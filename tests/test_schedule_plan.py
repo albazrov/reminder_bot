@@ -450,6 +450,21 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertFalse(fifth["pinned"])
         self.assertFalse(fifth["dirty"])
 
+        self.registry.set_schedule_publication_show_changes(1001, "sound", False)
+        self.bot.send_message.reset_mock()
+        self.bot.edit_message_text.reset_mock()
+        self.bot.edit_message_text.side_effect = None
+        slots = fifth["slots"]
+        slots["2026-11-29"]["звук"] = ["Борис"]
+        changed = self.registry.set_schedule_slots(1001, "sound", "2026-11", slots)
+        sixth = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), changed, 1001, LOG, 4096,
+        ))
+        self.assertFalse(sixth["dirty"])
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertNotIn("Изменения:", self.bot.edit_message_text.await_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
     def test_failed_save_keeps_previous_publication(self):
         """Утверждение не сохранилось — прежняя публикация не удаляется:
         в базе ещё её id."""
@@ -685,6 +700,17 @@ class SchedulePlanTest(unittest.TestCase):
         self.bot.edit_message_text.side_effect = TelegramBadRequest(
             method=None, message="message to edit not found",
         )
+        self.registry.set_schedule_publication_show_changes(1001, "sound", False)
+        self.registry.set_readiness_settings(
+            1001, "sound",
+            plan_title_template="График\nУведомления настроены.",
+            plan_update_template="График обновлён",
+        )
+        preview = schedule_plan.approved_publication_preview(self.registry, self.service(), updated)
+        self.assertIn("Уведомления настроены.", preview)
+        self.assertIn("Борис", plain_text(preview))
+        self.assertNotIn("обновлён", preview)
+        self.assertNotIn("Изменения:", preview)
         self.bot.send_message.return_value = SimpleNamespace(message_id=51)
         callback = unittest.mock.Mock(side_effect=RuntimeError("notification failed"))
         with (
@@ -693,12 +719,13 @@ class SchedulePlanTest(unittest.TestCase):
         ):
             recreated = asyncio.run(schedule_plan.publish(
                 self.bot, self.registry, self.service(), updated, 1001, LOG, 4096,
-                approved_only=True,
+                approved_only=True, expected_text=preview,
             ))
         callback.assert_called_once_with()
         self.assertFalse(recreated["publication_edited"])
         self.assertEqual(recreated["message_ids"], [51])
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
+        self.assertEqual(self.bot.send_message.await_args.args[1], render_screen_chunks(preview)[0])
         self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
 
     def test_photo_publication_keeps_long_notification_text_and_updates_all_parts(self):
@@ -2586,6 +2613,35 @@ class SchedulePlanTest(unittest.TestCase):
             [(date(2026, 11, 8), "Незнакомец")],
         )
 
+    def test_sunday_only_kitchen_has_one_date_heading_in_draft_and_publication(self):
+        day = "2026-12-06"
+        plan = {
+            "service_id": "kitchen", "month": "2026-12", "dates": [day], "approved": None,
+            "tasks": [
+                {"name": "старший", "needed": 1, "day": 0},
+                {"name": "в смене", "needed": 1, "default_day": 0},
+            ],
+            "slots": {day: {"старший": ["Анна"], "в смене": ["Борис"]}},
+            "days": {},
+        }
+
+        def texts():
+            return [
+                "\n".join(schedule_plan.plan_day_lines(plan, day, {}, {}, (0, 0), lambda *_: "")),
+                schedule_plan.publication_text({"name": "Кухня"}, plan, []),
+            ]
+
+        for text in texts():
+            self.assertEqual(text.count("вс 06.12"), 1)
+            self.assertIn("🗓 вс 06.12", text)
+            self.assertNotIn("Неделя", text)
+            self.assertIn("Анна", text)
+            self.assertIn("Борис", text)
+        plan["days"][day] = {"Борис": 1}
+        for text in texts():
+            self.assertIn("🗓 Неделя 30.11–06.12", text)
+            self.assertIn("пн 07.12", text)
+
     @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
     def test_task_day_shows_plan_by_weeks(self, _current_month):
         plan = self.draft()
@@ -2858,7 +2914,7 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("📋 ЗВУК › График › Опрос › ноябрь 2026", text)
         self.assertIn("📝 Черновик", text)
         self.assertIn("Ответили 3 из 4", text)
-        self.assertIn("🗓 01.11", text)
+        self.assertIn("🗓 вс 01.11", text)
         self.assertIn("👥 Нагрузка (дней служения в месяце):", text)
         # Глеб отметил 01 и 08 — подряд не ставится, 01.11 у Дмитрия.
         self.assertIn("   3 — Дмитрий (без Telegram)", text)
@@ -2871,7 +2927,7 @@ class SchedulePlanTest(unittest.TestCase):
         summary.answered["Алексей"] = [alex_option]
         summary.available["Алексей"] = [alex_option]
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        sound_week = text.split("🗓 08.11", 1)[1].split("🗓 15.11", 1)[0]
+        sound_week = text.split("🗓 вс 08.11", 1)[1].split("🗓 вс 15.11", 1)[0]
         self.assertIn("🎚️ звук\n      • Алексей\n", sound_week)
         self.assertNotIn(
             "⚠️ не отметил(а)",
@@ -2905,7 +2961,7 @@ class SchedulePlanTest(unittest.TestCase):
         # Ответивший на неотмеченной дате (решение 16) — «°» и сноска.
         plan["slots"][day] = {"звук": ["Борис"], "сборка": []}
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        self.assertIn("🗓 01.11\n   🎚️ звук\n      • Борис\n", text)
+        self.assertIn("🗓 вс 01.11\n   🎚️ звук\n      • Борис\n", text)
         self.assertIn("• Борис°", text)
         self.assertIn("° не отмечал(а) эту дату в опросе", text)
 
