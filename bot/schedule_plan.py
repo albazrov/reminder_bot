@@ -13,12 +13,12 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
 from io import BytesIO
 
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import ReplyParameters
+from aiogram.types import BufferedInputFile, InputMediaDocument, InputMediaPhoto, ReplyParameters
 
 from .excel_parser import ServiceAssignment, ServiceEvent, _schedule_sheet_name
 from .group_send import send_to_service_group
@@ -49,7 +49,7 @@ from .services import (
     sort_tasks_for_display,
 )
 from .ui import (
-    plain_text, render_screen_chunks, send_telegram_screen, user_link,
+    plain_text, render_screen_chunks, screen_text_chunks, send_telegram_screen, user_link,
 )
 
 
@@ -186,6 +186,45 @@ def display_tasks(plan: dict) -> list[dict]:
     return sort_tasks_for_display(
         plan["tasks"], plan["service_id"], name=lambda task: task["name"],
     )
+
+
+def visible_schedule(registry, plan: dict) -> dict:
+    """Keep disabled tasks out of rendered schedules without changing saved assignments."""
+    hidden = {
+        normalized_name(name)
+        for task in registry.list_service_tasks(plan["service_id"]) if not task["enabled"]
+        for name in (task["name"], *task["aliases"])
+    }
+    if not hidden:
+        return plan
+
+    def visible(task: str) -> bool:
+        return normalized_name(task) not in hidden
+
+    def filter_slots(slots: dict) -> dict:
+        return {day: {task: names for task, names in tasks.items() if visible(task)}
+                for day, tasks in slots.items()}
+
+    def filter_days(days: dict) -> dict:
+        return {day: {key: value for key, value in offsets.items()
+                      if (task := split_day_key(key)[1]) is None or visible(task)}
+                for day, offsets in days.items()}
+
+    result = dict(plan)
+    for field in ("tasks", "approved_tasks"):
+        if plan.get(field) is not None:
+            result[field] = [task for task in plan[field] if visible(task["name"])]
+    for field in ("slots", "approved", "approved_slot_days", "approved_fixed_days"):
+        if plan.get(field) is not None:
+            result[field] = filter_slots(plan[field])
+    for field in ("days", "approved_days"):
+        if plan.get(field) is not None:
+            result[field] = filter_days(plan[field])
+    if baseline := plan.get("baseline"):
+        result["baseline"] = {
+            **baseline, "slots": filter_slots(baseline["slots"]), "days": filter_days(baseline["days"]),
+        }
+    return result
 
 
 def free_run(service_id: str, year: int, month: int) -> dict:
@@ -353,6 +392,17 @@ WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 
 def _weekday_date(day: date) -> str:
     return f"{WEEKDAYS[day.weekday()]} {day:%d.%m}"
+
+
+def _cleaning_date(start: date, end: date | None = None) -> str:
+    months = ("янв.", "февр.", "мар.", "апр.", "мая", "июня", "июля",
+              "авг.", "сент.", "окт.", "нояб.", "дек.")
+    first = f"{start.day} {months[start.month - 1]}"
+    if end is None or end == start:
+        return first
+    if start.month == end.month and start.year == end.year:
+        return f"{start.day}–{end.day} {months[end.month - 1]}"
+    return f"{first} – {end.day} {months[end.month - 1]}"
 
 
 def day_label(day: str, window: tuple[int, int] = (0, 0)) -> str:
@@ -664,9 +714,46 @@ def window_of(registry, service_id: str) -> tuple[int, int]:
     return settings["day_from"], settings["day_to"]
 
 
+def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
+                         empty: str) -> Iterator[list[str]]:
+    task = plan["tasks"][0]
+    sunday = date.fromisoformat(day)
+    window = task.get("window")
+    start, end = window or (0, 0)
+    keys = plan["slots"].get(day, {}).get(task["name"], [])
+    groups: dict[int | None, list[str]] = {}
+    for key in keys:
+        person = by_key.get(key) or {"key": key}
+        offset = (
+            specified_slot_offset(plan, person, day, task["name"]) if window
+            else slot_offset(plan, person, day, task["name"]) or 0
+        )
+        groups.setdefault(offset, []).append(names.get(key, key) + mark(key, day, task["name"]))
+    if not groups:
+        groups[None if window else 0] = []
+    ordered = sorted(groups, key=lambda offset: start if offset is None else offset)
+    for offset in ordered:
+        label = (
+            _cleaning_date(sunday + timedelta(days=start), sunday + timedelta(days=end))
+            if offset is None else _cleaning_date(sunday + timedelta(days=offset))
+        )
+        if not window and offset == 0:
+            label = _short(day)
+        lines = [f"🗓 {label}"]
+        lines.extend([f"   • {name}" for name in groups[offset]] or [f"   {empty}"])
+        if offset == ordered[-1] and 0 < len(keys) < task["needed"]:
+            lines.append(f"   ⚠️ {len(keys)} из {task['needed']}")
+        yield lines
+
+
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
                    empty: str = "⚠️ никого") -> list[str]:
+    if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
+        return [
+            line for block in _cleaning_day_blocks(plan, day, by_key, names, mark, empty)
+            for line in block
+        ]
     if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
         task = plan["tasks"][0]
         keys = plan["slots"].get(day, {}).get(task["name"], [])
@@ -1088,12 +1175,17 @@ def _people_lines(head: str, keys: list[str], indent: str, empty: str,
 
 def publication_text(service: dict, plan: dict, people: list[dict],
                      window: tuple[int, int] = (0, 0),
-                     settings: dict | None = None) -> str:
+                     settings: dict | None = None, *,
+                     update: bool | None = None, display_days: dict | None = None) -> str:
     """Утверждённый график для чата служения (с упоминаниями): дата, под
     ней задачи, под задачей — каждый человек на своей строке. При
     обновлении под графиком — все изменения с первой публикации."""
     by_key = {person["key"]: person for person in people}
-    update = plan["approved"] is not None
+    if update is None:
+        update = plan["approved"] is not None
+    change_plan = plan
+    if display_days is not None:
+        plan = {**plan, "days": display_days}
     empty = phrase(settings, "empty")
 
     def link(key: str) -> str:
@@ -1109,7 +1201,9 @@ def publication_text(service: dict, plan: dict, people: list[dict],
         task.get("default_day") is not None for task in plan["tasks"]
     )
     for day in plan["dates"]:
-        if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
+        if len(plan["tasks"]) == 1 and (
+            "window" in plan["tasks"][0] or plan.get("service_id") == "office_cleaning"
+        ):
             links = {key: link(key) for key in by_key}
             lines += ["", *plan_day_lines(
                 plan, day, by_key, links, window, lambda *_: "", empty=empty,
@@ -1171,11 +1265,11 @@ def publication_text(service: dict, plan: dict, people: list[dict],
     if plan.get("approval_warnings"):
         lines += ["", "⚠️ Утверждено с предупреждениями:"] + plan["approval_warnings"]
     if update:
-        baseline = published_baseline(plan)
+        baseline = published_baseline(change_plan)
         changes = change_lines(
-            plan, people, baseline["slots"], baseline["days"], settings,
+            change_plan, people, baseline["slots"], baseline["days"], settings,
             days_changed=bool(
-                plan.get("republish") or baseline.get("days_changed")
+                change_plan.get("republish") or baseline.get("days_changed")
             ),
         )
         if changes:
@@ -1629,6 +1723,184 @@ def range_assignment_roles(
     return roles
 
 
+def _range_overview_entries(
+    registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
+    draft: bool, bounds: tuple[date, date] | None = None,
+) -> Iterator[tuple[date, list[str]]]:
+    """Render saved weekly ranges with the same replacements for text and PNG."""
+    task = shown_tasks[0]["name"]
+    window = tuple(shown_tasks[0]["window"])
+    original_slots = plan["slots"] if draft else plan["approved"]
+    fixed = (
+        approved_fixed_days(plan, people) if draft
+        else plan.get("approved_fixed_days") or {}
+    )
+    source_plan = {
+        **plan,
+        "slots": original_slots,
+        "tasks": shown_tasks,
+        "days": (plan.get("days") if draft else plan.get("approved_days")) or {},
+    }
+    if not draft and not fixed and source_plan["days"]:
+        fixed = approved_fixed_days(source_plan, [])
+    source_people_by_key = {person["key"]: person for person in people}
+    for sunday in plan["dates"]:
+        source_day = date.fromisoformat(sunday)
+        start, end = (
+            source_day + timedelta(days=window[0]),
+            source_day + timedelta(days=window[1]),
+        )
+        people_by_key = {
+            person["key"]: {**person, "day_offset": None}
+            for person in people
+        }
+        explicit = fixed.get(sunday, {}).get(task, {})
+        keys: list[str] = []
+        days = {}
+        represented: dict[date, set[tuple]] = {}
+        rendered_keys: dict[tuple, str] = {}
+        moments = task_moments(
+            source_plan, source_people_by_key, sunday, task,
+            approved=not draft,
+        )
+        if bounds is not None:
+            first, last = bounds
+            if (end < first or start > last) and not any(
+                original_key in explicit and first <= moment <= last
+                for moment, original_key in moments
+            ):
+                continue
+        for moment, original_key in moments:
+            original_person = people_by_key.get(
+                original_key,
+                {"key": original_key, "name": original_key},
+            )
+            replacements = [] if draft else registry.list_replacements(
+                plan["service_id"], moment.isoformat(),
+                source_sunday=sunday,
+            )
+            replacements = replacements_for_assignments(
+                {task: [original_person["name"]]}, replacements,
+            )
+            final_names = apply_replacements(
+                {task: [original_person["name"]]}, replacements,
+            ).get(task, [])
+            if len(final_names) != 1:
+                raise ValueError(
+                    "Не удалось определить участника после замены. "
+                    "Проверьте замены в графике."
+                )
+            final_name = final_names[0]
+            replacement_id = next(
+                (
+                    item.get("telegram_id")
+                    for item in reversed(replacements)
+                    if item["task"] == task
+                    and item["new_name"] == final_name
+                    and item.get("telegram_id")
+                ),
+                None,
+            )
+            matches = [
+                person for person in people
+                if replacement_id
+                and person.get("telegram_id") == replacement_id
+            ]
+            if not replacement_id and final_name == original_person["name"]:
+                final_person = original_person
+            else:
+                if not replacement_id:
+                    matches = [
+                        person for person in people
+                        if person["name"] == final_name
+                        and task in person["tasks"]
+                    ]
+                if len(matches) > 1:
+                    raise ValueError(
+                        "Не удалось однозначно определить участника "
+                        "после замены. Проверьте состав служения."
+                    )
+                final_person = (
+                    matches[0] if matches else {
+                        "key": final_name,
+                        "name": final_name,
+                        "telegram_id": replacement_id,
+                        "username": "",
+                    }
+                )
+            identity = (
+                ("telegram", final_person["telegram_id"])
+                if final_person.get("telegram_id")
+                else ("key", final_person["key"])
+            )
+            offset = explicit.get(original_key)
+            previous = rendered_keys.get((moment, identity))
+            if previous is not None:
+                # If both roles resolve to one person on this day, keep the full range.
+                if offset is None:
+                    days.pop(task_day_key(previous, task), None)
+                continue
+            key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
+            keys.append(key)
+            people_by_key[key] = {
+                **final_person, "key": key, "day_offset": None,
+            }
+            represented.setdefault(moment, set()).add(identity)
+            rendered_keys[moment, identity] = key
+            if offset is not None:
+                days[task_day_key(str(key), task)] = offset
+        if not draft:
+            replacement_people: dict[str, dict] = {}
+            effective = _effective_plan_assignments(
+                registry, plan, people, keyed=True,
+                source_sunday=sunday,
+                replacement_people=replacement_people,
+            )
+            effective_people = {
+                **source_people_by_key, **replacement_people,
+            }
+            for moment, assignments_on_day in effective.items():
+                for person_key in assignments_on_day.get(task, []):
+                    person = effective_people.get(
+                        person_key, {"key": person_key, "name": person_key},
+                    )
+                    identity = (
+                        ("telegram", person["telegram_id"])
+                        if person.get("telegram_id")
+                        else ("key", person_key)
+                    )
+                    if identity in represented.get(moment, set()):
+                        continue
+                    represented.setdefault(moment, set()).add(identity)
+                    key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
+                    keys.append(key)
+                    people_by_key[key] = {
+                        **person, "key": key, "day_offset": None,
+                    }
+                    days[task_day_key(key, task)] = (moment - source_day).days
+        view_plan = {
+            **plan, "tasks": shown_tasks,
+            "slots": {sunday: {task: keys}},
+            "days": {sunday: days},
+        }
+        names = {
+            key: user_link(
+                person.get("telegram_id"), display_name(person),
+            )
+            for key, person in people_by_key.items()
+            if key in keys
+        }
+        if plan["service_id"] == "office_cleaning":
+            for block in _cleaning_day_blocks(
+                view_plan, sunday, people_by_key, names, lambda *_: "", "⚠️ никого",
+            ):
+                yield source_day, block
+            continue
+        yield source_day, plan_day_lines(
+            view_plan, sunday, people_by_key, names, window, lambda *_: "",
+        )
+
+
 def month_overview(
     registry, actor_id: int, service_id: str, month: date, *, include_load: bool = False,
 ) -> str:
@@ -1668,6 +1940,7 @@ def month_overview(
         if draft and cursor != first:
             plan = None
         if plan is not None:
+            plan = visible_schedule(registry, plan)
             if include_load:
                 for moment, current in _effective_plan_assignments(
                     registry, plan, people, draft=draft, keyed=True,
@@ -1681,182 +1954,15 @@ def month_overview(
                 len(shown_tasks) == 1
                 and "window" in shown_tasks[0]
             ):
-                task = shown_tasks[0]["name"]
-                window = tuple(shown_tasks[0]["window"])
-                original_slots = plan["slots"] if draft else plan["approved"]
-                fixed = (
-                    approved_fixed_days(plan, people) if draft
-                    else plan.get("approved_fixed_days") or {}
-                )
-                for sunday in plan["dates"]:
-                    source_day = date.fromisoformat(sunday)
-                    start, end = (
-                        source_day + timedelta(days=window[0]),
-                        source_day + timedelta(days=window[1]),
-                    )
-                    people_by_key = {
-                        person["key"]: {**person, "day_offset": None}
-                        for person in people
-                    }
-                    source_people_by_key = {
-                        person["key"]: person for person in people
-                    }
-                    original = original_slots.get(sunday, {}).get(task, [])
-                    explicit = fixed.get(sunday, {}).get(task, {})
-                    keys: list[str] = []
-                    days = {}
-                    represented: dict[date, set[tuple]] = {}
-                    rendered_keys: dict[tuple, str] = {}
-                    source_plan = {
-                        **plan,
-                        "slots": original_slots,
-                        "tasks": shown_tasks,
-                        "days": (
-                            plan.get("approved_days") or {}
-                            if not draft else plan.get("days") or {}
-                        ),
-                    }
-                    moments = task_moments(
-                        source_plan, source_people_by_key, sunday, task,
-                        approved=not draft,
-                    )
-                    if (end < first or start > last) and not any(
-                        original_key in explicit and first <= moment <= last
-                        for moment, original_key in moments
-                    ):
-                        continue
-                    for moment, original_key in moments:
-                        original_person = people_by_key.get(
-                            original_key,
-                            {"key": original_key, "name": original_key},
-                        )
-                        replacements = [] if draft else registry.list_replacements(
-                            plan["service_id"], moment.isoformat(),
-                            source_sunday=sunday,
-                        )
-                        replacements = replacements_for_assignments(
-                            {task: [original_person["name"]]}, replacements,
-                        )
-                        final_names = apply_replacements(
-                            {task: [original_person["name"]]}, replacements,
-                        ).get(task, [])
-                        if len(final_names) != 1:
-                            raise ValueError(
-                                "Не удалось определить участника после замены. "
-                                "Проверьте замены в графике."
-                            )
-                        final_name = final_names[0]
-                        replacement_id = next(
-                            (
-                                item.get("telegram_id")
-                                for item in reversed(replacements)
-                                if item["task"] == task
-                                and item["new_name"] == final_name
-                                and item.get("telegram_id")
-                            ),
-                            None,
-                        )
-                        matches = [
-                            person for person in people
-                            if replacement_id
-                            and person.get("telegram_id") == replacement_id
-                        ]
-                        if not matches and final_name == original_person["name"]:
-                            final_person = original_person
-                        else:
-                            if not matches:
-                                matches = [
-                                    person for person in people
-                                    if person["name"] == final_name
-                                    and task in person["tasks"]
-                                ]
-                            if len(matches) > 1:
-                                raise ValueError(
-                                    "Не удалось однозначно определить участника "
-                                    "после замены. Проверьте состав служения."
-                                )
-                            final_person = (
-                                matches[0] if matches else {
-                                    "key": final_name,
-                                    "name": final_name,
-                                    "telegram_id": replacement_id,
-                                    "username": "",
-                                }
-                            )
-                        identity = (
-                            ("telegram", final_person["telegram_id"])
-                            if final_person.get("telegram_id")
-                            else ("key", final_person["key"])
-                        )
-                        offset = explicit.get(original_key)
-                        previous = rendered_keys.get((moment, identity))
-                        if previous is not None:
-                            if offset is not None:
-                                days[task_day_key(previous, task)] = offset
-                            continue
-                        key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
-                        keys.append(key)
-                        people_by_key[key] = {
-                            **final_person, "key": key, "day_offset": None,
-                        }
-                        represented.setdefault(moment, set()).add(identity)
-                        rendered_keys[moment, identity] = key
-                        if offset is not None:
-                            days[task_day_key(str(key), task)] = offset
-                    if not draft:
-                        replacement_people: dict[str, dict] = {}
-                        effective = _effective_plan_assignments(
-                            registry, plan, people, keyed=True,
-                            source_sunday=sunday,
-                            replacement_people=replacement_people,
-                        )
-                        effective_people = {
-                            **source_people_by_key, **replacement_people,
-                        }
-                        for moment, assignments_on_day in effective.items():
-                            for person_key in assignments_on_day.get(task, []):
-                                person = effective_people.get(
-                                    person_key, {"key": person_key, "name": person_key},
-                                )
-                                identity = (
-                                    ("telegram", person["telegram_id"])
-                                    if person.get("telegram_id")
-                                    else ("key", person_key)
-                                )
-                                if identity in represented.get(moment, set()):
-                                    continue
-                                represented.setdefault(moment, set()).add(identity)
-                                key = f"\x1foverview:{sunday}:{task}:{len(keys)}"
-                                keys.append(key)
-                                people_by_key[key] = {
-                                    **person, "key": key, "day_offset": None,
-                                }
-                                days[task_day_key(key, task)] = (moment - source_day).days
-                    view_plan = {
-                        **plan, "tasks": shown_tasks,
-                        "slots": {sunday: {task: keys}},
-                        "days": {sunday: days},
-                    }
-                    names = {
-                        key: user_link(
-                            person.get("telegram_id"), display_name(person),
-                        )
-                        for key, person in people_by_key.items()
-                        if key in keys
-                    }
-                    range_entries.append((
-                        source_day,
-                        plan_day_lines(
-                            view_plan, sunday, people_by_key, names,
-                            window, lambda *_: "",
-                        ),
-                    ))
+                range_entries.extend(_range_overview_entries(
+                    registry, plan, people, shown_tasks, draft=draft, bounds=(first, last),
+                ))
                 cursor = (cursor + timedelta(days=32)).replace(day=1)
                 continue
             for moment, current in _effective_plan_assignments(
                 registry, plan, people, draft=draft,
             ).items():
-                if not first <= moment <= last:
+                if not current or not first <= moment <= last:
                     continue
                 day = assignments.setdefault(moment, {})
                 for task, values in current.items():
@@ -1868,12 +1974,15 @@ def month_overview(
     lines = [status]
     if assignments and selected is None:
         lines.append("Ниже — даты соседних утверждённых графиков, попавшие в этот месяц.")
+    task_names = {task["name"] for task in registry.plan_tasks(service_id)}
+    task_names.update(task for current in assignments.values() for task in current)
     entries = [
         (day, [
             f"🗓 {day:%d.%m.%Y}",
             format_task_assignments(
                 current, contacts, display_names=display_names,
                 service_id=service_id,
+                show_task_names=len(task_names) > 1,
             ),
         ] + (["Назначений нет."] if not any(current.values()) else []))
         for day, current in assignments.items()
@@ -2052,6 +2161,146 @@ def has_sheet_columns(registry, service_id: str) -> bool:
     )
 
 
+def month_png(
+    registry, service_id: str, month: date, *, schedule_source_key: str | None = None,
+) -> bytes | None:
+    """Render saved weeks, including assignments that cross a month boundary."""
+    plan = registry.get_schedule_plan(service_id, month.strftime("%Y-%m"))
+    if plan is None:
+        return None
+    return plan_png(registry, plan, schedule_source_key=schedule_source_key)
+
+
+def plan_png(
+    registry, plan: dict, *, working: bool = False, schedule_source_key: str | None = None,
+) -> bytes:
+    from .schedule_png import render_month_png
+
+    plan = visible_schedule(registry, plan)
+    service_id = plan["service_id"]
+    year, month = map(int, plan["month"].split("-"))
+    task_names = {task["name"] for task in registry.plan_tasks(service_id)}
+    enabled_names = {normalized_name(name) for name in task_names}
+    configured_columns = _columns(registry, service_id)
+    columns = [
+        column for column in configured_columns
+        if not column.task or normalized_name(column.task) in enabled_names
+    ] or configured_columns
+    spans = [2 if column.layout == "pairs" else 1 for column in columns]
+    primary = next((index for index, column in enumerate(columns) if not column.task), 0)
+    task_columns = {
+        normalized_name(column.task): index
+        for index, column in enumerate(columns) if column.task
+    }
+    people = registry.readiness_people(service_id)
+    display_names = registry.service_display_names(service_id)
+    draft = working or plan["approved"] is None
+    slots = plan["slots"] if draft else plan["approved"]
+    task_names.update(task for assignments in slots.values() for task in assignments)
+    if len(task_names) == 1 and len(columns) == 1:
+        spans[0] = 1
+    notes_by_day: dict[str, list[tuple[str, str]]] = {}
+    if service_id == "assembly" and schedule_source_key:
+        for owner, day, label, value in registry.get_schedule_notes(schedule_source_key):
+            if owner == service_id and day in slots:
+                notes_by_day.setdefault(day, []).append((label, value))
+    shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
+    office_single_task = service_id == "office_cleaning" and len(shown_tasks) == 1
+    double_assignment_rows = len(task_names) == 1 or office_single_task
+    title = month_title(year, month).upper()
+    week_numbers = [] if office_single_task else None
+    if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
+        blocks = []
+        for day, lines in _range_overview_entries(
+            registry, plan, people, shown_tasks, draft=draft,
+        ):
+            rows = [[plain_text(line).strip().removeprefix("• ")] for line in lines[1:]]
+            rows.extend(
+                [" ".join(filter(None, (f"* {label}", value)))]
+                for label, value in notes_by_day.get(day.isoformat(), ())
+            )
+            blocks.append(([lines[0].removeprefix("🗓 ")], rows))
+            if week_numbers is not None:
+                week_numbers.append(day.isocalendar().week)
+        return render_month_png(
+            title, [(columns[primary].headers[0].upper(), 1)], blocks,
+            double_assignment_rows=True, fit_dates_on_one_line=True,
+            week_numbers=week_numbers,
+        )
+    blocks = []
+    person_names = _names(people)
+    replacement_people: dict[str, dict] = {}
+
+    def png_name(key: str) -> str:
+        name = replacement_people[key]["name"] if key in replacement_people else person_names.get(key, key)
+        return display_names.get(name, name)
+
+    for day in sorted(slots):
+        source_day = date.fromisoformat(day)
+        assignments = _effective_plan_assignments(
+            registry, plan, people, draft=draft, keyed=True, source_sunday=day,
+            replacement_people=replacement_people,
+        )
+        if week_numbers is not None:
+            for moment, tasks in sorted(assignments.items()):
+                names = [
+                    [png_name(name)]
+                    for values in tasks.values() for name in values
+                ]
+                blocks.append(([_cleaning_date(moment)], names or [[""]]))
+                week_numbers.append(source_day.isocalendar().week)
+            continue
+        dates = [set() for _ in columns]
+        dates[primary].add(source_day)
+        for moment, tasks in assignments.items():
+            for task in tasks:
+                dates[task_columns.get(normalized_name(task), primary)].add(moment)
+        cells = [[] for _ in columns]
+        for moment, tasks in sorted(assignments.items()):
+            for task in sort_tasks_for_display(tasks, service_id):
+                index = task_columns.get(normalized_name(task), primary)
+                names = [png_name(name) for name in tasks[task]]
+                suffix = f" ({moment:%d.%m})" if moment != source_day else ""
+                if spans[index] == 2:
+                    cells[index].extend(
+                        [task + suffix if offset == 0 else "", name]
+                        for offset, name in enumerate(names or [""])
+                    )
+                else:
+                    if index != primary:
+                        suffix = f" ({moment:%d.%m})" if len(dates[index]) > 1 else ""
+                    cells[index].extend([name + suffix] for name in names)
+        for label, value in notes_by_day.get(day, ()):
+            note = f"* {label}"
+            if spans[primary] == 2:
+                cells[primary].append([note, value or ""])
+            else:
+                cells[primary].append([" ".join(filter(None, (note, value)))])
+        rows = [
+            [
+                value
+                for column, span in zip(cells, spans)
+                for value in (column[row] if row < len(column) else [""] * span)
+            ]
+            for row in range(max(1, max(map(len, cells))))
+        ]
+        date_labels = [
+            "\n".join(_weekday_date(moment) for moment in sorted(days))
+            for days in dates
+        ]
+        blocks.append((date_labels, rows))
+    headers = (
+        [(columns[primary].headers[0].upper(), 1)]
+        if office_single_task else
+        [(column.headers[0].upper(), span) for column, span in zip(columns, spans)]
+    )
+    return render_month_png(
+        title, headers, blocks, double_assignment_rows=double_assignment_rows,
+        fit_dates_on_one_line=office_single_task,
+        week_numbers=week_numbers,
+    )
+
+
 def excel_text(registry, service: dict, plan: dict, people: list[dict]) -> str:
     year, month = map(int, plan["month"].split("-"))
     plan, people = excel_range_view(plan, people)
@@ -2178,10 +2427,83 @@ async def _edit_publication(bot, chat_id: int, message_ids: list[int],
     return True
 
 
+async def _edit_png_publication(bot, chat_id: int, message_ids: list[int],
+                                media: InputMediaPhoto | InputMediaDocument,
+                                continuation: str, text_limit: int) -> bool:
+    if not message_ids or bool(continuation) != (len(message_ids) > 1):
+        return False
+    try:
+        await bot.edit_message_media(
+            chat_id=chat_id, message_id=message_ids[0],
+            media=media,
+        )
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            return False
+    return not continuation or await _edit_publication(
+        bot, chat_id, message_ids[1:], continuation, text_limit,
+    )
+
+
+def publication_in_current_chat(service: dict, plan: dict) -> bool:
+    return bool(plan.get("message_ids")) and (
+        plan.get("chat_id") == service.get("group_chat_id")
+        and (plan_target_thread(plan) or None) == (service.get("group_thread_id") or None)
+    )
+
+
+def _publication_chat(service: dict) -> int:
+    if not service.get("group_chat_id"):
+        raise ValueError("Чат служения не привязан — график не опубликован.")
+    if not service.get("enabled", True):
+        raise ValueError("Служение выключено — график не опубликован.")
+    return service["group_chat_id"]
+
+
+def approved_publication_preview(registry, service: dict, plan: dict | None) -> str:
+    """Render the approved month without applying the working copy."""
+    if plan is None or not plan.get("approved"):
+        raise ValueError("Утверждённого графика за этот месяц нет. Сначала утвердите график.")
+    _publication_chat(service)
+    tasks = plan.get("approved_tasks") or plan["tasks"]
+    known = {task["name"] for task in tasks}
+    tasks = [*tasks, *({"name": name} for name in dict.fromkeys(
+        name for slots in plan["approved"].values() for name in slots if name not in known
+    ))]
+    snapshot = {
+        **plan, "slots": plan["approved"], "tasks": tasks,
+        "dates": sorted(plan["approved"]), "days": plan.get("approved_days") or {},
+        "republish": False,
+    }
+    people = registry.readiness_people(service["id"])
+    ranged = len(tasks) == 1 and "window" in tasks[0]
+    offsets = plan.get("approved_fixed_days" if ranged else "approved_slot_days") or {}
+    # Older approvals can contain exact dates only in approved_days.
+    display_days = {} if ranged and offsets else {
+        day: dict(days) for day, days in snapshot["days"].items()
+    }
+    for day, by_task in offsets.items():
+        for task, by_person in by_task.items():
+            for person, offset in by_person.items():
+                original = slot_offset(snapshot, {"key": person}, day, task)
+                if ranged or original != offset:
+                    display_days.setdefault(day, {})[task_day_key(person, task)] = offset
+    if ranged or offsets:
+        people = [{**person, "day_offset": None} for person in people]
+    return publication_text(
+        service, visible_schedule(registry, snapshot), people, window_of(registry, service["id"]),
+        registry.get_readiness_settings(service["id"]),
+        update=bool(plan.get("message_ids")), display_days=display_days,
+    )
+
+
 async def publish(
     bot, registry, service: dict, plan: dict, actor_id: int,
     logger: logging.Logger, text_limit: int, *,
     acknowledged_warnings: list[str] | None = None,
+    approved_only: bool = False,
+    expected_text: str | None = None,
+    png_data: bytes | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2189,39 +2511,59 @@ async def publish(
     правится — новая публикация, закреплённая. ValueError — публиковать
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
-    chat_id = service.get("group_chat_id")
-    if not chat_id:
-        raise ValueError("Чат служения не привязан — график не опубликован.")
-    if not service.get("enabled", True):
-        raise ValueError("Служение выключено — график не опубликован.")
-    people = registry.readiness_people(service["id"])
-    warnings = registry.validate_task_assignments(
-        service["id"], plan["slots"], complete=True, month=plan["month"],
-        days=plan.get("days"),
-        acknowledged_warnings=acknowledged_warnings,
-    )
-    plan = {**plan, "approval_warnings": warnings}
+    chat_id = _publication_chat(service)
+    mode = "png" if png_data is not None else "text"
+    media = None
     settings = registry.get_readiness_settings(service["id"])
-    text = publication_text(
-        service, plan, people, window_of(registry, service["id"]), settings,
-    )
+    if png_data is not None:
+        from .schedule_png import fits_telegram_photo
+
+        if len(png_data) > 50_000_000:
+            raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
+        update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
+        title = publication_title(service, plan["month"], update, settings)
+        caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
+        continuation = "\n".join(rest)
+        media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
+        media = media_type(
+            media=BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png"),
+            caption=caption, parse_mode=None,
+        )
+    if approved_only:
+        text = approved_publication_preview(registry, service, plan)
+    else:
+        people = registry.readiness_people(service["id"])
+        warnings = registry.validate_task_assignments(
+            service["id"], plan["slots"], complete=True, month=plan["month"],
+            days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
+        )
+        plan = {**plan, "approval_warnings": warnings}
+        display_plan = visible_schedule(registry, plan)
+        text = publication_text(
+            service, display_plan, people, window_of(registry, service["id"]), settings,
+        )
+    if expected_text is not None and text != expected_text:
+        raise ValueError("График изменился. Откройте предпросмотр заново.")
     # Прежняя публикация правится, только если она в том же чате и той же
     # теме (/here могли сменить тему — тогда новая в выбранной).
     thread_id = service.get("group_thread_id") or None
     # Сравнивается выбранная тема (закрытая остаётся выбранной, а
     # сообщение лежит в общей — это то же место).
-    same_place = plan.get("chat_id") == chat_id and (
-        plan_target_thread(plan) or None
-    ) == thread_id
+    same_place = publication_in_current_chat(service, plan)
     old_ids = list(plan.get("message_ids") or []) if same_place else []
     # Сменилась только тема — прежнюю публикацию в старой теме убрать.
     stale_ids = (
         list(plan.get("message_ids") or [])
         if plan.get("chat_id") == chat_id and not same_place else []
     )
-    edited = plan["approved"] is not None and await _edit_publication(
-        bot, chat_id, old_ids, text, text_limit,
-    )
+    edited = False
+    if plan["approved"] is not None and plan.get("publication_format", "text") == mode:
+        if media is None:
+            edited = await _edit_publication(bot, chat_id, old_ids, text, text_limit)
+        else:
+            edited = await _edit_png_publication(
+                bot, chat_id, old_ids, media, continuation, text_limit,
+            )
     pinned = True
     # Тема, куда на самом деле ушла новая публикация (закрытая тема — в
     # общую): по ответу Telegram, не по настройке служения.
@@ -2232,7 +2574,7 @@ async def publish(
     sent: list[int] = []
     if edited:
         message_ids = old_ids
-        notice = update_notice(service, plan, people, settings)
+        notice = None if approved_only else update_notice(service, display_plan, people, settings)
         if notice:
             try:
                 await send_to_service_group(
@@ -2254,9 +2596,9 @@ async def publish(
                                exc_info=True)
                 unsent_notice = plain_text(notice)
     else:
-        async def send_chunk(chat, body, **kwargs):
+        async def send_chunk(chat, body, *, send=bot.send_message, **kwargs):
             message = await send_to_service_group(
-                bot.send_message, chat, body, service,
+                send, chat, body, service,
                 registry=registry, logger=logger, **kwargs,
             )
             sent.append(message.message_id)
@@ -2268,9 +2610,18 @@ async def publish(
             return message
 
         try:
-            await send_telegram_screen(
-                send_chunk, chat_id, text, limit=text_limit,
-            )
+            if media is None:
+                await send_telegram_screen(send_chunk, chat_id, text, limit=text_limit)
+            else:
+                await send_chunk(
+                    chat_id, media.media,
+                    send=bot.send_photo if isinstance(media, InputMediaPhoto) else bot.send_document,
+                    caption=media.caption, parse_mode=None,
+                )
+                if continuation:
+                    await send_telegram_screen(
+                        send_chunk, chat_id, continuation, limit=text_limit,
+                    )
         except BaseException:
             # Длинный график ушёл не целиком — убрать отправленные части,
             # иначе повторное «Утвердить» продублировало бы их.
@@ -2297,7 +2648,7 @@ async def publish(
             {"slots": plan["slots"], "days": plan.get("days", {})}
             if plan["approved"] is None else published_baseline(plan)
         )
-    if plan["approved"] is not None and plan.get("republish"):
+    if not approved_only and plan["approved"] is not None and plan.get("republish"):
         baseline = {
             **(baseline or plan["baseline"]), "days_changed": True,
         }
@@ -2318,6 +2669,14 @@ async def publish(
         target_thread = None
     for attempt in range(2):
         try:
+            if approved_only:
+                result = registry.save_schedule_publication(
+                    actor_id, service["id"], plan, chat_id=chat_id, message_ids=message_ids,
+                    baseline=baseline or published_baseline(plan),
+                    thread_id=published_thread, target_thread_id=target_thread,
+                    publication_format=mode,
+                )
+                break
             result = registry.approve_schedule_plan(
                 actor_id, service["id"], plan["month"], plan["slots"],
                 chat_id=chat_id,
@@ -2331,6 +2690,7 @@ async def publish(
                 approved_slot_days=approved_slot_days(plan, people),
                 approved_fixed_days=approved_fixed_days(plan, people),
                 acknowledged_warnings=warnings,
+                publication_format=mode,
             )
             break
         except Exception as exc:  # noqa: BLE001
@@ -2355,7 +2715,10 @@ async def publish(
                     )
                 except Exception:  # noqa: BLE001
                     logger.info("Прежний график не откреплён", exc_info=True)
-    return {**result, "pinned": pinned, "unsent_notice": unsent_notice}
+    result = {**result, "pinned": pinned, "unsent_notice": unsent_notice}
+    if approved_only:
+        result["publication_edited"] = edited
+    return result
 
 
 def excel_filled(events, service_id: str, year: int, month: int) -> bool:

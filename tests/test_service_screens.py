@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+from aiogram.types import InlineKeyboardMarkup
+
 from bot import schedule_plan
 from bot.handlers import register
 from bot.presentation import display_name, person_label
@@ -30,7 +32,9 @@ class ServiceScreensTest(unittest.TestCase):
             interaction_logger=MagicMock(), debug_logger=MagicMock(),
             admin_id=1001, group_chat_id=-10001, timezone=self.now.tzinfo,
             service_registry=self.registry,
-            bot=SimpleNamespace(send_message=AsyncMock(), delete_message=AsyncMock()),
+            bot=SimpleNamespace(
+                send_message=AsyncMock(), delete_message=AsyncMock(), send_document=AsyncMock(),
+            ),
             load_service_task_assignments=AsyncMock(return_value={}),
             load_upcoming_service_events=AsyncMock(return_value=[]),
         )
@@ -50,6 +54,7 @@ class ServiceScreensTest(unittest.TestCase):
             "rdy": "on_readiness", "service": "on_service_selected",
             "disable": "on_service_disable", "mbr": "on_member_card",
             "xls": "on_excel_schedule", "rpl": "on_replace_action",
+            "spub": "on_schedule_publication",
         }[data.split(":")[0]]
         callback = SimpleNamespace(
             data=data, from_user=SimpleNamespace(id=actor),
@@ -158,10 +163,16 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertNotIn("Алексей Полный", text)
             self.assertNotIn("Черновик", text)
             self.assertIn("неутверждённые правки", text)
+            self.context.bot.send_document.assert_awaited_once()
+            recipient, document = self.context.bot.send_document.await_args.args
+            self.assertEqual(recipient, 2001)
+            self.assertEqual(document.filename, "sound-2026-11.png")
+            self.assertTrue(document.data.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertEqual(
                 [item.text for item in self.buttons(shown)],
                 ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска",
                  "🗳 Опрос", "🧮 Авто", "📊 Сводка",
+                 "📤 Отправить график", "⚙️ Вид отправки",
                  "⬅️ К служению", "❓ Справка"],
             )
             rows = shown.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
@@ -170,6 +181,7 @@ class ServiceScreensTest(unittest.TestCase):
                 [
                     ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска"],
                     ["🗳 Опрос", "🧮 Авто", "📊 Сводка"],
+                    ["📤 Отправить график", "⚙️ Вид отправки"],
                     ["⬅️ К служению", "❓ Справка"],
                 ],
             )
@@ -203,10 +215,11 @@ class ServiceScreensTest(unittest.TestCase):
         async def run():
             main = await self.press("rdy:month:sound", 2001)
             help_button = next(b for b in self.buttons(main) if b.text == "❓ Справка")
+            self.assertEqual(help_button.callback_data, "rdy:graphhelp:sound:202611.0")
             help_screen = await self.press(help_button.callback_data, 2001)
             for name in ("Изменить", "Замены", "Загрузить с диска", "Опрос", "Авто", "Сводка"):
                 self.assertIn(name, self.text(help_screen))
-            self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:0")
+            self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:202611.0")
             back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
             self.assertIn("График", self.text(back))
             denied = await self.press(help_button.callback_data, 9999)
@@ -218,7 +231,9 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Страница 2/", self.text(page))
             help_button = next(b for b in self.buttons(page) if b.text == "❓ Справка")
             help_screen = await self.press(help_button.callback_data, 2001)
-            back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
+            back_data = self.buttons(help_screen)[0].callback_data
+            self.assertEqual(back_data, "rdy:month:sound:202611.1")
+            back = await self.press(back_data, 2001)
             self.assertIn("Страница 2/", self.text(back))
 
         asyncio.run(run())
@@ -1402,7 +1417,7 @@ class ServiceScreensTest(unittest.TestCase):
             for _ in range(10):
                 texts.append(self.text(shown))
                 buttons = self.buttons(shown)
-                self.assertLessEqual(len(buttons), 10)
+                self.assertLessEqual(len(buttons), 12)
                 self.assertTrue(all(len(item.callback_data.encode()) <= 64 for item in buttons))
                 self.assertIn(
                     "rdy:pedit:sound:202611",
@@ -1411,6 +1426,8 @@ class ServiceScreensTest(unittest.TestCase):
                 self.assertIn("rdy:open:sound", [b.callback_data for b in buttons])
                 self.assertIn("service:service_excel:sound", [b.callback_data for b in buttons])
                 self.assertIn("rdy:summary:sound", [b.callback_data for b in buttons])
+                self.assertIn("spub:months:sound:202611", [b.callback_data for b in buttons])
+                self.assertIn("spub:settings:sound:202611", [b.callback_data for b in buttons])
                 self.assertTrue(any(b.text == "❓ Справка" for b in buttons))
                 self.assertLessEqual(visible_units(self.text(shown)), 4096)
                 next_page = next((item for item in buttons if item.text == "➡️ Далее"), None)
@@ -1420,6 +1437,34 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertGreater(len(texts), 1)
             for name in names:
                 self.assertIn(name, "\n".join(texts))
+
+        asyncio.run(run())
+
+    def test_large_publication_preview_lists_whole_month_without_sending(self):
+        async def run():
+            names = [f"Участник {index:03d} " + "И" * 25 for index in range(120)]
+            self.plan({"2026-11-15": {"Микшер": names}})
+            shown = await self.press("spub:open:sound:202611")
+            pages = []
+            confirm = None
+            for _ in range(10):
+                pages.append(self.text(shown))
+                self.assertLessEqual(visible_units(pages[-1]), 4096)
+                self.assertEqual(sum(
+                    isinstance(call.kwargs.get("reply_markup"), InlineKeyboardMarkup)
+                    for call in shown.message.answer.await_args_list
+                ), 1)
+                buttons = {item.text: item.callback_data for item in self.buttons(shown)}
+                self.assertTrue(all(len(item.encode()) <= 64 for item in buttons.values()))
+                confirm = confirm or buttons["📤 Отправить"]
+                self.assertEqual(buttons["📤 Отправить"], confirm)
+                if "➡️ Далее" not in buttons:
+                    break
+                shown = await self.press(buttons["➡️ Далее"])
+            self.assertGreater(len(pages), 1)
+            for name in names:
+                self.assertIn(name, "\n".join(pages))
+            self.context.bot.send_message.assert_not_awaited()
 
         asyncio.run(run())
 
