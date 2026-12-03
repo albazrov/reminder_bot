@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import stat
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -2272,6 +2273,7 @@ class ServiceRegistry:
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
         complete: bool = False, month: str | None = None, days: dict | None = None,
         connection=None, approved_slot_days: dict | None = None,
+        excel_roster_changes: Sequence[dict] = (),
     ) -> list[str]:
         tasks = self.plan_tasks(service_id, connection=connection) if tasks is None else tasks
         if not dependent_tasks(tasks):
@@ -2281,6 +2283,9 @@ class ServiceRegistry:
         for person in people:
             if sum(other["name"] == person["name"] for other in people) == 1:
                 skills.setdefault(person["name"], set()).update(person["tasks"])
+        for change in excel_roster_changes:
+            if change["kind"] == "assignment":
+                skills.setdefault(change["key"], set()).add(change["task"])
         errors, warnings = assignment_issues(tasks, slots, skills, complete=complete)
         if complete and month:
             first = date.fromisoformat(month + "-01")
@@ -7852,6 +7857,99 @@ class ServiceRegistry:
             ).fetchone()
         return json.loads(row["notes_json"]) if row else []
 
+    def excel_roster_changes(
+        self, service_id: str, new_tasks: Sequence[str],
+        assignments: Sequence[tuple[str, str]], *, connection=None,
+    ) -> list[dict]:
+        """Новые задачи и изменения состава только по назначениям выбранного листа."""
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            catalog = self.list_service_tasks(service_id, connection=connection)
+            reserved = {
+                normalized_name(name) for task in catalog
+                for name in (task["name"], *task["aliases"])
+            }
+            if any(
+                not task or len(task) > 60 or "\x00" in task
+                or normalized_name(task) in reserved
+                for task in new_tasks
+            ):
+                raise ValueError("Новая задача недоступна. Загрузите Excel заново.")
+            enabled = {task["name"] for task in self.plan_tasks(service_id, connection=connection)}
+            people = self.readiness_people(service_id, connection=connection)
+            by_key = {person["key"]: person for person in people}
+            names = {normalized_name(person["name"]) for person in people}
+            excluded = {
+                row["name"] for row in connection.execute(
+                    "SELECT name FROM service_member_exclusions WHERE service_id = ?",
+                    (service_id,),
+                )
+            }
+            changes = [
+                {"kind": "task", "task": task} for task in new_tasks
+            ]
+            for task, key in assignments:
+                person = by_key.get(key)
+                if task not in enabled and task not in new_tasks:
+                    continue
+                if person is None:
+                    # Одноимённые аккаунты требуют ручного выбора в «Ответственных».
+                    if normalized_name(key) in names:
+                        continue
+                    if task not in new_tasks and key not in excluded:
+                        continue
+                elif person["in_roster"] and task in person["tasks"]:
+                    continue
+                changes.append({
+                    "kind": "assignment", "task": task, "key": key,
+                    "name": person["name"] if person else key,
+                    "telegram_id": person["telegram_id"] if person else None,
+                    "username": person["username"] if person else "",
+                })
+            return changes
+
+    def _apply_excel_roster_changes(self, connection, actor_id, service_id, changes) -> None:
+        now = _utc_now()
+        for change in changes:
+            task = change["task"]
+            if change["kind"] == "task":
+                connection.execute(
+                    "INSERT INTO service_tasks (service_id, name, position, source) "
+                    "SELECT ?, ?, COALESCE(MAX(position), -1) + 1, 'admin' "
+                    "FROM service_tasks WHERE service_id = ?",
+                    (service_id, task, service_id),
+                )
+                continue
+            name = change["name"]
+            member = connection.execute(
+                "SELECT tasks_json, tasks_manual FROM service_members "
+                "WHERE service_id = ? AND name = ?", (service_id, name),
+            ).fetchone()
+            tasks = json.loads(member["tasks_json"]) if member else []
+            if change["telegram_id"] and (member is None or not member["tasks_manual"]):
+                tasks.extend(
+                    row["task"] for row in connection.execute(
+                        "SELECT task FROM responsible_contacts WHERE service_id = ? "
+                        "AND name = ? AND telegram_id = ? ORDER BY task",
+                        (service_id, name, change["telegram_id"]),
+                    )
+                )
+            connection.execute(
+                "INSERT INTO service_members (service_id, name, telegram_id, username, "
+                "tasks_json, source, tasks_manual, updated_at) VALUES (?, ?, ?, ?, ?, 'manual', 1, ?) "
+                "ON CONFLICT(service_id, name) DO UPDATE SET tasks_json = excluded.tasks_json, "
+                "source = CASE WHEN in_list = 0 THEN 'manual' ELSE service_members.source END, "
+                "tasks_manual = 1, updated_at = excluded.updated_at",
+                (service_id, name, change["telegram_id"], change["username"],
+                 json.dumps(list(dict.fromkeys([*tasks, task])), ensure_ascii=False), now),
+            )
+            self._clear_member_exclusion(connection, service_id, name)
+            if change["telegram_id"]:
+                connection.execute(
+                    "INSERT OR IGNORE INTO responsible_contacts (service_id, task, name, "
+                    "telegram_id, username, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
+                )
+
     def import_excel_plan(
         self, actor_id: int, service_id: str, month: str, *,
         dates: list[str], tasks: list[dict], slots: dict, days: dict,
@@ -7859,6 +7957,10 @@ class ServiceRegistry:
         approved_slot_days: dict | None = None,
         expected_version: str | None = None,
         acknowledged_warnings: list[str] | None = None,
+        excel_new_tasks: Sequence[str] = (),
+        excel_roster_assignments: Sequence[tuple[str, str]] = (),
+        expected_roster_changes: list[dict] | None = None,
+        expected_catalog: list[dict] | None = None,
     ) -> dict:
         """«📊 График Excel» → «✅ Подтвердить» (решение 15): график месяца
         из Excel как есть — итоговый график в боте (утверждён, без
@@ -7870,6 +7972,10 @@ class ServiceRegistry:
             now = _utc_now()
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
+            if expected_catalog is not None and (
+                self.list_service_tasks(service_id, connection=connection) != expected_catalog
+            ):
+                raise ValueError("Настройки задач изменились после предпросмотра — загрузите Excel заново.")
             current_rules = dependent_tasks(self.plan_tasks(service_id, connection=connection))
             names = {task["name"] for task in tasks}
             if any(
@@ -7882,11 +7988,6 @@ class ServiceRegistry:
                     if task["name"] in current_rules else {})}
                 for task in tasks
             ]
-            warnings = self.validate_task_assignments(
-                service_id, slots, complete=True, month=month, days=days,
-                connection=connection, tasks=tasks, approved_slot_days=approved_slot_days,
-                acknowledged_warnings=acknowledged_warnings,
-            )
             row = connection.execute(
                 "SELECT p.*, s.group_chat_id AS service_chat, "
                 "s.group_thread_id AS service_thread FROM schedule_plans p "
@@ -7900,6 +8001,25 @@ class ServiceRegistry:
                     "График месяца изменился после предпросмотра — "
                     "загрузите Excel заново."
                 )
+
+            if expected_roster_changes is not None:
+                changes = self.excel_roster_changes(
+                    service_id, excel_new_tasks, excel_roster_assignments, connection=connection,
+                )
+                if changes != expected_roster_changes:
+                    raise ValueError("Справочник изменился после предпросмотра — загрузите Excel заново.")
+                self._apply_excel_roster_changes(connection, actor_id, service_id, changes)
+                if changes:
+                    self._audit(connection, actor_id, "schedule_excel_roster", service_id, {
+                        "month": month,
+                        "tasks": sum(change["kind"] == "task" for change in changes),
+                        "assignments": sum(change["kind"] == "assignment" for change in changes),
+                    })
+            warnings = self.validate_task_assignments(
+                service_id, slots, complete=True, month=month, days=days,
+                connection=connection, tasks=tasks, approved_slot_days=approved_slot_days,
+                acknowledged_warnings=acknowledged_warnings,
+            )
 
             def assignments_by_slot(assignments):
                 return {

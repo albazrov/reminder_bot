@@ -953,6 +953,7 @@ async def _load_upcoming_service_events(
     force: bool = False,
     registry: ServiceRegistry | None = None,
     source_out: dict[str, str] | None = None,
+    *, excel_candidate: bool = False,
 ) -> list:
     """Read schedule events from today (or since, if it is earlier) through
     the given number of weeks (or through until, if it is later)."""
@@ -986,7 +987,7 @@ async def _load_upcoming_service_events(
             cache_dir=shm_dir / "schedule-source",
             force=force,
         )
-        if registry is not None:
+        if registry is not None and not excel_candidate:
             await _refresh_schedule_reference_data(
                 registry, credentials.yandex_public_url, xlsx_path, debug_logger,
                 shm_dir / "schedule-source",
@@ -995,7 +996,8 @@ async def _load_upcoming_service_events(
         for month in months:
             try:
                 events_by_service = parse_service_events(
-                    xlsx_path, month, debug_logger, services
+                    xlsx_path, month, debug_logger, services,
+                    **({"include_unknown_tasks": True} if excel_candidate else {}),
                 )
             except (SheetNotFoundError, SheetEmptyError):
                 # Лист следующего месяца может быть ещё не создан или пуст.
@@ -3442,6 +3444,7 @@ async def _run_locked(args: CliArgs) -> None:
             since: date | None = None, with_replacements: bool = True,
             excel_only: bool = False, approved_only: bool | None = None,
             source_out: dict[str, str] | None = None,
+            *, excel_candidate: bool = False,
         ) -> list:
             # Утверждённый график читается только из БД. Кэш ниже нужен
             # для Excel-кандидатов; force обновляет проверку источника.
@@ -3494,6 +3497,7 @@ async def _run_locked(args: CliArgs) -> None:
                 loaded_at = upcoming_cache["loaded_at"]
                 if (
                     not force
+                    and upcoming_cache.get("excel_candidate") == excel_candidate
                     and loaded_at is not None
                     and time.monotonic() - loaded_at
                     < UPCOMING_EVENTS_CACHE_SECONDS
@@ -3524,9 +3528,11 @@ async def _run_locked(args: CliArgs) -> None:
                     force=force,
                     registry=service_registry,
                     source_out=loaded_source,
+                    excel_candidate=excel_candidate,
                 )
                 upcoming_cache.update(
                     loaded_at=time.monotonic(), events=events,
+                    excel_candidate=excel_candidate,
                     until=max(end_of_next_month, limit),
                     since=min(month_start, start),
                     digest=loaded_source.get("digest"),

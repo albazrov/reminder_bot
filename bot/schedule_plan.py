@@ -1342,7 +1342,7 @@ def task_moments(plan: dict, by_key: dict, day: str,
 
 
 def excel_plan(registry, service_id: str, year: int, month: int,
-               events: list) -> dict:
+               events: list, *, discover_tasks: bool = False) -> dict:
     """График месяца из событий Excel (решение 15): воскресенья месяца,
     задачи графика, люди — ключами состава (по имени; неизвестные и
     неоднозначные — именем как в файле). Задача со своим днём (среда
@@ -1356,6 +1356,37 @@ def excel_plan(registry, service_id: str, year: int, month: int,
         keys.setdefault(normalized_name(person["name"]), []).append(person["key"])
     by_key = {person["key"]: person for person in people}
     tasks = plan_tasks(registry, service_id)
+    events = [event for event in events if event.service_id == service_id]
+    discovered: dict[str, str] = {}
+    roster_assignments: set[tuple[str, str]] = set()
+    if discover_tasks:
+        names = {task["name"] for task in tasks}
+        reserved = {
+            normalized_name(name)
+            for task in registry.list_service_tasks(service_id)
+            for name in (task["name"], *task["aliases"])
+        }
+        for event in events:
+            if (event.event_date.year, event.event_date.month) != (year, month):
+                continue
+            for assignment in event.assignments:
+                if assignment.is_informational or not assignment.name:
+                    continue
+                task = assignment.task
+                if task not in names:
+                    normalized = normalized_name(task)
+                    if normalized in reserved:
+                        continue
+                    task = discovered.setdefault(normalized, task)
+                    if task not in names:
+                        names.add(task)
+                        tasks.append({
+                            "name": task, "needed": 1, "max": 1, "implicit": False,
+                            "day": None, "difficulty": 1,
+                        })
+                found = keys.get(normalized_name(assignment.name), [])
+                if len(found) < 2:
+                    roster_assignments.add((task, found[0] if found else assignment.name))
     names = {task["name"] for task in tasks}
     own_days = {
         task["name"]: task["day"] for task in tasks if task.get("day") is not None
@@ -1365,10 +1396,8 @@ def excel_plan(registry, service_id: str, year: int, month: int,
     days: dict = {}
     unbound: list[str] = []
     skipped: list[str] = []
-    for block in week_events(
-        [event for event in events if event.service_id == service_id],
-        own_days,
-    ):
+    found_dates: set[str] = set()
+    for block in week_events(events, own_days):
         day = block["date"].isoformat()
         if day not in slots:
             if block["date"].weekday() != 6 and (
@@ -1380,25 +1409,36 @@ def excel_plan(registry, service_id: str, year: int, month: int,
                     if not item.is_informational and item.name
                 ]
             continue
+        found_dates.add(day)
         for assignment, moment in zip(block["assignments"], block["moments"]):
             if (
                 assignment.is_informational or not assignment.name
-                or assignment.task not in names
             ):
+                continue
+            task = assignment.task
+            new_task = discovered.get(normalized_name(task))
+            if new_task is not None:
+                if (moment.year, moment.month) != (year, month):
+                    continue
+                task = new_task
+            if task not in names:
                 continue
             found = keys.get(normalized_name(assignment.name), [])
             key = found[0] if len(found) == 1 else assignment.name
-            people_slot = slots[day][assignment.task]
+            people_slot = slots[day][task]
             if key not in people_slot:
                 people_slot.append(key)
             if not (by_key.get(key) or {}).get("telegram_id"):
                 if assignment.name not in unbound:
                     unbound.append(assignment.name)
             days.setdefault(day, {})[
-                task_day_key(key, assignment.task)
+                task_day_key(key, task)
             ] = (moment - block["date"]).days
     return {
         "dates": dates, "tasks": tasks, "slots": slots, "days": days,
+        "roster_assignments": sorted(roster_assignments),
+        "new_tasks": list(discovered.values()),
+        "missing_dates": [day for day in dates if day not in found_dates],
         "unbound": unbound, "skipped": list(dict.fromkeys(skipped)),
     }
 

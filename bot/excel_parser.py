@@ -596,6 +596,7 @@ def _catalog_assignments(
     issues: list[str],
     event_date: date,
     debug_logger: logging.Logger,
+    *, include_unknown_tasks: bool = False,
 ) -> tuple[ServiceAssignment, ...]:
     """Приводит задачи к названиям каталога и отбрасывает лишние.
 
@@ -617,6 +618,9 @@ def _catalog_assignments(
             continue
         task = tasks.get(normalized_name(assignment.task))
         if task is None:
+            if include_unknown_tasks:
+                result.append(assignment)
+                continue
             issue = (
                 f"«{service.name}», {event_date:%d.%m.%Y}: "
                 f"задача «{assignment.task}» не из списка"
@@ -643,6 +647,7 @@ def parse_service_events(
     month: date,
     debug_logger: logging.Logger,
     services: tuple[ServiceDefinition, ...] | None = None,
+    *, include_unknown_tasks: bool = False,
 ) -> dict[str, list[ServiceEvent]]:
     """Читает события и назначения служений с месячного листа.
 
@@ -702,7 +707,7 @@ def parse_service_events(
                     ],
                     issues,
                     event_date,
-                    debug_logger,
+                    debug_logger, include_unknown_tasks=include_unknown_tasks,
                 )
                 result["assembly"].append(
                     ServiceEvent(
@@ -815,7 +820,8 @@ def parse_service_events(
                 collected.get(service.id, {}).items()
             ):
                 normalized = _catalog_assignments(
-                    service, assignments, issues, event_date, debug_logger
+                    service, assignments, issues, event_date, debug_logger,
+                    include_unknown_tasks=include_unknown_tasks,
                 )
                 result[service.id].append(
                     ServiceEvent(
