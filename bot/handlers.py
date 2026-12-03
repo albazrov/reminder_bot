@@ -9305,9 +9305,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     return
             if publication_owner is not None:
                 token_parts = (arg or "").split(".")
+                source_id = getattr(callback.message, "message_id", None)
                 if (
                     not member_pending or member_pending.get("operation") != "plan_warning"
                     or member_pending.get("service_id") != service_id
+                    or (source_id is not None and source_id != publication_owner.screen)
                     or len(token_parts) != 3 or token_parts[-1] != member_pending.get("token")
                 ):
                     await answer_quietly(callback, "⚠️ Экран устарел — откройте предпросмотр заново.")
