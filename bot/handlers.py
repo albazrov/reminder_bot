@@ -858,7 +858,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not label.isdecimal() and not label.startswith(
                     (
                         "✅", "❌", "⚠️", "ℹ️", "⏳", "🟢", "🔴", "⚪",
-                        "⚙️", "🔗", "👥", "👤", "📡", "🔔", "📝", "📊",
+                        "⚙️", "🔗", "👥", "👤", "📡", "🔔", "📝", "📊", "🖼",
                         "📋", "📅", "🕒", "🎤", "📖", "🍞", "🧪", "👁",
                         "⏰", "📷", "🎛️", "💻", "🎬", "🎚️", "🖥️",
                         "🍽️", "☕", "📌", "🔕",
@@ -6027,7 +6027,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         service = registry.get_service(service_id)
         current_month = datetime.now(context.timezone).date().replace(day=1)
         month = month or current_month
-        request = {"operation": "graph_view", "service_id": service_id}
+        month_key = month.strftime("%Y%m")
+        request = {
+            "operation": "graph_summary" if summary else "graph_view",
+            "service_id": service_id, "month": month_key,
+        }
         pending_inputs[actor_id] = request
         try:
             text = await asyncio.to_thread(
@@ -6047,16 +6051,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         rows = [[
             readiness_button("✏️ Изменить", "pedit", service_id, month.strftime("%Y%m")),
             readiness_button("🔁 Замены", "repl", service_id),
-            InlineKeyboardButton(
-                text="📥 Загрузить с диска",
-                callback_data=f"service:service_excel:{service_id}",
-            ),
+            InlineKeyboardButton(text="🖼 картинка", callback_data=f"gpng:{service_id}:{month_key}"),
         ], [
             readiness_button("🗳 Опрос", "open", service_id),
             readiness_button(
                 "🧮 Авто", "pfree", service_id, month.strftime("%Y%m"),
             ),
+            InlineKeyboardButton(
+                text="📥 Загрузить",
+                callback_data=f"service:service_excel:{service_id}",
+            ),
+        ], [
             readiness_button("📊 Сводка", "summary", service_id),
+            publication_button("📤 Отправить", "months", service_id, month_key),
+            publication_button("⚙️ Вид", "settings", service_id, month_key),
         ]]
         if summary:
             following = month_end(current_month.year, current_month.month) + timedelta(days=1)
@@ -6089,51 +6097,93 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ]
         else:
             rows.append([
-                publication_button("📤 Отправить график", "months", service_id, f"{month:%Y%m}"),
-                publication_button("⚙️ Вид отправки", "settings", service_id, f"{month:%Y%m}"),
-            ])
-            rows.append([
                 InlineKeyboardButton(
                     text="⬅️ К служению",
                     callback_data=f"service:service_settings:{service_id}",
                 ),
                 readiness_button("❓ Справка", "graphhelp", service_id, page_arg(page)),
             ])
-        screen = await _send_dialog(
+        await _send_dialog(
             message,
             f"📅 {service_label(service)} › График"
             + (" › Сводка" if summary else "") + "\n"
             f"{month_title(month.year, month.month)}\n\n"
             + (f"{notice}\n\n" if notice else "") + chunks[page]
             + (f"\n\nСтраница {page + 1}/{len(chunks)}" if len(chunks) > 1 else ""),
+            _dialog_guard=lambda: pending_inputs.get(actor_id) is request,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             parse_mode=None, _dialog_text_limit=4000,
             _dialog_keyboard_limit=max(6, sum(len(row) for row in rows)),
             _dialog_keep_rows=True,
         )
-        if not summary and page == 0 and screen and pending_inputs.get(actor_id) is request:
-            screen_key = (actor_id, screen.message_id)
-            try:
-                data = await asyncio.to_thread(
-                    schedule_plan.month_png, registry, service_id, month,
-                    schedule_source_key=getattr(context, "schedule_source_key", None),
-                )
-                if data and pending_inputs.get(actor_id) is request:
-                    screen_parts.setdefault(screen_key, (screen.message_id,))
-                    attachment = await context.bot.send_document(
-                        actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
-                    )
-                    if (screen_key in screen_parts and pending_inputs.get(actor_id) is request
-                            and nav_state.get(actor_id, {}).get("screen") == screen.message_id):
-                        parts = (*take_screen_parts(actor_id, screen.message_id), attachment.message_id)
-                        for part in parts:
-                            screen_parts[(actor_id, part)] = parts
-                    else:
-                        failed = await delete_quietly(actor_id, [attachment.message_id])
-                        if failed:
-                            late_schedule_files.setdefault(actor_id, []).extend(failed)
-            except (TelegramAPIError, sqlite3.Error, OSError, RuntimeError, ValueError):
-                debug.exception("Не удалось приложить PNG к месячному графику")
+
+    @admin_router.callback_query(F.data.startswith("gpng:"))
+    async def on_graph_png(callback: CallbackQuery) -> None:
+        message = callback.message
+        if not callback.from_user or not message or message.chat.type != ChatType.PRIVATE:
+            await _answer_callback(callback)
+            return
+        _, _, data = callback.data.partition(":")
+        service_id, _, month_key = data.partition(":")
+        actor_id = callback.from_user.id
+        screen_id = message.message_id
+        screen_key = (actor_id, screen_id)
+        request = pending_inputs.get(actor_id)
+
+        def owns_graph() -> bool:
+            return (
+                pending_inputs.get(actor_id) is request
+                and (nav_state.get(actor_id) or {}).get("screen") == screen_id
+            )
+
+        if not request or not (
+            request.get("operation") == "graph_view" and request.get("service_id") == service_id
+            and request.get("month") == month_key and request.get("menu_message_id") == screen_id
+            and owns_graph()
+        ):
+            await _answer_callback(callback, "⚠️ Экран устарел — откройте график заново.")
+            return
+        if not is_service_admin(actor_id, service_id):
+            await _answer_callback(callback, "❌ Недостаточно прав.")
+            return
+        if request.get("png_loading") or request.get("png_message_id") is not None:
+            await _answer_callback(callback, "ℹ️ Картинка уже запрошена.")
+            return
+
+        request["png_loading"] = True
+        try:
+            await _answer_callback(callback, "⏳ Готовлю картинку…")
+            if not owns_graph():
+                return
+            month = date(int(month_key[:4]), int(month_key[4:]), 1)
+            data = await asyncio.to_thread(
+                schedule_plan.month_png, service_registry(), service_id, month,
+                schedule_source_key=getattr(context, "schedule_source_key", None),
+            )
+            if not owns_graph() or not is_service_admin(actor_id, service_id):
+                return
+            if data is None:
+                await message.answer("ℹ️ На этот месяц пока нет сохранённого графика.", parse_mode=None)
+                return
+            screen_parts.setdefault(screen_key, (screen_id,))
+            attachment = await context.bot.send_document(
+                actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
+            )
+            if screen_key in screen_parts and owns_graph() and is_service_admin(actor_id, service_id):
+                parts = (*take_screen_parts(actor_id, screen_id), attachment.message_id)
+                for part in parts:
+                    screen_parts[(actor_id, part)] = parts
+                request["png_message_id"] = attachment.message_id
+            else:
+                failed = await delete_quietly(actor_id, [attachment.message_id])
+                if failed:
+                    late_schedule_files.setdefault(actor_id, []).extend(failed)
+        except (TelegramAPIError, sqlite3.Error, OSError, RuntimeError, ValueError):
+            debug.exception("Не удалось открыть PNG месячного графика")
+            if owns_graph():
+                await message.answer("❌ Не удалось открыть картинку. Повторите попытку.", parse_mode=None)
+        finally:
+            request.pop("png_loading", None)
 
     async def show_schedule_publication_preview(
         message, actor_id: int, pending: dict, page: int, *, owns_screen, png: bytes | None = None,
@@ -9395,14 +9445,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "🧮 Авто — составить черновик текущего месяца без опроса.\n\n"
                     "📊 Сводка — посмотреть график и нагрузку участников "
                     "за текущий или следующий месяц.\n\n"
-                    "📤 Отправить месяц — проверить и отправить утверждённый график в чат.",
+                    "🖼 картинка — открыть PNG этого месяца в личном чате с ботом.\n\n"
+                    "📤 Отправить — проверить и отправить утверждённый график в чат.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         readiness_button(
                             "⬅️ К графику", "month", service_id,
                             f"{displayed_month:%Y%m}.{raw_page}",
                         ),
                     ]]),
-                    _dialog_keep_rows=True, parse_mode=None,
+                    _dialog_keep_rows=True, _dialog_text_limit=TELEGRAM_TEXT_LIMIT, parse_mode=None,
                 )
                 await _answer_callback(callback)
                 return

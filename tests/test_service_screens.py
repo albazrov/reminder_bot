@@ -49,17 +49,21 @@ class ServiceScreensTest(unittest.TestCase):
             answer=AsyncMock(), users_shared=None, chat_shared=None,
         )
 
-    async def press(self, data, actor=1001):
+    async def press(self, data, actor=1001, *, source_id=None, response_id=None):
         prefix = {
             "rdy": "on_readiness", "service": "on_service_selected",
             "disable": "on_service_disable", "mbr": "on_member_card",
             "xls": "on_excel_schedule", "rpl": "on_replace_action",
-            "spub": "on_schedule_publication",
+            "spub": "on_schedule_publication", "gpng": "on_graph_png",
         }[data.split(":")[0]]
         callback = SimpleNamespace(
             data=data, from_user=SimpleNamespace(id=actor),
             message=self.message(actor), answer=AsyncMock(),
         )
+        if source_id is not None:
+            callback.message.message_id = source_id
+        if response_id is not None:
+            callback.message.answer.return_value = SimpleNamespace(message_id=response_id)
         handler = next(
             item.callback for item in self.router.callback_query.handlers
             if item.callback.__name__ == prefix
@@ -154,7 +158,7 @@ class ServiceScreensTest(unittest.TestCase):
             )
             with self.registry._connection() as connection:
                 before = list(connection.iterdump())
-            shown = await self.press("rdy:month:sound", 2001)
+            shown = await self.press("rdy:month:sound", 2001, response_id=601)
             text = self.text(shown)
             self.assertIn("ЗВУК › График", text)
             self.assertIn("15.11.2026", text)
@@ -163,25 +167,21 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertNotIn("Алексей Полный", text)
             self.assertNotIn("Черновик", text)
             self.assertIn("неутверждённые правки", text)
+            self.context.bot.send_document.assert_not_awaited()
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=602)
+            await self.press("gpng:sound:202611", 2001, source_id=601)
             self.context.bot.send_document.assert_awaited_once()
             recipient, document = self.context.bot.send_document.await_args.args
             self.assertEqual(recipient, 2001)
             self.assertEqual(document.filename, "sound-2026-11.png")
             self.assertTrue(document.data.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertEqual(
-                [item.text for item in self.buttons(shown)],
-                ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска",
-                 "🗳 Опрос", "🧮 Авто", "📊 Сводка",
-                 "📤 Отправить график", "⚙️ Вид отправки",
-                 "⬅️ К служению", "❓ Справка"],
-            )
             rows = shown.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
             self.assertEqual(
                 [[button.text for button in row] for row in rows],
                 [
-                    ["✏️ Изменить", "🔁 Замены", "📥 Загрузить с диска"],
-                    ["🗳 Опрос", "🧮 Авто", "📊 Сводка"],
-                    ["📤 Отправить график", "⚙️ Вид отправки"],
+                    ["✏️ Изменить", "🔁 Замены", "🖼 картинка"],
+                    ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"],
+                    ["📊 Сводка", "📤 Отправить", "⚙️ Вид"],
                     ["⬅️ К служению", "❓ Справка"],
                 ],
             )

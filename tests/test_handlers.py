@@ -7465,7 +7465,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.pin_chat_message = AsyncMock()
             self.context.bot.edit_message_text = AsyncMock()
             screen = await press("rdy:month:sound", "on_readiness")
-            publish_menu = await press(buttons(screen)["📤 Отправить график"])
+            publish_menu = await press(buttons(screen)["📤 Отправить"])
             actions = buttons(publish_menu)
             current = actions["📤 Отправить ноябрь"]
             self.assertEqual(actions["📤 Отправить декабрь"], "spub:open:sound:202612")
@@ -7563,7 +7563,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
             newer = await press(buttons(newer)["⬅️ К графику"], "on_readiness")
 
-            settings = await press(buttons(newer)["⚙️ Вид отправки"])
+            settings = await press(buttons(newer)["⚙️ Вид"])
             self.assertIn("✅ Текстовый", buttons(settings))
             changed = await press(next(data for data in buttons(settings).values()
                                        if data.endswith(".png")))
@@ -7669,13 +7669,37 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             month = datetime.now(self.context.timezone).strftime("%Y%m")
             source = 100
             for index in range(12):
-                graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
-                source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+                service = ("sound", "kitchen", "office_cleaning")[index % 3]
+                graph = await press("on_readiness", f"rdy:month:{service}:{month}.0", source)
+                self.assertEqual(self.context.bot.send_document.await_count, index)
+                await asyncio.gather(*(
+                    press("on_graph_png", f"gpng:{service}:{month}", graph) for _ in range(2)
+                ))
+                self.assertEqual(self.context.bot.send_document.await_count, index + 1)
+                source = await press("on_schedule_publication", f"spub:settings:{service}:{month}", graph)
                 mode = "png" if index % 2 else "text"
-                source = await press("on_schedule_publication", f"spub:set:sound:{month}.{mode}", source)
-                self.assertEqual(self.registry.get_service("sound")["schedule_publication_format"], mode)
+                source = await press("on_schedule_publication", f"spub:set:{service}:{month}.{mode}", source)
+                self.assertEqual(self.registry.get_service(service)["schedule_publication_format"], mode)
                 self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2000 + index)
-            self.assertEqual(self.context.bot.send_document.await_count, 12)
+                await press("on_graph_png", f"gpng:{service}:{month}", graph)
+                self.assertEqual(self.context.bot.send_document.await_count, index + 1)
+
+            started = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def upload_then_leave(*args, **kwargs):
+                started.set()
+                await finish.wait()
+                return SimpleNamespace(message_id=2099)
+
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.side_effect = upload_then_leave
+            upload = asyncio.create_task(press("on_graph_png", f"gpng:sound:{month}", graph))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            source = await press("on_service_selected", "service:service_settings:sound", graph)
+            finish.set()
+            await upload
+            self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2099)
 
             # Two taps from the same settings screen can both finish sending a menu.
             data = f"spub:settings:sound:{month}"
@@ -7870,7 +7894,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             screen = await press("rdy:month:sound")
             rows = screen.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
-            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📊 Сводка"])
+            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
             self.assertEqual(auto, f"rdy:pfree:sound:{month}")
             built = await press(auto)
