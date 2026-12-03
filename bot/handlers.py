@@ -783,12 +783,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if failed:
                 late_schedule_files.setdefault(chat_id, []).extend(failed)
         guard = kwargs.pop("_dialog_guard", None)
-        if guard is not None and not guard():
-            fallback = kwargs.pop("_dialog_fallback", None)
+        fallback = kwargs.pop("_dialog_fallback", None)
+
+        async def dialog_is_stale() -> bool:
+            if guard is None or guard():
+                return False
             if fallback:
                 await target.answer(fallback, parse_mode=None)
+            return True
+
+        if await dialog_is_stale():
             return None
-        kwargs.pop("_dialog_fallback", None)
         kwargs.setdefault("link_preview_options", LinkPreviewOptions(is_disabled=True))
         keyboard_limit = kwargs.pop("_dialog_keyboard_limit", 6)
         keep_rows = kwargs.pop("_dialog_keep_rows", False)
@@ -1020,12 +1025,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         parts = []
         completed = False
         try:
+            if await dialog_is_stale():
+                return None
             if document is not None:
                 attachment = await context.bot.send_document(actor_id, document)
                 parts.append(attachment.message_id)
                 if pending_inputs.get(actor_id) is not pending:
                     return None
             for index, chunk in enumerate(chunks):
+                if await dialog_is_stale():
+                    return None
                 sent_message = await target.answer(
                     chunk,
                     parse_mode="HTML",
@@ -1037,6 +1046,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 parts.append(sent_message.message_id)
                 if sent_ids is not None:
                     sent_ids.append(sent_message.message_id)
+            if await dialog_is_stale():
+                return None
             completed = True
         finally:
             if not completed:
@@ -6371,14 +6382,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback)
 
     async def show_readiness(
-        message: Message, service_id: str, notice: str | None = None
+        message: Message, service_id: str, notice: str | None = None, *, owns_screen=None
     ) -> None:
         """Карточка служения → «📅 График»: опрос готовности и график месяца
         (этап 5)."""
         registry = service_registry()
         service = registry.get_service(service_id) if registry else None
         if service is None:
-            await _send_dialog(message, "Служение не найдено.", parse_mode=None)
+            await _send_dialog(
+                message, "Служение не найдено.", parse_mode=None,
+                _dialog_guard=owns_screen, _dialog_fallback=notice,
+            )
             return
         tz = context.timezone
         now = datetime.now(tz)
@@ -6698,6 +6712,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await _send_dialog(
             message,
             "\n".join(lines),
+            _dialog_guard=owns_screen, _dialog_fallback=notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keyboard_limit=sum(len(row) for row in rows),
             _dialog_keep_rows=True,
@@ -8217,6 +8232,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         """Действия «📋 График» (этап 5.4–5.5)."""
         registry = service_registry()
         service_id = service["id"]
+        initial_guard = (
+            lambda: owns_plan_screen(actor_id, publication_owner)
+        ) if publication_owner is not None else None
         if action in {"plan", "pok"}:
             pending = pending_inputs.get(actor_id) or {}
             if pending.get("operation") == "plan_warning":
@@ -8233,7 +8251,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             key = plan_month(arg, now)
         if key is None:
             await show_readiness(
-                callback.message, service_id, "⚠️ Экран устарел — откройте график заново"
+                callback.message, service_id, "⚠️ Экран устарел — откройте график заново",
+                owns_screen=initial_guard,
             )
             await _answer_callback(callback)
             return
@@ -8303,7 +8322,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
             return
         run, plan = await load_plan(service_id, key)
-        if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+        if initial_guard is not None and not initial_guard():
             raise PlanEditorStale()
         if editor_pending is not None:
             if pending_inputs.get(actor_id) is not editor_pending or (
@@ -8320,6 +8339,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message, service_id,
                 "⚠️ Графика пока нет: он появится, когда опрос будет "
                 "завершён, или «🧮 Составить без опроса»",
+                owns_screen=initial_guard,
             )
             await _answer_callback(callback)
             return
@@ -8352,9 +8372,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_plan(
                     callback.message, service, run, plan,
                     "⚠️ График изменился — проверьте его и повторите",
-                    owns_screen=(
-                        lambda: owns_plan_screen(actor_id, publication_owner)
-                    ) if publication_owner is not None else None,
+                    owns_screen=initial_guard,
                 )
                 await _answer_callback(callback)
                 return
@@ -8930,9 +8948,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "publication": preview,
             }
             pending_inputs[actor_id] = pending
+            owner = pending, (nav_state.get(actor_id) or {}).get("screen")
             year, month = map(int, key.split("-"))
             title = await group_chat_title(service.get("group_chat_id"))
-            if pending_inputs.get(actor_id) is not pending:
+            if not owns_plan_screen(actor_id, owner):
                 return
             header = (
                 f"📤 {service_label(service)} › График › {month_title(year, month)}"
@@ -8944,7 +8963,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if mode == "png":
                 png = await render_publication_png(registry, plan, working=True)
                 preview["png_digest"] = hashlib.sha256(png).digest()
-                if pending_inputs.get(actor_id) is not pending:
+                if not owns_plan_screen(actor_id, owner):
                     return
                 document = publication_document(service_id, key, png)
             else:
@@ -8969,9 +8988,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )],
                 [readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", ""))],
             ]
-            if pending_inputs.get(actor_id) is pending:
+            if owns_plan_screen(actor_id, owner):
                 await _send_dialog(
                     callback.message, f"{header}\n\n{body}",
+                    _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
                     _dialog_document=document, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                     _dialog_text_limit=4000,
                 )
@@ -9117,7 +9137,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await callback.message.answer(notice, parse_mode=None)
                 return
             if not plan_current(run, plan):
-                await show_readiness(callback.message, service_id, notice)
+                await show_readiness(callback.message, service_id, notice, owns_screen=owns_screen)
             else:
                 await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_screen)
             return
@@ -9216,6 +9236,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         publication_owner = (
             pending_inputs.get(actor_id), (nav_state.get(actor_id) or {}).get("screen")
         ) if action == "pokok" else None
+        publication_guard = (
+            lambda: owns_plan_screen(actor_id, publication_owner)
+        ) if publication_owner is not None else None
         registry = service_registry()
         try:
             if registry is None or not is_service_admin(actor_id, service_id):
@@ -10207,21 +10230,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         except PermissionError as exc:
             await answer_quietly(callback, _status_text(str(exc), "⚠️"))
         except ValueError as exc:
-            if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+            if publication_guard is not None and not publication_guard():
                 await answer_quietly(callback, _status_text(str(exc), "⚠️"))
                 return
             await show_readiness_safely(
-                callback.message, service_id, _status_text(str(exc), "⚠️")
+                callback.message, service_id, _status_text(str(exc), "⚠️"),
+                owns_screen=publication_guard,
             )
             await answer_quietly(callback, _status_text(str(exc), "⚠️"))
         except Exception:  # noqa: BLE001
             # Меню уже удалено — показать экран заново, а не пустоту.
             debug.exception("Ошибка опроса готовности")
-            if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+            if publication_guard is not None and not publication_guard():
                 await answer_quietly(callback, "❌ Не удалось выполнить действие.")
                 return
             await show_readiness_safely(
-                callback.message, service_id, "❌ Не удалось выполнить действие"
+                callback.message, service_id, "❌ Не удалось выполнить действие",
+                owns_screen=publication_guard,
             )
             await answer_quietly(callback, "❌ Не удалось выполнить действие.")
 
@@ -10233,10 +10258,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             debug.debug("Ответ на нажатие не отправлен", exc_info=True)
 
     async def show_readiness_safely(
-        message: Message, service_id: str, notice: str
+        message: Message, service_id: str, notice: str, *, owns_screen=None
     ) -> None:
         try:
-            await show_readiness(message, service_id, notice)
+            await show_readiness(message, service_id, notice, owns_screen=owns_screen)
         except Exception:  # noqa: BLE001
             debug.exception("Не удалось показать экран опроса готовности")
 

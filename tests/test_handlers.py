@@ -7657,6 +7657,29 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         with patch("bot.handlers.schedule_plan.month_png", return_value=b"preview"):
             asyncio.run(run())
 
+    def test_guarded_dialog_rechecks_ownership_after_clearing_old_screen(self):
+        async def run():
+            actor_id = 67890
+            state = inspect.getclosurevars(self.callback_handler("on_readiness")).nonlocals
+            pending = {"menu_message_id": 41, "menu_chat_id": actor_id}
+            state["pending_inputs"][actor_id] = pending
+
+            async def replace_pending(*args, **kwargs):
+                state["pending_inputs"][actor_id] = {"operation": "new_preview"}
+
+            message = self.message(actor_id, "")
+            with patch("bot.handlers.clean_previous_message_by_id", side_effect=replace_pending):
+                await self.dialog_sender()(
+                    message, "Устаревший предпросмотр",
+                    _dialog_guard=lambda: state["pending_inputs"][actor_id] is pending,
+                    _dialog_fallback="График изменился.",
+                    _dialog_document=object(),
+                )
+            message.answer.assert_awaited_once_with("График изменился.", parse_mode=None)
+            self.context.bot.send_document.assert_not_awaited()
+
+        asyncio.run(run())
+
     def test_auto_plan_previews_formats_and_publishes_selected_png(self):
         from bot.excel_parser import RosterMember
 
