@@ -7994,8 +7994,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
             self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
-            self.assertEqual(auto, f"rdy:pfree:sound:{month}")
-            built = await press(auto)
+            self.assertEqual(auto, f"rdy:automonths:sound:{month}")
+            chooser = await press(auto)
+            key = month[:4] + "-" + month[4:]
+            self.assertIsNone(self.registry.get_schedule_plan("sound", key))
+            choice = f"rdy:pfree:sound:{month}"
+            self.assertIn(choice, self.callback_data_list(chooser.message))
+            built = await press(choice)
             self.assertIn("Без опроса", built.message.answer.await_args.args[0])
             def back_button(callback):
                 return next(
@@ -8010,13 +8015,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             returned = await press(back.callback_data)
             self.assertIn("ЗВУК › График", returned.message.answer.await_args.args[0])
             self.assertNotIn("График › Опрос", returned.message.answer.await_args.args[0])
-            key = month[:4] + "-" + month[4:]
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertIsNone(plan["run_id"])
             self.assertIsNone(plan["approved"])
             self.assertIsNone(self.registry.get_readiness_run("sound", key))
             self.assertTrue(any(values.get("звук") for values in plan["slots"].values()))
-            reopened = await press(auto)
+            reopened = await press(choice)
             self.assertEqual(back_button(reopened).callback_data, "rdy:month:sound")
             dates = await press(f"rdy:pedit:sound:{month}")
             self.assertEqual(back_button(dates).callback_data, f"rdy:plan:sound:{month}")

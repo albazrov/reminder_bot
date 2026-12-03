@@ -1526,9 +1526,11 @@ class ServiceScreensTest(unittest.TestCase):
     def test_auto_layout_and_breadcrumb_preserve_draft_and_approved_data(self):
         async def run():
             for month, day in (("2026-11", "2026-11-22"), ("2026-12", "2026-12-06")):
-                for state in ("draft", "approved", "dirty"):
+                for state in ("edited", "approved", "dirty"):
                     slots = {day: {"Микшер": ["A"]}}
-                    self.plan(slots, approved=state != "draft", month=month)
+                    self.plan(slots, approved=state != "edited", month=month)
+                    if state == "edited":
+                        self.registry.set_schedule_slots(1001, "sound", month, slots)
                     if state == "dirty":
                         self.plan({day: {"Микшер": ["B"]}}, approved=False, month=month)
                     before = self.registry.get_schedule_plan("sound", month)
@@ -1545,6 +1547,55 @@ class ServiceScreensTest(unittest.TestCase):
                         self.assertTrue(rows[1][0].text.startswith("✅ Утвердить"))
                         self.assertTrue(rows[1][1].text.startswith("🧮 Авто"))
                     self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
+            self.context.bot.send_message.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_auto_refreshes_only_selected_unedited_month_from_current_catalog(self):
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
+        self.plan(
+            {"2026-11-29": {"звук": ["Анна"]}},
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+        )
+        self.registry.set_schedule_slots(1001, "sound", "2026-11", {"2026-11-29": {"звук": []}})
+
+        async def run():
+            november = self.registry.get_schedule_plan("sound", "2026-11")
+            chooser = await self.press("rdy:automonths:sound:202611")
+            buttons = {b.text: b.callback_data for b in self.buttons(chooser)}
+            self.assertEqual(buttons["🧮 Авто ноя (тек)"], "rdy:pfree:sound:202611")
+            next_month = buttons["🧮 Авто дек (след)"]
+            self.assertEqual(next_month, "rdy:pfree:sound:202612")
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-12"))
+            await self.press(next_month)
+            initial = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertEqual(initial["last_served"], {"Анна": "2026-11-29"})
+            self.assertEqual(initial["slots"]["2026-12-06"]["звук"], ["Анна"])
+
+            self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+            self.registry.set_responsible_contact(1001, "sound", "спевка", "Борис", 3002)
+            shown = await self.press(next_month)
+            refreshed = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertIn("Черновик обновлён", self.text(shown))
+            self.assertIn("декабрь 2026", self.text(shown))
+            self.assertEqual(refreshed["slots"]["2026-12-06"]["спевка"], ["Борис"])
+            self.assertIsNone(refreshed["approved"])
+            await self.press(next_month)
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12"), refreshed)
+
+            self.registry.set_schedule_slots(1001, "sound", "2026-12", refreshed["slots"])
+            self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
+            shown = await self.press(next_month)
+            recalc = next(b.callback_data for b in self.buttons(shown) if b.text == "🔄 Пересчитать")
+            confirm = await self.press(recalc)
+            self.assertIn("Пересчитать график на декабрь 2026", self.text(confirm))
+            confirmed = next(b.callback_data for b in self.buttons(confirm) if b.text == "✅ Да, пересчитать")
+            await self.press(confirmed)
+            december = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertNotIn("спевка", december["slots"]["2026-12-06"])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), november)
+            self.context.load_upcoming_service_events.assert_not_awaited()
             self.context.bot.send_message.assert_not_awaited()
 
         asyncio.run(run())

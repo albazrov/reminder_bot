@@ -6065,7 +6065,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ], [
             readiness_button("🗳 Опрос", "open", service_id),
             readiness_button(
-                "🧮 Авто", "pfree", service_id, month.strftime("%Y%m"),
+                "🧮 Авто", "automonths", service_id, month.strftime("%Y%m"),
             ),
             InlineKeyboardButton(
                 text="📥 Загрузить",
@@ -8410,13 +8410,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "по его ответам"
                     )
                     plan = None
-                elif plan_current(run, plan):
+                elif plan_current(run, plan) and (plan["approved"] is not None or plan["edited"]):
                     notice = "ℹ️ График уже составлен"
                 else:
+                    existing = plan if plan_current(run, plan) else None
                     plan = await schedule_plan.build_draft(
                         registry, schedule_plan.free_run(service_id, year, month),
-                        None, debug,
+                        None, debug, existing=existing,
                     )
+                    if plan is existing:
+                        notice = "ℹ️ Автоматический график актуален"
+                    elif existing is not None:
+                        notice = "🔄 Черновик обновлён по текущим задачам и составу"
             if plan is None:
                 await show_readiness(callback.message, service_id, notice)
             else:
@@ -8524,9 +8529,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message,
                 f"❓ {service_label(service)} › График › {route} › "
                 f"{month_title(year, month)} › Справка\n\n"
-                "«Авто» открывает существующий график выбранного месяца. "
-                "Если его нет, создаёт черновик без Excel и опроса: "
-                "все участники считаются доступными по воскресеньям.\n\n"
+                "«Авто» открывает выбор месяца. Для выбранного месяца бот "
+                "составляет или обновляет автоматический черновик по текущим задачам "
+                "и составу. Утверждённый график и ручные правки открываются как есть.\n\n"
                 "✏️ Изменить — вручную выбрать ответственных и дни; "
                 "автоподбор не запускается.\n\n"
                 "🔄 Пересчитать — заново распределить задачи по текущему "
@@ -8551,9 +8556,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_plan(callback.message, service, run, plan)
         elif action == "precalc" and plan["edited"]:
             month_arg = key.replace("-", "")
+            year, month = map(int, key.split("-"))
             await _send_dialog(
                 callback.message,
-                "🔄 Пересчитать график заново?\n\nРучные правки "
+                f"🔄 Пересчитать график на {month_title(year, month)}?\n\nРучные правки "
                 "сбросятся (утверждённый график в чате не изменится, пока "
                 "вы его снова не утвердите).",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -9527,7 +9533,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "🔁 Замены — заменить участника в утверждённом графике.\n\n"
                     "📥 Загрузить с диска — загрузить график из Excel.\n\n"
                     "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
-                    "🧮 Авто — составить черновик текущего месяца без опроса.\n\n"
+                    "🧮 Авто — выбрать текущий или следующий месяц и составить черновик без опроса.\n\n"
                     "📊 Сводка — посмотреть график и нагрузку участников "
                     "за текущий или следующий месяц.\n\n"
                     "🖼 картинка — открыть PNG этого месяца в личном чате с ботом.\n\n"
@@ -9539,6 +9545,35 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         ),
                     ]]),
                     _dialog_keep_rows=True, _dialog_text_limit=TELEGRAM_TEXT_LIMIT, parse_mode=None,
+                )
+                await _answer_callback(callback)
+                return
+            if action in {"automonths", "autohelp"}:
+                months = excel_months()
+                month_keys = [f"{year:04d}{number:02d}" for year, number in months]
+                month_arg = arg if arg in month_keys else month_keys[0]
+                path = f"{service_label(service)} › График › Авто"
+                if action == "autohelp":
+                    text = (
+                        f"❓ {path} › Справка\n\n"
+                        "Выберите месяц. Бот обновит автоматический черновик по актуальным "
+                        "задачам и составу и учтёт утверждённый график предыдущего месяца. "
+                        "Утверждённые графики и ручные правки открываются как есть."
+                    )
+                    rows = [[readiness_button("⬅️ Назад", "automonths", service_id, month_arg)]]
+                else:
+                    text = f"🧮 {path}\n\nВыберите месяц."
+                    rows = [[readiness_button(
+                        f"🧮 Авто {month_title(year, number).split()[0][:3]} ({label})",
+                        "pfree", service_id, key,
+                    ) for (year, number), key, label in zip(months, month_keys, ("тек", "след"))]]
+                    rows.append([
+                        readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0"),
+                        readiness_button("❓ Справка", "autohelp", service_id, month_arg),
+                    ])
+                await _send_dialog(
+                    callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    _dialog_keep_rows=True,
                 )
                 await _answer_callback(callback)
                 return

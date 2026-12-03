@@ -315,12 +315,15 @@ async def prepare_draft(
 
 async def build_draft(
     registry, run: dict, events_loader, logger: logging.Logger,
-    *, save: bool = True,
+    *, save: bool = True, existing: dict | None = None,
 ) -> dict:
     """Подготовить черновик; save=False возвращает только временный прогноз."""
     plan, _ = await prepare_draft(registry, run, events_loader, logger)
     if not save:
         return plan
+    fields = ("run_id", "dates", "tasks", "slots", "last_served", "note")
+    if existing is not None and all(plan[key] == existing[key] for key in fields):
+        return existing
     return registry.save_schedule_draft(
         plan["service_id"], plan["month"],
         run_id=plan["run_id"], dates=plan["dates"], tasks=plan["tasks"],
