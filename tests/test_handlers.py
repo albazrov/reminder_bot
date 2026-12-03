@@ -8121,11 +8121,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         month = datetime.now(ZoneInfo("UTC")).strftime("%Y%m")
 
         async def run():
-            async def press(data):
+            async def press(data, *, send=None):
                 cb = SimpleNamespace(
                     data=data, from_user=SimpleNamespace(id=67890),
                     message=self.message(67890, ""), answer=AsyncMock(),
                 )
+                if send is not None:
+                    cb.message.answer.side_effect = send
                 await self.callback_handler("on_readiness")(cb)
                 return cb
 
@@ -8157,9 +8159,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 changed_warnings = self.registry.task_assignment_warnings(
                     "kitchen", current["slots"], complete=True, month=current["month"],
                 ) + ["Дополнительное предупреждение"]
+                async def fail_warning_and_first_recovery(text, **kwargs):
+                    if "График требует внимания" in text or "Не удалось опубликовать график в чате" in text:
+                        raise TelegramAPIError(method=None, message="temporary send failure")
+                    return SimpleNamespace(message_id=88)
+
                 with patch.object(self.registry, "task_assignment_warnings",
                                   return_value=changed_warnings):
-                    await press(button(warning, "rdy:pokok:"))
+                    recovered = await press(
+                        button(warning, "rdy:pokok:"), send=fail_warning_and_first_recovery,
+                    )
+                self.assertIn("Не удалось выполнить действие", recovered.message.answer.await_args.args[0])
+                self.assertIn("График", recovered.message.answer.await_args.args[0])
                 publish.assert_not_awaited()
                 warning = await press(await preview_confirmation())
                 publish.return_value = {**current, "approval_warnings": ["saved"]}

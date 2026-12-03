@@ -7908,9 +7908,18 @@ class ServiceRegistry:
                     for task, people in task_slots.items() if people
                 }
 
+            def rendered_tasks(snapshot):
+                return [
+                    (task["name"], task.get("needed", 1), task.get("day"),
+                     bool(task.get("implicit")), tuple(task.get("window") or ()))
+                    for task in snapshot
+                ]
+
             publication_stale = bool(current and current["message_ids"] and (
                 current["republish"] or current["publication_stale"]
                 or assignments_by_slot(current["approved"]) != assignments_by_slot(slots)
+                or rendered_tasks(current["approved_tasks"] or current["tasks"]) != rendered_tasks(tasks)
+                or current["approval_warnings"] != warnings
                 or current["approved_days"] != days
                 or current["approved_slot_days"] != (approved_slot_days or {})
                 or current["approved_fixed_days"]

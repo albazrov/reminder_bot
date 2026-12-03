@@ -8218,10 +8218,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await reshow_plan_slot(message, actor_id, notice)
 
     def owns_plan_screen(actor_id, owner) -> bool:
-        pending, screen = owner
         return (
-            pending_inputs.get(actor_id) is pending
-            and (nav_state.get(actor_id) or {}).get("screen") == screen
+            pending_inputs.get(actor_id) is owner.pending
+            and (nav_state.get(actor_id) or {}).get("screen") == owner.screen
         )
 
     async def on_plan_action(
@@ -8948,7 +8947,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "publication": preview,
             }
             pending_inputs[actor_id] = pending
-            owner = pending, (nav_state.get(actor_id) or {}).get("screen")
+            owner = SimpleNamespace(
+                pending=pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
+            )
             year, month = map(int, key.split("-"))
             title = await group_chat_title(service.get("group_chat_id"))
             if not owns_plan_screen(actor_id, owner):
@@ -8997,10 +8998,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         elif action == "pokok":
-            publication_pending, publication_screen = publication_owner
-
             def owns_screen():
-                return owns_plan_screen(actor_id, (publication_pending, publication_screen))
+                return owns_plan_screen(actor_id, publication_owner)
 
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
@@ -9021,7 +9020,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     notice = "ℹ️ Изменений нет — график уже опубликован"
                 else:
                     try:
-                        pending = publication_pending or {}
+                        pending = publication_owner.pending or {}
                         warning_token = parts[1] if len(parts) == 2 else None
                         valid_token = (
                             warning_token is not None
@@ -9048,13 +9047,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         acknowledged = warnings if pending.get("warnings") == warnings else None
                         if warnings and acknowledged is None:
                             token = secrets.token_hex(4)
-                            publication_pending = {
+                            publication_owner.pending = {
                                 "operation": "plan_warning", "service_id": service_id,
                                 "month": key, "revision": rev, "token": token,
                                 "warnings": warnings,
                                 "publication": preview,
                             }
-                            pending_inputs[actor_id] = publication_pending
+                            pending_inputs[actor_id] = publication_owner.pending
                             await _send_dialog(
                                 callback.message,
                                 "⚠️ График требует внимания\n\n"
@@ -9091,7 +9090,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if not owns_screen():
                             return
                         pending_inputs.pop(actor_id, None)
-                        publication_pending = None
+                        publication_owner.pending = None
                         plan = await schedule_plan.publish(
                             context.bot, registry, service, plan, actor_id,
                             debug, TELEGRAM_TEXT_LIMIT,
@@ -9233,8 +9232,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         _, action, service_id, *rest = parts
         arg = rest[0] if rest else None
         actor_id = callback.from_user.id
-        publication_owner = (
-            pending_inputs.get(actor_id), (nav_state.get(actor_id) or {}).get("screen")
+        publication_owner = SimpleNamespace(
+            pending=pending_inputs.get(actor_id),
+            screen=(nav_state.get(actor_id) or {}).get("screen"),
         ) if action == "pokok" else None
         publication_guard = (
             lambda: owns_plan_screen(actor_id, publication_owner)
