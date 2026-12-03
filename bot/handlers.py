@@ -728,7 +728,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     dialog_locks: dict[int, asyncio.Lock] = {}
     screen_parts: dict[tuple[int, int], tuple[int, ...]] = {}
-    late_schedule_files: dict[int, list[int]] = {}
+    graph_png_files: dict[int, int] = {}
+    graph_png_uploads: set[int] = set()
+
+    async def delete_graph_png(actor_id: int, file_id: int) -> bool:
+        if await delete_quietly(actor_id, [file_id]):
+            return False
+        if graph_png_files.get(actor_id) == file_id:
+            graph_png_files.pop(actor_id)
+        return True
 
     def take_screen_parts(chat_id: int, message_id: int) -> tuple[int, ...]:
         parts = screen_parts.get((chat_id, message_id), (message_id,))
@@ -742,9 +750,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if chat_id is None or message_id is None:
             return
         for part in take_screen_parts(chat_id, message_id):
-            await clean_previous_message_by_id(
-                bot, chat_id, part, logger, **kwargs,
-            )
+            if graph_png_files.get(chat_id) == part:
+                await delete_graph_png(chat_id, part)
+            else:
+                await clean_previous_message_by_id(
+                    bot, chat_id, part, logger, **kwargs,
+                )
 
     async def clean_previous_menu(message, logger, **kwargs) -> None:
         if message is None:
@@ -776,12 +787,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         kwargs.pop("parse_mode", None)
         chat = getattr(target, "chat", None)
         chat_id = getattr(chat, "id", None)
-        if chat_id is not None and chat.type == ChatType.PRIVATE and (
-            stale := late_schedule_files.pop(chat_id, None)
-        ):
-            failed = await delete_quietly(chat_id, stale)
-            if failed:
-                late_schedule_files.setdefault(chat_id, []).extend(failed)
+        if chat_id is not None and chat.type == ChatType.PRIVATE:
+            file_id = graph_png_files.get(chat_id)
+            if file_id is not None and (chat_id, file_id) not in screen_parts:
+                await delete_graph_png(chat_id, file_id)
         guard = kwargs.pop("_dialog_guard", None)
         fallback = kwargs.pop("_dialog_fallback", None)
 
@@ -6147,31 +6156,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if not is_service_admin(actor_id, service_id):
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
-        if request.get("png_loading") or request.get("png_message_id") is not None:
+        if actor_id in graph_png_uploads or request.get("png_message_id") is not None:
             await _answer_callback(callback, "ℹ️ Картинка уже запрошена.")
             return
 
-        request["png_loading"] = True
+        graph_png_uploads.add(actor_id)
         unattached_file_id = None
         try:
             await _answer_callback(callback, "⏳ Готовлю картинку…")
             if not owns_graph():
                 return
-            cleanup_id = request.get("png_cleanup_id")
+            cleanup_id = graph_png_files.get(actor_id)
             if cleanup_id is not None:
-                if await delete_quietly(actor_id, [cleanup_id]):
+                if not await delete_graph_png(actor_id, cleanup_id):
                     if owns_graph():
                         await message.answer(
                             "⚠️ Предыдущая картинка ещё в чате. Повторите попытку позже.",
                             parse_mode=None,
                         )
                     return
-                request.pop("png_cleanup_id", None)
-                queued = late_schedule_files.get(actor_id)
-                if queued and cleanup_id in queued:
-                    queued.remove(cleanup_id)
-                    if not queued:
-                        late_schedule_files.pop(actor_id, None)
                 if not owns_graph():
                     return
             month = date(int(month_key[:4]), int(month_key[4:]), 1)
@@ -6189,6 +6192,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
             )
             unattached_file_id = attachment.message_id
+            graph_png_files[actor_id] = unattached_file_id
             if screen_key in screen_parts and owns_graph() and is_service_admin(actor_id, service_id):
                 parts = (*take_screen_parts(actor_id, screen_id), unattached_file_id)
                 for part in parts:
@@ -6202,12 +6206,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         finally:
             try:
                 if unattached_file_id is not None:
-                    failed = await delete_quietly(actor_id, [unattached_file_id])
-                    if failed:
-                        late_schedule_files.setdefault(actor_id, []).extend(failed)
-                        request["png_cleanup_id"] = unattached_file_id
+                    await delete_graph_png(actor_id, unattached_file_id)
             finally:
-                request.pop("png_loading", None)
+                graph_png_uploads.discard(actor_id)
 
     async def show_schedule_publication_preview(
         message, actor_id: int, pending: dict, page: int, *, owns_screen, png: bytes | None = None,
