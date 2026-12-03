@@ -6152,6 +6152,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
 
         request["png_loading"] = True
+        unattached_file_id = None
         try:
             await _answer_callback(callback, "⏳ Готовлю картинку…")
             if not owns_graph():
@@ -6170,21 +6171,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             attachment = await context.bot.send_document(
                 actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
             )
+            unattached_file_id = attachment.message_id
             if screen_key in screen_parts and owns_graph() and is_service_admin(actor_id, service_id):
-                parts = (*take_screen_parts(actor_id, screen_id), attachment.message_id)
+                parts = (*take_screen_parts(actor_id, screen_id), unattached_file_id)
                 for part in parts:
                     screen_parts[(actor_id, part)] = parts
-                request["png_message_id"] = attachment.message_id
-            else:
-                failed = await delete_quietly(actor_id, [attachment.message_id])
-                if failed:
-                    late_schedule_files.setdefault(actor_id, []).extend(failed)
+                request["png_message_id"] = unattached_file_id
+                unattached_file_id = None
         except (TelegramAPIError, sqlite3.Error, OSError, RuntimeError, ValueError):
             debug.exception("Не удалось открыть PNG месячного графика")
             if owns_graph():
                 await message.answer("❌ Не удалось открыть картинку. Повторите попытку.", parse_mode=None)
         finally:
-            request.pop("png_loading", None)
+            try:
+                if unattached_file_id is not None:
+                    failed = await delete_quietly(actor_id, [unattached_file_id])
+                    if failed:
+                        late_schedule_files.setdefault(actor_id, []).extend(failed)
+            finally:
+                request.pop("png_loading", None)
 
     async def show_schedule_publication_preview(
         message, actor_id: int, pending: dict, page: int, *, owns_screen, png: bytes | None = None,
@@ -6250,6 +6255,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return pending_inputs.get(actor_id) is pending and publication_screen_is_current()
 
         source_id = getattr(message, "message_id", None)
+        if action in {"set", "changes"} and source_id is not None and source_id != publication_screen:
+            await _answer_callback(callback, "⚠️ Откройте настройки отправки заново.")
+            return
         if action in {"page", "send"} and source_id is not None and source_id != publication_screen:
             await _answer_callback(callback, "⚠️ Откройте предпросмотр заново.")
             return
@@ -6273,6 +6281,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 service = registry.get_service(service_id)
                 if service is None:
                     raise ValueError("Служение больше не существует.")
+                mode = service.get("schedule_publication_format", "text")
+                show_changes = service.get("schedule_publication_show_changes", True)
+                if action == "set":
+                    registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
+                    mode = mode_arg
+                elif action == "changes":
+                    if mode_arg not in {"0", "1"}:
+                        raise ValueError("Выберите, показывать ли изменения.")
+                    show_changes = mode_arg == "1"
+                    registry.set_schedule_publication_show_changes(actor_id, service_id, show_changes)
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(message, debug)
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
@@ -6317,17 +6335,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                     await _answer_callback(callback)
                     return
-                mode = service.get("schedule_publication_format", "text")
-                show_changes = service.get("schedule_publication_show_changes", True)
                 if action in {"settings", "set", "changes"}:
-                    if action == "set":
-                        registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
-                        mode = mode_arg
-                    elif action == "changes":
-                        if mode_arg not in {"0", "1"}:
-                            raise ValueError("Выберите, показывать ли изменения.")
-                        show_changes = mode_arg == "1"
-                        registry.set_schedule_publication_show_changes(actor_id, service_id, show_changes)
                     rows = [[
                         publication_button(
                             ("✅ " if choice == mode else "") + label,

@@ -7656,8 +7656,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.registry.set_readiness_settings(
                 67890, "sound", plan_title_template="График на {month}\nУведомления настроены.",
             )
-            settings = await press(buttons(newer)["⚙️ Вид"])
-            settings = await press(buttons(settings)["Показать изменения · да"])
+            settings = await press(buttons(newer)["⚙️ Вид"], message_id=9401)
+            disable_changes = buttons(settings)["Показать изменения · да"]
+            settings = await press(disable_changes, source_id=9401, message_id=9402)
             self.assertIn("Показать изменения · нет", buttons(settings))
             self.assertTrue(self.registry.get_service("kitchen")["schedule_publication_show_changes"])
             png_preview = await press(actions["Декабрь"])
@@ -7668,6 +7669,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(self.context.bot.send_photo.await_count, 2)
             self.assertEqual(self.context.bot.send_photo.await_args.kwargs["caption"],
                              "График на декабрь 2026\nУведомления настроены.")
+            settings = await press(buttons(newer)["⚙️ Вид"], message_id=9403)
+            await press(buttons(settings)["Показать изменения · нет"], source_id=9403)
+            await press("rdy:month:sound:202612.0", "on_readiness", message_id=9404)
+            active_graph = state["pending_inputs"][67890]
+            stale = await press(disable_changes, source_id=9401)
+            self.assertIn("Откройте настройки отправки заново", stale.answer.await_args.args[0])
+            self.assertTrue(self.registry.get_service("sound")["schedule_publication_show_changes"])
+            self.assertIs(state["pending_inputs"][67890], active_graph)
             with patch("bot.handlers.datetime", wraps=datetime) as december_clock:
                 december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
                 december_menu = await press("spub:months:sound:202612")
@@ -7731,6 +7740,19 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             finish.set()
             await upload
             self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2099)
+
+            graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
+            self.context.bot.send_document.side_effect = None
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2100)
+            with patch.object(self.registry, "is_super_admin", side_effect=[
+                True, True, sqlite3.OperationalError("database unavailable"),
+            ]):
+                await press("on_graph_png", f"gpng:sound:{month}", graph)
+            self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2100)
+            self.context.bot.send_document.return_value = SimpleNamespace(message_id=2101)
+            await press("on_graph_png", f"gpng:sound:{month}", graph)
+            source = await press("on_schedule_publication", f"spub:settings:sound:{month}", graph)
+            self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2101)
 
             # Two taps from the same settings screen can both finish sending a menu.
             data = f"spub:settings:sound:{month}"
