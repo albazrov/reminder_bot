@@ -7921,10 +7921,18 @@ class ServiceRegistry:
                 continue
             name = change["name"]
             member = connection.execute(
-                "SELECT tasks_json FROM service_members "
+                "SELECT tasks_json, tasks_manual FROM service_members "
                 "WHERE service_id = ? AND name = ?", (service_id, name),
             ).fetchone()
             tasks = json.loads(member["tasks_json"]) if member else []
+            if change["telegram_id"] and (member is None or not member["tasks_manual"]):
+                tasks.extend(
+                    row["task"] for row in connection.execute(
+                        "SELECT task FROM responsible_contacts WHERE service_id = ? "
+                        "AND name = ? AND telegram_id = ? ORDER BY task",
+                        (service_id, name, change["telegram_id"]),
+                    )
+                )
             connection.execute(
                 "INSERT INTO service_members (service_id, name, telegram_id, username, "
                 "tasks_json, source, tasks_manual, updated_at) VALUES (?, ?, ?, ?, ?, 'manual', 1, ?) "

@@ -9932,7 +9932,6 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         actor = 67890
         self.registry.bind_service_member(actor, "sound", "Анна", 11111, tasks=("звук",))
-        self.registry.set_service_member_tasks(actor, "sound", "Анна", ("звук",))
         self.registry.bind_service_member(actor, "sound", "Борис", 22222, tasks=("звук",))
         self.registry.remove_service_member(actor, "sound", "Борис")
         self.registry.set_service_task_enabled(actor, "sound", "сборка", False)
@@ -9989,6 +9988,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(people["Анна"]["tasks"], ["Запись", "звук"])
             self.assertEqual(people["Борис"]["tasks"], ["звук"])
             self.assertIsNone(people["Борис"]["telegram_id"])
+            self.registry.bind_service_member(actor, "sound", "Анна", 11112)
+            self.assertCountEqual(self.registry.list_user_tasks(11112, "sound"), ["Запись", "звук"])
             plan = self.registry.get_schedule_plan("sound", "2026-11")
             self.assertEqual(plan["approved"]["2026-11-01"], {"звук": ["Борис"], "Запись": ["Анна"]})
 
