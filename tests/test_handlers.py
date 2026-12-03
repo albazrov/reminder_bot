@@ -7696,11 +7696,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         self.context.bot.send_document.return_value = SimpleNamespace(message_id=55)
         self.context.bot.pin_chat_message = AsyncMock()
 
-        async def press(data, response_ids=()):
+        async def press(data, response_ids=(), source_id=None):
             callback = SimpleNamespace(
                 data=data, from_user=SimpleNamespace(id=67890),
                 message=self.message(67890, ""), answer=AsyncMock(),
             )
+            if source_id is not None:
+                callback.message.message_id = source_id
             if response_ids:
                 callback.message.answer.side_effect = [
                     SimpleNamespace(message_id=message_id) for message_id in response_ids
@@ -7744,6 +7746,24 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+
+            old_preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")), response_ids=(9200,))
+            )
+            services = self.message(67890, "/services")
+            services.answer.return_value = SimpleNamespace(message_id=9201)
+            await self.message_handler("on_services")(services)
+            with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
+                stale = await press(
+                    next(data for data in old_preview if data.startswith("rdy:pokok:")),
+                    source_id=9200,
+                )
+                self.assertIn("откройте предпросмотр заново", stale.callback_answer.await_args.args[0])
+                stale.answer.assert_not_awaited()
+                publish.assert_not_awaited()
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
 
             async def replace_preview_during_cleanup(*args, **kwargs):
                 with patch("bot.handlers.clean_previous_message", new=AsyncMock()):
