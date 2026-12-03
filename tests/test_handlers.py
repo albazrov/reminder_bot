@@ -7687,6 +7687,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         async def run():
             built = self.callback_data_list(await press("rdy:pfree:sound:202611"))
+            approval = next(data for data in built if data.startswith("rdy:pok:"))
+            old_confirmation = approval.replace("rdy:pok:", "rdy:pokok:", 1)
+            with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
+                stale = await press(old_confirmation)
+                self.assertIn("откройте предпросмотр заново", stale.answer.await_args.args[0])
+                publish.assert_not_awaited()
+
             choices = self.callback_data_list(
                 await press(next(data for data in built if data.startswith("rdy:pok:")))
             )
@@ -7713,6 +7720,19 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+
+            async def fail_after_navigation(*args, **kwargs):
+                await press("rdy:graphhelp:sound:202611.0")
+                raise OSError("render failure")
+
+            with patch("bot.handlers.asyncio.to_thread", side_effect=fail_after_navigation):
+                failed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            failed.answer.assert_awaited_once_with(
+                "❌ Не удалось опубликовать график в чате", parse_mode=None,
+            )
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
 
             async def send_and_open_help(chat_id, image, **kwargs):
                 help_screen = await press("rdy:graphhelp:sound:202611.0")

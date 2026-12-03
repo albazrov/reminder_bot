@@ -1806,10 +1806,10 @@ def _range_overview_entries(
                 if replacement_id
                 and person.get("telegram_id") == replacement_id
             ]
-            if not matches and final_name == original_person["name"]:
+            if not replacement_id and final_name == original_person["name"]:
                 final_person = original_person
             else:
-                if not matches:
+                if not replacement_id:
                     matches = [
                         person for person in people
                         if person["name"] == final_name
@@ -2228,15 +2228,23 @@ def plan_png(
             week_numbers=week_numbers,
         )
     blocks = []
+    person_names = _names(people)
+    replacement_people: dict[str, dict] = {}
+
+    def png_name(key: str) -> str:
+        name = replacement_people[key]["name"] if key in replacement_people else person_names.get(key, key)
+        return display_names.get(name, name)
+
     for day in sorted(slots):
         source_day = date.fromisoformat(day)
         assignments = _effective_plan_assignments(
-            registry, plan, people, draft=draft, source_sunday=day,
+            registry, plan, people, draft=draft, keyed=True, source_sunday=day,
+            replacement_people=replacement_people,
         )
         if week_numbers is not None:
             for moment, tasks in sorted(assignments.items()):
                 names = [
-                    [display_names.get(name, name)]
+                    [png_name(name)]
                     for values in tasks.values() for name in values
                 ]
                 blocks.append(([_cleaning_date(moment)], names or [[""]]))
@@ -2251,7 +2259,7 @@ def plan_png(
         for moment, tasks in sorted(assignments.items()):
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
-                names = [display_names.get(name, name) for name in tasks[task]]
+                names = [png_name(name) for name in tasks[task]]
                 suffix = f" ({moment:%d.%m})" if moment != source_day else ""
                 if spans[index] == 2:
                     cells[index].extend(
