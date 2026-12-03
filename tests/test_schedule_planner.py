@@ -25,6 +25,23 @@ def plan_input(free, tasks, needed=None, last_served=None, dates=SUNDAYS,
 
 
 class SchedulePlannerTest(unittest.TestCase):
+    def test_equal_load_spreads_difficult_role_between_qualified_people(self):
+        dates = SUNDAYS[:2]
+        tasks = frozenset({"Компьютер", "Пульт"})
+        data = PlanInput(
+            dates=dates, needed={"Компьютер": 1, "Пульт": 1},
+            free={person: frozenset(dates) for person in ("A", "B")},
+            tasks={"A": tasks, "B": tasks}, answer_order={"A": 0, "B": 1},
+            task_difficulty={"Компьютер": 3},
+        )
+        plan = build_plan(data)
+        self.assertEqual(plan.covered_required(), 4)
+        self.assertEqual(plan.load(), {"A": 2, "B": 2})
+        self.assertEqual(
+            {person for day in dates for person in plan.slots[(day, "Компьютер")]},
+            {"A", "B"},
+        )
+
     def test_task_difficulty_prioritizes_less_loaded_people(self):
         first, second = SUNDAYS[:2]
         dates = (first, second)
