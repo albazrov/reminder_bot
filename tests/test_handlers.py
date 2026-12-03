@@ -3,7 +3,7 @@ import inspect
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -7441,11 +7441,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         asyncio.run(run())
 
     def test_graph_publication_previews_approved_month_and_requires_fresh_confirmation(self):
-        async def press(data, handler="on_schedule_publication", actor=67890, *, answer_errors=None):
+        async def press(data, handler="on_schedule_publication", actor=67890, *, answer_errors=None, message_id=None, source_id=None):
             callback = SimpleNamespace(
                 data=data, from_user=SimpleNamespace(id=actor),
                 message=self.message(actor, ""), answer=AsyncMock(),
             )
+            if message_id is not None:
+                callback.message.answer.return_value = SimpleNamespace(message_id=message_id)
+            if source_id is not None:
+                callback.message.message_id = source_id
             if answer_errors is not None:
                 callback.message.answer.side_effect = answer_errors
             await self.callback_handler(handler)(callback)
@@ -7573,7 +7577,34 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_document.reset_mock()
             self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
             self.context.bot.edit_message_media = AsyncMock()
-            png_preview = await press(actions["📤 Отправить декабрь"])
+            closed = await press(actions["📤 Отправить декабрь"], message_id=9300)
+            services = self.message(67890, "/services")
+            services.answer.return_value = SimpleNamespace(message_id=9301)
+            await self.message_handler("on_services")(services)
+            with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
+                stale = await press(buttons(closed)["📤 Отправить"], source_id=9300)
+                self.assertIn("Откройте предпросмотр заново", stale.answer.await_args.args[0])
+                stale.message.answer.assert_not_awaited()
+                publish.assert_not_awaited()
+
+            active = await press(actions["📤 Отправить декабрь"], message_id=9302)
+
+            @asynccontextmanager
+            async def navigate_while_waiting(service_id):
+                services = self.message(67890, "/services")
+                services.answer.return_value = SimpleNamespace(message_id=9303)
+                await self.message_handler("on_services")(services)
+                yield
+
+            with (
+                patch.object(readiness, "service_lock", side_effect=navigate_while_waiting),
+                patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish,
+            ):
+                delayed = await press(buttons(active)["📤 Отправить"], source_id=9302)
+                delayed.message.answer.assert_not_awaited()
+                publish.assert_not_awaited()
+
+            png_preview = await press(actions["📤 Отправить декабрь"], message_id=9304)
             destination, preview_file = self.context.bot.send_document.await_args.args
             state = inspect.getclosurevars(self.callback_handler("on_schedule_publication")).nonlocals
             preview_state = state["pending_inputs"][67890]
@@ -7581,7 +7612,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(destination, 67890)
             self.assertTrue(preview_file.data.startswith(b"\x89PNG\r\n\x1a\n"))
-            await press(buttons(png_preview)["📤 Отправить"])
+            await press(buttons(png_preview)["📤 Отправить"], source_id=9304)
             photo = self.context.bot.send_photo.await_args
             self.assertEqual((photo.args[0], photo.args[1].data), (-20002, preview_file.data))
             self.assertEqual(
