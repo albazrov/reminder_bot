@@ -215,10 +215,11 @@ class ServiceScreensTest(unittest.TestCase):
         async def run():
             main = await self.press("rdy:month:sound", 2001)
             help_button = next(b for b in self.buttons(main) if b.text == "❓ Справка")
+            self.assertEqual(help_button.callback_data, "rdy:graphhelp:sound:202611.0")
             help_screen = await self.press(help_button.callback_data, 2001)
             for name in ("Изменить", "Замены", "Загрузить с диска", "Опрос", "Авто", "Сводка"):
                 self.assertIn(name, self.text(help_screen))
-            self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:0")
+            self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:202611.0")
             back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
             self.assertIn("График", self.text(back))
             denied = await self.press(help_button.callback_data, 9999)
@@ -230,7 +231,9 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Страница 2/", self.text(page))
             help_button = next(b for b in self.buttons(page) if b.text == "❓ Справка")
             help_screen = await self.press(help_button.callback_data, 2001)
-            back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
+            back_data = self.buttons(help_screen)[0].callback_data
+            self.assertEqual(back_data, "rdy:month:sound:202611.1")
+            back = await self.press(back_data, 2001)
             self.assertIn("Страница 2/", self.text(back))
 
         asyncio.run(run())

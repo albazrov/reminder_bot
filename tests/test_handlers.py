@@ -7657,6 +7657,29 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         with patch("bot.handlers.schedule_plan.month_png", return_value=b"preview"):
             asyncio.run(run())
 
+    def test_guarded_dialog_rechecks_ownership_after_clearing_old_screen(self):
+        async def run():
+            actor_id = 67890
+            state = inspect.getclosurevars(self.callback_handler("on_readiness")).nonlocals
+            pending = {"menu_message_id": 41, "menu_chat_id": actor_id}
+            state["pending_inputs"][actor_id] = pending
+
+            async def replace_pending(*args, **kwargs):
+                state["pending_inputs"][actor_id] = {"operation": "new_preview"}
+
+            message = self.message(actor_id, "")
+            with patch("bot.handlers.clean_previous_message_by_id", side_effect=replace_pending):
+                await self.dialog_sender()(
+                    message, "Устаревший предпросмотр",
+                    _dialog_guard=lambda: state["pending_inputs"][actor_id] is pending,
+                    _dialog_fallback="График изменился.",
+                    _dialog_document=object(),
+                )
+            message.answer.assert_awaited_once_with("График изменился.", parse_mode=None)
+            self.context.bot.send_document.assert_not_awaited()
+
+        asyncio.run(run())
+
     def test_auto_plan_previews_formats_and_publishes_selected_png(self):
         from bot.excel_parser import RosterMember
 
@@ -7683,10 +7706,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                     SimpleNamespace(message_id=message_id) for message_id in response_ids
                 ]
             await self.callback_handler("on_readiness")(callback)
+            callback.message.callback_answer = callback.answer
             return callback.message
 
         async def run():
             built = self.callback_data_list(await press("rdy:pfree:sound:202611"))
+            approval = next(data for data in built if data.startswith("rdy:pok:"))
+            old_confirmation = approval.replace("rdy:pok:", "rdy:pokok:", 1)
+            with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
+                stale = await press(old_confirmation)
+                self.assertIn("откройте предпросмотр заново", stale.callback_answer.await_args.args[0])
+                publish.assert_not_awaited()
+
             choices = self.callback_data_list(
                 await press(next(data for data in built if data.startswith("rdy:pok:")))
             )
@@ -7713,6 +7744,31 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+
+            async def replace_preview_during_cleanup(*args, **kwargs):
+                with patch("bot.handlers.clean_previous_message", new=AsyncMock()):
+                    newer = await press(next(data for data in choices if data.endswith(".png")))
+                self.assertIn("График будет отправлен картинкой", newer.answer.await_args.args[0])
+
+            with patch("bot.handlers.clean_previous_message", side_effect=replace_preview_during_cleanup):
+                obsolete = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            obsolete.answer.assert_not_awaited()
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
+
+            async def fail_after_navigation(*args, **kwargs):
+                await press("rdy:graphhelp:sound:202611.0")
+                raise OSError("render failure")
+
+            with patch("bot.handlers.asyncio.to_thread", side_effect=fail_after_navigation):
+                failed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            failed.answer.assert_awaited_once_with(
+                "❌ Не удалось опубликовать график в чате", parse_mode=None,
+            )
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
 
             async def send_and_open_help(chat_id, image, **kwargs):
                 help_screen = await press("rdy:graphhelp:sound:202611.0")
@@ -8930,7 +8986,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertFalse(plan["dirty"])
             again = await press(data_of(preview, "rdy:pokok:"))
-            self.assertIn("Изменений нет", text_of(again))
+            self.assertIn("откройте предпросмотр заново", again.answer.await_args.args[0])
+            again.message.answer.assert_not_awaited()
             old = await press("rdy:plan:sound:200001")
             self.assertIn("Экран устарел", text_of(old))
 
