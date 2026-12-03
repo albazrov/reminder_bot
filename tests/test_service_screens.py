@@ -1587,7 +1587,11 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("декабрь 2026", self.text(shown))
             self.assertEqual(refreshed["slots"]["2026-12-06"]["спевка"], ["Борис"])
             self.assertIsNone(refreshed["approved"])
-            await self.press(next_month)
+            with patch.object(
+                self.registry, "save_schedule_draft", wraps=self.registry.save_schedule_draft,
+            ) as save_draft:
+                await self.press(next_month)
+                save_draft.assert_not_called()
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12"), refreshed)
 
             self.registry.set_schedule_slots(1001, "sound", "2026-12", refreshed["slots"])
