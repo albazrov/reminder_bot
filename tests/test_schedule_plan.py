@@ -2559,6 +2559,35 @@ class SchedulePlanTest(unittest.TestCase):
             [(date(2026, 11, 8), "Незнакомец")],
         )
 
+    def test_sunday_only_kitchen_has_one_date_heading_in_draft_and_publication(self):
+        day = "2026-12-06"
+        plan = {
+            "service_id": "kitchen", "month": "2026-12", "dates": [day], "approved": None,
+            "tasks": [
+                {"name": "старший", "needed": 1, "day": 0},
+                {"name": "в смене", "needed": 1, "default_day": 0},
+            ],
+            "slots": {day: {"старший": ["Анна"], "в смене": ["Борис"]}},
+            "days": {},
+        }
+
+        def texts():
+            return [
+                "\n".join(schedule_plan.plan_day_lines(plan, day, {}, {}, (0, 0), lambda *_: "")),
+                schedule_plan.publication_text({"name": "Кухня"}, plan, []),
+            ]
+
+        for text in texts():
+            self.assertEqual(text.count("вс 06.12"), 1)
+            self.assertIn("🗓 вс 06.12", text)
+            self.assertNotIn("Неделя", text)
+            self.assertIn("Анна", text)
+            self.assertIn("Борис", text)
+        plan["days"][day] = {"Борис": 1}
+        for text in texts():
+            self.assertIn("🗓 Неделя 30.11–06.12", text)
+            self.assertIn("пн 07.12", text)
+
     @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
     def test_task_day_shows_plan_by_weeks(self, _current_month):
         plan = self.draft()
@@ -2831,7 +2860,7 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("📋 ЗВУК › График › Опрос › ноябрь 2026", text)
         self.assertIn("📝 Черновик", text)
         self.assertIn("Ответили 3 из 4", text)
-        self.assertIn("🗓 01.11", text)
+        self.assertIn("🗓 вс 01.11", text)
         self.assertIn("👥 Нагрузка (дней служения в месяце):", text)
         # Глеб отметил 01 и 08 — подряд не ставится, 01.11 у Дмитрия.
         self.assertIn("   3 — Дмитрий (без Telegram)", text)
@@ -2844,7 +2873,7 @@ class SchedulePlanTest(unittest.TestCase):
         summary.answered["Алексей"] = [alex_option]
         summary.available["Алексей"] = [alex_option]
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        sound_week = text.split("🗓 08.11", 1)[1].split("🗓 15.11", 1)[0]
+        sound_week = text.split("🗓 вс 08.11", 1)[1].split("🗓 вс 15.11", 1)[0]
         self.assertIn("🎚️ звук\n      • Алексей\n", sound_week)
         self.assertNotIn(
             "⚠️ не отметил(а)",
@@ -2878,7 +2907,7 @@ class SchedulePlanTest(unittest.TestCase):
         # Ответивший на неотмеченной дате (решение 16) — «°» и сноска.
         plan["slots"][day] = {"звук": ["Борис"], "сборка": []}
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        self.assertIn("🗓 01.11\n   🎚️ звук\n      • Борис\n", text)
+        self.assertIn("🗓 вс 01.11\n   🎚️ звук\n      • Борис\n", text)
         self.assertIn("• Борис°", text)
         self.assertIn("° не отмечал(а) эту дату в опросе", text)
 

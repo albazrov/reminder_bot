@@ -690,12 +690,28 @@ def person_day(person: dict | None, day: str, plan: dict | None = None,
     )
 
 
+def _sunday_only(plan: dict, by_key: dict, day: str, window: tuple[int, int]) -> bool:
+    """A Sunday-only schedule needs a date heading even with explicit zero offsets."""
+    if window != (0, 0) or date.fromisoformat(day).weekday() != 6:
+        return False
+    own = task_days(plan)
+    return (
+        all(own.get(task["name"], task.get("default_day")) in (None, 0) for task in plan["tasks"])
+        and all(
+            slot_offset(plan, by_key.get(key) or {"key": key}, day, task) in (None, 0)
+            for task, keys in plan["slots"].get(day, {}).items() for key in keys
+        )
+    )
+
+
 def date_header(plan: dict, by_key: dict, day: str,
                 window: tuple[int, int]) -> tuple[str, bool]:
-    """Заголовок даты и скрывать ли дни у людей. У всех поставленных один
-    и тот же свой день — он в скобках у даты («29.11 (чт 26.11)»), у имён
+    """Заголовок даты и скрывать ли дни у людей. Для общего воскресенья
+    показывается одна дата. У всех поставленных один и тот же свой день — он в скобках у даты («29.11 (чт 26.11)»), у имён
     не повторяется; у всех свои, но разные — дата без периода; иначе —
     дата с окном служения."""
+    if _sunday_only(plan, by_key, day, window):
+        return _weekday_date(date.fromisoformat(day)), True
     offsets = {
         slot_offset(plan, by_key.get(key) or {"key": key}, day, task)
         for task, keys in plan["slots"].get(day, {}).items() for key in keys
@@ -790,7 +806,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
     )
-    if weekly:
+    if weekly and not _sunday_only(plan, by_key, day, window):
         title, groups = week_groups(plan, day, window)
         lines = [f"🗓 {title}"]
         for label, offset, tasks in groups:
@@ -1209,7 +1225,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
                 plan, day, by_key, links, window, lambda *_: "", empty=empty,
             )]
             continue
-        if weekly:
+        if weekly and not _sunday_only(plan, by_key, day, window):
             # У задач свои дни (спевка — ср): неделя, под ней дни и задачи.
             title, groups = week_groups(plan, day, window)
             lines += ["", f"🗓 {title}"]
