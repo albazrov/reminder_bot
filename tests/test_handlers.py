@@ -9942,6 +9942,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 ServiceAssignment("сборка", "Анна"),
                 ServiceAssignment("Заметка", "", is_informational=True),
             )),
+            ServiceEvent("sound", date(2026, 11, 4), (
+                ServiceAssignment("Видеозапись", "Анна"),
+            )),
             ServiceEvent("sound", date(2026, 12, 6), (
                 ServiceAssignment("Чужая задача", "Анна"),
             )),
@@ -9963,6 +9966,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             text = preview.answer.await_args.args[0]
             self.assertIn("Новая задача «Запись» — Анна", text)
             self.assertIn("Восстановится назначение «звук» — Борис", text)
+            self.assertIn("Не воскресенье — пропущено в графике", text)
+            self.assertIn("Изменения справочника в списке ниже сохранятся", text)
+            self.assertIn("Новая задача «Видеозапись» — Анна", text)
             self.assertNotIn("Чужая задача", text)
             self.assertNotIn("Другая задача", text)
             self.assertNotIn("Запись", self.registry.list_user_tasks(11111, "sound"))
@@ -9985,13 +9991,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ))
             self.assertIn("Справочник обновлён", "\n".join(call.args[0] for call in done.answer.await_args_list))
             people = {person["name"]: person for person in self.registry.readiness_people("sound")}
-            self.assertEqual(people["Анна"]["tasks"], ["Запись", "звук"])
+            self.assertEqual(people["Анна"]["tasks"], ["Видеозапись", "Запись", "звук"])
             self.assertEqual(people["Борис"]["tasks"], ["звук"])
             self.assertIsNone(people["Борис"]["telegram_id"])
             self.registry.bind_service_member(actor, "sound", "Анна", 11112)
-            self.assertCountEqual(self.registry.list_user_tasks(11112, "sound"), ["Запись", "звук"])
+            self.assertCountEqual(self.registry.list_user_tasks(11112, "sound"), ["Видеозапись", "Запись", "звук"])
             plan = self.registry.get_schedule_plan("sound", "2026-11")
-            self.assertEqual(plan["approved"]["2026-11-01"], {"звук": ["Борис"], "Запись": ["Анна"]})
+            self.assertEqual(plan["approved"]["2026-11-01"], {"звук": ["Борис"], "Запись": ["Анна"], "Видеозапись": []})
 
         asyncio.run(run())
 
