@@ -1199,6 +1199,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
     by_key = {person["key"]: person for person in people}
     if update is None:
         update = plan["approved"] is not None
+    update = update and service.get("schedule_publication_show_changes", True)
     change_plan = plan
     if display_days is not None:
         plan = {**plan, "days": display_days}
@@ -2564,6 +2565,7 @@ async def publish(
     approved_only: bool = False,
     expected_text: str | None = None,
     png_data: bytes | None = None,
+    expected_png_title: str | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2575,13 +2577,16 @@ async def publish(
     mode = "png" if png_data is not None else "text"
     media = None
     settings = registry.get_readiness_settings(service["id"])
+    show_changes = service.get("schedule_publication_show_changes", True)
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
         if len(png_data) > 50_000_000:
             raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
         update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
-        title = publication_title(service, plan["month"], update, settings)
+        title = publication_title(service, plan["month"], update and show_changes, settings)
+        if expected_png_title is not None and title != expected_png_title:
+            raise ValueError("Заголовок изменился. Откройте предпросмотр заново.")
         caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
         continuation = "\n".join(rest)
         media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
@@ -2634,7 +2639,10 @@ async def publish(
     sent: list[int] = []
     if edited:
         message_ids = old_ids
-        notice = None if approved_only else update_notice(service, display_plan, people, settings)
+        notice = (
+            update_notice(service, display_plan, people, settings)
+            if not approved_only and show_changes else None
+        )
         if notice:
             try:
                 await send_to_service_group(

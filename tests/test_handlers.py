@@ -7467,12 +7467,20 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             screen = await press("rdy:month:sound", "on_readiness")
             publish_menu = await press(buttons(screen)["📤 Отправить"])
             actions = buttons(publish_menu)
-            current = actions["📤 Отправить ноябрь"]
-            self.assertEqual(actions["📤 Отправить декабрь"], "spub:open:sound:202612")
+            self.assertIn("› График › Отправить", publish_menu.message.answer.await_args.args[0])
+            markup = publish_menu.message.answer.await_args.kwargs["reply_markup"]
+            self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
+                ["Ноябрь", "Декабрь"], ["⬅️ Назад", "❓ Справка"],
+            ])
+            help_screen = await press(actions["❓ Справка"])
+            self.assertIn("› Отправить › Справка", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(buttons(help_screen)["⬅️ Назад"], buttons(screen)["📤 Отправить"])
+            current = actions["Ноябрь"]
+            self.assertEqual(actions["Декабрь"], "spub:open:sound:202612")
             empty = await press(current)
             self.assertIn("Утверждённого графика", empty.message.answer.await_args.args[0])
             self.assertNotIn("📤 Отправить", buttons(empty))
-            empty_next = await press(actions["📤 Отправить декабрь"])
+            empty_next = await press(actions["Декабрь"])
             self.assertEqual(buttons(empty_next)["⬅️ К графику"], "rdy:month:sound:202612.0")
 
             dates = ["2026-11-01", "2026-11-29"]
@@ -7507,7 +7515,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_message.assert_awaited_once()
             self.assertEqual(self.context.bot.edit_message_text.await_args.kwargs["message_id"], 31)
             approve("Алексей", "2026-12", ["2026-12-06", "2026-12-27"])
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             self.assertIn("27.12", december.message.answer.await_args.args[0])
             self.assertIn("📤 Отправить", buttons(december))
             self.assertEqual(buttons(december)["⬅️ К графику"], "rdy:month:sound:202612.0")
@@ -7518,7 +7526,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             returned = await press(buttons(help_screen)["⬅️ К графику"], "on_readiness")
             self.assertIn("декабрь 2026", returned.message.answer.await_args.args[0])
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             fallback = await press(
                 buttons(december)["🔄 Обновить в чате"],
                 answer_errors=[RuntimeError("admin dialog failed"), None],
@@ -7531,7 +7539,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Не удалось открыть график", result)
             self.assertEqual(self.context.bot.send_message.await_count, 2)
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
             newer = None
 
             async def open_newer_screen(message, logger, **kwargs):
@@ -7548,7 +7556,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             failed.message.answer.assert_awaited_once_with("⚠️ old failure", parse_mode=None)
             self.assertIn("Справка", newer.message.answer.await_args.args[0])
 
-            december = await press(actions["📤 Отправить декабрь"])
+            december = await press(actions["Декабрь"])
 
             async def publish_and_leave(*args, **kwargs):
                 nonlocal newer
@@ -7564,7 +7572,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             newer = await press(buttons(newer)["⬅️ К графику"], "on_readiness")
 
             settings = await press(buttons(newer)["⚙️ Вид"])
-            self.assertIn("✅ Текстовый", buttons(settings))
+            markup = settings.message.answer.await_args.kwargs["reply_markup"]
+            self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
+                ["✅ Текст", "Картинка"],
+                ["Показать изменения · да"],
+                ["⬅️ Назад", "❓ Справка"],
+            ])
+            help_screen = await press(buttons(settings)["❓ Справка"])
+            self.assertIn("› Вид отправки › Справка", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(buttons(help_screen)["⬅️ Назад"], buttons(newer)["⚙️ Вид"])
             changed = await press(next(data for data in buttons(settings).values()
                                        if data.endswith(".png")))
             self.assertIn("✅ Картинка", buttons(changed))
@@ -7577,7 +7593,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_document.reset_mock()
             self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
             self.context.bot.edit_message_media = AsyncMock()
-            closed = await press(actions["📤 Отправить декабрь"], message_id=9300)
+            closed = await press(actions["Декабрь"], message_id=9300)
             services = self.message(67890, "/services")
             services.answer.return_value = SimpleNamespace(message_id=9301)
             await self.message_handler("on_services")(services)
@@ -7587,7 +7603,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 stale.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
 
-            active = await press(actions["📤 Отправить декабрь"], message_id=9302)
+            active = await press(actions["Декабрь"], message_id=9302)
 
             @asynccontextmanager
             async def navigate_while_waiting(service_id):
@@ -7604,7 +7620,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 delayed.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
 
-            png_preview = await press(actions["📤 Отправить декабрь"], message_id=9304)
+            png_preview = await press(actions["Декабрь"], message_id=9304)
             destination, preview_file = self.context.bot.send_document.await_args.args
             state = inspect.getclosurevars(self.callback_handler("on_schedule_publication")).nonlocals
             preview_state = state["pending_inputs"][67890]
@@ -7625,7 +7641,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             plan = self.registry.get_schedule_plan("sound", "2026-12")
             self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [55]))
 
-            png_preview = await press(actions["📤 Отправить декабрь"])
+            png_preview = await press(actions["Декабрь"])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             edit = self.context.bot.edit_message_media.await_args.kwargs
             self.assertEqual(edit["message_id"], 55)
@@ -7637,10 +7653,25 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 method=None, message="message to edit not found",
             )
             self.context.bot.send_photo.return_value = SimpleNamespace(message_id=56)
-            png_preview = await press(actions["📤 Отправить декабрь"])
+            self.registry.set_readiness_settings(
+                67890, "sound", plan_title_template="График на {month}\nУведомления настроены.",
+            )
+            settings = await press(buttons(newer)["⚙️ Вид"])
+            settings = await press(buttons(settings)["Показать изменения · да"])
+            self.assertIn("Показать изменения · нет", buttons(settings))
+            self.assertTrue(self.registry.get_service("kitchen")["schedule_publication_show_changes"])
+            png_preview = await press(actions["Декабрь"])
+            self.assertIn("График на декабрь 2026\nУведомления настроены.",
+                          png_preview.message.answer.await_args.args[0])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12")["message_ids"], [56])
             self.assertEqual(self.context.bot.send_photo.await_count, 2)
+            self.assertEqual(self.context.bot.send_photo.await_args.kwargs["caption"],
+                             "График на декабрь 2026\nУведомления настроены.")
+            with patch("bot.handlers.datetime", wraps=datetime) as december_clock:
+                december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
+                december_menu = await press("spub:months:sound:202612")
+                self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))

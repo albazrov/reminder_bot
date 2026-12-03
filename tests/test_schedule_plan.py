@@ -450,6 +450,21 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertFalse(fifth["pinned"])
         self.assertFalse(fifth["dirty"])
 
+        self.registry.set_schedule_publication_show_changes(1001, "sound", False)
+        self.bot.send_message.reset_mock()
+        self.bot.edit_message_text.reset_mock()
+        self.bot.edit_message_text.side_effect = None
+        slots = fifth["slots"]
+        slots["2026-11-29"]["звук"] = ["Борис"]
+        changed = self.registry.set_schedule_slots(1001, "sound", "2026-11", slots)
+        sixth = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), changed, 1001, LOG, 4096,
+        ))
+        self.assertFalse(sixth["dirty"])
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertNotIn("Изменения:", self.bot.edit_message_text.await_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
     def test_failed_save_keeps_previous_publication(self):
         """Утверждение не сохранилось — прежняя публикация не удаляется:
         в базе ещё её id."""
@@ -685,6 +700,17 @@ class SchedulePlanTest(unittest.TestCase):
         self.bot.edit_message_text.side_effect = TelegramBadRequest(
             method=None, message="message to edit not found",
         )
+        self.registry.set_schedule_publication_show_changes(1001, "sound", False)
+        self.registry.set_readiness_settings(
+            1001, "sound",
+            plan_title_template="График\nУведомления настроены.",
+            plan_update_template="График обновлён",
+        )
+        preview = schedule_plan.approved_publication_preview(self.registry, self.service(), updated)
+        self.assertIn("Уведомления настроены.", preview)
+        self.assertIn("Борис", plain_text(preview))
+        self.assertNotIn("обновлён", preview)
+        self.assertNotIn("Изменения:", preview)
         self.bot.send_message.return_value = SimpleNamespace(message_id=51)
         callback = unittest.mock.Mock(side_effect=RuntimeError("notification failed"))
         with (
@@ -693,12 +719,13 @@ class SchedulePlanTest(unittest.TestCase):
         ):
             recreated = asyncio.run(schedule_plan.publish(
                 self.bot, self.registry, self.service(), updated, 1001, LOG, 4096,
-                approved_only=True,
+                approved_only=True, expected_text=preview,
             ))
         callback.assert_called_once_with()
         self.assertFalse(recreated["publication_edited"])
         self.assertEqual(recreated["message_ids"], [51])
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
+        self.assertEqual(self.bot.send_message.await_args.args[1], render_screen_chunks(preview)[0])
         self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
 
     def test_photo_publication_keeps_long_notification_text_and_updates_all_parts(self):

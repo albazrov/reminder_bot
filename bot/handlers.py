@@ -797,6 +797,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         kwargs.setdefault("link_preview_options", LinkPreviewOptions(is_disabled=True))
         keyboard_limit = kwargs.pop("_dialog_keyboard_limit", 6)
         keep_rows = kwargs.pop("_dialog_keep_rows", False)
+        add_button_icons = kwargs.pop("_dialog_add_button_icons", True)
         text_limit = kwargs.pop("_dialog_text_limit", 500)
         error_navigation = kwargs.pop("_dialog_error_navigation", True)
         markup = kwargs.pop("reply_markup", None)
@@ -853,7 +854,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 for row in markup.inline_keyboard
                 for button in row
             ]
-            for button in buttons:
+            for button in buttons if add_button_icons else ():
                 label = button.text
                 if not label.isdecimal() and not label.startswith(
                     (
@@ -6004,7 +6005,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         data = f"rdy:{action}:{service_id}" + (f":{arg}" if arg else "")
         return InlineKeyboardButton(text=text, callback_data=data)
 
-    schedule_send_formats = {"text": "Текстовый", "png": "Картинка"}
+    schedule_send_formats = {"text": "Текст", "png": "Картинка"}
     schedule_send_actions = {"text": "Текстом", "png": "Картинкой"}
 
     def publication_button(text, action, service_id, arg):
@@ -6189,7 +6190,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         message, actor_id: int, pending: dict, page: int, *, owns_screen, png: bytes | None = None,
     ) -> None:
         service_id, token = pending["service_id"], pending["token"]
-        chunks = ["График будет отправлен картинкой."] if "png_digest" in pending else screen_text_chunks(pending["text"], 3000)
+        chunks = (
+            [pending["png_title"] + "\n\nГрафик будет отправлен картинкой."]
+            if "png_digest" in pending else screen_text_chunks(pending["text"], 3000)
+        )
         if not 0 <= page < len(chunks):
             raise ValueError("Страница больше не доступна. Откройте предпросмотр заново.")
         rows = []
@@ -6253,10 +6257,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         publication_month = None
         result = None
         try:
-            if action in {"months", "settings", "set", "open", *schedule_send_formats}:
+            if action in {"months", "settings", "set", "changes", "help", "open", *schedule_send_formats}:
                 month_arg, _, mode_arg = arg.partition(".")
+                months = excel_months()
                 month = next((
-                    date(year, number, 1) for year, number in excel_months()
+                    date(year, number, 1) for year, number in months
                     if month_arg == f"{year:04d}{number:02d}"
                 ), None)
                 if month is None:
@@ -6270,26 +6275,59 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     raise ValueError("Служение больше не существует.")
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(message, debug)
+                back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
+                heading = f"{service_label(service)} › График"
                 if action == "months":
                     rows = [[
                         publication_button(
-                            f"📤 Отправить {month_title(year, number).split()[0].lower()}",
+                            month_title(year, number).split()[0].capitalize(),
                             "open", service_id, f"{year:04d}{number:02d}",
                         )
-                        for year, number in excel_months()
+                        for year, number in months
                     ]]
-                    rows.append([readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0")])
+                    rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.months")])
                     await _send_dialog(
-                        message, f"📤 {service_label(service)} › График\n\nВыберите месяц.",
+                        message, f"📤 {heading} › Отправить\n\nВыберите месяц.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                        _dialog_keep_rows=True, _dialog_add_button_icons=False,
+                    )
+                    await _answer_callback(callback)
+                    return
+                if action == "help":
+                    help_pages = {
+                        "months": (
+                            "Отправить",
+                            "Выберите месяц, проверьте утверждённый график и подтвердите отправку. "
+                            "Если прошлое сообщение удалили, бот опубликует график заново.",
+                        ),
+                        "settings": (
+                            "Вид отправки",
+                            "Выберите текст или картинку. При «Показать изменения · нет» "
+                            "бот отправит график с обычным заголовком и без списка изменений.",
+                        ),
+                    }
+                    if mode_arg not in help_pages:
+                        raise ValueError("Раздел справки больше не доступен.")
+                    title, body = help_pages[mode_arg]
+                    await _send_dialog(
+                        message, f"❓ {heading} › {title} › Справка\n\n{body}",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            publication_button("⬅️ Назад", mode_arg, service_id, month_arg),
+                        ]]),
                     )
                     await _answer_callback(callback)
                     return
                 mode = service.get("schedule_publication_format", "text")
-                if action in {"settings", "set"}:
+                show_changes = service.get("schedule_publication_show_changes", True)
+                if action in {"settings", "set", "changes"}:
                     if action == "set":
                         registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
                         mode = mode_arg
+                    elif action == "changes":
+                        if mode_arg not in {"0", "1"}:
+                            raise ValueError("Выберите, показывать ли изменения.")
+                        show_changes = mode_arg == "1"
+                        registry.set_schedule_publication_show_changes(actor_id, service_id, show_changes)
                     rows = [[
                         publication_button(
                             ("✅ " if choice == mode else "") + label,
@@ -6297,11 +6335,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         for choice, label in schedule_send_formats.items()
                     ]]
-                    rows.append([readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0")])
+                    rows.append([publication_button(
+                        f"Показать изменения · {'да' if show_changes else 'нет'}",
+                        "changes", service_id, f"{month_arg}.{int(not show_changes)}",
+                    )])
+                    rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
                     await _send_dialog(
-                        message, f"⚙️ {service_label(service)} › График › Вид отправки\n\n"
-                        f"Сейчас выбран вид «{schedule_send_formats[mode]}».",
+                        message, f"⚙️ {heading} › Вид отправки\n\n"
+                        "Выберите формат и показ изменений.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                        _dialog_keep_rows=True, _dialog_add_button_icons=False,
                     )
                     await _answer_callback(callback)
                     return
@@ -6315,11 +6358,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "operation": "schedule_publication", "service_id": service_id,
                     "token": secrets.token_hex(4), "month": publication_month, "text": text,
                     "version": plan_version(plan), "update": update,
+                    "show_changes": show_changes,
                     "target": (service.get("group_chat_id"), service.get("group_thread_id")),
                 }
                 pending_inputs[actor_id] = pending
                 png = None
                 if mode == "png":
+                    pending["png_title"] = schedule_plan.publication_title(
+                        service, publication_month, bool(plan.get("message_ids")) and show_changes,
+                        registry.get_readiness_settings(service_id),
+                    )
                     png = await render_publication_png(registry, plan)
                     pending["png_digest"] = hashlib.sha256(png).digest()
                 title = await group_chat_title(service.get("group_chat_id"))
@@ -6327,7 +6375,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _answer_callback(callback)
                     return
                 pending["header"] = (
-                    f"📤 {service_label(service)} › График › {month_title(month.year, month.month)}"
+                    f"📤 {heading} › Отправить › {month_title(month.year, month.month)}"
                     "\n\nЧат служения" + (f" · «{title}»" if title else "")
                     + ("\nОбновится сообщение в чате" if update else "")
                 )
@@ -6364,6 +6412,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 or (service.get("group_chat_id"), service.get("group_thread_id"))
                                 != pending["target"]):
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        if service.get("schedule_publication_show_changes", True) != pending["show_changes"]:
+                            raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
                         png = None
                         if "png_digest" in pending:
                             png = await render_publication_png(registry, plan)
@@ -6381,7 +6431,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         result = await schedule_plan.publish(
                             context.bot, registry, service, plan, actor_id, debug,
                             TELEGRAM_TEXT_LIMIT, approved_only=True, expected_text=pending["text"],
-                            png_data=png,
+                            png_data=png, expected_png_title=pending.get("png_title"),
                         )
             else:
                 await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
@@ -9004,6 +9054,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             preview = {
                 "mode": mode, "version": plan_version(plan),
                 "target": (service.get("group_chat_id"), service.get("group_thread_id")),
+                "show_changes": service.get("schedule_publication_show_changes", True),
             }
             pending = {
                 "operation": "plan_warning", "service_id": service_id,
@@ -9023,9 +9074,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 + ("\n\nЧат служения" + (f" · «{title}»" if title else "")
                    if service.get("group_chat_id") else "\n\nЧат служения не привязан.")
             )
-            body = "График будет отправлен картинкой."
             document = None
             if mode == "png":
+                preview["png_title"] = schedule_plan.publication_title(
+                    service, key, plan["approved"] is not None and preview["show_changes"],
+                    registry.get_readiness_settings(service_id),
+                )
+                body = preview["png_title"] + "\n\nГрафик будет отправлен картинкой."
                 png = await render_publication_png(registry, plan, working=True)
                 preview["png_digest"] = hashlib.sha256(png).digest()
                 if not owns_plan_screen(actor_id, owner):
@@ -9104,6 +9159,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         target = (service.get("group_chat_id"), service.get("group_thread_id"))
                         if target != preview["target"] or plan_version(plan) != preview["version"]:
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        if service.get("schedule_publication_show_changes", True) != preview["show_changes"]:
+                            raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
                         warnings = registry.task_assignment_warnings(
                             service_id, plan["slots"], complete=True, month=key,
                             days=plan.get("days"),
@@ -9160,6 +9217,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             debug, TELEGRAM_TEXT_LIMIT,
                             acknowledged_warnings=acknowledged,
                             png_data=png, expected_text=preview.get("text"),
+                            expected_png_title=preview.get("png_title"),
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
