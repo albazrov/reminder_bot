@@ -9909,6 +9909,46 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_excel_import_warns_about_missing_kitchen_date_and_keeps_empty_week(self):
+        from openpyxl import Workbook
+
+        from bot.excel_parser import parse_service_events
+
+        path = Path(self.temp_dir.name) / "december.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "ДЕКАБРЬ26"
+        for row in (
+            ["СОБРАНИЕ", None, "КУХНЯ", None, "КОФЕ", None],
+            [date(2026, 12, 6), None, None, None, date(2026, 12, 6), None],
+            [None, None, "старший", "Анна", None, None],
+            [date(2026, 12, 13), None, date(2026, 12, 13), None],
+            [None, None, "старший", "Борис"],
+            [date(2026, 12, 20), None, date(2026, 12, 20), None],
+            [date(2026, 12, 27), None, date(2026, 12, 27), None],
+        ):
+            sheet.append(row)
+        workbook.save(path)
+        workbook.close()
+        events = parse_service_events(
+            path, date(2026, 12, 1), self.context.debug_logger, self.registry.service_catalog(),
+        )
+        self.context.load_upcoming_service_events = AsyncMock(return_value=events["kitchen"])
+
+        async def run():
+            message = self.message(67890, "")
+            await self.callback_handler("on_excel_schedule")(SimpleNamespace(
+                data="xls:load:kitchen:202612", from_user=SimpleNamespace(id=67890),
+                message=message, answer=AsyncMock(),
+            ))
+            preview = message.answer.await_args.args[0]
+            self.assertIn("не найдены ожидаемые даты служения: 06.12.2026.", preview)
+            self.assertIn("Проверьте заголовки дат в колонке «КУХНЯ»", preview)
+            self.assertNotIn("Анна", preview)
+            self.assertIsNone(self.registry.get_schedule_plan("kitchen", "2026-12"))
+
+        asyncio.run(run())
+
     def test_excel_schedule_loads_month_as_final_plan(self):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
 

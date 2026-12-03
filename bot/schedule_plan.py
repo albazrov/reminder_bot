@@ -1396,6 +1396,7 @@ def excel_plan(registry, service_id: str, year: int, month: int,
     days: dict = {}
     unbound: list[str] = []
     skipped: list[str] = []
+    found_dates: set[str] = set()
     for block in week_events(events, own_days):
         day = block["date"].isoformat()
         if day not in slots:
@@ -1408,6 +1409,7 @@ def excel_plan(registry, service_id: str, year: int, month: int,
                     if not item.is_informational and item.name
                 ]
             continue
+        found_dates.add(day)
         for assignment, moment in zip(block["assignments"], block["moments"]):
             if (
                 assignment.is_informational or not assignment.name
@@ -1436,6 +1438,7 @@ def excel_plan(registry, service_id: str, year: int, month: int,
         "dates": dates, "tasks": tasks, "slots": slots, "days": days,
         "roster_assignments": sorted(roster_assignments),
         "new_tasks": list(discovered.values()),
+        "missing_dates": [day for day in dates if day not in found_dates],
         "unbound": unbound, "skipped": list(dict.fromkeys(skipped)),
     }
 

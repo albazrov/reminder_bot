@@ -10338,6 +10338,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 loaded = schedule_plan.excel_plan(
                     registry, service_id, year, month, events, discover_tasks=True,
                 )
+                missing_notice = ""
+                if loaded["missing_dates"]:
+                    missing = ", ".join(
+                        date.fromisoformat(day).strftime("%d.%m.%Y")
+                        for day in loaded["missing_dates"]
+                    )
+                    missing_notice = (
+                        "⚠️ В Excel не найдены ожидаемые даты служения: "
+                        f"{missing}. Проверьте заголовки дат в колонке "
+                        f"«{service_label(service)}» на листе «{month_title(year, month)}»."
+                    )
                 if not any(
                     people for tasks in loaded["slots"].values()
                     for people in tasks.values()
@@ -10346,7 +10357,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await show_excel_schedule(
                         message, actor_id, service,
                         f"⚠️ На листе «{month_title(year, month)}» для "
-                        "служения нет назначений.",
+                        "служения нет назначений."
+                        + (f"\n\n{missing_notice}" if missing_notice else ""),
                     )
                     return
                 changes = registry.excel_roster_changes(
@@ -10370,6 +10382,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         registry, service, preview, people
                     ).split("\n")[3:],
                 ]
+                if missing_notice:
+                    lines += ["", missing_notice]
                 if loaded["unbound"]:
                     lines += ["", "⚪ Не привязаны к Telegram (напоминание "
                               "не получат): " + ", ".join(loaded["unbound"])]
