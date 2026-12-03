@@ -8202,10 +8202,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         await reshow_plan_slot(message, actor_id, notice)
 
+    def owns_plan_screen(actor_id, owner) -> bool:
+        pending, screen = owner
+        return (
+            pending_inputs.get(actor_id) is pending
+            and (nav_state.get(actor_id) or {}).get("screen") == screen
+        )
+
     async def on_plan_action(
         callback: CallbackQuery, action: str, service: dict, arg: str | None,
         actor_id: int, now: datetime, *, save_snapshot=None,
-        save_pending=None, editor_pending=None,
+        save_pending=None, editor_pending=None, publication_owner=None,
     ) -> None:
         """Действия «📋 График» (этап 5.4–5.5)."""
         registry = service_registry()
@@ -8296,6 +8303,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
             return
         run, plan = await load_plan(service_id, key)
+        if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+            raise PlanEditorStale()
         if editor_pending is not None:
             if pending_inputs.get(actor_id) is not editor_pending or (
                 action in {
@@ -8343,6 +8352,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_plan(
                     callback.message, service, run, plan,
                     "⚠️ График изменился — проверьте его и повторите",
+                    owns_screen=(
+                        lambda: owns_plan_screen(actor_id, publication_owner)
+                    ) if publication_owner is not None else None,
                 )
                 await _answer_callback(callback)
                 return
@@ -8965,14 +8977,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         elif action == "pokok":
-            publication_screen = (nav_state.get(actor_id) or {}).get("screen")
-            publication_pending = pending_inputs.get(actor_id)
+            publication_pending, publication_screen = publication_owner
 
             def owns_screen():
-                return (
-                    pending_inputs.get(actor_id) is publication_pending
-                    and (nav_state.get(actor_id) or {}).get("screen") == publication_screen
-                )
+                return owns_plan_screen(actor_id, (publication_pending, publication_screen))
 
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
@@ -9205,6 +9213,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         _, action, service_id, *rest = parts
         arg = rest[0] if rest else None
         actor_id = callback.from_user.id
+        publication_owner = (
+            pending_inputs.get(actor_id), (nav_state.get(actor_id) or {}).get("screen")
+        ) if action == "pokok" else None
         registry = service_registry()
         try:
             if registry is None or not is_service_admin(actor_id, service_id):
@@ -9269,9 +9280,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         callback, "⚠️ Экран устарел — повторите выбор."
                     )
                     return
-            if (action == "pokok" and member_pending
-                    and member_pending.get("operation") == "plan_warning"):
+            if publication_owner is not None:
+                token_parts = (arg or "").split(".")
+                if (
+                    not member_pending or member_pending.get("operation") != "plan_warning"
+                    or member_pending.get("service_id") != service_id
+                    or len(token_parts) != 3 or token_parts[-1] != member_pending.get("token")
+                ):
+                    await answer_quietly(callback, "⚠️ Экран устарел — откройте предпросмотр заново.")
+                    return
                 await clean_previous_menu(callback.message, debug)
+                if not owns_plan_screen(actor_id, publication_owner):
+                    raise PlanEditorStale()
                 member_pending.pop("menu_message_id", None)
             elif action in {
                 "addmt", "addms", "padd", "prem", "pclear", "pnew", "pday",
@@ -9361,6 +9381,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await on_plan_action(
                     callback, action, service, arg, actor_id, now,
                     save_snapshot=save_snapshot, save_pending=save_pending,
+                    publication_owner=publication_owner,
                     editor_pending=member_pending if action in {
                         "padd", "prem", "pclear", "pnew", "pday", "pdset",
                         "pslotother", "pslotmain", "pslothelp", "pslotreturn",
@@ -10186,6 +10207,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         except PermissionError as exc:
             await answer_quietly(callback, _status_text(str(exc), "⚠️"))
         except ValueError as exc:
+            if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+                await answer_quietly(callback, _status_text(str(exc), "⚠️"))
+                return
             await show_readiness_safely(
                 callback.message, service_id, _status_text(str(exc), "⚠️")
             )
@@ -10193,6 +10217,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         except Exception:  # noqa: BLE001
             # Меню уже удалено — показать экран заново, а не пустоту.
             debug.exception("Ошибка опроса готовности")
+            if publication_owner is not None and not owns_plan_screen(actor_id, publication_owner):
+                await answer_quietly(callback, "❌ Не удалось выполнить действие.")
+                return
             await show_readiness_safely(
                 callback.message, service_id, "❌ Не удалось выполнить действие"
             )
