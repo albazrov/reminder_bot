@@ -9927,6 +9927,120 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_excel_import_applies_only_disclosed_roster_changes_after_confirmation(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+
+        actor = 67890
+        self.registry.bind_service_member(actor, "sound", "Анна", 11111, tasks=("звук",))
+        self.registry.bind_service_member(actor, "sound", "Борис", 22222, tasks=("звук",))
+        self.registry.remove_service_member(actor, "sound", "Борис")
+        self.registry.set_service_task_enabled(actor, "sound", "сборка", False)
+        self.context.load_upcoming_service_events = AsyncMock(return_value=[
+            ServiceEvent("sound", date(2026, 11, 1), (
+                ServiceAssignment("Запись", "Анна"),
+                ServiceAssignment("звук", "Борис"),
+                ServiceAssignment("сборка", "Анна"),
+                ServiceAssignment("Заметка", "", is_informational=True),
+            )),
+            ServiceEvent("sound", date(2026, 11, 4), (
+                ServiceAssignment("Видеозапись", "Анна"),
+            )),
+            ServiceEvent("sound", date(2026, 12, 6), (
+                ServiceAssignment("Чужая задача", "Анна"),
+            )),
+            ServiceEvent("kitchen", date(2026, 11, 1), (
+                ServiceAssignment("Другая задача", "Вера"),
+            )),
+        ])
+
+        async def press(data):
+            message = self.message(actor, "")
+            await self.callback_handler("on_excel_schedule")(SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=actor),
+                message=message, answer=AsyncMock(),
+            ))
+            return message
+
+        async def run():
+            preview = await press("xls:load:sound:202611")
+            text = preview.answer.await_args.args[0]
+            self.assertIn("Новая задача «Запись» — Анна", text)
+            self.assertIn("Восстановится назначение «звук» — Борис", text)
+            self.assertIn("Не воскресенье — пропущено в графике", text)
+            self.assertIn("Изменения справочника в списке ниже сохранятся", text)
+            self.assertIn("Новая задача «Видеозапись» — Анна", text)
+            self.assertNotIn("Чужая задача", text)
+            self.assertNotIn("Другая задача", text)
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11111, "sound"))
+            self.assertNotIn("Борис", [p["name"] for p in self.registry.readiness_people("sound")])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            await press(next(data for data in self.callback_data_list(preview) if data.startswith("xls:no:")))
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11111, "sound"))
+
+            preview = await press("xls:load:sound:202611")
+            confirm = next(data for data in self.callback_data_list(preview) if data.startswith("xls:ok:"))
+            self.registry.bind_service_member(actor, "sound", "Анна", 11112, tasks=("звук",))
+            stale = await press(confirm)
+            self.assertIn("загрузите Excel заново", stale.answer.await_args.args[0])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            self.assertNotIn("Запись", self.registry.list_user_tasks(11112, "sound"))
+
+            preview = await press("xls:load:sound:202611")
+            done = await press(next(
+                data for data in self.callback_data_list(preview) if data.startswith("xls:ok:")
+            ))
+            self.assertIn("Справочник обновлён", "\n".join(call.args[0] for call in done.answer.await_args_list))
+            people = {person["name"]: person for person in self.registry.readiness_people("sound")}
+            self.assertEqual(people["Анна"]["tasks"], ["Видеозапись", "Запись", "звук"])
+            self.assertEqual(people["Борис"]["tasks"], ["звук"])
+            self.assertIsNone(people["Борис"]["telegram_id"])
+            self.registry.bind_service_member(actor, "sound", "Анна", 11112)
+            self.assertCountEqual(self.registry.list_user_tasks(11112, "sound"), ["Видеозапись", "Запись", "звук"])
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["approved"]["2026-11-01"], {"звук": ["Борис"], "Запись": ["Анна"], "Видеозапись": []})
+
+        asyncio.run(run())
+
+    def test_excel_import_warns_about_missing_kitchen_date_and_keeps_empty_week(self):
+        from openpyxl import Workbook
+
+        from bot.excel_parser import parse_service_events
+
+        path = Path(self.temp_dir.name) / "december.xlsx"
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "ДЕКАБРЬ26"
+        for row in (
+            ["СОБРАНИЕ", None, "КУХНЯ", None, "КОФЕ", None],
+            [date(2026, 12, 6), None, None, None, date(2026, 12, 6), None],
+            [None, None, "старший", "Анна", None, None],
+            [date(2026, 12, 13), None, date(2026, 12, 13), None],
+            [None, None, "старший", "Борис"],
+            [date(2026, 12, 20), None, date(2026, 12, 20), None],
+            [date(2026, 12, 27), None, date(2026, 12, 27), None],
+        ):
+            sheet.append(row)
+        workbook.save(path)
+        workbook.close()
+        events = parse_service_events(
+            path, date(2026, 12, 1), self.context.debug_logger, self.registry.service_catalog(),
+        )
+        self.context.load_upcoming_service_events = AsyncMock(return_value=events["kitchen"])
+
+        async def run():
+            message = self.message(67890, "")
+            await self.callback_handler("on_excel_schedule")(SimpleNamespace(
+                data="xls:load:kitchen:202612", from_user=SimpleNamespace(id=67890),
+                message=message, answer=AsyncMock(),
+            ))
+            preview = message.answer.await_args.args[0]
+            self.assertIn("не найдены ожидаемые даты служения: 06.12.2026.", preview)
+            self.assertIn("Проверьте заголовки дат в колонке «КУХНЯ»", preview)
+            self.assertNotIn("Анна", preview)
+            self.assertIsNone(self.registry.get_schedule_plan("kitchen", "2026-12"))
+
+        asyncio.run(run())
+
     def test_excel_schedule_loads_month_as_final_plan(self):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
 
