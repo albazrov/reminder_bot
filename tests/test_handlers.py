@@ -7683,6 +7683,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                     SimpleNamespace(message_id=message_id) for message_id in response_ids
                 ]
             await self.callback_handler("on_readiness")(callback)
+            callback.message.callback_answer = callback.answer
             return callback.message
 
         async def run():
@@ -7691,7 +7692,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             old_confirmation = approval.replace("rdy:pok:", "rdy:pokok:", 1)
             with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
                 stale = await press(old_confirmation)
-                self.assertIn("откройте предпросмотр заново", stale.answer.await_args.args[0])
+                self.assertIn("откройте предпросмотр заново", stale.callback_answer.await_args.args[0])
                 publish.assert_not_awaited()
 
             choices = self.callback_data_list(
@@ -7720,6 +7721,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(private_chat, 67890)
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+
+            async def replace_preview_during_cleanup(*args, **kwargs):
+                with patch("bot.handlers.clean_previous_message", new=AsyncMock()):
+                    newer = await press(next(data for data in choices if data.endswith(".png")))
+                self.assertIn("График будет отправлен картинкой", newer.answer.await_args.args[0])
+
+            with patch("bot.handlers.clean_previous_message", side_effect=replace_preview_during_cleanup):
+                obsolete = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
+            obsolete.answer.assert_not_awaited()
+            preview = self.callback_data_list(
+                await press(next(data for data in choices if data.endswith(".png")))
+            )
 
             async def fail_after_navigation(*args, **kwargs):
                 await press("rdy:graphhelp:sound:202611.0")
@@ -8950,7 +8963,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertFalse(plan["dirty"])
             again = await press(data_of(preview, "rdy:pokok:"))
-            self.assertIn("Изменений нет", text_of(again))
+            self.assertIn("откройте предпросмотр заново", again.answer.await_args.args[0])
+            again.message.answer.assert_not_awaited()
             old = await press("rdy:plan:sound:200001")
             self.assertIn("Экран устарел", text_of(old))
 
