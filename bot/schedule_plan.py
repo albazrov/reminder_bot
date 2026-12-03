@@ -1356,9 +1356,6 @@ def excel_plan(registry, service_id: str, year: int, month: int,
         keys.setdefault(normalized_name(person["name"]), []).append(person["key"])
     by_key = {person["key"]: person for person in people}
     tasks = plan_tasks(registry, service_id)
-    expects_sunday_header = window_of(registry, service_id) == (0, 0) and any(
-        task.get("day") in (None, 0) for task in tasks
-    )
     events = [event for event in events if event.service_id == service_id]
     discovered: dict[str, str] = {}
     roster_assignments: set[tuple[str, str]] = set()
@@ -1390,6 +1387,9 @@ def excel_plan(registry, service_id: str, year: int, month: int,
                 found = keys.get(normalized_name(assignment.name), [])
                 if len(found) < 2:
                     roster_assignments.add((task, found[0] if found else assignment.name))
+    expects_sunday_header = window_of(registry, service_id) == (0, 0) and any(
+        task.get("day") in (None, 0) for task in tasks
+    )
     names = {task["name"] for task in tasks}
     own_days = {
         task["name"]: task["day"] for task in tasks if task.get("day") is not None
