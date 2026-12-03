@@ -6136,7 +6136,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 debug.exception("Не удалось приложить PNG к месячному графику")
 
     async def show_schedule_publication_preview(
-        message, actor_id: int, pending: dict, page: int, *, png: bytes | None = None,
+        message, actor_id: int, pending: dict, page: int, *, owns_screen, png: bytes | None = None,
     ) -> None:
         service_id, token = pending["service_id"], pending["token"]
         chunks = ["График будет отправлен картинкой."] if "png_digest" in pending else screen_text_chunks(pending["text"], 3000)
@@ -6165,6 +6165,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             text += f"\n\nСтраница {page + 1}/{len(chunks)}"
         await _send_dialog(
             message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_guard=owns_screen,
             _dialog_document=publication_document(service_id, pending["month"], png) if png else None,
             _dialog_keep_rows=True, _dialog_text_limit=4000,
         )
@@ -6190,6 +6191,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
         def publication_screen_is_current() -> bool:
             return (nav_state.get(actor_id) or {}).get("screen") == publication_screen
+
+        def publication_preview_is_current() -> bool:
+            return pending_inputs.get(actor_id) is pending and publication_screen_is_current()
+
+        source_id = getattr(message, "message_id", None)
+        if action in {"page", "send"} and source_id is not None and source_id != publication_screen:
+            await _answer_callback(callback, "⚠️ Откройте предпросмотр заново.")
+            return
 
         publication_month = None
         result = None
@@ -6264,7 +6273,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     png = await render_publication_png(registry, plan)
                     pending["png_digest"] = hashlib.sha256(png).digest()
                 title = await group_chat_title(service.get("group_chat_id"))
-                if pending_inputs.get(actor_id) is not pending:
+                if not publication_preview_is_current():
                     await _answer_callback(callback)
                     return
                 pending["header"] = (
@@ -6272,7 +6281,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "\n\nЧат служения" + (f" · «{title}»" if title else "")
                     + ("\nОбновится сообщение в чате" if update else "")
                 )
-                await show_schedule_publication_preview(message, actor_id, pending, 0, png=png)
+                await show_schedule_publication_preview(
+                    message, actor_id, pending, 0, owns_screen=publication_preview_is_current, png=png,
+                )
             elif (action in {"page", "send"} and pending
                   and pending.get("operation") == "schedule_publication"
                   and pending.get("service_id") == service_id
@@ -6283,14 +6294,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if not raw_page.isdecimal():
                         raise ValueError("Откройте предпросмотр заново.")
                     await clean_previous_menu(message, debug)
-                    if pending_inputs.get(actor_id) is pending:
-                        await show_schedule_publication_preview(message, actor_id, pending, int(raw_page))
+                    if publication_preview_is_current():
+                        await show_schedule_publication_preview(
+                            message, actor_id, pending, int(raw_page),
+                            owns_screen=publication_preview_is_current,
+                        )
                 else:
                     await _answer_callback(callback)
                     if arg != pending["token"]:
                         raise ValueError("Откройте предпросмотр заново.")
                     async with readiness.service_lock(service_id):
-                        if pending_inputs.get(actor_id) is not pending:
+                        if not publication_preview_is_current():
                             return
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
@@ -6303,7 +6317,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         png = None
                         if "png_digest" in pending:
                             png = await render_publication_png(registry, plan)
-                            if pending_inputs.get(actor_id) is not pending:
+                            if not publication_preview_is_current():
                                 return
                             if hashlib.sha256(png).digest() != pending["png_digest"] or plan_version(
                                 registry.get_schedule_plan(service_id, pending["month"])
