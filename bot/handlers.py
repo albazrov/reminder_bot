@@ -9239,6 +9239,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         callback.message,
                         "⚠️ Изменились условия обновления графика. Откройте утверждение заново.",
+                        _dialog_guard=initial_guard,
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                             readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", "")),
                         ]]),
@@ -9249,6 +9250,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback, "⚠️ Неизвестный вид отправки.")
                 return
             await _answer_callback(callback)
+            if not initial_guard():
+                return
             token = secrets.token_hex(4)
             preview = {
                 "mode": mode, "version": plan_version(plan),
@@ -9763,7 +9766,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             if action in PLAN_ACTIONS:
-                if action == "pfree":
+                if action in {"pfree", "pformat"}:
                     publication_owner = SimpleNamespace(
                         pending=pending_inputs.get(actor_id),
                         screen=(nav_state.get(actor_id) or {}).get("screen"),

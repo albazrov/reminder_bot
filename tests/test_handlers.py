@@ -9488,6 +9488,34 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 actor_id=actor_id,
             )
             self.assertIn("Выберите вид отправки", approval.message.answer.await_args.args[0])
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay_answer():
+                started.set()
+                await release.wait()
+
+            delayed = SimpleNamespace(
+                data=stale.data, from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(side_effect=delay_answer),
+            )
+            handler = self.callback_handler("on_readiness")
+            pending = asyncio.create_task(handler(delayed))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                newer = SimpleNamespace(
+                    data="rdy:automonths:sound:202612", from_user=SimpleNamespace(id=actor_id),
+                    message=self.message(actor_id, ""), answer=AsyncMock(),
+                )
+                newer.message.answer.return_value = SimpleNamespace(message_id=9501)
+                await handler(newer)
+            finally:
+                release.set()
+                await pending
+
+            self.assertIn("Выберите месяц", newer.message.answer.await_args.args[0])
+            delayed.message.answer.assert_not_awaited()
             self.context.bot.send_message.assert_not_awaited()
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
