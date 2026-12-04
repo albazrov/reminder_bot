@@ -1,0 +1,74 @@
+import unittest
+from unittest.mock import patch
+
+from scripts import sync_project_status as sync
+
+
+class ProjectStatusSyncTests(unittest.TestCase):
+    def test_release_links_only_explicit_same_repository_issues(self):
+        pr = {
+            "headRepositoryOwner": {"login": sync.OWNER},
+            "headRepository": {"name": "reminder_bot"},
+            "body": "See #5 and #6\n\nСвязанные задачи: #74, #95\n",
+        }
+        self.assertEqual(sync.linked_issues(pr), {74, 95})
+        pr["headRepositoryOwner"] = {"login": "fork-owner"}
+        self.assertEqual(sync.linked_issues(pr), set())
+
+    def test_successful_check_is_not_a_clean_review(self):
+        pr = {"headRefOid": "current"}
+        previous = {
+            "id": 1, "user": {"login": sync.BOT}, "commit_id": "previous",
+            "state": "COMMENTED", "body": "No actionable comments.",
+        }
+        self.assertEqual(sync.review_result(pr, [previous], []), "Не сверено")
+        review = dict(previous, commit_id="current")
+        self.assertEqual(sync.review_result(pr, [review], []), "Без замечаний")
+        review["body"] = "## Actionable comments\n\nOne finding outside the diff."
+        self.assertEqual(sync.review_result(pr, [review], []), "Есть замечания")
+
+    def test_old_inline_findings_do_not_belong_to_current_review(self):
+        pr = {"headRefOid": "current"}
+        review = {
+            "id": 2, "user": {"login": sync.BOT}, "commit_id": "current",
+            "state": "COMMENTED", "body": "No actionable comments.",
+        }
+        comment = {"pull_request_review_id": 1, "user": {"login": sync.BOT}}
+        self.assertEqual(sync.review_result(pr, [review], [comment]), "Без замечаний")
+        comment["pull_request_review_id"] = 2
+        self.assertEqual(sync.review_result(pr, [review], [comment]), "Есть замечания")
+
+    def test_deploy_step_required_and_skipped_job_ignored(self):
+        run = {"status": "completed"}
+        job = {"name": sync.DEPLOY_JOB, "status": "completed", "conclusion": "skipped", "steps": []}
+        self.assertIsNone(sync.deployment_result(run, [job]))
+        job["conclusion"] = "success"
+        self.assertIsNone(sync.deployment_result(run, [job]))
+        job["steps"] = [{"name": sync.DEPLOY_STEP, "conclusion": "success"}]
+        self.assertEqual(sync.deployment_result(run, [job]), "Развёрнут")
+        job["conclusion"] = "failure"
+        job["steps"][0]["conclusion"] = "failure"
+        self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+
+    @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: commit == deployed)
+    def test_only_newer_matching_deployment_updates_environment(self, includes_commit):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        recorded_url = f"{sync.REPO_URL}/actions/runs/50"
+        old = {"databaseId": 49, "headSha": "merge", "url": f"{sync.REPO_URL}/actions/runs/49"}
+        wrong = {"databaseId": 52, "headSha": "source", "url": f"{sync.REPO_URL}/actions/runs/52"}
+        recent = {"databaseId": 51, "headSha": "merge", "url": f"{sync.REPO_URL}/actions/runs/51"}
+
+        self.assertEqual(sync.deployment_update(pr, [(old, "Ошибка")], recorded_url), {})
+        self.assertEqual(sync.deployment_update(pr, [(wrong, "Развёрнут")], recorded_url, production=True), {})
+        self.assertEqual(sync.deployment_update(pr, [(recent, "Ошибка")], recorded_url, production=True),
+                         {"Деплой в прод": "Ошибка", "Запуск прод": recent["url"]})
+
+    @patch.object(sync, "includes_commit", return_value=True)
+    def test_existing_success_keeps_its_run_when_new_release_inherits_change(self, includes_commit):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        newer = {"databaseId": 52, "headSha": "unrelated-release",
+                 "url": f"{sync.REPO_URL}/actions/runs/52"}
+        self.assertEqual(sync.deployment_update(
+            pr, [(newer, "Развёрнут")], f"{sync.REPO_URL}/actions/runs/50", "Развёрнут",
+        ), {})
+        includes_commit.assert_not_called()

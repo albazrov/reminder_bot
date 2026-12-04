@@ -1,0 +1,335 @@
+"""Synchronize the existing issue rows in the reminder_bot release project."""
+
+import json
+import os
+import re
+import subprocess
+from functools import lru_cache
+
+
+OWNER = "albazrov"
+REPOSITORY = f"{OWNER}/reminder_bot"
+PROJECT_NUMBER = 3
+REPO_URL = f"https://github.com/{REPOSITORY}"
+PULL_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,mergeCommit,headRepositoryOwner,headRepository,body,statusCheckRollup"
+DISCOVERY_FIELDS = "number,state,baseRefName,headRepositoryOwner,headRepository,body"
+DEPLOY_JOB = "Развертывание тестовой или рабочей версии"
+DEPLOY_STEP = "Развертывание и запуск бота"
+BOT = "coderabbitai[bot]"
+SHA = re.compile(r"[0-9a-f]{40}")
+ISSUE_LINE = re.compile(r"^Связанные задачи\s*:\s*(#[0-9]+(?:\s*,\s*#[0-9]+)*)\s*$", re.MULTILINE)
+
+PROJECT_QUERY = """
+query($owner: String!, $number: Int!, $after: String) {
+  user(login: $owner) {
+    projectV2(number: $number) {
+      id title
+      fields(first: 50) {
+        nodes {
+          ... on ProjectV2Field { id name }
+          ... on ProjectV2SingleSelectField { id name options { id name } }
+        }
+      }
+      items(first: 50, after: $after) {
+        pageInfo { endCursor hasNextPage }
+        nodes {
+          id
+          content { ... on Issue { number repository { nameWithOwner } } }
+          fieldValues(first: 30) {
+            nodes {
+              ... on ProjectV2ItemFieldTextValue {
+                text field { ... on ProjectV2FieldCommon { name } }
+              }
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name field { ... on ProjectV2FieldCommon { name } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+UPDATE = """
+mutation($input: UpdateProjectV2ItemFieldValueInput!) {
+  updateProjectV2ItemFieldValue(input: $input) { projectV2Item { id } }
+}
+"""
+
+
+def gh(*arguments, project=False, payload=None):
+    env = os.environ.copy()
+    token = env.pop("PROJECT_SYNC_TOKEN", "")
+    if project and token:
+        env["GH_TOKEN"] = token
+    result = subprocess.run(
+        ["gh", *arguments],
+        input=json.dumps(payload) if payload is not None else "",
+        capture_output=True, text=True, env=env, timeout=60, check=False,
+    )
+    if result.returncode:
+        # GitHub's error output is not printed because it can contain request data.
+        raise RuntimeError(f"GitHub CLI failed ({result.returncode}): {' '.join(arguments)}")
+    return json.loads(result.stdout)
+
+
+def project_query(query, **variables):
+    response = gh("api", "graphql", "--input", "-", project=True, payload={
+        "query": query, "variables": variables,
+    })
+    if response.get("errors"):
+        raise RuntimeError("GitHub Project returned a GraphQL error")
+    return response["data"]
+
+
+def get_project():
+    cursor = None
+    rows = []
+    while True:
+        project = project_query(
+            PROJECT_QUERY, owner=OWNER, number=PROJECT_NUMBER, after=cursor,
+        )["user"]["projectV2"]
+        if not project:
+            raise RuntimeError(f"Cannot access personal GitHub Project #{PROJECT_NUMBER}")
+        items = project["items"]
+        for item in items["nodes"]:
+            issue = item["content"] or {}
+            if issue.get("repository", {}).get("nameWithOwner") != REPOSITORY:
+                continue
+            fields = {
+                node["field"]["name"]: node.get("text", node.get("name"))
+                for node in item["fieldValues"]["nodes"] if node and node.get("field")
+            }
+            rows.append((issue["number"], item["id"], fields))
+        if not items["pageInfo"]["hasNextPage"]:
+            return project, rows
+        cursor = items["pageInfo"]["endCursor"]
+
+
+def linked_issues(pr):
+    if (pr.get("headRepositoryOwner") or {}).get("login") != OWNER:
+        return set()
+    if (pr.get("headRepository") or {}).get("name") != "reminder_bot":
+        return set()
+    return {
+        int(number)
+        for group in ISSUE_LINE.findall(pr["body"] or "")
+        for number in re.findall(r"[0-9]+", group)
+    }
+
+
+def repository_api(path):
+    pages = gh("api", f"repos/{REPOSITORY}/{path}", "--paginate", "--slurp")
+    return [entry for page in pages for entry in page]
+
+
+def link_number(value, path):
+    match = re.fullmatch(rf"{re.escape(REPO_URL)}/{path}/([0-9]+)", value or "")
+    return int(match[1]) if match else None
+
+
+def pull_status(implementation, release):
+    if release and release["state"] == "MERGED" and release["baseRefName"] == "main":
+        return "Слит в main"
+    if not implementation:
+        return "Без PR"
+    if implementation["state"] == "OPEN":
+        return "Черновик" if implementation["isDraft"] else "Открыт"
+    if implementation["state"] == "MERGED" and implementation["baseRefName"] == "test":
+        return "Слит в test"
+    return "Не сверено"
+
+
+def review_result(pr, reviews, inline):
+    sha = pr["headRefOid"]
+    current = [review for review in reviews if
+               review["user"]["login"] == BOT and review["commit_id"] == sha
+               and review["state"] != "DISMISSED"]
+    if current:
+        latest = current[-1]
+        body = latest["body"] or ""
+        if any(comment["user"]["login"] == BOT and comment["pull_request_review_id"] == latest["id"]
+               for comment in inline):
+            return "Есть замечания"
+        if re.search(r"^#{1,6}\s+Actionable comments\s*$|Actionable comments posted:\s*[1-9]",
+                     body, re.IGNORECASE | re.MULTILINE):
+            return "Есть замечания"
+        if re.search(r"^\s*>?\s*(?:\*\*)?No actionable comments\b", body,
+                     re.IGNORECASE | re.MULTILINE):
+            return "Без замечаний"
+    return "Не сверено"
+
+
+@lru_cache(maxsize=None)
+def get_pull(number):
+    return gh("pr", "view", str(number), "--repo", REPOSITORY, "--json", PULL_FIELDS)
+
+
+@lru_cache(maxsize=None)
+def review_status(number):
+    pr = get_pull(number)
+    checks = [
+        check for check in pr["statusCheckRollup"] if check.get("name") == "CodeRabbit"
+    ]
+    if not checks and pr["isDraft"]:
+        return "Ожидает запуска"
+    if checks:
+        check = max(checks, key=lambda entry: (entry.get("startedAt") or "", entry.get("detailsUrl") or ""))
+        if check["status"] != "COMPLETED":
+            return "В работе"
+        if check["conclusion"] in {"NEUTRAL", "SKIPPED"}:
+            comments = repository_api(f"issues/{number}/comments?per_page=100")
+            latest_bot = next((comment for comment in reversed(comments)
+                               if comment["user"]["login"] == BOT), None)
+            if latest_bot and re.search(r"rate[ -]limit|limit to reset", latest_bot["body"] or "", re.I):
+                return "Ожидает окна"
+    if checks or pr["state"] != "OPEN":
+        return review_result(
+            pr, repository_api(f"pulls/{number}/reviews?per_page=100"),
+            repository_api(f"pulls/{number}/comments?per_page=100"),
+        )
+    return "Ожидает запуска"
+
+
+def deployment_result(run, jobs):
+    job = next((job for job in jobs if job["name"] == DEPLOY_JOB), None)
+    if not job or job["conclusion"] == "skipped":
+        return None
+    step = next((step for step in job["steps"] if step["name"] == DEPLOY_STEP), None)
+    if step and step["conclusion"] == "success":
+        return "Развёрнут"
+    if job["conclusion"] in {"failure", "timed_out"}:
+        return "Ошибка"
+    if job["conclusion"] == "cancelled" and job.get("startedAt"):
+        return "Не сверено"
+    if job["status"] == "in_progress" and run["status"] == "in_progress":
+        return "В процессе"
+    return None
+
+
+def environment_runs(branch, event):
+    runs = gh(
+        "run", "list", "--repo", REPOSITORY, "--workflow", "deploy.yml", "--branch", branch,
+        "--event", event, "--limit", "12", "--json", "databaseId,headSha,status,url,createdAt",
+    )
+    results = []
+    for run in sorted(runs, key=lambda entry: (entry["createdAt"], entry["databaseId"]), reverse=True):
+        jobs = gh("run", "view", str(run["databaseId"]), "--repo", REPOSITORY, "--json", "jobs")
+        status = deployment_result(run, jobs["jobs"])
+        if status:
+            results.append((run, status))
+    return results
+
+
+@lru_cache(maxsize=None)
+def includes_commit(commit, deployed):
+    if not all(SHA.fullmatch(sha or "") for sha in (commit, deployed)):
+        return False
+    if commit == deployed:
+        return True
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, deployed], capture_output=True,
+        check=False, timeout=15,
+    )
+    return result.returncode == 0
+
+
+def deployment_update(pr, runs, existing_url, existing_status=None, *, production=False):
+    if not pr or (production and pr["state"] != "MERGED"):
+        return {}
+    commit = pr.get("mergeCommit") or {}
+    candidates = [commit.get("oid")]
+    if not production:
+        candidates.append(pr["headRefOid"])
+    previous_id = link_number(existing_url, "actions/runs") or 0
+    # Keep the evidence for an already released change. Subsequent releases
+    # that merely inherit its commit do not replace the original run link.
+    exact_only = production or (pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут")
+    for run, status in runs:
+        if run["databaseId"] < previous_id:
+            continue
+        sha = run["headSha"]
+        matches = sha in candidates if exact_only else any(
+            includes_commit(commit, sha) for commit in candidates
+        )
+        if matches:
+            environment = "прод" if production else "test"
+            return {f"Деплой в {environment}": status, f"Запуск {environment}": run["url"]}
+    return {}
+
+
+def initial_updates(current, implementation, release):
+    values = {"Статус PR": pull_status(implementation, release)}
+    if implementation:
+        values["PR реализации"] = implementation["url"]
+        review = review_status(implementation["number"])
+        if review != "Не сверено" or implementation["state"] == "OPEN" or "CodeRabbit" not in current:
+            values["CodeRabbit"] = review
+    else:
+        values["CodeRabbit"] = "Не применимо"
+    if release:
+        values["PR в main"] = release["url"]
+    for field, associated_pr in (("Деплой в test", implementation), ("Деплой в прод", release)):
+        if not current.get(field):
+            values[field] = "Не сверено" if associated_pr else "Не запускался"
+    return values
+
+
+def changes_for(rows):
+    recent = gh("pr", "list", "--repo", REPOSITORY, "--state", "all", "--limit", "50",
+                "--json", DISCOVERY_FIELDS)
+    matches = {}
+    for pr in sorted(recent, key=lambda entry: entry["number"], reverse=True):
+        if pr["state"] == "CLOSED" or pr["baseRefName"] not in {"main", "test"}:
+            continue
+        for issue in linked_issues(pr):
+            matches.setdefault((issue, pr["baseRefName"]), pr["number"])
+
+    test_runs = environment_runs("dev", "pull_request")
+    prod_runs = environment_runs("main", "push")
+    for number, item_id, current in rows:
+        impl_number = link_number(current.get("PR реализации"), "pull") or matches.get((number, "test"))
+        prod_number = link_number(current.get("PR в main"), "pull") or matches.get((number, "main"))
+        implementation = get_pull(impl_number) if impl_number else None
+        release = get_pull(prod_number) if prod_number else None
+        values = initial_updates(current, implementation, release)
+        values.update(deployment_update(
+            implementation, test_runs, current.get("Запуск test"), current.get("Деплой в test"),
+        ))
+        if release and release["baseRefName"] == "main":
+            values.update(deployment_update(release, prod_runs, current.get("Запуск прод"), production=True))
+        # Record the run URL first so a retry can recover a partially written update.
+        ordered_values = sorted(values.items(), key=lambda entry: not entry[0].startswith("Запуск "))
+        for field, value in ordered_values:
+            if current.get(field) != value:
+                yield number, item_id, field, value
+
+
+def main():
+    dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("PROJECT_SYNC_TOKEN"):
+        raise RuntimeError("Set the PROJECT_SYNC_TOKEN repository secret")
+    project, rows = get_project()
+    print(f"{project['title']} (#{PROJECT_NUMBER}): {len(rows)} issues", flush=True)
+    fields = {field["name"]: field for field in project["fields"]["nodes"] if field}
+    plans = []
+    for number, item_id, name, value in changes_for(rows):
+        field = fields[name]
+        if "options" in field:
+            option = next(option["id"] for option in field["options"] if option["name"] == value)
+            field_value = {"singleSelectOptionId": option}
+        else:
+            field_value = {"text": value}
+        print(f"#{number} | {name} | {value}", flush=True)
+        plans.append({"projectId": project["id"], "itemId": item_id,
+                      "fieldId": field["id"], "value": field_value})
+    print(f"{len(plans)} field updates ({'dry run' if dry_run else 'write'})", flush=True)
+    if not dry_run:
+        for plan in plans:
+            project_query(UPDATE, input=plan)
+
+
+if __name__ == "__main__":
+    main()
