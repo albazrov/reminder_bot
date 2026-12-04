@@ -884,6 +884,32 @@ class SchedulePlanTest(unittest.TestCase):
         self.bot.delete_message.assert_awaited_once_with(self.service()["group_chat_id"], 16)
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [11, 12, 13])
 
+    def test_publication_notifies_about_added_person_in_occupied_shift(self):
+        day = "2026-11-01"
+        self.registry.set_service_task_people_needed(1001, "sound", "звук", 1, 2)
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 2}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            approved_only=True, mode="text",
+        ))
+        self.bot.send_message.reset_mock()
+        updated = self.registry.set_schedule_slots(
+            1001, "sound", "2026-11", {day: {"звук": ["Алексей", "Борис"]}},
+        )
+        saved = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), updated, 1001, LOG, 4096,
+            mode="text",
+        ))
+        self.assertEqual(saved["approved"][day]["звук"], ["Алексей", "Борис"])
+        self.bot.send_message.assert_awaited_once()
+        body = self.bot.send_message.await_args.args[1]
+        self.assertIn('добавлен — <a href="tg://user?id=502">Борис</a>', body)
+        self.assertNotIn("никого →", body)
+
     def test_move_republishes_both_formats_in_new_topic(self):
         plan = self.draft()
         self.registry.set_schedule_publication_policy(1001, "sound", "switch", "add")
@@ -1469,7 +1495,14 @@ class SchedulePlanTest(unittest.TestCase):
                 {"2026-11-08": {"звук": ["d"], "сборка": ["a"]}},
                 {"2026-11-08": {"звук": ["d", "f"], "сборка": []}}, names,
             ),
-            ["• 08.11 «звук»: никого → Филипп", "• 08.11 «сборка»: Анна → никого"],
+            ["• 08.11 «звук»: добавлен — Филипп", "• 08.11 «сборка»: Анна → никого"],
+        )
+        self.assertEqual(
+            schedule_plan.plan_changes(
+                {"2026-11-08": {"звук": ["d", "f", "a"]}},
+                {"2026-11-08": {"звук": ["f"]}}, names,
+            ),
+            ["• 08.11 удалён — Денис", "• 08.11 удалён — Анна"],
         )
 
     def test_excel_missing_sunday_counts_headers_before_grouping_shifted_tasks(self):

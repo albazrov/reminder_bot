@@ -9114,16 +9114,36 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "pok":
             month_arg = key.replace("-", "")
             year, month = map(int, key.split("-"))
+            current_mode = schedule_plan.current_publication_mode(service, plan)
+            what = "изменения графика" if current_mode else "график"
             lines = [
-                "✅ Утвердить график "
-                f"{service_label(service)} на {month_title(year, month)}?",
+                f"✅ Утвердить {what} {service_label(service)} на {month_title(year, month)}?",
                 "",
-                (
-                    "Выберите вид отправки, затем проверьте предпросмотр. "
-                    "График появится в чате служения после подтверждения"
-                )
-                + "; вам — блок для переноса в Excel.",
             ]
+            if current_mode:
+                lines.append("Бот обновит график в чате служения.")
+                if service.get("schedule_publication_show_changes", True):
+                    notice = schedule_plan.update_notice(
+                        service, schedule_plan.visible_schedule(registry, plan),
+                        registry.readiness_people(service_id),
+                        registry.get_readiness_settings(service_id),
+                    )
+                    if notice:
+                        lines.append("Участники получат текстовое уведомление об изменениях.")
+                rows = [[readiness_button(
+                    "👁 Предпросмотр", "pformat", service_id, plan_arg(plan, "current"),
+                )]]
+            else:
+                lines.append(
+                    "Выберите вид отправки, затем проверьте предпросмотр. "
+                    "График появится в чате служения после подтверждения. "
+                    "Блок для Excel придёт в личный чат."
+                )
+                rows = [[readiness_button(
+                    ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
+                    + label, "pformat", service_id, plan_arg(plan, mode),
+                ) for mode, label in schedule_send_actions.items()]]
+            rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
             problems = schedule_plan.gaps(plan)
             if problems:
                 lines += ["", f"Не закрыто мест: {len(problems)}"] + problems[:10]
@@ -9143,19 +9163,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     debug.info("Excel для сверки не загружен", exc_info=True)
             await _send_dialog(
                 callback.message, "\n".join(lines),
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [readiness_button(
-                        ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
-                        + label, "pformat", service_id, plan_arg(plan, mode),
-                    ) for mode, label in schedule_send_actions.items()],
-                    [readiness_button("⬅️ К графику", "plan", service_id, month_arg)],
-                ]),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                 _dialog_keep_rows=True,
                 _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                 parse_mode=None,
             )
         elif action == "pformat":
             mode = parts[1] if len(parts) == 2 else None
+            current = mode == "current"
+            if current:
+                mode = schedule_plan.current_publication_mode(service, plan)
+                if mode is None:
+                    await _answer_callback(
+                        callback, "⚠️ Публикация изменилась. Откройте утверждение заново.",
+                    )
+                    return
             if mode not in schedule_send_formats:
                 await _answer_callback(callback, "⚠️ Неизвестный вид отправки.")
                 return
@@ -9211,6 +9233,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 body = preview["text"]
             else:
                 body = preview["png_title"] + "\n\nГрафик будет отправлен картинкой."
+            if current and preview["policy"][2]:
+                notice = schedule_plan.update_notice(
+                    service, schedule_plan.visible_schedule(registry, plan),
+                    registry.readiness_people(service_id),
+                    registry.get_readiness_settings(service_id),
+                )
+                if notice:
+                    body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
             update = schedule_plan.publication_edit_source(service, plan, mode) is not None
             publication_action = schedule_plan.publication_preview_action(service, plan, modes)
             if publication_action:
