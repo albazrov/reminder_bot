@@ -127,7 +127,19 @@ def repository_api(path):
 
 def link_number(value, path):
     match = re.fullmatch(rf"{re.escape(REPO_URL)}/{path}/([0-9]+)", value or "")
-    return int(match[1]) if match else None
+    if match:
+        return int(match[1])
+    if path == "pull":
+        match = re.fullmatch(
+            rf'<a href="{re.escape(REPO_URL)}/pull/([0-9]+)">#\1</a>', value or "",
+        )
+        if match:
+            return int(match[1])
+    return None
+
+
+def project_pull_link(number):
+    return f'<a href="{REPO_URL}/pull/{number}">#{number}</a>'
 
 
 def pull_status(implementation, release):
@@ -282,14 +294,14 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
 def initial_updates(current, implementation, release):
     values = {"Статус PR": pull_status(implementation, release)}
     if implementation:
-        values["PR реализации"] = implementation["url"]
+        values["PR реализации"] = project_pull_link(implementation["number"])
         review = review_status(implementation["number"])
         if review != "Не сверено" or implementation["state"] == "OPEN" or "CodeRabbit" not in current:
             values["CodeRabbit"] = review
     else:
         values["CodeRabbit"] = "Не применимо"
     if release:
-        values["PR в main"] = release["url"]
+        values["PR в main"] = project_pull_link(release["number"])
     for field, associated_pr in (("Деплой в test", implementation), ("Деплой в прод", release)):
         if not current.get(field):
             values[field] = "Не сверено" if associated_pr else "Не запускался"

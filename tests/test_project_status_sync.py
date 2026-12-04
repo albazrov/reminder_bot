@@ -5,6 +5,19 @@ from scripts import sync_project_status as sync
 
 
 class ProjectStatusSyncTests(unittest.TestCase):
+    def test_project_pull_link_round_trips_and_accepts_old_urls(self):
+        self.assertEqual(
+            sync.project_pull_link(122),
+            '<a href="https://github.com/albazrov/reminder_bot/pull/122">#122</a>',
+        )
+        self.assertEqual(sync.link_number(sync.project_pull_link(122), "pull"), 122)
+        self.assertEqual(sync.link_number(f"{sync.REPO_URL}/pull/122", "pull"), 122)
+        self.assertIsNone(sync.link_number(sync.project_pull_link(122).replace(">#122", ">#123"), "pull"))
+        self.assertEqual(
+            sync.link_number(f"{sync.REPO_URL}/actions/runs/47367898949", "actions/runs"),
+            47367898949,
+        )
+
     def test_release_links_only_explicit_same_repository_issues(self):
         pr = {
             "headRepositoryOwner": {"login": sync.OWNER},
