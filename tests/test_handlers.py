@@ -7729,11 +7729,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 message_id=next(file_ids)
             )
 
-            async def press(handler, data, source_id):
+            async def press(handler, data, source_id, *, answer_errors=None):
                 message = self.message(actor, "")
                 message.message_id = source_id
                 message.delete = AsyncMock()
                 message.answer.return_value = SimpleNamespace(message_id=next(menu_ids))
+                if answer_errors is not None:
+                    message.answer.side_effect = answer_errors
                 await self.callback_handler(handler)(SimpleNamespace(
                     data=data, from_user=SimpleNamespace(id=actor),
                     message=message, answer=AsyncMock(),
@@ -7851,13 +7853,21 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             files = inspect.getclosurevars(self.callback_handler("on_graph_png")).nonlocals["graph_png_files"]
             graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
             now = 200_000
-            files[actor] = (2200, now - 49 * 60 * 60)
+            expired_attachment = (2200, now - 49 * 60 * 60)
+            files[actor] = expired_attachment
             uploads = self.context.bot.send_document.await_count
             refused = TelegramBadRequest(method=None, message="message can't be deleted")
             with (
                 patch.object(self.context.bot, "delete_message", side_effect=refused),
                 patch("bot.handlers.monotonic", return_value=now),
             ):
+                failed_notice = await press(
+                    "on_graph_png", f"gpng:sound:{month}", graph,
+                    answer_errors=[RuntimeError("cannot show warning"), None],
+                )
+                self.assertIn("Не удалось открыть картинку", shown_screens[failed_notice])
+                self.assertEqual(files[actor], expired_attachment)
+                self.assertEqual(self.context.bot.send_document.await_count, uploads)
                 notice = await press("on_graph_png", f"gpng:sound:{month}", graph)
             self.assertIn("удалите её вручную", shown_screens[notice])
             self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)

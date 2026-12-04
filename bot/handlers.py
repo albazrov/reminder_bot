@@ -6198,12 +6198,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 parse_mode=None,
                             )
                             return
-                        # Telegram no longer allows the bot to delete a message this old.
-                        graph_png_files.pop(actor_id)
                         await message.answer(
                             "⚠️ Telegram не удалил старую картинку. При необходимости удалите её вручную.",
                             parse_mode=None,
                         )
+                        if graph_png_files.get(actor_id) == previous_attachment:
+                            graph_png_files.pop(actor_id)
                 if not owns_graph():
                     return
             month = date(int(month_key[:4]), int(month_key[4:]), 1)
