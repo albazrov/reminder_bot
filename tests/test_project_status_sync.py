@@ -48,6 +48,23 @@ class ProjectStatusSyncTests(unittest.TestCase):
         self.addCleanup(sync.review_status.cache_clear)
         self.assertEqual(sync.review_status(115), "Ожидает запуска")
 
+    @patch.object(sync, "repository_api")
+    @patch.object(sync, "get_pull")
+    def test_clean_bot_summary_can_be_the_only_review_report(self, get_pull, api):
+        get_pull.return_value = {
+            "headRefOid": "current", "state": "OPEN", "isDraft": False,
+            "statusCheckRollup": [{"name": "CodeRabbit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        bot_summary = {
+            "user": {"login": sync.BOT},
+            "body": "No actionable comments were generated in the recent review.\n"
+                    '<!-- change_assessment_commit:"current" -->',
+        }
+        api.side_effect = lambda path: [bot_summary] if path.startswith("issues/") else []
+        self.addCleanup(sync.review_status.cache_clear)
+        self.assertEqual(sync.review_status(113), "Без замечаний")
+        self.assertFalse(sync.clean_review_summary({"headRefOid": "next"}, [bot_summary]))
+
     def test_deploy_step_required_and_skipped_job_ignored(self):
         run = {"status": "completed"}
         job = {"name": sync.DEPLOY_JOB, "status": "completed", "conclusion": "skipped", "steps": []}

@@ -162,6 +162,16 @@ def review_result(pr, reviews, inline):
     return "Не сверено"
 
 
+def clean_review_summary(pr, comments):
+    marker = f'<!-- change_assessment_commit:"{pr["headRefOid"]}" -->'
+    return any(
+        comment["user"]["login"] == BOT
+        and marker in (comment["body"] or "")
+        and "No actionable comments were generated in the recent review." in (comment["body"] or "")
+        for comment in comments
+    )
+
+
 @lru_cache(maxsize=None)
 def get_pull(number):
     return gh("pr", "view", str(number), "--repo", REPOSITORY, "--json", PULL_FIELDS)
@@ -192,6 +202,10 @@ def review_status(number):
             pr, repository_api(f"pulls/{number}/reviews?per_page=100"),
             repository_api(f"pulls/{number}/comments?per_page=100"),
         )
+        if result == "Не сверено" and conclusion == "SUCCESS" and clean_review_summary(
+            pr, repository_api(f"issues/{number}/comments?per_page=100"),
+        ):
+            return "Без замечаний"
         if result == "Не сверено" and conclusion == "SKIPPED" and pr["state"] == "OPEN":
             return "Ожидает запуска"
         return result
