@@ -8436,6 +8436,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 pending=pending_inputs.get(actor_id),
                 screen=(nav_state.get(actor_id) or {}).get("screen"),
             )
+
+            def owns_auto_screen():
+                return owns_plan_screen(actor_id, owner)
+
             await _answer_callback(callback, "⏳ Составляю…")
             year, month = map(int, key.split("-"))
             notice = "🧮 График составлен без опроса — проверьте и утвердите"
@@ -8460,15 +8464,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         notice = "ℹ️ Автоматический график актуален"
                     elif existing is not None:
                         notice = "🔄 Черновик обновлён по текущим задачам и составу"
+            if not owns_auto_screen():
+                return
             if plan is None and key == now.strftime("%Y-%m"):
                 await show_readiness_progress(
                     callback.message, service, run, notice, from_auto=True,
-                    owns_screen=lambda: owns_plan_screen(actor_id, owner),
+                    owns_screen=owns_auto_screen,
                 )
             elif plan is None:
-                await show_readiness(callback.message, service_id, notice)
+                await show_readiness(callback.message, service_id, notice, owns_screen=owns_auto_screen)
             else:
-                await show_plan(callback.message, service, run, plan, notice)
+                await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_auto_screen)
             return
         if action == "pprev":
             # Пока опрос идёт — каким получится график по текущим ответам

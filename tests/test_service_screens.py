@@ -1707,6 +1707,34 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_auto_refresh_does_not_replace_newer_screen(self):
+        from bot import schedule_plan
+
+        build_draft = schedule_plan.build_draft
+
+        async def check():
+            await self.press("rdy:pfree:sound:202612")
+            await self.press("rdy:automonths:sound:202612", response_id=901)
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay_refresh(*args, **kwargs):
+                started.set()
+                await release.wait()
+                return await build_draft(*args, **kwargs)
+
+            with patch("bot.handlers.schedule_plan.build_draft", side_effect=delay_refresh):
+                old = asyncio.create_task(
+                    self.press("rdy:pfree:sound:202612", source_id=901, response_id=902)
+                )
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await self.press("rdy:automonths:sound:202611", response_id=903)
+                release.set()
+                old_response = await old
+            old_response.message.answer.assert_not_awaited()
+
+        asyncio.run(check())
+
     def test_auto_next_month_does_not_bypass_existing_readiness_poll(self):
         run = self.registry.create_readiness_run(
             "sound", "2026-12", status="open", dates=["2026-12-06"],
