@@ -49,6 +49,7 @@ from .service_registry import (  # noqa: F401 — шаблоны для экра
     DEFAULT_READINESS_INTRO_REVERSE,
     DEFAULT_READINESS_RANGE_INTRO,
     DEFAULT_READINESS_REMINDER,
+    schedule_publications,
 )
 from .ui import send_telegram_screen, user_link, visible_units
 
@@ -1144,10 +1145,10 @@ async def launch_run(
     except Exception:  # noqa: BLE001 — опрос уже в чате
         logger.exception("Утверждённый график не отменён")
         previous = None
-    if previous and previous["chat_id"] and previous["message_ids"]:
+    for publication in schedule_publications(previous or {}).values():
         try:
             await bot.unpin_chat_message(
-                previous["chat_id"], message_id=previous["message_ids"][0],
+                publication["chat_id"], message_id=publication["message_ids"][0],
             )
         except Exception:  # noqa: BLE001
             logger.info("Прежний график не откреплён", exc_info=True)
