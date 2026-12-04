@@ -1525,7 +1525,8 @@ class ServiceScreensTest(unittest.TestCase):
             await self.press("rdy:pfree:sound:202702")
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-02"))
             expired = await self.press("rdy:pfree:sound:202611")
-            self.assertIn("текущий или следующий месяц", expired.answer.await_args.args[0])
+            self.assertIn("текущий или следующий месяц", self.text(expired))
+            self.assertIn("rdy:pfree:sound:202701", [b.callback_data for b in self.buttons(expired)])
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
         asyncio.run(run())
 
@@ -1670,6 +1671,39 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("rdy:plan:sound:202611", [b.callback_data for b in self.buttons(shown)])
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
             self.context.bot.send_message.assert_not_awaited()
+
+        asyncio.run(check())
+
+    def test_auto_current_poll_does_not_replace_newer_screen(self):
+        from bot import readiness
+
+        run = self.registry.create_readiness_run(
+            "sound", "2026-11", status="open", dates=["2026-11-22"],
+            deadline="2026-11-25T18:00:00+00:00",
+        )
+        self.registry.close_readiness_run(run["id"])
+        to_thread = asyncio.to_thread
+
+        async def check():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay_summary(func, *args, **kwargs):
+                if func is readiness.summarize:
+                    started.set()
+                    await release.wait()
+                return await to_thread(func, *args, **kwargs)
+
+            await self.press("rdy:automonths:sound:202611", response_id=901)
+            with patch("bot.handlers.asyncio.to_thread", side_effect=delay_summary):
+                old = asyncio.create_task(
+                    self.press("rdy:pfree:sound:202611", source_id=901, response_id=902)
+                )
+                await asyncio.wait_for(started.wait(), timeout=3)
+                await self.press("rdy:automonths:sound:202612", response_id=903)
+                release.set()
+                old_response = await old
+            old_response.message.answer.assert_not_awaited()
 
         asyncio.run(check())
 

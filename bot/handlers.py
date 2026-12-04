@@ -7138,7 +7138,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_readiness_progress(
         message: Message, service: dict, run: dict, notice: str | None = None,
-        *, from_auto: bool = False,
+        *, from_auto: bool = False, owns_screen=None,
     ) -> None:
         """Ход опроса / итог; у ответивших вне состава — «➕ В состав»."""
         registry = service_registry()
@@ -7194,6 +7194,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ])
         await _send_dialog(
             message, text,
+            _dialog_guard=owns_screen,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -8368,6 +8369,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             and (nav_state.get(actor_id) or {}).get("screen") == owner.screen
         )
 
+    async def show_auto_months(message, service, *, month_arg=None, notice=None) -> None:
+        months = excel_months()
+        month_keys = [f"{year:04d}{number:02d}" for year, number in months]
+        month_arg = month_arg if month_arg in month_keys else month_keys[0]
+        service_id = service["id"]
+        rows = [[readiness_button(
+            f"🧮 Авто {month_title(year, number).split()[0][:3]} ({label})",
+            "pfree", service_id, key,
+        ) for (year, number), key, label in zip(months, month_keys, ("тек", "след"))]]
+        rows.append([
+            readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0"),
+            readiness_button("❓ Справка", "autohelp", service_id, month_arg),
+        ])
+        text = f"🧮 {service_label(service)} › График › Авто\n\n"
+        text += notice or "Выберите месяц."
+        await _send_dialog(
+            message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_keep_rows=True,
+        )
+
     async def on_plan_action(
         callback: CallbackQuery, action: str, service: dict, arg: str | None,
         actor_id: int, now: datetime, *, save_snapshot=None,
@@ -8396,7 +8417,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if action == "pfree" and key not in {
             f"{year:04d}-{number:02d}" for year, number in excel_months()
         }:
-            await _answer_callback(callback, "⚠️ Выберите текущий или следующий месяц.")
+            await _answer_callback(callback)
+            await show_auto_months(
+                callback.message, service,
+                notice="⚠️ Месяц в этой кнопке устарел. Выберите текущий или следующий месяц.",
+            )
             return
         if key is None:
             await show_readiness(
@@ -8407,6 +8432,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         loader = getattr(context, "load_upcoming_service_events", None)
         if action == "pfree":
+            owner = SimpleNamespace(
+                pending=pending_inputs.get(actor_id),
+                screen=(nav_state.get(actor_id) or {}).get("screen"),
+            )
             await _answer_callback(callback, "⏳ Составляю…")
             year, month = map(int, key.split("-"))
             notice = "🧮 График составлен без опроса — проверьте и утвердите"
@@ -8432,7 +8461,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     elif existing is not None:
                         notice = "🔄 Черновик обновлён по текущим задачам и составу"
             if plan is None and key == now.strftime("%Y-%m"):
-                await show_readiness_progress(callback.message, service, run, notice, from_auto=True)
+                await show_readiness_progress(
+                    callback.message, service, run, notice, from_auto=True,
+                    owns_screen=lambda: owns_plan_screen(actor_id, owner),
+                )
             elif plan is None:
                 await show_readiness(callback.message, service_id, notice)
             else:
@@ -9559,31 +9591,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 await _answer_callback(callback)
                 return
-            if action in {"automonths", "autohelp"}:
+            if action == "automonths":
+                await show_auto_months(callback.message, service, month_arg=arg)
+                await _answer_callback(callback)
+                return
+            if action == "autohelp":
                 months = excel_months()
                 month_keys = [f"{year:04d}{number:02d}" for year, number in months]
                 month_arg = arg if arg in month_keys else month_keys[0]
                 path = f"{service_label(service)} › График › Авто"
-                if action == "autohelp":
-                    text = (
-                        f"❓ {path} › Справка\n\n"
-                        "Выберите месяц. Бот обновит автоматический черновик по актуальным "
-                        "задачам и составу и учтёт утверждённый график предыдущего месяца. "
-                        "Утверждённые графики и ручные правки открываются как есть."
-                    )
-                    rows = [[readiness_button("⬅️ Назад", "automonths", service_id, month_arg)]]
-                else:
-                    text = f"🧮 {path}\n\nВыберите месяц."
-                    rows = [[readiness_button(
-                        f"🧮 Авто {month_title(year, number).split()[0][:3]} ({label})",
-                        "pfree", service_id, key,
-                    ) for (year, number), key, label in zip(months, month_keys, ("тек", "след"))]]
-                    rows.append([
-                        readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0"),
-                        readiness_button("❓ Справка", "autohelp", service_id, month_arg),
-                    ])
+                text = (
+                    f"❓ {path} › Справка\n\n"
+                    "Выберите месяц. Бот обновит автоматический черновик по актуальным "
+                    "задачам и составу и учтёт утверждённый график предыдущего месяца. "
+                    "Утверждённые графики и ручные правки открываются как есть."
+                )
                 await _send_dialog(
-                    callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                    callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        readiness_button("⬅️ Назад", "automonths", service_id, month_arg),
+                    ]]),
                     _dialog_keep_rows=True,
                 )
                 await _answer_callback(callback)
