@@ -2,7 +2,6 @@ import asyncio
 import inspect
 import sqlite3
 import tempfile
-import time
 import unittest
 from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
@@ -7851,10 +7850,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             # Telegram cannot delete a stale preview after the deletion window.
             files = inspect.getclosurevars(self.callback_handler("on_graph_png")).nonlocals["graph_png_files"]
             graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)
-            files[actor] = (2200, time.monotonic() - 49 * 60 * 60)
+            now = 200_000
+            files[actor] = (2200, now - 49 * 60 * 60)
             uploads = self.context.bot.send_document.await_count
             refused = TelegramBadRequest(method=None, message="message can't be deleted")
-            with patch.object(self.context.bot, "delete_message", side_effect=refused):
+            with (
+                patch.object(self.context.bot, "delete_message", side_effect=refused),
+                patch("bot.handlers.monotonic", return_value=now),
+            ):
                 notice = await press("on_graph_png", f"gpng:sound:{month}", graph)
             self.assertIn("удалите её вручную", shown_screens[notice])
             self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)

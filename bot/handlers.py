@@ -8,8 +8,8 @@ import logging
 import re
 import secrets
 import sqlite3
-import time
 from datetime import date, datetime, timedelta
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 
@@ -6192,7 +6192,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if not owns_graph():
                         return
                     if graph_png_files.get(actor_id) == previous_attachment:
-                        if time.monotonic() - uploaded_at < 48 * 60 * 60:
+                        if monotonic() - uploaded_at < 48 * 60 * 60:
                             await message.answer(
                                 "⚠️ Предыдущая картинка ещё в чате. Удалите её вручную или повторите попытку.",
                                 parse_mode=None,
@@ -6221,7 +6221,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
             )
             unattached_file_id = attachment.message_id
-            graph_png_files[actor_id] = (unattached_file_id, time.monotonic())
+            graph_png_files[actor_id] = (unattached_file_id, monotonic())
             if screen_key in screen_parts and owns_graph() and is_service_admin(actor_id, service_id):
                 parts = (*take_screen_parts(actor_id, screen_id), unattached_file_id)
                 for part in parts:
@@ -15468,7 +15468,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> list[str]:
         task_cache = state.setdefault("task_cache", {})
         task_cache_updated = state.setdefault("task_cache_updated", {})
-        now = time.monotonic()
+        now = monotonic()
         if (
             service_id not in task_cache
             or now - task_cache_updated.get(service_id, 0)
@@ -15496,7 +15496,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     actor_id,
                     informational_tasks,
                 )
-            task_cache_updated[service_id] = time.monotonic()
+            task_cache_updated[service_id] = monotonic()
         assigned_now = set(registry.list_user_tasks(actor_id, service_id))
         return [task for task in task_cache[service_id] if task in assigned_now]
 
