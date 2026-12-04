@@ -7523,9 +7523,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             publish_menu = await press(buttons(screen)["📤 Отправить"])
             actions = buttons(publish_menu)
             self.assertIn("› График › Отправить", publish_menu.message.answer.await_args.args[0])
+            self.assertIn("Формат отправки — текст.", publish_menu.message.answer.await_args.args[0])
             markup = publish_menu.message.answer.await_args.kwargs["reply_markup"]
             self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
-                ["Ноябрь", "Декабрь"], ["⬅️ Назад", "❓ Справка"],
+                ["Ноябрь", "Декабрь"], ["⚙️ Вид отправки"], ["⬅️ Назад", "❓ Справка"],
             ])
             help_screen = await press(actions["❓ Справка"])
             self.assertIn("› Отправить › Справка", help_screen.message.answer.await_args.args[0])
@@ -7748,6 +7749,20 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
                 december_menu = await press("spub:months:sound:202612")
                 self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
+                self.assertIn("Формат отправки — картинка.", december_menu.message.answer.await_args.args[0])
+                sends_before = self.context.bot.send_message.await_count
+                settings = await press(buttons(december_menu)["⚙️ Вид отправки"], message_id=9501)
+                help_screen = await press(buttons(settings)["❓ Справка"])
+                settings = await press(buttons(help_screen)["⬅️ Назад"], message_id=9502)
+                settings = await press(buttons(settings)["Текст"], source_id=9502)
+                december_menu = await press(buttons(settings)["⬅️ Назад"])
+                self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
+                self.assertEqual(buttons(december_menu)["⬅️ Назад"], "rdy:month:sound:202612.0")
+                self.assertIn("Формат отправки — текст.", december_menu.message.answer.await_args.args[0])
+                self.assertEqual(self.registry.get_service("kitchen")["schedule_publication_format"], "text")
+                text_preview = await press(buttons(december_menu)["Декабрь"])
+                self.assertIn("Алексей", text_preview.message.answer.await_args.args[0])
+                self.assertEqual(self.context.bot.send_message.await_count, sends_before)
 
             self.registry.set_schedule_publication_format(67890, "sound", "text")
             self.registry.set_schedule_publication_policy(67890, "sound", "switch", "add")

@@ -6316,7 +6316,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "months", "settings", "set", "changes", "policy", "policyset", "help",
                 "open", *schedule_send_formats,
             }:
-                month_arg, _, mode_arg = arg.partition(".")
+                month_with_origin, _, mode_arg = arg.partition(".")
+                from_month_picker = month_with_origin.endswith("-send")
+                month_arg = month_with_origin.removesuffix("-send")
                 months = excel_months()
                 month = next((
                     date(year, number, 1) for year, number in months
@@ -6332,6 +6334,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if service is None:
                     raise ValueError("Служение больше не существует.")
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
+                if from_month_picker:
+                    back = publication_button("⬅️ Назад", "months", service_id, month_arg)
                 heading = f"{service_label(service)} › График"
                 if action in {"settings", "set", "changes", "policy", "policyset"}:
                     async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
@@ -6367,9 +6371,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             selected = service.get(f"schedule_publication_{mode_arg}", next(iter(options)))
                             rows = [[publication_button(
                                 ("✅ " if value == selected else "") + label, "policyset", service_id,
-                                f"{month_arg}.{mode_arg}.{value}",
+                                f"{month_with_origin}.{mode_arg}.{value}",
                             )] for value, label in options.items()]
-                            rows.append([publication_button("⬅️ Назад", "settings", service_id, month_arg)])
+                            rows.append([publication_button(
+                                "⬅️ Назад", "settings", service_id, month_with_origin,
+                            )])
                             await _send_dialog_locked(
                                 message, f"⚙️ {heading} › Вид отправки › {title}",
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -6381,21 +6387,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         rows = [[
                             publication_button(
                                 ("✅ " if choice == mode else "") + label,
-                                "set", service_id, f"{month_arg}.{choice}",
+                                "set", service_id, f"{month_with_origin}.{choice}",
                             )
                             for choice, label in schedule_send_formats.items()
                         ]]
                         rows.append([publication_button(
                             f"Показать изменения · {'да' if show_changes else 'нет'}",
-                            "changes", service_id, f"{month_arg}.{int(not show_changes)}",
+                            "changes", service_id, f"{month_with_origin}.{int(not show_changes)}",
                         )])
                         for setting, (title, options) in publication_policy_options.items():
                             selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
                             rows.append([publication_button(
                                 f"{title} · {options[selected]}", "policy", service_id,
-                                f"{month_arg}.{setting}",
+                                f"{month_with_origin}.{setting}",
                             )])
-                        rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
+                        rows.append([back, publication_button(
+                            "❓ Справка", "help", service_id, f"{month_with_origin}.settings",
+                        )])
                         await _send_dialog_locked(
                             message, f"⚙️ {heading} › Вид отправки\n\n"
                             "Выберите формат и способ обновления.",
@@ -6418,9 +6426,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         for year, number in months
                     ]]
+                    rows.append([publication_button(
+                        "⚙️ Вид отправки", "settings", service_id, f"{month_arg}-send",
+                    )])
                     rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.months")])
                     await _send_dialog(
-                        message, f"📤 {heading} › Отправить\n\nВыберите месяц.",
+                        message, f"📤 {heading} › Отправить\n\n"
+                        f"Формат отправки — {schedule_send_formats[mode].lower()}.\n"
+                        "Выберите месяц.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=True, _dialog_add_button_icons=False,
                     )
@@ -6431,6 +6444,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "months": (
                             "Отправить",
                             "Выберите месяц, проверьте утверждённый график и подтвердите отправку. "
+                            "Изменить формат можно кнопкой «Вид отправки». "
                             "Если прошлое сообщение удалили, бот опубликует график заново.",
                         ),
                         "settings": (
@@ -6447,7 +6461,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         message, f"❓ {heading} › {title} › Справка\n\n{body}",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                            publication_button("⬅️ Назад", mode_arg, service_id, month_arg),
+                            publication_button("⬅️ Назад", mode_arg, service_id, month_with_origin),
                         ]]),
                     )
                     await _answer_callback(callback)
