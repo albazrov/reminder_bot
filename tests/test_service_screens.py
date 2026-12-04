@@ -1709,6 +1709,48 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_auto_rejects_a_month_button_from_an_obsolete_screen(self):
+        async def check():
+            await self.press("rdy:automonths:sound:202611", response_id=901)
+            await self.press("rdy:automonths:sound:202612", response_id=903)
+            with patch("bot.handlers.clean_previous_message", new=AsyncMock()) as clean:
+                old = await self.press("rdy:pfree:sound:202611", source_id=901, response_id=904)
+                clean.assert_not_awaited()
+            self.assertIn("устарел", old.answer.await_args.args[0])
+            old.message.answer.assert_not_awaited()
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            current = await self.press("rdy:pfree:sound:202612", source_id=903, response_id=905)
+            self.assertIn("декабрь 2026", self.text(current))
+            self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2026-12"))
+
+        asyncio.run(check())
+
+    def test_auto_stops_if_screen_changes_during_cleanup(self):
+        async def check():
+            await self.press("rdy:automonths:sound:202611", response_id=901)
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay_cleanup(message, *_args, **_kwargs):
+                if getattr(message, "message_id", None) == 901:
+                    started.set()
+                    await release.wait()
+
+            with patch("bot.handlers.clean_previous_message", side_effect=delay_cleanup):
+                old = asyncio.create_task(
+                    self.press("rdy:pfree:sound:202611", source_id=901, response_id=902)
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                    await self.press("rdy:automonths:sound:202612", response_id=903)
+                finally:
+                    release.set()
+                    stale = await old
+            stale.message.answer.assert_not_awaited()
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+
+        asyncio.run(check())
+
     def test_auto_refresh_neither_saves_nor_replaces_newer_screen_after_navigation(self):
         from bot import schedule_plan
 

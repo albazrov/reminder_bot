@@ -1196,7 +1196,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # (админ, служение) -> (чат, ID всех сообщений карточки).
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
-    async def clean_and_clear_pending_actor(actor_id: int) -> None:
+    async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
         pending = pending_inputs.get(actor_id)
         if pending is not None:
             if pending.get("operation", "").startswith("my_notifications"):
@@ -1208,7 +1208,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     pending.get("menu_message_id"),
                     debug,
                 )
+        if owns_screen is not None and not owns_screen():
+            return False
         clear_pending_actor(actor_id)
+        return True
 
     def service_registry():
         registry = getattr(context, "service_registry", None)
@@ -8465,7 +8468,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             and (nav_state.get(actor_id) or {}).get("screen") == owner.screen
         )
 
-    async def show_auto_months(message, service, *, month_arg=None, notice=None) -> None:
+    async def show_auto_months(
+        message, service, *, month_arg=None, notice=None, owns_screen=None,
+    ) -> None:
         months = excel_months()
         month_keys = [f"{year:04d}{number:02d}" for year, number in months]
         month_arg = month_arg if month_arg in month_keys else month_keys[0]
@@ -8482,7 +8487,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         text += notice or "Выберите месяц."
         await _send_dialog(
             message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-            _dialog_keep_rows=True,
+            _dialog_keep_rows=True, _dialog_guard=owns_screen,
         )
 
     async def on_plan_action(
@@ -8517,6 +8522,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_auto_months(
                 callback.message, service,
                 notice="⚠️ Месяц в этой кнопке устарел. Выберите текущий или следующий месяц.",
+                owns_screen=initial_guard,
             )
             return
         if key is None:
@@ -8532,6 +8538,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             year, month = map(int, key.split("-"))
             notice = "🧮 График составлен без опроса — проверьте и утвердите"
             async with readiness.service_lock(service_id):
+                if not initial_guard():
+                    return
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
                 if run is not None and run["status"] != "skipped":
@@ -9657,6 +9665,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not owns_plan_screen(actor_id, publication_owner):
                     raise PlanEditorStale()
                 member_pending.pop("menu_message_id", None)
+            elif action in {"pfree", "pformat"}:
+                publication_owner = SimpleNamespace(
+                    pending=member_pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
+                )
+                publication_guard = lambda: owns_plan_screen(actor_id, publication_owner)
+                source_id = getattr(callback.message, "message_id", None)
+                if source_id is not None and source_id != publication_owner.screen:
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                if not await clean_and_clear_pending_actor(actor_id, owns_screen=publication_guard):
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                publication_owner.pending = None
+                await clean_previous_menu(callback.message, debug)
+                if not publication_guard():
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
             elif action in {
                 "addmt", "addms", "padd", "prem", "pclear", "pnew", "pday",
                 "pdset", "pslotother", "pslotmain", "pslothelp", "pslotreturn",
@@ -9766,12 +9791,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             if action in PLAN_ACTIONS:
-                if action in {"pfree", "pformat"}:
-                    publication_owner = SimpleNamespace(
-                        pending=pending_inputs.get(actor_id),
-                        screen=(nav_state.get(actor_id) or {}).get("screen"),
-                    )
-                    publication_guard = lambda: owns_plan_screen(actor_id, publication_owner)
                 await on_plan_action(
                     callback, action, service, arg, actor_id, now,
                     save_snapshot=save_snapshot, save_pending=save_pending,
