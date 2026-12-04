@@ -1645,6 +1645,34 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_auto_current_month_opens_its_existing_poll(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2026-11", status="open", dates=["2026-11-22"],
+            deadline="2026-11-25T18:00:00+00:00",
+        )
+        self.registry.create_readiness_run(
+            "sound", "2026-12", status="open", dates=["2026-12-06"],
+            deadline="2026-11-28T18:00:00+00:00",
+        )
+
+        async def check():
+            shown = await self.press("rdy:pfree:sound:202611")
+            self.assertIn("Ход опроса", self.text(shown))
+            self.assertIn("ноябрь 2026", self.text(shown))
+            self.assertNotIn("декабрь 2026", self.text(shown))
+            back = next(b.callback_data for b in self.buttons(shown) if b.text == "⬅️ К выбору месяца")
+            self.assertEqual(back, "rdy:automonths:sound:202611")
+
+            self.registry.close_readiness_run(run["id"])
+            shown = await self.press("rdy:pfree:sound:202611")
+            self.assertIn("завершён", self.text(shown))
+            self.assertIn("ноябрь 2026", self.text(shown))
+            self.assertIn("rdy:plan:sound:202611", [b.callback_data for b in self.buttons(shown)])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            self.context.bot.send_message.assert_not_awaited()
+
+        asyncio.run(check())
+
     def test_auto_next_month_does_not_bypass_existing_readiness_poll(self):
         run = self.registry.create_readiness_run(
             "sound", "2026-12", status="open", dates=["2026-12-06"],

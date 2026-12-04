@@ -7138,6 +7138,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_readiness_progress(
         message: Message, service: dict, run: dict, notice: str | None = None,
+        *, from_auto: bool = False,
     ) -> None:
         """Ход опроса / итог; у ответивших вне состава — «➕ В состав»."""
         registry = service_registry()
@@ -7181,13 +7182,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "addm", service["id"],
                 f"{year:04d}{month:02d}.{answer['telegram_id']}",
             )]
-            for answer in summary.outside[:20]
+            for answer in (() if from_auto else summary.outside[:20])
         ]
         if run["status"] == "closed":
             rows.append([readiness_button(
                 "📋 График", "plan", service["id"], f"{year:04d}{month:02d}"
             )])
-        rows.append([readiness_button("⬅️ К опросу", "open", service["id"])])
+        rows.append([
+            readiness_button("⬅️ К выбору месяца", "automonths", service["id"], f"{year:04d}{month:02d}")
+            if from_auto else readiness_button("⬅️ К опросу", "open", service["id"]),
+        ])
         await _send_dialog(
             message, text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -8427,7 +8431,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         notice = "ℹ️ Автоматический график актуален"
                     elif existing is not None:
                         notice = "🔄 Черновик обновлён по текущим задачам и составу"
-            if plan is None:
+            if plan is None and key == now.strftime("%Y-%m"):
+                await show_readiness_progress(callback.message, service, run, notice, from_auto=True)
+            elif plan is None:
                 await show_readiness(callback.message, service_id, notice)
             else:
                 await show_plan(callback.message, service, run, plan, notice)
