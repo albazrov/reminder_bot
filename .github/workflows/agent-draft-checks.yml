@@ -1,0 +1,43 @@
+name: Проверка черновика оркестратора
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-draft-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Тесты черновика оркестратора
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'agent/issue-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение кандидата на слияние
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Настройка Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Установка зависимостей
+        run: python -m pip install -r requirements.txt
+
+      - name: Проверка разницы с dev
+        run: git diff --check HEAD^1 HEAD
+
+      - name: Модульные тесты
+        run: python -m unittest discover -s tests -q
