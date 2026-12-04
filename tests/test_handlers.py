@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 
-from bot import readiness
+from bot import readiness, schedule_plan
 from bot.excel_parser import RosterMember, ServiceAssignment, ServiceEvent
 from bot.handlers import CONTACT_BACK_TEXT, register, router
 from bot.month_summary import month_title, next_month
@@ -7523,9 +7523,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             publish_menu = await press(buttons(screen)["📤 Отправить"])
             actions = buttons(publish_menu)
             self.assertIn("› График › Отправить", publish_menu.message.answer.await_args.args[0])
+            self.assertIn("Формат отправки — текст.", publish_menu.message.answer.await_args.args[0])
             markup = publish_menu.message.answer.await_args.kwargs["reply_markup"]
             self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
-                ["Ноябрь", "Декабрь"], ["⬅️ Назад", "❓ Справка"],
+                ["Ноябрь", "Декабрь"], ["⚙️ Вид отправки"], ["⬅️ Назад", "❓ Справка"],
             ])
             help_screen = await press(actions["❓ Справка"])
             self.assertIn("› Отправить › Справка", help_screen.message.answer.await_args.args[0])
@@ -7748,6 +7749,20 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
                 december_menu = await press("spub:months:sound:202612")
                 self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
+                self.assertIn("Формат отправки — картинка.", december_menu.message.answer.await_args.args[0])
+                sends_before = self.context.bot.send_message.await_count
+                settings = await press(buttons(december_menu)["⚙️ Вид отправки"], message_id=9501)
+                help_screen = await press(buttons(settings)["❓ Справка"])
+                settings = await press(buttons(help_screen)["⬅️ Назад"], message_id=9502)
+                settings = await press(buttons(settings)["Текст"], source_id=9502)
+                december_menu = await press(buttons(settings)["⬅️ Назад"])
+                self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
+                self.assertEqual(buttons(december_menu)["⬅️ Назад"], "rdy:month:sound:202612.0")
+                self.assertIn("Формат отправки — текст.", december_menu.message.answer.await_args.args[0])
+                self.assertEqual(self.registry.get_service("kitchen")["schedule_publication_format"], "text")
+                text_preview = await press(buttons(december_menu)["Декабрь"])
+                self.assertIn("Алексей", text_preview.message.answer.await_args.args[0])
+                self.assertEqual(self.context.bot.send_message.await_count, sends_before)
 
             self.registry.set_schedule_publication_format(67890, "sound", "text")
             self.registry.set_schedule_publication_policy(67890, "sound", "switch", "add")
@@ -9330,6 +9345,70 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Экран устарел", text_of(old))
 
         asyncio.run(run_test())
+
+    def test_approval_updates_existing_picture_and_previews_text_notice(self):
+        actor_id, chat_id = 67890, -1005555
+        month, day = "2026-12", "2026-12-13"
+        self.registry.set_group_chat(actor_id, "sound", chat_id, enabled=True)
+        self.registry.set_service_task_enabled(actor_id, "sound", "сборка", False)
+        self.registry.set_service_task_people_needed(actor_id, "sound", "звук", 1, 2)
+        self.registry.sync_service_rosters({"sound": [
+            RosterMember("Алексей", ("звук",)),
+            RosterMember("Борис", ("звук",)),
+        ]})
+        self.registry.set_responsible_contact(actor_id, "sound", "звук", "Борис", 502)
+        plan = self.registry.import_excel_plan(
+            actor_id, "sound", month, dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 2}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_publication(
+            actor_id, "sound", plan, chat_id=chat_id, message_ids=[41],
+            thread_id=None, target_thread_id=None, publication_format="png",
+            baseline=schedule_plan.published_baseline(plan),
+        )
+        updated = self.registry.set_schedule_slots(
+            actor_id, "sound", month, {day: {"звук": ["Алексей", "Борис"]}},
+        )
+        self.context.bot.edit_message_media = AsyncMock()
+        self.context.bot.send_photo = AsyncMock()
+
+        async def run():
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202612.{schedule_plan.revision(updated)}",
+                from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            self.assertIn(
+                "Участники получат текстовое уведомление", clicked.message.answer.await_args.args[0],
+            )
+            rows = clicked.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([[button.text for button in row] for row in rows], [
+                ["👁 Предпросмотр"], ["⬅️ К графику"],
+            ])
+            preview = await self._click(
+                clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
+            )
+            self.assertIn("График будет отправлен картинкой", preview.message.answer.await_args.args[0])
+            self.assertIn("добавлен — ", preview.message.answer.await_args.args[0])
+            self.context.bot.edit_message_media.assert_not_awaited()
+            await self._click(
+                preview.message, lambda button: button.text == "🔄 Обновить в чате", actor_id=actor_id,
+            )
+            self.context.bot.edit_message_media.assert_awaited_once()
+            self.assertEqual(self.context.bot.edit_message_media.await_args.kwargs["message_id"], 41)
+            self.context.bot.send_photo.assert_not_awaited()
+            group_messages = [
+                call.args[1] for call in self.context.bot.send_message.await_args_list
+                if call.args[0] == chat_id
+            ]
+            self.assertEqual(len(group_messages), 1)
+            self.assertIn('добавлен — <a href="tg://user?id=502">Борис</a>', group_messages[0])
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
 
     def test_service_admin_opens_own_service_tasks_only(self):
         async def run():

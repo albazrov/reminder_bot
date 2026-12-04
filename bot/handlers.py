@@ -6316,7 +6316,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "months", "settings", "set", "changes", "policy", "policyset", "help",
                 "open", *schedule_send_formats,
             }:
-                month_arg, _, mode_arg = arg.partition(".")
+                month_with_origin, _, mode_arg = arg.partition(".")
+                from_month_picker = month_with_origin.endswith("-send")
+                month_arg = month_with_origin.removesuffix("-send")
                 months = excel_months()
                 month = next((
                     date(year, number, 1) for year, number in months
@@ -6332,6 +6334,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if service is None:
                     raise ValueError("Служение больше не существует.")
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
+                if from_month_picker:
+                    back = publication_button("⬅️ Назад", "months", service_id, month_arg)
                 heading = f"{service_label(service)} › График"
                 if action in {"settings", "set", "changes", "policy", "policyset"}:
                     async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
@@ -6367,9 +6371,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             selected = service.get(f"schedule_publication_{mode_arg}", next(iter(options)))
                             rows = [[publication_button(
                                 ("✅ " if value == selected else "") + label, "policyset", service_id,
-                                f"{month_arg}.{mode_arg}.{value}",
+                                f"{month_with_origin}.{mode_arg}.{value}",
                             )] for value, label in options.items()]
-                            rows.append([publication_button("⬅️ Назад", "settings", service_id, month_arg)])
+                            rows.append([publication_button(
+                                "⬅️ Назад", "settings", service_id, month_with_origin,
+                            )])
                             await _send_dialog_locked(
                                 message, f"⚙️ {heading} › Вид отправки › {title}",
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -6381,21 +6387,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         rows = [[
                             publication_button(
                                 ("✅ " if choice == mode else "") + label,
-                                "set", service_id, f"{month_arg}.{choice}",
+                                "set", service_id, f"{month_with_origin}.{choice}",
                             )
                             for choice, label in schedule_send_formats.items()
                         ]]
                         rows.append([publication_button(
                             f"Показать изменения · {'да' if show_changes else 'нет'}",
-                            "changes", service_id, f"{month_arg}.{int(not show_changes)}",
+                            "changes", service_id, f"{month_with_origin}.{int(not show_changes)}",
                         )])
                         for setting, (title, options) in publication_policy_options.items():
                             selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
                             rows.append([publication_button(
                                 f"{title} · {options[selected]}", "policy", service_id,
-                                f"{month_arg}.{setting}",
+                                f"{month_with_origin}.{setting}",
                             )])
-                        rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
+                        rows.append([back, publication_button(
+                            "❓ Справка", "help", service_id, f"{month_with_origin}.settings",
+                        )])
                         await _send_dialog_locked(
                             message, f"⚙️ {heading} › Вид отправки\n\n"
                             "Выберите формат и способ обновления.",
@@ -6418,9 +6426,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         for year, number in months
                     ]]
+                    rows.append([publication_button(
+                        "⚙️ Вид отправки", "settings", service_id, f"{month_arg}-send",
+                    )])
                     rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.months")])
                     await _send_dialog(
-                        message, f"📤 {heading} › Отправить\n\nВыберите месяц.",
+                        message, f"📤 {heading} › Отправить\n\n"
+                        f"Формат отправки — {schedule_send_formats[mode].lower()}.\n"
+                        "Выберите месяц.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=True, _dialog_add_button_icons=False,
                     )
@@ -6431,6 +6444,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "months": (
                             "Отправить",
                             "Выберите месяц, проверьте утверждённый график и подтвердите отправку. "
+                            "Изменить формат можно кнопкой «Вид отправки». "
                             "Если прошлое сообщение удалили, бот опубликует график заново.",
                         ),
                         "settings": (
@@ -6447,7 +6461,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         message, f"❓ {heading} › {title} › Справка\n\n{body}",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                            publication_button("⬅️ Назад", mode_arg, service_id, month_arg),
+                            publication_button("⬅️ Назад", mode_arg, service_id, month_with_origin),
                         ]]),
                     )
                     await _answer_callback(callback)
@@ -9169,16 +9183,36 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "pok":
             month_arg = key.replace("-", "")
             year, month = map(int, key.split("-"))
+            current_mode = schedule_plan.current_publication_mode(service, plan)
+            what = "изменения графика" if current_mode else "график"
             lines = [
-                "✅ Утвердить график "
-                f"{service_label(service)} на {month_title(year, month)}?",
+                f"✅ Утвердить {what} {service_label(service)} на {month_title(year, month)}?",
                 "",
-                (
-                    "Выберите вид отправки, затем проверьте предпросмотр. "
-                    "График появится в чате служения после подтверждения"
-                )
-                + "; вам — блок для переноса в Excel.",
             ]
+            if current_mode:
+                lines.append("Бот обновит график в чате служения.")
+                if service.get("schedule_publication_show_changes", True):
+                    notice = schedule_plan.update_notice(
+                        service, schedule_plan.visible_schedule(registry, plan),
+                        registry.readiness_people(service_id),
+                        registry.get_readiness_settings(service_id),
+                    )
+                    if notice:
+                        lines.append("Участники получат текстовое уведомление об изменениях.")
+                rows = [[readiness_button(
+                    "👁 Предпросмотр", "pformat", service_id, plan_arg(plan, "current"),
+                )]]
+            else:
+                lines.append(
+                    "Выберите вид отправки, затем проверьте предпросмотр. "
+                    "График появится в чате служения после подтверждения. "
+                    "Блок для Excel придёт в личный чат."
+                )
+                rows = [[readiness_button(
+                    ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
+                    + label, "pformat", service_id, plan_arg(plan, mode),
+                ) for mode, label in schedule_send_actions.items()]]
+            rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
             problems = schedule_plan.gaps(plan)
             if problems:
                 lines += ["", f"Не закрыто мест: {len(problems)}"] + problems[:10]
@@ -9198,19 +9232,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     debug.info("Excel для сверки не загружен", exc_info=True)
             await _send_dialog(
                 callback.message, "\n".join(lines),
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [readiness_button(
-                        ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
-                        + label, "pformat", service_id, plan_arg(plan, mode),
-                    ) for mode, label in schedule_send_actions.items()],
-                    [readiness_button("⬅️ К графику", "plan", service_id, month_arg)],
-                ]),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                 _dialog_keep_rows=True,
                 _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                 parse_mode=None,
             )
         elif action == "pformat":
             mode = parts[1] if len(parts) == 2 else None
+            current = mode == "current"
+            if current:
+                mode = schedule_plan.current_publication_mode(service, plan)
+                if mode is None:
+                    await _answer_callback(
+                        callback, "⚠️ Публикация изменилась. Откройте утверждение заново.",
+                    )
+                    return
             if mode not in schedule_send_formats:
                 await _answer_callback(callback, "⚠️ Неизвестный вид отправки.")
                 return
@@ -9266,6 +9302,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 body = preview["text"]
             else:
                 body = preview["png_title"] + "\n\nГрафик будет отправлен картинкой."
+            if current and preview["policy"][2]:
+                notice = schedule_plan.update_notice(
+                    service, schedule_plan.visible_schedule(registry, plan),
+                    registry.readiness_people(service_id),
+                    registry.get_readiness_settings(service_id),
+                )
+                if notice:
+                    body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
             update = schedule_plan.publication_edit_source(service, plan, mode) is not None
             publication_action = schedule_plan.publication_preview_action(service, plan, modes)
             if publication_action:
