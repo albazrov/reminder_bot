@@ -9235,8 +9235,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if current:
                 mode = schedule_plan.current_publication_mode(service, plan)
                 if mode is None:
-                    await _answer_callback(
-                        callback, "⚠️ Публикация изменилась. Откройте утверждение заново.",
+                    await _answer_callback(callback)
+                    await _send_dialog(
+                        callback.message,
+                        "⚠️ Изменились условия обновления графика. Откройте утверждение заново.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", "")),
+                        ]]),
+                        _dialog_keep_rows=True,
                     )
                     return
             if mode not in schedule_send_formats:

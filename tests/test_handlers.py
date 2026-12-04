@@ -9450,6 +9450,50 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
             asyncio.run(run())
 
+    def test_approval_can_reopen_after_update_policy_changes(self):
+        actor_id, chat_id = 67890, -1005555
+        month, day = "2026-12", "2026-12-13"
+        self.registry.set_group_chat(actor_id, "sound", chat_id, enabled=True)
+        plan = self.registry.import_excel_plan(
+            actor_id, "sound", month, dates=[day],
+            tasks=[{"name": "звук", "needed": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_publication(
+            actor_id, "sound", plan, chat_id=chat_id, message_ids=[41],
+            thread_id=None, target_thread_id=None, publication_format="text",
+            baseline=schedule_plan.published_baseline(plan),
+        )
+        updated = self.registry.set_schedule_slots(
+            actor_id, "sound", month, {day: {"звук": ["Борис"]}},
+        )
+
+        async def run():
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202612.{schedule_plan.revision(updated)}",
+                from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            self.registry.set_schedule_publication_policy(actor_id, "sound", "update", "new")
+            stale = await self._click(
+                clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
+            )
+            self.assertIn("Изменились условия обновления графика", stale.message.answer.await_args.args[0])
+            graph = await self._click(
+                stale.message, lambda button: button.text == "⬅️ К графику", actor_id=actor_id,
+            )
+            approval = await self._click(
+                graph.message, lambda button: button.text == "✅ Утвердить изменения",
+                actor_id=actor_id,
+            )
+            self.assertIn("Выберите вид отправки", approval.message.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
     def test_service_admin_opens_own_service_tasks_only(self):
         async def run():
             self.registry.add_service_admin(67890, "sound", 24680)
