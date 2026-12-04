@@ -1366,7 +1366,7 @@ class ServiceScreensTest(unittest.TestCase):
         text = self.overview()
         self.assertIn("01.01.2027", text)
         self.assertIn("На границе", text)
-        self.assertIn("Пульт", text)
+        self.assertNotIn("Пульт", text)
         self.assertIn("Ответственные не указаны", text)
         self.assertNotIn("27.12.2026", text)
         self.assertIn("соседних утверждённых", text)
@@ -1377,7 +1377,9 @@ class ServiceScreensTest(unittest.TestCase):
             {"name": "Пульт", "needed": 1, "day": -3},
         ]
         slots = {"2026-11-15": {"Микшер": ["Человек"], "Пульт": []}}
+        self.registry.add_service_task(1001, "sound", "Пульт")
         self.plan(slots, approved=False, tasks=tasks)
+        self.registry.set_service_task_schedule_label(1001, "sound", "Пульт", True)
         draft = self.overview()
         self.assertIn("Пульт", draft)
         self.assertIn("12.11.2026", draft)
