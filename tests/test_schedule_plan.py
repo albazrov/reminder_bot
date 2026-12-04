@@ -26,6 +26,7 @@ from bot.excel_parser import (
     parse_service_events,
 )
 from bot.service_registry import ServiceRegistry
+from bot.ui import plain_text
 
 TZ = ZoneInfo("Europe/Moscow")
 LOG = logging.getLogger("test-schedule-plan")
@@ -342,6 +343,8 @@ class SchedulePlanTest(unittest.TestCase):
         plan = self.registry.set_schedule_slots(
             1001, "sound", "2026-11", plan["slots"]
         )
+        for task in ("звук", "сборка"):
+            self.registry.set_service_task_schedule_label(1001, "sound", task, True)
         first = asyncio.run(schedule_plan.publish(
             self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
         ))
@@ -1068,7 +1071,7 @@ class SchedulePlanTest(unittest.TestCase):
     def test_month_png_keeps_rehearsal_from_previous_month_in_its_own_column(self):
         day = "2026-11-01"
         self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
-        self.registry.import_excel_plan(
+        plan = self.registry.import_excel_plan(
             1001, "sound", "2026-11", dates=[day],
             tasks=[
                 {"name": "звук", "needed": 1, "max": 1},
@@ -1083,10 +1086,44 @@ class SchedulePlanTest(unittest.TestCase):
             schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
         title, columns, blocks = render.call_args.args
         self.assertEqual(title, "НОЯБРЬ 2026")
+        self.assertEqual(columns, [("ЗВУК", 2), ("", 1)])
+        self.assertEqual(blocks, [
+            (["пт 30.10\nвс 01.11", "ср 28.10"], [["(30.10)", "Алексей", "Борис"]]),
+        ])
+        preview = plain_text(schedule_plan.approved_publication_preview(
+            self.registry, self.service(), plan,
+        ))
+        for value in ("Алексей", "Борис", "30.10", "28.10"):
+            self.assertIn(value, preview)
+        self.assertNotIn("спевка", preview)
+        self.assertNotIn(f"{task_emoji('звук')} звук", preview)
+
+        for task in ("звук", "спевка"):
+            self.registry.set_service_task_schedule_label(1001, "sound", task, True)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
         self.assertEqual(columns, [("ЗВУК", 2), ("СПЕВКА", 1)])
         self.assertEqual(blocks, [
             (["пт 30.10\nвс 01.11", "ср 28.10"], [["звук (30.10)", "Алексей", "Борис"]]),
         ])
+        posted = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            approved_only=True, mode="text",
+        ))
+        self.assertIn(f"{task_emoji('спевка')} спевка", self.bot.send_message.await_args.args[1])
+        self.assertEqual(posted["approved"], plan["approved"])
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
+        preview = plain_text(schedule_plan.approved_publication_preview(
+            self.registry, self.service(), posted,
+        ))
+        self.assertNotIn("спевка", preview)
+        self.assertNotIn("Борис", preview)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 2)])
+        self.assertNotIn("Борис", str(blocks))
 
     def test_month_png_identifies_each_date_in_multi_date_rehearsal_column(self):
         day = "2026-11-08"
@@ -1275,6 +1312,14 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(columns, [("ЗВУК", 1)])
         self.assertEqual(blocks, [(["пт 06.11\nвс 08.11"], [["Алексей (06.11)"]])])
         self.assertTrue(render.call_args.kwargs["double_assignment_rows"])
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", True)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        _, columns, blocks = render.call_args.args
+        self.assertEqual(columns, [("ЗВУК", 1)])
+        self.assertEqual(blocks, [
+            (["пт 06.11\nвс 08.11"], [["звук"], ["Алексей (06.11)"]]),
+        ])
 
     def test_month_png_omits_disabled_dedicated_column(self):
         day = "2026-11-01"
@@ -1290,8 +1335,7 @@ class SchedulePlanTest(unittest.TestCase):
         _, columns, blocks = render.call_args.args
         self.assertEqual(columns, [("КУХНЯ", 2)])
         self.assertEqual(blocks, [(["вс 01.11"], [
-            ["старший", "Ольга"], ["в смене", "Ирина"],
-            ["скатерти", "Анна"], ["пироги", "Вера"],
+            ["", "Ольга"], ["", "Ирина"], ["", "Анна"], ["", "Вера"],
         ])])
 
     def test_month_png_uses_cached_assembly_notes_as_separate_rows(self):
@@ -1313,7 +1357,7 @@ class SchedulePlanTest(unittest.TestCase):
             )
         _, _, blocks = render.call_args.args
         self.assertEqual(blocks, [(["вс 01.11"], [
-            ["Ведущий", "Алексей"], ["* Причастие", "После проповеди"],
+            ["", "Алексей"], ["* Причастие", "После проповеди"],
         ])])
 
     def test_topic_change_republishes_in_new_topic(self):

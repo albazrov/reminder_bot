@@ -1696,7 +1696,7 @@ async def finish_run(
         registry.mark_readiness_run(run["id"], closed_announced=True)
     if run["result_sent"]:
         return
-    from .schedule_plan import ensure_plan, plan_text, window_of
+    from .schedule_plan import ensure_plan, plan_text, visible_schedule, window_of
 
     try:
         # Итог — предложенный график (сохраняется в базе для правки).
@@ -1705,7 +1705,7 @@ async def finish_run(
             summarize, registry, run, with_plan=False
         )
         text = plan_text(
-            service["name"], plan, summary, tz,
+            service["name"], visible_schedule(registry, plan), summary, tz,
             window_of(registry, service["id"]),
         )
     except Exception:  # noqa: BLE001
