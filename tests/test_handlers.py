@@ -7576,8 +7576,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual([[button.text for button in row] for row in markup.inline_keyboard], [
                 ["✅ Текст", "Картинка"],
                 ["Показать изменения · да"],
+                ["Обновление · Редактировать сообщение"],
+                ["При смене вида · Заменить"],
                 ["⬅️ Назад", "❓ Справка"],
             ])
+            policy = await press(buttons(settings)["При смене вида · Заменить"])
+            changed_policy = await press(buttons(policy)["Добавить"])
+            self.assertIn("При смене вида · Добавить", buttons(changed_policy))
+            self.assertEqual(self.registry.get_service("kitchen")["schedule_publication_switch"], "replace")
+            policy = await press(buttons(changed_policy)["При смене вида · Добавить"])
+            settings = await press(buttons(policy)["Заменить"])
             help_screen = await press(buttons(settings)["❓ Справка"])
             self.assertIn("› Вид отправки › Справка", help_screen.message.answer.await_args.args[0])
             self.assertEqual(buttons(help_screen)["⬅️ Назад"], buttons(newer)["⚙️ Вид"])
@@ -7598,7 +7606,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             services.answer.return_value = SimpleNamespace(message_id=9301)
             await self.message_handler("on_services")(services)
             with patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish:
-                stale = await press(buttons(closed)["📤 Отправить"], source_id=9300)
+                stale = await press(buttons(closed)["🔄 Обновить в чате"], source_id=9300)
                 self.assertIn("Откройте предпросмотр заново", stale.answer.await_args.args[0])
                 stale.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
@@ -7616,7 +7624,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 patch.object(readiness, "service_lock", side_effect=navigate_while_waiting),
                 patch("bot.handlers.schedule_plan.publish", new=AsyncMock()) as publish,
             ):
-                delayed = await press(buttons(active)["📤 Отправить"], source_id=9302)
+                delayed = await press(buttons(active)["🔄 Обновить в чате"], source_id=9302)
                 delayed.message.answer.assert_not_awaited()
                 publish.assert_not_awaited()
 
@@ -7628,26 +7636,26 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(len(preview_state["png_digest"]), 32)
             self.assertEqual(destination, 67890)
             self.assertTrue(preview_file.data.startswith(b"\x89PNG\r\n\x1a\n"))
-            await press(buttons(png_preview)["📤 Отправить"], source_id=9304)
-            photo = self.context.bot.send_photo.await_args
-            self.assertEqual((photo.args[0], photo.args[1].data), (-20002, preview_file.data))
-            self.assertEqual(
-                photo.kwargs["caption"], "График на декабрь 2026 обновлён\nУведомления настроены.",
-            )
+            await press(buttons(png_preview)["🔄 Обновить в чате"], source_id=9304)
+            self.context.bot.send_photo.assert_not_awaited()
+            conversion = self.context.bot.edit_message_media.await_args.kwargs
+            self.assertEqual((conversion["chat_id"], conversion["message_id"]), (-20002, 31))
+            self.assertEqual(conversion["media"].media.data, preview_file.data)
+            self.assertEqual(conversion["media"].caption,
+                             "График на декабрь 2026 обновлён\nУведомления настроены.")
             self.assertTrue(all(
                 call.args[0] == 67890 for call in self.context.bot.send_document.await_args_list
             ))
-            self.context.bot.delete_message.assert_any_await(-20002, 31)
             plan = self.registry.get_schedule_plan("sound", "2026-12")
-            self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [55]))
+            self.assertEqual((plan["publication_format"], plan["message_ids"]), ("png", [31]))
 
             png_preview = await press(actions["Декабрь"])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             edit = self.context.bot.edit_message_media.await_args.kwargs
-            self.assertEqual(edit["message_id"], 55)
+            self.assertEqual(edit["message_id"], 31)
             self.assertEqual(edit["media"].type, "photo")
             self.assertEqual(edit["media"].media.data, preview_file.data)
-            self.assertEqual(edit["media"].caption, photo.kwargs["caption"])
+            self.assertEqual(edit["media"].caption, conversion["media"].caption)
 
             self.context.bot.edit_message_media.side_effect = TelegramBadRequest(
                 method=None, message="message to edit not found",
@@ -7666,7 +7674,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                           png_preview.message.answer.await_args.args[0])
             await press(buttons(png_preview)["🔄 Обновить в чате"])
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12")["message_ids"], [56])
-            self.assertEqual(self.context.bot.send_photo.await_count, 2)
+            self.assertEqual(self.context.bot.send_photo.await_count, 1)
+            self.context.bot.delete_message.assert_any_await(-20002, 31)
             self.assertEqual(self.context.bot.send_photo.await_args.kwargs["caption"],
                              "График на декабрь 2026\nУведомления настроены.")
             settings = await press(buttons(newer)["⚙️ Вид"], message_id=9403)
@@ -7681,6 +7690,27 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 december_clock.now.return_value = datetime(2026, 12, 3, 9, tzinfo=ZoneInfo("UTC"))
                 december_menu = await press("spub:months:sound:202612")
                 self.assertEqual(buttons(december_menu)["Январь"], "spub:open:sound:202701")
+
+            self.registry.set_schedule_publication_format(67890, "sound", "text")
+            self.registry.set_schedule_publication_policy(67890, "sound", "switch", "add")
+            self.context.bot.send_message.return_value = SimpleNamespace(message_id=57)
+            add_text = await press(actions["Декабрь"])
+            self.assertIn("Прежний формат останется в чате", add_text.message.answer.await_args.args[0])
+            await press(buttons(add_text)["📤 Отправить"])
+            both = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertEqual(both["message_ids"], [57])
+            self.assertEqual(both["additional_publication"]["message_ids"], [56])
+
+            approve("Борис", "2026-12", ["2026-12-06", "2026-12-27"])
+            self.context.bot.edit_message_media.side_effect = None
+            self.context.bot.edit_message_media.reset_mock()
+            both_preview = await press(actions["Декабрь"])
+            both_text = both_preview.message.answer.await_args.args[0]
+            self.assertIn("Обновятся текст и картинка", both_text)
+            self.assertIn("Борис", both_text)
+            await press(buttons(both_preview)["🔄 Обновить в чате"])
+            self.assertEqual(self.context.bot.edit_message_text.await_args.kwargs["message_id"], 57)
+            self.assertEqual(self.context.bot.edit_message_media.await_args.kwargs["message_id"], 56)
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("UTC"))
@@ -7738,10 +7768,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await asyncio.wait_for(started.wait(), timeout=3)
             uploads = self.context.bot.send_document.await_count
             deletion_allowed = False
+            cleanup_events = []
 
             async def delete_late(*, chat_id, message_id):
                 if message_id == 2099 and not deletion_allowed:
-                    raise TelegramAPIError(method=None, message="try again later")
+                    raise TelegramBadRequest(method=None, message="message can't be deleted")
+                cleanup_events.append(("delete", message_id))
+
+            async def upload_replacement(*args, **kwargs):
+                cleanup_events.append(("upload", 2104))
+                return SimpleNamespace(message_id=2104)
 
             with patch.object(self.context.bot, "delete_message", side_effect=delete_late):
                 source = await press("on_service_selected", "service:service_settings:sound", graph)
@@ -7756,12 +7792,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.assertEqual(self.context.bot.send_document.await_count, uploads)
 
                 deletion_allowed = True
-                self.context.bot.send_document.side_effect = None
-                self.context.bot.send_document.return_value = SimpleNamespace(message_id=2104)
+                self.context.bot.send_document.side_effect = upload_replacement
                 await press("on_graph_png", f"gpng:sound:{month}", reopened)
                 self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)
+                self.assertLess(cleanup_events.index(("delete", 2099)),
+                                cleanup_events.index(("upload", 2104)))
                 source = await press("on_service_selected", "service:service_settings:sound", reopened)
-                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2099)
                 self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2104)
 
             graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)

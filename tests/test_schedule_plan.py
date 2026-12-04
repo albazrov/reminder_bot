@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
+from aiogram.exceptions import TelegramBadRequest
 from openpyxl import load_workbook
 from PIL import Image
 
@@ -539,6 +540,7 @@ class SchedulePlanTest(unittest.TestCase):
         прежний откреплён; пока опрос идёт — предварительный график по
         текущим ответам без записи в базу; новое утверждение — новая
         публикация, прежняя удаляется."""
+        self.registry.set_schedule_publication_policy(1001, "sound", "update", "new")
         plan = self.draft()
         approved = asyncio.run(schedule_plan.publish(
             self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
@@ -727,6 +729,210 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [51])
         self.assertEqual(self.bot.send_message.await_args.args[1], render_screen_chunks(preview)[0])
         self.bot.delete_message.assert_any_await(self.service()["group_chat_id"], 11)
+
+    def test_add_format_keeps_legacy_message_and_updates_both_after_new_approval(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.set_schedule_publication_policy(1001, "sound", "switch", "add")
+        picture = BytesIO()
+        Image.new("RGB", (200, 300)).save(picture, format="PNG")
+        png = picture.getvalue()
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.edit_message_media = AsyncMock()
+
+        def publish(current, *, mode="text", image=None, approved_only=True):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                approved_only=approved_only, mode=mode, png_data=image,
+            ))
+
+        posted = publish(plan)
+        self.assertNotIn("additional_publication", posted)
+        both = publish(posted, mode="png", image=png)
+        self.assertEqual(both["message_ids"], [16])
+        self.assertEqual(both["additional_publication"]["message_ids"], [11])
+        self.bot.delete_message.assert_not_awaited()
+
+        repeated = publish(both)
+        self.assertTrue(repeated["publication_edited"])
+        self.assertEqual(repeated["message_ids"], [11])
+        self.assertEqual(repeated["additional_publication"]["message_ids"], [16])
+        self.bot.edit_message_media.assert_not_awaited()
+        self.bot.send_photo.assert_awaited_once()
+
+        changed = self.registry.set_schedule_slots(
+            1001, "sound", "2026-11", {day: {"звук": ["Борис"]}},
+        )
+        self.bot.send_message.reset_mock()
+        both_updated = publish(changed, image=png, approved_only=False)
+        self.assertEqual(both_updated["message_ids"], [11])
+        self.assertEqual(both_updated["additional_publication"]["message_ids"], [16])
+        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["message_id"], 16)
+        self.assertIn("Борис", self.bot.edit_message_text.await_args.args[0])
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.kwargs["reply_parameters"].message_id, 11)
+
+        reimported = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.assertTrue(reimported["publication_stale"])
+        self.bot.edit_message_media.reset_mock()
+        self.bot.send_message.reset_mock()
+        reimported = publish(reimported, image=png)
+        self.assertFalse(reimported["publication_stale"])
+        self.bot.edit_message_media.assert_awaited_once()
+        self.assertIn("Алексей", self.bot.edit_message_text.await_args.args[0])
+        self.bot.send_message.assert_not_awaited()
+
+        changed = self.registry.set_schedule_slots(
+            1001, "sound", "2026-11", {day: {"звук": ["Борис"]}},
+        )
+        self.bot.edit_message_media.side_effect = TelegramBadRequest(
+            method=None, message="message to edit not found",
+        )
+        self.bot.send_photo.side_effect = RuntimeError("photo unavailable")
+        with self.assertRaisesRegex(ValueError, "мог обновиться частично"):
+            publish(changed, image=png, approved_only=False)
+        partial = self.registry.get_schedule_plan("sound", "2026-11")
+        self.assertTrue(partial["publication_stale"])
+        self.assertEqual(partial["approved"], reimported["approved"])
+        self.assertEqual(partial["additional_publication"], reimported["additional_publication"])
+        self.assertIn("Борис", self.bot.edit_message_text.await_args.args[0])
+        self.bot.edit_message_media.side_effect = None
+        self.bot.send_photo.side_effect = None
+        reconciled = publish(partial, image=png)
+        self.assertFalse(reconciled["publication_stale"])
+        self.assertEqual(reconciled["slots"][day]["звук"], ["Борис"])
+        self.assertIn("Алексей", self.bot.edit_message_text.await_args.args[0])
+
+        self.registry.set_schedule_publication_policy(1001, "sound", "update", "new")
+        changed = self.registry.set_schedule_slots(
+            1001, "sound", "2026-11", {day: {"звук": ["Борис"]}},
+        )
+        self.bot.send_message.return_value = SimpleNamespace(message_id=31)
+        self.bot.send_photo.side_effect = RuntimeError("photo unavailable")
+        with self.assertRaisesRegex(RuntimeError, "photo unavailable"):
+            publish(changed, image=png, approved_only=False)
+        self.bot.delete_message.assert_awaited_once_with(-1005555, 31)
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), changed)
+
+        self.bot.send_photo.side_effect = None
+        self.bot.send_photo.return_value = SimpleNamespace(message_id=32)
+        self.bot.delete_message.side_effect = TelegramBadRequest(method=None, message="cannot delete")
+        refreshed = publish(changed, image=png, approved_only=False)
+        self.assertEqual(refreshed["message_ids"], [31])
+        self.assertEqual(refreshed["additional_publication"]["message_ids"], [32])
+        self.assertTrue(refreshed["publication_cleanup_failed"])
+        self.bot.unpin_chat_message.assert_any_await(-1005555, message_id=11)
+        self.bot.unpin_chat_message.assert_any_await(-1005555, message_id=16)
+
+        self.registry.set_schedule_publication_policy(1001, "sound", "update", "edit")
+        self.registry.set_schedule_publication_policy(1001, "sound", "switch", "replace")
+        self.bot.delete_message.side_effect = None
+        self.bot.send_message.reset_mock()
+        self.assertIn("удалит", schedule_plan.publication_preview_action(self.service(), refreshed, ("text",)))
+        single = publish(refreshed)
+        self.assertEqual(single["message_ids"], [31])
+        self.assertNotIn("additional_publication", single)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.delete_message.assert_awaited_with(-1005555, 32)
+        self.assertEqual(schedule_plan.publication_preview_action(self.service(), single, ("text",)),
+                         "Обновится сообщение в чате.")
+
+    def test_text_to_png_checks_all_continuations_before_editing(self):
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=["2026-11-01"],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={"2026-11-01": {"звук": ["Алексей"]}}, days={},
+        )
+        posted = self.registry.save_schedule_publication(
+            1001, "sound", plan, chat_id=self.service()["group_chat_id"],
+            message_ids=[11, 12, 13], thread_id=None, target_thread_id=None,
+            baseline=schedule_plan.published_baseline(plan),
+        )
+        self.registry.set_readiness_settings(
+            1001, "sound", plan_title_template="📅" * 512 + "\nУведомления настроены.",
+            plan_update_template="🔄" * 512 + "\nУведомления обновлены.",
+        )
+        self.bot.edit_message_media = AsyncMock()
+        self.bot.send_photo = AsyncMock(side_effect=RuntimeError("photo unavailable"))
+        with (
+            unittest.mock.patch("bot.schedule_png.fits_telegram_photo", return_value=True),
+            self.assertRaisesRegex(RuntimeError, "photo unavailable"),
+        ):
+            asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), posted, 1001, LOG, 4096,
+                approved_only=True, png_data=b"png",
+            ))
+        self.bot.edit_message_media.assert_not_awaited()
+        self.bot.delete_message.assert_not_awaited()
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [11, 12, 13])
+
+    def test_move_republishes_both_formats_in_new_topic(self):
+        plan = self.draft()
+        self.registry.set_schedule_publication_policy(1001, "sound", "switch", "add")
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        with unittest.mock.patch("bot.schedule_png.fits_telegram_photo", return_value=True):
+            posted = asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            ))
+            asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), posted, 1001, LOG, 4096,
+                approved_only=True, png_data=b"png",
+            ))
+            self.registry.set_group_thread(1001, "sound", -1005555, 77)
+            moved = self.registry.get_schedule_plan("sound", "2026-11")
+            for send, message_id in ((self.bot.send_message, 41), (self.bot.send_photo, 46)):
+                send.return_value = SimpleNamespace(
+                    message_id=message_id, message_thread_id=77, is_topic_message=True,
+                )
+            result = asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), moved, 1001, LOG, 4096,
+                approved_only=True, mode="text", png_data=b"png",
+            ))
+        self.assertEqual(result["message_ids"], [41])
+        self.assertEqual(result["additional_publication"]["message_ids"], [46])
+        self.assertEqual(self.bot.send_message.await_args.kwargs["message_thread_id"], 77)
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["message_thread_id"], 77)
+        self.bot.edit_message_text.assert_not_awaited()
+        self.assertFalse(result["moved"])
+        self.assertCountEqual([call.args for call in self.bot.delete_message.await_args_list],
+                              [(-1005555, 11), (-1005555, 16)])
+
+    def test_replace_picture_with_new_text_only_after_sending(self):
+        day = "2026-11-01"
+        plan = self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        png = BytesIO()
+        Image.new("RGB", (200, 300)).save(png, format="PNG")
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        posted = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            approved_only=True, png_data=png.getvalue(),
+        ))
+
+        async def send_text(*args, **kwargs):
+            self.bot.delete_message.assert_not_awaited()
+            return SimpleNamespace(message_id=31)
+
+        self.bot.send_message.side_effect = send_text
+        switched = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), posted, 1001, LOG, 4096,
+            approved_only=True,
+        ))
+        self.assertEqual(switched["message_ids"], [31])
+        self.assertEqual(switched["publication_format"], "text")
+        self.bot.edit_message_text.assert_not_awaited()
+        self.bot.delete_message.assert_awaited_once_with(-1005555, 16)
 
     def test_photo_publication_keeps_long_notification_text_and_updates_all_parts(self):
         day = "2026-11-01"
