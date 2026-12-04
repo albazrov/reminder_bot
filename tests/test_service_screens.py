@@ -1709,23 +1709,28 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
-    def test_auto_refresh_does_not_replace_newer_screen(self):
+    def test_auto_refresh_neither_saves_nor_replaces_newer_screen_after_navigation(self):
         from bot import schedule_plan
 
-        build_draft = schedule_plan.build_draft
+        prepare_draft = schedule_plan.prepare_draft
 
         async def check():
+            self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
             await self.press("rdy:pfree:sound:202612")
+            before = self.registry.get_schedule_plan("sound", "2026-12")
+            self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
             await self.press("rdy:automonths:sound:202612", response_id=901)
             started = asyncio.Event()
             release = asyncio.Event()
 
             async def delay_refresh(*args, **kwargs):
+                result = await prepare_draft(*args, **kwargs)
+                self.assertIn("спевка", result[0]["slots"]["2026-12-06"])
                 started.set()
                 await release.wait()
-                return await build_draft(*args, **kwargs)
+                return result
 
-            with patch("bot.handlers.schedule_plan.build_draft", side_effect=delay_refresh):
+            with patch("bot.schedule_plan.prepare_draft", side_effect=delay_refresh):
                 old = asyncio.create_task(
                     self.press("rdy:pfree:sound:202612", source_id=901, response_id=902)
                 )
@@ -1734,6 +1739,7 @@ class ServiceScreensTest(unittest.TestCase):
                 release.set()
                 old_response = await old
             old_response.message.answer.assert_not_awaited()
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12"), before)
 
         asyncio.run(check())
 

@@ -8546,7 +8546,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     existing = plan if plan_current(run, plan) else None
                     plan = await schedule_plan.build_draft(
                         registry, schedule_plan.free_run(service_id, year, month),
-                        None, debug, existing=existing,
+                        None, debug, existing=existing, can_save=initial_guard,
                     )
                     if plan is existing:
                         notice = "ℹ️ Автоматический график актуален"
