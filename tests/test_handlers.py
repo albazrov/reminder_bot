@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
 
-from bot import readiness
+from bot import readiness, schedule_plan
 from bot.excel_parser import RosterMember, ServiceAssignment, ServiceEvent
 from bot.handlers import CONTACT_BACK_TEXT, register, router
 from bot.month_summary import month_title, next_month
@@ -9326,6 +9326,70 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Экран устарел", text_of(old))
 
         asyncio.run(run_test())
+
+    def test_approval_updates_existing_picture_and_previews_text_notice(self):
+        actor_id, chat_id = 67890, -1005555
+        month, day = "2026-12", "2026-12-13"
+        self.registry.set_group_chat(actor_id, "sound", chat_id, enabled=True)
+        self.registry.set_service_task_enabled(actor_id, "sound", "сборка", False)
+        self.registry.set_service_task_people_needed(actor_id, "sound", "звук", 1, 2)
+        self.registry.sync_service_rosters({"sound": [
+            RosterMember("Алексей", ("звук",)),
+            RosterMember("Борис", ("звук",)),
+        ]})
+        self.registry.set_responsible_contact(actor_id, "sound", "звук", "Борис", 502)
+        plan = self.registry.import_excel_plan(
+            actor_id, "sound", month, dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 2}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_publication(
+            actor_id, "sound", plan, chat_id=chat_id, message_ids=[41],
+            thread_id=None, target_thread_id=None, publication_format="png",
+            baseline=schedule_plan.published_baseline(plan),
+        )
+        updated = self.registry.set_schedule_slots(
+            actor_id, "sound", month, {day: {"звук": ["Алексей", "Борис"]}},
+        )
+        self.context.bot.edit_message_media = AsyncMock()
+        self.context.bot.send_photo = AsyncMock()
+
+        async def run():
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202612.{schedule_plan.revision(updated)}",
+                from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            self.assertIn(
+                "Участники получат текстовое уведомление", clicked.message.answer.await_args.args[0],
+            )
+            rows = clicked.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([[button.text for button in row] for row in rows], [
+                ["👁 Предпросмотр"], ["⬅️ К графику"],
+            ])
+            preview = await self._click(
+                clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
+            )
+            self.assertIn("График будет отправлен картинкой", preview.message.answer.await_args.args[0])
+            self.assertIn("добавлен — ", preview.message.answer.await_args.args[0])
+            self.context.bot.edit_message_media.assert_not_awaited()
+            await self._click(
+                preview.message, lambda button: button.text == "🔄 Обновить в чате", actor_id=actor_id,
+            )
+            self.context.bot.edit_message_media.assert_awaited_once()
+            self.assertEqual(self.context.bot.edit_message_media.await_args.kwargs["message_id"], 41)
+            self.context.bot.send_photo.assert_not_awaited()
+            group_messages = [
+                call.args[1] for call in self.context.bot.send_message.await_args_list
+                if call.args[0] == chat_id
+            ]
+            self.assertEqual(len(group_messages), 1)
+            self.assertIn('добавлен — <a href="tg://user?id=502">Борис</a>', group_messages[0])
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
 
     def test_service_admin_opens_own_service_tasks_only(self):
         async def run():

@@ -1084,7 +1084,7 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
                  *, service_id: str | None = None) -> list[str]:
     """Отличия нового графика от опубликованного — для «обновлён»: кто
     кого заменил («• 08.11 Денис → Филипп»; при нескольких задачах — с
-    задачей), кто добавлен («никого → Анна») и кто убран («Анна → никого»).
+    задачей), кто добавлен или убран. «Никого» означает пустую смену.
     Имена без склонения. show — как показать
     человека (упоминание), по умолчанию имя.
     Единственная задача сменила название (служение без задач переименовано
@@ -1122,12 +1122,13 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
                 f"{where}{show(old_key)} → {show(new_key)}"
                 for new_key, old_key in zip(came, gone)
             ]
-            lines += [
-                f"{where}{nobody} → {show(key)}" for key in came[len(gone):]
-            ]
-            lines += [
-                f"{where}{show(key)} → {nobody}" for key in gone[len(came):]
-            ]
+            added = "добавлен — " if before else f"{nobody} → "
+            lines += [f"{where}{added}{show(key)}" for key in came[len(gone):]]
+            removed = gone[len(came):]
+            if after:
+                lines += [f"{where}удалён — {show(key)}" for key in removed]
+            else:
+                lines += [f"{where}{show(key)} → {nobody}" for key in removed]
     return lines
 
 
@@ -2562,6 +2563,23 @@ def publication_policy(service: dict) -> tuple[str, str, bool]:
         service.get("schedule_publication_switch", "replace"),
         service.get("schedule_publication_show_changes", True),
     )
+
+
+def current_publication_mode(service: dict, plan: dict) -> str | None:
+    """Choose the format of an already posted schedule for an in-place update."""
+    if plan["approved"] is None or publication_policy(service)[0] != "edit":
+        return None
+    publications = schedule_publications(plan)
+    mode = next((
+        mode for mode, reference in publications.items()
+        if publication_in_current_chat(service, reference)
+    ), None)
+    if mode is not None and all(
+        publication_in_current_chat(service, publications[choice])
+        for choice in publication_modes(service, plan, mode, approved_only=False)
+    ):
+        return mode
+    return None
 
 
 def publication_modes(service: dict, plan: dict, mode: str, *, approved_only: bool) -> tuple[str, ...]:
