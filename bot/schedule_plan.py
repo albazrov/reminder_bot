@@ -2468,11 +2468,12 @@ def excel_file(registry, service: dict, plan: dict, people: list[dict]) -> bytes
     return buffer.getvalue()
 
 
-async def _edit_publication(bot, chat_id: int, message_ids: list[int],
-                            text: str, text_limit: int) -> bool:
+async def _edit_publication(
+    bot, chat_id: int, message_ids: list[int],
+    chunks: list[str], on_edited: Callable[[], None],
+) -> bool:
     """Правка закреплённой публикации (решение 17, 5б). False — не правится
     (удалена, другое число частей): нужна новая."""
-    chunks = render_screen_chunks(text, limit=text_limit)
     if not message_ids or len(chunks) != len(message_ids):
         return False
     for message_id, chunk in zip(message_ids, chunks):
@@ -2485,13 +2486,18 @@ async def _edit_publication(bot, chat_id: int, message_ids: list[int],
             if "not modified" in str(exc).lower():
                 continue
             return False
+        except BaseException:
+            on_edited()
+            raise
+        on_edited()
     return True
 
 
-async def _edit_png_publication(bot, chat_id: int, message_ids: list[int],
-                                media: InputMediaPhoto | InputMediaDocument,
-                                continuation: str, text_limit: int) -> bool:
-    if not message_ids or bool(continuation) != (len(message_ids) > 1):
+async def _edit_png_publication(
+    bot, chat_id: int, message_ids: list[int], media: InputMediaPhoto | InputMediaDocument,
+    continuation_chunks: list[str], on_edited: Callable[[], None],
+) -> bool:
+    if len(message_ids) != 1 + len(continuation_chunks):
         return False
     try:
         await bot.edit_message_media(
@@ -2501,8 +2507,13 @@ async def _edit_png_publication(bot, chat_id: int, message_ids: list[int],
     except TelegramBadRequest as exc:
         if "not modified" not in str(exc).lower():
             return False
-    return not continuation or await _edit_publication(
-        bot, chat_id, message_ids[1:], continuation, text_limit,
+    except BaseException:
+        on_edited()
+        raise
+    else:
+        on_edited()
+    return not continuation_chunks or await _edit_publication(
+        bot, chat_id, message_ids[1:], continuation_chunks, on_edited,
     )
 
 
@@ -2526,8 +2537,11 @@ def publication_modes(service: dict, plan: dict, mode: str, *, approved_only: bo
     previous = schedule_publications(plan).get(other)
     if (
         publication_policy(service)[1] == "add"
-        and previous and publication_in_current_chat(service, previous)
-        and (not approved_only or plan.get("publication_stale") or plan.get("republish"))
+        and previous
+        and (
+            not approved_only or plan.get("publication_stale") or plan.get("republish")
+            or not publication_in_current_chat(service, previous)
+        )
     ):
         return mode, other
     return (mode,)
@@ -2550,6 +2564,10 @@ def publication_edit_source(service: dict, plan: dict, mode: str) -> tuple[str, 
 
 def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]) -> str:
     update, switch, _ = publication_policy(service)
+    if plan.get("moved"):
+        if len(modes) > 1:
+            return "Бот отправит текст и картинку в новое место."
+        return "Бот отправит график в новое место."
     if len(modes) > 1:
         if update == "new":
             return "Бот отправит текст и картинку заново и удалит прежние сообщения."
@@ -2566,7 +2584,9 @@ def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]
     edit_source = publication_edit_source(service, plan, mode)
     if edit_source is not None:
         if edit_source[0] != mode:
-            return "Картинка заменит текст в том же сообщении."
+            return "Бот заменит текст картинкой. Если обновить сообщение не удастся, картинка придёт отдельно."
+        if switch == "replace" and current - {mode}:
+            return "Обновится сообщение в чате. Бот удалит прежнюю публикацию в другом формате."
         return "Обновится сообщение в чате."
     return "После отправки бот удалит прежнюю публикацию графика."
 
@@ -2681,6 +2701,23 @@ async def publish(
     }
     edited_modes = set()
     sent = []
+    edited_message = False
+    chunks = {
+        "text": render_screen_chunks(text, limit=text_limit),
+        "png": render_screen_chunks(continuation, limit=text_limit) if continuation else [],
+    }
+    part_counts = {"text": len(chunks["text"]), "png": 1 + len(chunks["png"])}
+    edit_sources = {}
+    for fmt in modes:
+        edit_source = publication_edit_source(service, plan, fmt)
+        if edit_source is not None:
+            _, reference = edit_source
+            if len(reference["message_ids"]) == part_counts[fmt]:
+                edit_sources[fmt] = reference
+
+    def note_edit() -> None:
+        nonlocal edited_message
+        edited_message = True
 
     async def send_chunk(chat, body, *, send=bot.send_message, **kwargs):
         message = await send_to_service_group(
@@ -2690,17 +2727,15 @@ async def publish(
         return message
 
     try:
-        for fmt in modes:
-            edit_source = publication_edit_source(service, plan, fmt)
-            if edit_source is not None:
-                old_format, reference = edit_source
+        # Upload replacements that are already known to be necessary before editing existing posts.
+        for fmt in sorted(modes, key=edit_sources.__contains__):
+            reference = edit_sources.get(fmt)
+            if reference is not None:
                 ids = reference["message_ids"]
-                if fmt == "png" and old_format == "text" and not continuation:
-                    ids = ids[:1]
                 edited = (
-                    await _edit_publication(bot, chat_id, ids, text, text_limit)
+                    await _edit_publication(bot, chat_id, ids, chunks[fmt], note_edit)
                     if fmt == "text" else await _edit_png_publication(
-                        bot, chat_id, ids, media, continuation, text_limit,
+                        bot, chat_id, ids, media, chunks[fmt], note_edit,
                     )
                 )
                 if edited:
@@ -2729,13 +2764,23 @@ async def publish(
                 "message_ids": [message.message_id for message in sent[begin:]], "chat_id": chat_id,
                 "thread_id": actual_thread, "target_thread_id": target_thread,
             }
-    except BaseException:
-        # Keep previous references when sending any part fails.
+    except BaseException as exc:
+        stale_saved = False
+        if edited_message and plan.get("message_ids"):
+            try:
+                stale_saved = registry.mark_schedule_publication_stale(service["id"], plan)
+            except Exception:
+                logger.exception("Не удалось отметить частично обновлённый график")
         for message in sent:
             try:
                 await bot.delete_message(chat_id, message.message_id)
             except Exception:
                 logger.info("Часть графика не удалена", exc_info=True)
+        if edited_message and isinstance(exc, Exception):
+            notice = "График в чате мог обновиться частично. Откройте предпросмотр и повторите отправку."
+            if not stale_saved:
+                notice += " Отметка о частичном обновлении не сохранилась."
+            raise ValueError(notice) from exc
         raise
 
     primary = publications[mode]

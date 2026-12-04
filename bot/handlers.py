@@ -732,8 +732,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     graph_png_uploads: set[int] = set()
 
     async def delete_graph_png(actor_id: int, file_id: int) -> bool:
-        if await delete_quietly(actor_id, [file_id]):
-            return False
+        try:
+            deleted = await context.bot.delete_message(chat_id=actor_id, message_id=file_id)
+        except TelegramAPIError as exc:
+            if not (isinstance(exc, TelegramBadRequest)
+                    and "message to delete not found" in str(exc).lower()):
+                debug.info("Не удалось удалить PNG предпросмотра %s", file_id, exc_info=True)
+                return False
+        else:
+            if deleted is False:
+                return False
         if graph_png_files.get(actor_id) == file_id:
             graph_png_files.pop(actor_id)
         return True
@@ -6178,7 +6186,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not await delete_graph_png(actor_id, cleanup_id):
                     if owns_graph():
                         await message.answer(
-                            "⚠️ Предыдущая картинка ещё в чате. Повторите попытку позже.",
+                            "⚠️ Предыдущая картинка ещё в чате. Удалите её вручную или повторите попытку.",
                             parse_mode=None,
                         )
                     return

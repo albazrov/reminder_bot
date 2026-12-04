@@ -7768,10 +7768,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await asyncio.wait_for(started.wait(), timeout=3)
             uploads = self.context.bot.send_document.await_count
             deletion_allowed = False
+            cleanup_events = []
 
             async def delete_late(*, chat_id, message_id):
                 if message_id == 2099 and not deletion_allowed:
-                    raise TelegramAPIError(method=None, message="try again later")
+                    raise TelegramBadRequest(method=None, message="message can't be deleted")
+                cleanup_events.append(("delete", message_id))
+
+            async def upload_replacement(*args, **kwargs):
+                cleanup_events.append(("upload", 2104))
+                return SimpleNamespace(message_id=2104)
 
             with patch.object(self.context.bot, "delete_message", side_effect=delete_late):
                 source = await press("on_service_selected", "service:service_settings:sound", graph)
@@ -7786,12 +7792,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.assertEqual(self.context.bot.send_document.await_count, uploads)
 
                 deletion_allowed = True
-                self.context.bot.send_document.side_effect = None
-                self.context.bot.send_document.return_value = SimpleNamespace(message_id=2104)
+                self.context.bot.send_document.side_effect = upload_replacement
                 await press("on_graph_png", f"gpng:sound:{month}", reopened)
                 self.assertEqual(self.context.bot.send_document.await_count, uploads + 1)
+                self.assertLess(cleanup_events.index(("delete", 2099)),
+                                cleanup_events.index(("upload", 2104)))
                 source = await press("on_service_selected", "service:service_settings:sound", reopened)
-                self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2099)
                 self.context.bot.delete_message.assert_any_await(chat_id=actor, message_id=2104)
 
             graph = await press("on_readiness", f"rdy:month:sound:{month}.0", source)

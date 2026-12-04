@@ -8269,6 +8269,16 @@ class ServiceRegistry:
             )
         return self.get_schedule_plan(service_id, month)
 
+    def mark_schedule_publication_stale(self, service_id: str, plan: dict) -> bool:
+        """Flag a partially edited publication without changing the approved schedule."""
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "UPDATE schedule_plans SET publication_stale = 1 "
+                "WHERE service_id = ? AND month = ? AND chat_id = ? AND message_id = ?",
+                (service_id, plan["month"], plan["chat_id"], plan["message_ids"][0]),
+            )
+            return cursor.rowcount == 1
+
     def save_schedule_publication(
         self, actor_id: int, service_id: str, plan: dict, *, chat_id: int,
         message_ids: list[int], thread_id: int | None,
