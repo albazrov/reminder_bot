@@ -8197,6 +8197,46 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_failed_auto_calculation_does_not_replace_newer_screen(self):
+        async def run(failure, message_id):
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fail_draft(*args, **kwargs):
+                started.set()
+                await release.wait()
+                raise failure
+
+            def callback(data, message_id):
+                message = self.message(67890, "")
+                message.answer.return_value = SimpleNamespace(message_id=message_id)
+                return SimpleNamespace(
+                    data=data, from_user=SimpleNamespace(id=67890),
+                    message=message, answer=AsyncMock(),
+                )
+
+            handler = self.callback_handler("on_readiness")
+            await handler(callback("rdy:automonths:sound:202611", message_id))
+            old = callback("rdy:pfree:sound:202611", message_id + 1)
+            newer = callback("rdy:automonths:sound:202612", message_id + 2)
+            with patch("bot.handlers.schedule_plan.build_draft", side_effect=fail_draft):
+                pending = asyncio.create_task(handler(old))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    await handler(newer)
+                finally:
+                    release.set()
+                    await pending
+
+            self.assertIn("Выберите месяц", newer.message.answer.await_args.args[0])
+            old.message.answer.assert_not_awaited()
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
+            for index, failure in enumerate((ValueError("Проверка"), RuntimeError("Сбой"))):
+                with self.subTest(failure=type(failure).__name__):
+                    asyncio.run(run(failure, 7100 + index * 10))
+
     def test_manual_duty_outside_team_is_available_and_saved_in_draft(self):
         from bot.excel_parser import RosterMember
 

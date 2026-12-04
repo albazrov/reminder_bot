@@ -8528,14 +8528,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         loader = getattr(context, "load_upcoming_service_events", None)
         if action == "pfree":
-            owner = SimpleNamespace(
-                pending=pending_inputs.get(actor_id),
-                screen=(nav_state.get(actor_id) or {}).get("screen"),
-            )
-
-            def owns_auto_screen():
-                return owns_plan_screen(actor_id, owner)
-
             await _answer_callback(callback, "⏳ Составляю…")
             year, month = map(int, key.split("-"))
             notice = "🧮 График составлен без опроса — проверьте и утвердите"
@@ -8560,17 +8552,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         notice = "ℹ️ Автоматический график актуален"
                     elif existing is not None:
                         notice = "🔄 Черновик обновлён по текущим задачам и составу"
-            if not owns_auto_screen():
+            if not initial_guard():
                 return
             if plan is None and key == now.strftime("%Y-%m"):
                 await show_readiness_progress(
                     callback.message, service, run, notice, from_auto=True,
-                    owns_screen=owns_auto_screen,
+                    owns_screen=initial_guard,
                 )
             elif plan is None:
-                await show_readiness(callback.message, service_id, notice, owns_screen=owns_auto_screen)
+                await show_readiness(callback.message, service_id, notice, owns_screen=initial_guard)
             else:
-                await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_auto_screen)
+                await show_plan(callback.message, service, run, plan, notice, owns_screen=initial_guard)
             return
         if action == "pprev":
             # Пока опрос идёт — каким получится график по текущим ответам
@@ -9765,6 +9757,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             if action in PLAN_ACTIONS:
+                if action == "pfree":
+                    publication_owner = SimpleNamespace(
+                        pending=pending_inputs.get(actor_id),
+                        screen=(nav_state.get(actor_id) or {}).get("screen"),
+                    )
+                    publication_guard = lambda: owns_plan_screen(actor_id, publication_owner)
                 await on_plan_action(
                     callback, action, service, arg, actor_id, now,
                     save_snapshot=save_snapshot, save_pending=save_pending,

@@ -5,6 +5,29 @@ from scripts import sync_project_status as sync
 
 
 class ProjectStatusSyncTests(unittest.TestCase):
+    @patch.object(sync, "gh")
+    def test_discovery_finds_old_pulls_and_prefers_newest_per_base(self, gh):
+        def pull(number, issue):
+            return {
+                "number": number,
+                "headRepositoryOwner": {"login": sync.OWNER},
+                "headRepository": {"name": "reminder_bot"},
+                "body": f"Связанные задачи: #{issue}",
+            }
+
+        def page(*pulls):
+            return {"data": {"repository": {"pullRequests": {"nodes": pulls}}}}
+
+        gh.side_effect = [
+            [page(pull(122, 120)), page(pull(40, 74), pull(28, 120))],
+            [page(pull(55, 74))],
+        ]
+        self.assertEqual(sync.discover_linked_pulls(), {
+            (120, "test"): 122, (74, "test"): 40, (74, "main"): 55,
+        })
+        self.assertEqual([call.args[-1] for call in gh.call_args_list], ["base=test", "base=main"])
+        self.assertTrue(all("--paginate" in call.args for call in gh.call_args_list))
+
     def test_project_pull_link_round_trips_and_accepts_old_urls(self):
         self.assertEqual(
             sync.project_pull_link(122),

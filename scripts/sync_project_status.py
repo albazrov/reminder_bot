@@ -12,12 +12,27 @@ REPOSITORY = f"{OWNER}/reminder_bot"
 PROJECT_NUMBER = 3
 REPO_URL = f"https://github.com/{REPOSITORY}"
 PULL_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,mergeCommit,headRepositoryOwner,headRepository,body,statusCheckRollup"
-DISCOVERY_FIELDS = "number,state,baseRefName,headRepositoryOwner,headRepository,body"
 DEPLOY_JOB = "Развертывание тестовой или рабочей версии"
 DEPLOY_STEP = "Развертывание и запуск бота"
 BOT = "coderabbitai[bot]"
 SHA = re.compile(r"[0-9a-f]{40}")
 ISSUE_LINE = re.compile(r"^Связанные задачи\s*:\s*(#[0-9]+(?:\s*,\s*#[0-9]+)*)\s*$", re.MULTILINE)
+
+DISCOVERY_QUERY = """
+query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $endCursor, baseRefName: $base, states: [OPEN, MERGED]) {
+      pageInfo { endCursor hasNextPage }
+      nodes {
+        number
+        headRepositoryOwner { login }
+        headRepository { name }
+        body
+      }
+    }
+  }
+}
+"""
 
 PROJECT_QUERY = """
 query($owner: String!, $number: Int!, $after: String) {
@@ -308,16 +323,24 @@ def initial_updates(current, implementation, release):
     return values
 
 
-def changes_for(rows):
-    recent = gh("pr", "list", "--repo", REPOSITORY, "--state", "all", "--limit", "50",
-                "--json", DISCOVERY_FIELDS)
+def discover_linked_pulls():
     matches = {}
-    for pr in sorted(recent, key=lambda entry: entry["number"], reverse=True):
-        if pr["state"] == "CLOSED" or pr["baseRefName"] not in {"main", "test"}:
-            continue
-        for issue in linked_issues(pr):
-            matches.setdefault((issue, pr["baseRefName"]), pr["number"])
+    for base in ("test", "main"):
+        pages = gh(
+            "api", "graphql", "--paginate", "--slurp",
+            "-f", f"query={DISCOVERY_QUERY}", "-f", f"owner={OWNER}",
+            "-f", f"name={REPOSITORY.split('/')[-1]}", "-f", f"base={base}",
+        )
+        for page in pages:
+            for pr in page["data"]["repository"]["pullRequests"]["nodes"]:
+                for issue in linked_issues(pr):
+                    key = (issue, base)
+                    matches[key] = max(matches.get(key, 0), pr["number"])
+    return matches
 
+
+def changes_for(rows):
+    matches = discover_linked_pulls()
     test_runs = environment_runs("dev", "pull_request")
     prod_runs = environment_runs("main", "push")
     for number, item_id, current in rows:
