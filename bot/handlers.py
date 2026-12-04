@@ -8,8 +8,8 @@ import logging
 import re
 import secrets
 import sqlite3
-import time
 from datetime import date, datetime, timedelta
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 
@@ -728,8 +728,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     dialog_locks: dict[int, asyncio.Lock] = {}
     screen_parts: dict[tuple[int, int], tuple[int, ...]] = {}
-    graph_png_files: dict[int, int] = {}
+    graph_png_files: dict[int, tuple[int, float]] = {}
     graph_png_uploads: set[int] = set()
+
+    def graph_png_file_id(actor_id: int) -> int | None:
+        attachment = graph_png_files.get(actor_id)
+        return attachment[0] if attachment else None
 
     async def delete_graph_png(actor_id: int, file_id: int) -> bool:
         try:
@@ -742,7 +746,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         else:
             if deleted is False:
                 return False
-        if graph_png_files.get(actor_id) == file_id:
+        if graph_png_file_id(actor_id) == file_id:
             graph_png_files.pop(actor_id)
         return True
 
@@ -758,7 +762,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if chat_id is None or message_id is None:
             return
         for part in take_screen_parts(chat_id, message_id):
-            if graph_png_files.get(chat_id) == part:
+            if graph_png_file_id(chat_id) == part:
                 await delete_graph_png(chat_id, part)
             else:
                 await clean_previous_message_by_id(
@@ -796,7 +800,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         chat = getattr(target, "chat", None)
         chat_id = getattr(chat, "id", None)
         if chat_id is not None and chat.type == ChatType.PRIVATE:
-            file_id = graph_png_files.get(chat_id)
+            file_id = graph_png_file_id(chat_id)
             if file_id is not None and (chat_id, file_id) not in screen_parts:
                 await delete_graph_png(chat_id, file_id)
         guard = kwargs.pop("_dialog_guard", None)
@@ -6181,15 +6185,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⏳ Готовлю картинку…")
             if not owns_graph():
                 return
-            cleanup_id = graph_png_files.get(actor_id)
-            if cleanup_id is not None:
+            previous_attachment = graph_png_files.get(actor_id)
+            if previous_attachment is not None:
+                cleanup_id, uploaded_at = previous_attachment
                 if not await delete_graph_png(actor_id, cleanup_id):
-                    if owns_graph():
+                    if not owns_graph():
+                        return
+                    if graph_png_files.get(actor_id) == previous_attachment:
+                        if monotonic() - uploaded_at < 48 * 60 * 60:
+                            await message.answer(
+                                "⚠️ Предыдущая картинка ещё в чате. Удалите её вручную или повторите попытку.",
+                                parse_mode=None,
+                            )
+                            return
                         await message.answer(
-                            "⚠️ Предыдущая картинка ещё в чате. Удалите её вручную или повторите попытку.",
+                            "⚠️ Telegram не удалил старую картинку. При необходимости удалите её вручную.",
                             parse_mode=None,
                         )
-                    return
+                        if graph_png_files.get(actor_id) == previous_attachment:
+                            graph_png_files.pop(actor_id)
                 if not owns_graph():
                     return
             month = date(int(month_key[:4]), int(month_key[4:]), 1)
@@ -6207,7 +6221,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 actor_id, publication_document(service_id, f"{month:%Y-%m}", data),
             )
             unattached_file_id = attachment.message_id
-            graph_png_files[actor_id] = unattached_file_id
+            graph_png_files[actor_id] = (unattached_file_id, monotonic())
             if screen_key in screen_parts and owns_graph() and is_service_admin(actor_id, service_id):
                 parts = (*take_screen_parts(actor_id, screen_id), unattached_file_id)
                 for part in parts:
@@ -6318,24 +6332,85 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 service = registry.get_service(service_id)
                 if service is None:
                     raise ValueError("Служение больше не существует.")
-                mode = service.get("schedule_publication_format", "text")
-                show_changes = service.get("schedule_publication_show_changes", True)
-                if action == "set":
-                    registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
-                    mode = mode_arg
-                elif action == "changes":
-                    if mode_arg not in {"0", "1"}:
-                        raise ValueError("Выберите, показывать ли изменения.")
-                    show_changes = mode_arg == "1"
-                    registry.set_schedule_publication_show_changes(actor_id, service_id, show_changes)
-                elif action == "policyset":
-                    setting, _, value = mode_arg.partition(".")
-                    registry.set_schedule_publication_policy(actor_id, service_id, setting, value)
-                    service[f"schedule_publication_{setting}"] = value
-                await clean_and_clear_pending_actor(actor_id)
-                await clean_previous_menu(message, debug)
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
                 heading = f"{service_label(service)} › График"
+                if action in {"settings", "set", "changes", "policy", "policyset"}:
+                    async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
+                        if not publication_screen_is_current():
+                            await _answer_callback(callback, "⚠️ Откройте настройки отправки заново.")
+                            return
+                        if not is_service_admin(actor_id, service_id):
+                            raise PermissionError("Недостаточно прав.")
+                        if action == "set":
+                            registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
+                        elif action == "changes":
+                            if mode_arg not in {"0", "1"}:
+                                raise ValueError("Выберите, показывать ли изменения.")
+                            show_changes = mode_arg == "1"
+                            registry.set_schedule_publication_show_changes(actor_id, service_id, show_changes)
+                        elif action == "policyset":
+                            setting, _, value = mode_arg.partition(".")
+                            registry.set_schedule_publication_policy(actor_id, service_id, setting, value)
+                        await clean_and_clear_pending_actor(actor_id)
+                        await clean_previous_menu(message, debug)
+                        if not publication_screen_is_current():
+                            await _answer_callback(callback, "⚠️ Откройте настройки отправки заново.")
+                            return
+                        service = registry.get_service(service_id)
+                        if service is None:
+                            raise ValueError("Служение больше не существует.")
+                        mode = service.get("schedule_publication_format", "text")
+                        show_changes = service.get("schedule_publication_show_changes", True)
+                        if action == "policy":
+                            if mode_arg not in publication_policy_options:
+                                raise ValueError("Раздел настроек больше не доступен.")
+                            title, options = publication_policy_options[mode_arg]
+                            selected = service.get(f"schedule_publication_{mode_arg}", next(iter(options)))
+                            rows = [[publication_button(
+                                ("✅ " if value == selected else "") + label, "policyset", service_id,
+                                f"{month_arg}.{mode_arg}.{value}",
+                            )] for value, label in options.items()]
+                            rows.append([publication_button("⬅️ Назад", "settings", service_id, month_arg)])
+                            await _send_dialog_locked(
+                                message, f"⚙️ {heading} › Вид отправки › {title}",
+                                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                                _dialog_keep_rows=True, _dialog_add_button_icons=False,
+                                _dialog_guard=publication_screen_is_current,
+                            )
+                            await _answer_callback(callback)
+                            return
+                        rows = [[
+                            publication_button(
+                                ("✅ " if choice == mode else "") + label,
+                                "set", service_id, f"{month_arg}.{choice}",
+                            )
+                            for choice, label in schedule_send_formats.items()
+                        ]]
+                        rows.append([publication_button(
+                            f"Показать изменения · {'да' if show_changes else 'нет'}",
+                            "changes", service_id, f"{month_arg}.{int(not show_changes)}",
+                        )])
+                        for setting, (title, options) in publication_policy_options.items():
+                            selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
+                            rows.append([publication_button(
+                                f"{title} · {options[selected]}", "policy", service_id,
+                                f"{month_arg}.{setting}",
+                            )])
+                        rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
+                        await _send_dialog_locked(
+                            message, f"⚙️ {heading} › Вид отправки\n\n"
+                            "Выберите формат и способ обновления.",
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                            _dialog_keep_rows=True, _dialog_add_button_icons=False,
+                            _dialog_guard=publication_screen_is_current,
+                            _dialog_keyboard_limit=7,
+                        )
+                        await _answer_callback(callback)
+                        return
+                mode = service.get("schedule_publication_format", "text")
+                show_changes = service.get("schedule_publication_show_changes", True)
+                await clean_and_clear_pending_actor(actor_id)
+                await clean_previous_menu(message, debug)
                 if action == "months":
                     rows = [[
                         publication_button(
@@ -6375,51 +6450,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                             publication_button("⬅️ Назад", mode_arg, service_id, month_arg),
                         ]]),
-                    )
-                    await _answer_callback(callback)
-                    return
-                if action == "policy":
-                    if mode_arg not in publication_policy_options:
-                        raise ValueError("Раздел настроек больше не доступен.")
-                    title, options = publication_policy_options[mode_arg]
-                    selected = service.get(f"schedule_publication_{mode_arg}", next(iter(options)))
-                    rows = [[publication_button(
-                        ("✅ " if value == selected else "") + label, "policyset", service_id,
-                        f"{month_arg}.{mode_arg}.{value}",
-                    )] for value, label in options.items()]
-                    rows.append([publication_button("⬅️ Назад", "settings", service_id, month_arg)])
-                    await _send_dialog(
-                        message, f"⚙️ {heading} › Вид отправки › {title}",
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                        _dialog_keep_rows=True, _dialog_add_button_icons=False,
-                    )
-                    await _answer_callback(callback)
-                    return
-                if action in {"settings", "set", "changes", "policyset"}:
-                    rows = [[
-                        publication_button(
-                            ("✅ " if choice == mode else "") + label,
-                            "set", service_id, f"{month_arg}.{choice}",
-                        )
-                        for choice, label in schedule_send_formats.items()
-                    ]]
-                    rows.append([publication_button(
-                        f"Показать изменения · {'да' if show_changes else 'нет'}",
-                        "changes", service_id, f"{month_arg}.{int(not show_changes)}",
-                    )])
-                    for setting, (title, options) in publication_policy_options.items():
-                        selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
-                        rows.append([publication_button(
-                            f"{title} · {options[selected]}", "policy", service_id,
-                            f"{month_arg}.{setting}",
-                        )])
-                    rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
-                    await _send_dialog(
-                        message, f"⚙️ {heading} › Вид отправки\n\n"
-                        "Выберите формат и способ обновления.",
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                        _dialog_keep_rows=True, _dialog_add_button_icons=False,
-                        _dialog_keyboard_limit=7,
                     )
                     await _answer_callback(callback)
                     return
@@ -15360,7 +15390,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> list[str]:
         task_cache = state.setdefault("task_cache", {})
         task_cache_updated = state.setdefault("task_cache_updated", {})
-        now = time.monotonic()
+        now = monotonic()
         if (
             service_id not in task_cache
             or now - task_cache_updated.get(service_id, 0)
@@ -15388,7 +15418,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     actor_id,
                     informational_tasks,
                 )
-            task_cache_updated[service_id] = time.monotonic()
+            task_cache_updated[service_id] = monotonic()
         assigned_now = set(registry.list_user_tasks(actor_id, service_id))
         return [task for task in task_cache[service_id] if task in assigned_now]
 
