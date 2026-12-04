@@ -144,6 +144,8 @@ class RegistryTaskOrderTest(unittest.TestCase):
 
     def test_saved_draft_approved_publication_excel_only_change_display(self):
         plan = self.plan()
+        for task in KITCHEN:
+            self.registry.set_service_task_schedule_label(1001, "kitchen", task, True)
         people = [
             {"key": key, "name": key, "telegram_id": i + 2000, "tasks": [task]}
             for i, (task, keys) in enumerate(plan["slots"][DAY].items())
@@ -159,12 +161,13 @@ class RegistryTaskOrderTest(unittest.TestCase):
                     )
                 original = copy.deepcopy(plan)
                 before = self.snapshot()
+                display_plan = schedule_plan.visible_schedule(self.registry, plan)
                 for text in (
                     schedule_plan.plan_text(
-                        "Кухня", plan, summary, ZoneInfo("Europe/Moscow"),
+                        "Кухня", display_plan, summary, ZoneInfo("Europe/Moscow"),
                     ),
                     schedule_plan.publication_text(
-                        self.registry.get_service("kitchen"), plan, people,
+                        self.registry.get_service("kitchen"), display_plan, people,
                     ),
                     schedule_plan.excel_text(
                         self.registry, self.registry.get_service("kitchen"),

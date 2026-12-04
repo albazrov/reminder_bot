@@ -2274,7 +2274,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         )
         return await self._click(
             card.message,
-            lambda button: button.text == "⏰ Напоминания и шаблоны",
+            lambda button: button.text == "⏰ Тексты",
         )
 
     def test_task_reminders_filter_weekday_status_and_empty_list(self):
@@ -5646,7 +5646,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             callback = await self._click(
                 task_card.message,
-                lambda button: button.text == "⏰ Напоминания и шаблоны",
+                lambda button: button.text == "⏰ Тексты",
                 actor_id=24680,
             )
             menu = callback.message.answer.await_args.kwargs["reply_markup"]
@@ -6712,7 +6712,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             toggle = await self._click(
                 task_card.message,
-                lambda button: button.text == "▶️ Включить задачу",
+                lambda button: button.text == "▶️ Включить",
                 actor_id=67890,
             )
             self.assertTrue(
@@ -6777,7 +6777,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             pick = await self._click(
                 card.message,
-                lambda button: button.text == "📅 День задачи",
+                lambda button: button.text == "📅 День",
                 actor_id=24680,
             )
             chosen = await self._click(
@@ -6796,7 +6796,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             back = await self._click(
                 chosen.message,
-                lambda button: button.text == "📅 День задачи",
+                lambda button: button.text == "📅 День",
                 actor_id=24680,
             )
             reset = await self._click(
@@ -6884,6 +6884,61 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 if item["name"] == "Компьютер"
             )
             self.assertEqual(saved["difficulty"], 3)
+
+        asyncio.run(run())
+
+    def test_task_label_card_layout_and_stale_callbacks(self):
+        async def open_task(service_id, label):
+            callback = SimpleNamespace(
+                data=f"svc_tasks:open:{service_id}",
+                from_user=SimpleNamespace(id=67890),
+                message=self.message(67890, ""),
+                answer=AsyncMock(),
+            )
+            await self.callback_handler("on_service_tasks")(callback)
+            return await self._click(
+                callback.message, lambda button: button.text == label, actor_id=67890,
+            )
+
+        def shown():
+            return next(
+                task["show_schedule_label"] for task in self.registry.list_service_tasks("sound")
+                if task["name"] == "звук"
+            )
+
+        async def run():
+            card = await open_task("sound", "🟢 звук")
+            rows = card.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([[button.text for button in row] for row in rows], [
+                ["⏸ Выключить", "👥 Команда"],
+                ["📅 День", "🔗 Связь", "⚖️ Сложность"],
+                ["🏷 Обозначать: нет", "⏰ Тексты"],
+                ["⬅️ К задачам", "❓ Справка"],
+            ])
+            rejected = await self._click(
+                card.message, lambda button: button.text == "🏷 Обозначать: нет", actor_id=123,
+            )
+            self.assertIn("Недостаточно прав", rejected.answer.await_args.args[0])
+            self.assertFalse(shown())
+            changed = await self._click(
+                card.message, lambda button: button.text == "🏷 Обозначать: нет", actor_id=67890,
+            )
+            self.assertTrue(shown())
+            await self._click(
+                changed.message, lambda button: button.text == "🏷 Обозначать: да", actor_id=67890,
+            )
+            self.assertFalse(shown())
+            stale = await self._click(
+                card.message, lambda button: button.text == "🏷 Обозначать: нет", actor_id=67890,
+            )
+            self.assertIn("экран уже устарел", stale.answer.await_args.args[0])
+            fresh = await open_task("sound", "🟢 звук")
+            await open_task("broadcast", "🟢 компьютер")
+            stale = await self._click(
+                fresh.message, lambda button: button.text == "🏷 Обозначать: нет", actor_id=67890,
+            )
+            self.assertIn("экран уже устарел", stale.answer.await_args.args[0])
+            self.assertFalse(shown())
 
         asyncio.run(run())
 

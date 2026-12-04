@@ -188,15 +188,31 @@ def display_tasks(plan: dict) -> list[dict]:
     )
 
 
-def visible_schedule(registry, plan: dict) -> dict:
-    """Keep disabled tasks out of rendered schedules without changing saved assignments."""
-    hidden = {
+def _schedule_labels(catalog: list[dict]) -> set[str]:
+    return {
         normalized_name(name)
-        for task in registry.list_service_tasks(plan["service_id"]) if not task["enabled"]
+        for task in catalog if task["enabled"] and task.get("show_schedule_label")
         for name in (task["name"], *task["aliases"])
     }
+
+
+def _show_task_label(plan: dict, task: str) -> bool:
+    labels = plan.get("schedule_labels")
+    # Raw plans are also used by the task editor and the Excel export.
+    return len(plan["tasks"]) > 1 if labels is None else normalized_name(task) in labels
+
+
+def visible_schedule(registry, plan: dict) -> dict:
+    """Apply live display settings without changing saved assignments."""
+    catalog = registry.list_service_tasks(plan["service_id"])
+    hidden = {
+        normalized_name(name)
+        for task in catalog if not task["enabled"]
+        for name in (task["name"], *task["aliases"])
+    }
+    result = {**plan, "schedule_labels": _schedule_labels(catalog)}
     if not hidden:
-        return plan
+        return result
 
     def visible(task: str) -> bool:
         return normalized_name(task) not in hidden
@@ -210,7 +226,6 @@ def visible_schedule(registry, plan: dict) -> dict:
                       if (task := split_day_key(key)[1]) is None or visible(task)}
                 for day, offsets in days.items()}
 
-    result = dict(plan)
     for field in ("tasks", "approved_tasks"):
         if plan.get(field) is not None:
             result[field] = [task for task in plan[field] if visible(task["name"])]
@@ -756,6 +771,8 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
         if not window and offset == 0:
             label = _short(day)
         lines = [f"🗓 {label}"]
+        if _show_task_label(plan, task["name"]):
+            lines.append(f"   {task_emoji(task['name'])} {task['name']}")
         lines.extend([f"   • {name}" for name in groups[offset]] or [f"   {empty}"])
         if offset == ordered[-1] and 0 < len(keys) < task["needed"]:
             lines.append(f"   ⚠️ {len(keys)} из {task['needed']}")
@@ -801,7 +818,8 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             for key in keys
         ]
         return [f"🗓 {header}", *task_lines(
-            task["name"], task["needed"], names_with_days, empty, bare=True,
+            task["name"], task["needed"], names_with_days, empty,
+            bare=not _show_task_label(plan, task["name"]),
         )]
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
@@ -824,7 +842,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                             )
                             for person in people
                         ],
-                        bare=len(plan["tasks"]) == 1,
+                        bare=not _show_task_label(plan, task["name"]),
                     )
                 ]
         return lines
@@ -841,7 +859,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                 ))
                 for person in people
             ],
-            bare=len(plan["tasks"]) == 1,
+            bare=not _show_task_label(plan, task["name"]),
         )
     return lines
 
@@ -1234,7 +1252,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
                 lines.append(f"  {label}")
                 for task in tasks:
                     name = task["name"]
-                    if len(plan["tasks"]) == 1:
+                    if not _show_task_label(plan, name):
                         keys = plan["slots"].get(day, {}).get(name, [])
                         lines += (
                             [
@@ -1270,7 +1288,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
 
         for task in display_tasks(plan):
             keys = plan["slots"].get(day, {}).get(task["name"], [])
-            if len(plan["tasks"]) == 1:
+            if not _show_task_label(plan, task["name"]):
                 lines += (
                     [f"  • {mention(key, task['name'])}" for key in keys] or [f"  {empty}"]
                 )
@@ -2035,15 +2053,14 @@ def month_overview(
     lines = [status]
     if assignments and selected is None:
         lines.append("Ниже — даты соседних утверждённых графиков, попавшие в этот месяц.")
-    task_names = {task["name"] for task in registry.plan_tasks(service_id)}
-    task_names.update(task for current in assignments.values() for task in current)
+    labels = _schedule_labels(registry.list_service_tasks(service_id))
     entries = [
         (day, [
             f"🗓 {day:%d.%m.%Y}",
             format_task_assignments(
                 current, contacts, display_names=display_names,
                 service_id=service_id,
-                show_task_names=len(task_names) > 1,
+                visible_task_labels=labels,
             ),
         ] + (["Назначений нет."] if not any(current.values()) else []))
         for day, current in assignments.items()
@@ -2272,10 +2289,13 @@ def plan_png(
     week_numbers = [] if office_single_task else None
     if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
         blocks = []
+        task = shown_tasks[0]["name"]
         for day, lines in _range_overview_entries(
-            registry, plan, people, shown_tasks, draft=draft,
+            registry, {**plan, "schedule_labels": set()}, people, shown_tasks, draft=draft,
         ):
             rows = [[plain_text(line).strip().removeprefix("• ")] for line in lines[1:]]
+            if _show_task_label(plan, task):
+                rows.insert(0, [task])
             rows.extend(
                 [" ".join(filter(None, (f"* {label}", value)))]
                 for label, value in notes_by_day.get(day.isoformat(), ())
@@ -2304,11 +2324,12 @@ def plan_png(
         )
         if week_numbers is not None:
             for moment, tasks in sorted(assignments.items()):
-                names = [
-                    [png_name(name)]
-                    for values in tasks.values() for name in values
-                ]
-                blocks.append(([_cleaning_date(moment)], names or [[""]]))
+                rows = []
+                for task, values in tasks.items():
+                    if _show_task_label(plan, task):
+                        rows.append([task])
+                    rows.extend([png_name(name)] for name in values)
+                blocks.append(([_cleaning_date(moment)], rows or [[""]]))
                 week_numbers.append(source_day.isocalendar().week)
             continue
         dates = [set() for _ in columns]
@@ -2322,14 +2343,18 @@ def plan_png(
                 index = task_columns.get(normalized_name(task), primary)
                 names = [png_name(name) for name in tasks[task]]
                 suffix = f" ({moment:%d.%m})" if moment != source_day else ""
+                show_label = _show_task_label(plan, task)
                 if spans[index] == 2:
+                    label = task + suffix if show_label else suffix.strip()
                     cells[index].extend(
-                        [task + suffix if offset == 0 else "", name]
+                        [label if offset == 0 else "", name]
                         for offset, name in enumerate(names or [""])
                     )
                 else:
                     if index != primary:
                         suffix = f" ({moment:%d.%m})" if len(dates[index]) > 1 else ""
+                    elif show_label:
+                        cells[index].append([task])
                     cells[index].extend([name + suffix] for name in names)
         for label, value in notes_by_day.get(day, ()):
             note = f"* {label}"
@@ -2353,7 +2378,14 @@ def plan_png(
     headers = (
         [(columns[primary].headers[0].upper(), 1)]
         if office_single_task else
-        [(column.headers[0].upper(), span) for column, span in zip(columns, spans)]
+        [
+            (
+                column.headers[0].upper()
+                if not column.task or _show_task_label(plan, column.task) else "",
+                span,
+            )
+            for column, span in zip(columns, spans)
+        ]
     )
     return render_month_png(
         title, headers, blocks, double_assignment_rows=double_assignment_rows,

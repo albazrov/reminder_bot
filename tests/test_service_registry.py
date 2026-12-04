@@ -554,6 +554,27 @@ class ServiceRegistryTest(unittest.TestCase):
             {name: tasks[name] for name in expected}, expected
         )
 
+    def test_task_schedule_label_migrates_with_default_and_survives_restart(self):
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute("ALTER TABLE service_tasks DROP COLUMN show_schedule_label")
+        self.registry.initialize(1001, -10001)
+        self.registry.add_service_task(1001, "sound", "Стажёр")
+
+        def labels():
+            return {
+                task["name"]: task["show_schedule_label"]
+                for task in self.registry.list_service_tasks("sound")
+            }
+
+        self.assertFalse(any(labels().values()))
+        with self.assertRaises(PermissionError):
+            self.registry.set_service_task_schedule_label(42, "sound", "звук", True)
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", True)
+        self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+        self.registry.initialize(1001, -10001)
+        self.assertTrue(labels()["звук"])
+        self.assertFalse(labels()["Стажёр"])
+
     def test_services_missing_from_catalog_are_archived_not_deleted(self):
         with sqlite3.connect(self.path) as connection:
             connection.execute(

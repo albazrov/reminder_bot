@@ -889,7 +889,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "📤", "🔁", "🗓", "🧵", "🚫", "📆", "♾", "▶️", "⏸",
                         "🗳", "⏹", "⏭", "↩️", "🏁", "💬", "⬜", "☑️",
                         "🔢", "🔤", "⛔", "↔️", "📥", "🌐", "🧮", "❓",
-                        "⚖️",
+                        "⚖️", "🏷",
                     )
                 ):
                     button.text = f"📋 {label}"
@@ -5085,6 +5085,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         pending["step"] = "task_card"
         pending["task_position"] = task["position"]
         session_id = pending["session_id"]
+        task_suffix = f"{service_id}:{task['position']}:{session_id}"
+        show_label = task["show_schedule_label"]
         await _send_dialog(
             message,
             f"📋 {task['name'].lower()}\n\n"
@@ -5099,44 +5101,41 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "Для настройки напоминаний сначала включите задачу.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
-                    text=f"👥 Команда — {people_label(task)}",
-                    callback_data=f"svc_tasks:team:{service_id}:{task['position']}:{session_id}",
+                    text="⏸ Выключить" if task["enabled"] else "▶️ Включить",
+                    callback_data=f"svc_tasks:tog:{task_suffix}",
                 ), InlineKeyboardButton(
-                    text="📅 День задачи",
-                    callback_data=f"svc_tasks:dpick:{service_id}:{task['position']}:{session_id}",
+                    text="👥 Команда",
+                    callback_data=f"svc_tasks:team:{task_suffix}",
                 )],
                 [InlineKeyboardButton(
-                    text=f"⚖️ Сложность: {task['difficulty']} из 3",
-                    callback_data=(
-                        f"svc_tasks:level:{service_id}:{task['position']}:"
-                        f"{session_id}"
-                    ),
-                )],
-                [InlineKeyboardButton(
-                    text="⏰ Напоминания и шаблоны",
-                    callback_data=(
-                        f"svc_tasks:notify:{service_id}:{task['position']}:"
-                        f"{session_id}"
-                    ),
-                )],
-                [InlineKeyboardButton(
-                    text="⏸ Выключить задачу" if task["enabled"]
-                    else "▶️ Включить задачу",
-                    callback_data=(
-                        f"svc_tasks:tog:{service_id}:{task['position']}:"
-                        f"{session_id}"
-                    ),
-                )],
-                [InlineKeyboardButton(
-                    text="🔗 Обязанность внутри смены",
+                    text="📅 День",
+                    callback_data=f"svc_tasks:dpick:{task_suffix}",
+                ), InlineKeyboardButton(
+                    text="🔗 Связь",
                     callback_data=f"svc_tasks:dep:{service_id}:{session_id}",
+                ), InlineKeyboardButton(
+                    text="⚖️ Сложность",
+                    callback_data=f"svc_tasks:level:{task_suffix}",
+                )],
+                [InlineKeyboardButton(
+                    text=f"🏷 Обозначать: {'да' if show_label else 'нет'}",
+                    callback_data=(
+                        f"svc_tasks:label:{service_id}:{task['position']}:"
+                        f"{int(not show_label)}:{session_id}"
+                    ),
+                ), InlineKeyboardButton(
+                    text="⏰ Тексты",
+                    callback_data=f"svc_tasks:notify:{task_suffix}",
                 )],
                 [InlineKeyboardButton(
                     text="⬅️ К задачам",
                     callback_data=f"svc_tasks:open:{service_id}",
+                ), InlineKeyboardButton(
+                    text="❓ Справка",
+                    callback_data=f"svc_tasks:cardhelp:{task_suffix}",
                 )],
             ]),
-            _dialog_keep_rows=True, _dialog_keyboard_limit=7, parse_mode=None,
+            _dialog_keep_rows=True, _dialog_keyboard_limit=9, parse_mode=None,
         )
 
     async def show_task_difficulty(
@@ -7231,7 +7230,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 getattr(context, "load_upcoming_service_events", None), debug,
             )
             forecast_text = schedule_plan.plan_text(
-                service_label(service), forecast_plan, summary,
+                service_label(service), schedule_plan.visible_schedule(registry, forecast_plan), summary,
                 context.timezone,
                 schedule_plan.window_of(registry, service["id"]),
                 status_override=(
@@ -8520,7 +8519,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 registry, run, loader, debug,
             )
             text = schedule_plan.plan_text(
-                service_label(service), plan, summary, context.timezone,
+                service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
+                context.timezone,
                 schedule_plan.window_of(registry, service_id),
                 status_override=(
                     "⏳ Предварительный — опрос идёт; окончательный "
@@ -10886,6 +10886,49 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 await _answer_callback(callback)
                 return
+            if action in {"label", "cardhelp"}:
+                if len(parts) != (6 if action == "label" else 5):
+                    raise ValueError("Некорректная кнопка — откройте задачу заново.")
+                position = int(parts[3])
+                if pending.get("step") != "task_card" or pending.get("task_position") != position:
+                    await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                if action == "cardhelp":
+                    pending["step"] = "task_card_help"
+                    await _send_dialog(
+                        callback.message,
+                        "❓ Настройки задачи\n\n"
+                        "«Обозначать» показывает название задачи в тексте и PNG графика. "
+                        "Назначенные люди и даты видны при любом значении. "
+                        "«Связь» задаёт обязанности внутри смены, "
+                        "«Тексты» открывает напоминания и шаблоны.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(
+                                text="⬅️ К задаче",
+                                callback_data=f"svc_tasks:card:{service_id}:{position}:{session_id}",
+                            )
+                        ]]), parse_mode=None,
+                    )
+                else:
+                    if parts[4] not in {"0", "1"}:
+                        raise ValueError("Для подписи задачи выберите «да» или «нет».")
+                    task = next(
+                        (item for item in registry.list_service_tasks(service_id)
+                         if item["position"] == position), None,
+                    )
+                    if task is None:
+                        raise ValueError("Задача больше не существует.")
+                    show_label = parts[4] == "1"
+                    registry.set_service_task_schedule_label(
+                        actor_id, service_id, task["name"], show_label,
+                    )
+                    pending["session_id"] = secrets.token_urlsafe(9)
+                    await show_service_task_card(
+                        callback.message, actor_id, service_id,
+                        {**task, "show_schedule_label": show_label},
+                    )
+                await _answer_callback(callback)
+                return
             if action in {"team", "tset"}:
                 if len(parts) != (5 if action == "team" else 7):
                     raise ValueError("Некорректная кнопка — откройте задачу заново.")
@@ -11045,9 +11088,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if task is None:
                         raise ValueError("Задача больше не существует.")
                 if action == "card":
+                    card_steps = {"task_difficulty", "task_team", "task_day", "task_card_help"}
                     if (
-                        pending.get("step") not in {"tasks", "task_difficulty", "task_team", "task_day"}
-                        or pending.get("step") in {"task_difficulty", "task_team", "task_day"}
+                        pending.get("step") not in card_steps | {"tasks"}
+                        or pending.get("step") in card_steps
                         and pending.get("task_position") != task["position"]
                     ):
                         await _answer_callback(callback, "⚠️ Этот экран уже устарел.")

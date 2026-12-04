@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .ui import user_link
-from .services import sort_tasks_for_display
+from .services import normalized_name, sort_tasks_for_display
 
 
 _TASK_EMOJIS = (
@@ -116,6 +116,7 @@ def format_task_assignments(
     display_names: Mapping[str, str] | None = None,
     service_id: str | None = None,
     show_task_names: bool = True,
+    visible_task_labels: set[str] | None = None,
 ) -> str:
     if not assignments:
         return "⚪ Ответственные не указаны"
@@ -125,7 +126,10 @@ def format_task_assignments(
         if task_is_informational(task_info):
             continue
         names = task_assignment_names(task_info)
-        lines = [f"{task_emoji(task)} {task}"] if show_task_names else []
+        show_label = show_task_names and (
+            visible_task_labels is None or normalized_name(task) in visible_task_labels
+        )
+        lines = [f"{task_emoji(task)} {task}"] if show_label else []
         if not names:
             lines.append("• Ответственные не указаны")
         for name in names:

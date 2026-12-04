@@ -664,6 +664,8 @@ class ServiceRegistry:
                         CHECK (same_week IN (0, 1)),
                     difficulty INTEGER NOT NULL DEFAULT 1
                         CHECK (difficulty BETWEEN 1 AND 3),
+                    show_schedule_label INTEGER NOT NULL DEFAULT 0
+                        CHECK (show_schedule_label IN (0, 1)),
                     PRIMARY KEY (service_id, name)
                 );
 
@@ -1110,6 +1112,10 @@ class ServiceRegistry:
                     "service_tasks", "difficulty",
                     "INTEGER NOT NULL DEFAULT 1 "
                     "CHECK (difficulty BETWEEN 1 AND 3)",
+                ),
+                (
+                    "service_tasks", "show_schedule_label",
+                    "INTEGER NOT NULL DEFAULT 0 CHECK (show_schedule_label IN (0, 1))",
                 ),
                 ("service_members", "week_tasks_json", "TEXT"),
                 ("readiness_settings", "enabled_at", "TEXT"),
@@ -1943,7 +1949,8 @@ class ServiceRegistry:
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             rows = connection.execute(
                 "SELECT name, position, enabled, aliases_json, source, "
-                "people_needed, people_max, day_offset, same_week, difficulty "
+                "people_needed, people_max, day_offset, same_week, difficulty, "
+                "show_schedule_label "
                 "FROM service_tasks WHERE service_id = ? "
                 "ORDER BY position, name",
                 (service_id,),
@@ -1972,6 +1979,7 @@ class ServiceRegistry:
                 "day_offset": row["day_offset"],
                 "same_week": bool(row["same_week"]),
                 "difficulty": row["difficulty"],
+                "show_schedule_label": bool(row["show_schedule_label"]),
                 "requires_any": dependencies.get(row["name"], []),
             }
             for row in rows
@@ -2138,6 +2146,28 @@ class ServiceRegistry:
             self._audit(
                 connection, actor_id, "service_task_updated", service_id,
                 {"task": task, "difficulty": difficulty},
+            )
+
+    def set_service_task_schedule_label(
+        self, actor_id: int, service_id: str, task: str, show: bool,
+    ) -> None:
+        """Настраивает подпись задачи в графике независимо от назначений."""
+        _validate_positive_id(actor_id, "actor_id")
+        if not isinstance(show, bool):
+            raise ValueError("Для подписи задачи выберите «да» или «нет».")
+        with self._connection() as connection:
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            cursor = connection.execute(
+                "UPDATE service_tasks SET show_schedule_label = ? "
+                "WHERE service_id = ? AND name = ?",
+                (show, service_id, task),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError(f"Задача «{task}» не найдена.")
+            self._audit(
+                connection, actor_id, "service_task_updated", service_id,
+                {"task": task, "show_schedule_label": show},
             )
 
     def set_service_task_day(
