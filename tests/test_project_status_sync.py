@@ -38,6 +38,16 @@ class ProjectStatusSyncTests(unittest.TestCase):
         comment["pull_request_review_id"] = 2
         self.assertEqual(sync.review_result(pr, [review], [comment]), "Есть замечания")
 
+    @patch.object(sync, "repository_api", return_value=[])
+    @patch.object(sync, "get_pull")
+    def test_skipped_automatic_review_awaits_manual_start(self, get_pull, api):
+        get_pull.return_value = {
+            "headRefOid": "current", "state": "OPEN", "isDraft": False,
+            "statusCheckRollup": [{"name": "CodeRabbit", "status": "COMPLETED", "conclusion": "SKIPPED"}],
+        }
+        self.addCleanup(sync.review_status.cache_clear)
+        self.assertEqual(sync.review_status(115), "Ожидает запуска")
+
     def test_deploy_step_required_and_skipped_job_ignored(self):
         run = {"status": "completed"}
         job = {"name": sync.DEPLOY_JOB, "status": "completed", "conclusion": "skipped", "steps": []}

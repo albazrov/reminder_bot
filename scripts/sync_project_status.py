@@ -175,21 +175,26 @@ def review_status(number):
     ]
     if not checks and pr["isDraft"]:
         return "Ожидает запуска"
+    conclusion = None
     if checks:
         check = max(checks, key=lambda entry: (entry.get("startedAt") or "", entry.get("detailsUrl") or ""))
         if check["status"] != "COMPLETED":
             return "В работе"
-        if check["conclusion"] in {"NEUTRAL", "SKIPPED"}:
+        conclusion = check["conclusion"]
+        if conclusion == "NEUTRAL":
             comments = repository_api(f"issues/{number}/comments?per_page=100")
             latest_bot = next((comment for comment in reversed(comments)
                                if comment["user"]["login"] == BOT), None)
             if latest_bot and re.search(r"rate[ -]limit|limit to reset", latest_bot["body"] or "", re.I):
                 return "Ожидает окна"
     if checks or pr["state"] != "OPEN":
-        return review_result(
+        result = review_result(
             pr, repository_api(f"pulls/{number}/reviews?per_page=100"),
             repository_api(f"pulls/{number}/comments?per_page=100"),
         )
+        if result == "Не сверено" and conclusion == "SKIPPED" and pr["state"] == "OPEN":
+            return "Ожидает запуска"
+        return result
     return "Ожидает запуска"
 
 
