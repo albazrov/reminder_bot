@@ -796,20 +796,28 @@ class SchedulePlanTest(unittest.TestCase):
         self.bot.edit_message_media.side_effect = TelegramBadRequest(
             method=None, message="message to edit not found",
         )
+        new_picture = BytesIO()
+        Image.new("RGB", (200, 300), color="blue").save(new_picture, format="PNG")
+        new_png = new_picture.getvalue()
         self.bot.send_photo.side_effect = RuntimeError("photo unavailable")
         with self.assertRaisesRegex(ValueError, "мог обновиться частично"):
-            publish(changed, image=png, approved_only=False)
+            publish(changed, image=new_png, approved_only=False)
         partial = self.registry.get_schedule_plan("sound", "2026-11")
         self.assertTrue(partial["publication_stale"])
         self.assertEqual(partial["approved"], reimported["approved"])
         self.assertEqual(partial["additional_publication"], reimported["additional_publication"])
         self.assertIn("Борис", self.bot.edit_message_text.await_args.args[0])
         self.bot.edit_message_media.side_effect = None
+        self.bot.edit_message_media.reset_mock()
         self.bot.send_photo.side_effect = None
         reconciled = publish(partial, image=png)
         self.assertFalse(reconciled["publication_stale"])
         self.assertEqual(reconciled["slots"][day]["звук"], ["Борис"])
         self.assertIn("Алексей", self.bot.edit_message_text.await_args.args[0])
+        self.bot.edit_message_media.assert_awaited_once()
+        recovered_png = self.bot.edit_message_media.await_args.kwargs
+        self.assertEqual(recovered_png["message_id"], 16)
+        self.assertEqual(recovered_png["media"].media.data, png)
 
         self.registry.set_schedule_publication_policy(1001, "sound", "update", "new")
         changed = self.registry.set_schedule_slots(
@@ -861,17 +869,19 @@ class SchedulePlanTest(unittest.TestCase):
             plan_update_template="🔄" * 512 + "\nУведомления обновлены.",
         )
         self.bot.edit_message_media = AsyncMock()
-        self.bot.send_photo = AsyncMock(side_effect=RuntimeError("photo unavailable"))
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=16))
+        self.bot.send_message.side_effect = RuntimeError("continuation unavailable")
         with (
             unittest.mock.patch("bot.schedule_png.fits_telegram_photo", return_value=True),
-            self.assertRaisesRegex(RuntimeError, "photo unavailable"),
+            self.assertRaisesRegex(RuntimeError, "continuation unavailable"),
         ):
             asyncio.run(schedule_plan.publish(
                 self.bot, self.registry, self.service(), posted, 1001, LOG, 4096,
                 approved_only=True, png_data=b"png",
             ))
         self.bot.edit_message_media.assert_not_awaited()
-        self.bot.delete_message.assert_not_awaited()
+        self.bot.send_photo.assert_awaited_once()
+        self.bot.delete_message.assert_awaited_once_with(self.service()["group_chat_id"], 16)
         self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["message_ids"], [11, 12, 13])
 
     def test_move_republishes_both_formats_in_new_topic(self):
@@ -904,6 +914,28 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertFalse(result["moved"])
         self.assertCountEqual([call.args for call in self.bot.delete_message.await_args_list],
                               [(-1005555, 11), (-1005555, 16)])
+
+        self.registry.set_schedule_publication_policy(1001, "sound", "switch", "replace")
+        self.registry.set_group_thread(1001, "sound", -1005555, 88)
+        moved = self.registry.get_schedule_plan("sound", "2026-11")
+        selected = schedule_plan.publication_modes(self.service(), moved, "text", approved_only=True)
+        self.assertEqual(selected, ("text",))
+        self.assertIn("удалит прежнюю публикацию другого формата",
+                      schedule_plan.publication_preview_action(self.service(), moved, selected))
+        self.bot.send_photo.reset_mock()
+        self.bot.send_message.return_value = SimpleNamespace(
+            message_id=51, message_thread_id=88, is_topic_message=True,
+        )
+        self.bot.delete_message.reset_mock()
+        replaced = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), moved, 1001, LOG, 4096,
+            approved_only=True, mode="text",
+        ))
+        self.assertEqual(replaced["message_ids"], [51])
+        self.assertNotIn("additional_publication", replaced)
+        self.bot.send_photo.assert_not_awaited()
+        self.assertCountEqual([call.args for call in self.bot.delete_message.await_args_list],
+                              [(-1005555, 41), (-1005555, 46)])
 
     def test_replace_picture_with_new_text_only_after_sending(self):
         day = "2026-11-01"

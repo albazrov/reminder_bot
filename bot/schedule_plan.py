@@ -2570,6 +2570,11 @@ def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]
     if plan.get("moved"):
         if len(modes) > 1:
             return "Бот отправит текст и картинку в новое место."
+        other = schedule_publications(plan).get("png" if modes[0] == "text" else "text")
+        if switch == "replace" and other:
+            if other["chat_id"] == service.get("group_chat_id"):
+                return "Бот отправит выбранный формат в новое место и удалит прежнюю публикацию другого формата."
+            return "Бот отправит выбранный формат в новый чат. Другой формат останется в прежнем чате."
         return "Бот отправит график в новое место."
     if len(modes) > 1:
         if update == "new":
