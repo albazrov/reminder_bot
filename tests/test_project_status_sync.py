@@ -126,8 +126,13 @@ class ProjectStatusSyncTests(unittest.TestCase):
         self.assertEqual(sync.deployment_update(pr, [(recent, "Ошибка")], recorded_url, production=True),
                          {"Деплой в прод": "Ошибка", "Запуск прод": recent["url"]})
 
+    @patch.object(sync, "run_jobs")
     @patch.object(sync, "includes_commit", return_value=True)
-    def test_existing_success_keeps_its_run_when_new_release_inherits_change(self, includes_commit):
+    def test_existing_success_keeps_its_run_when_new_release_inherits_change(self, includes_commit, jobs):
+        jobs.return_value = [{
+            "name": sync.DEPLOY_JOB, "conclusion": "success",
+            "steps": [{"name": sync.DEPLOY_STEP, "conclusion": "success"}],
+        }]
         pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
         newer = {"databaseId": 52, "headSha": "unrelated-release",
                  "url": f"{sync.REPO_URL}/actions/runs/52"}
@@ -135,3 +140,40 @@ class ProjectStatusSyncTests(unittest.TestCase):
             pr, [(newer, "Развёрнут")], f"{sync.REPO_URL}/actions/runs/50", "Развёрнут",
         ), {})
         includes_commit.assert_not_called()
+
+    @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: (
+        commit, deployed
+    ) == ("merge", "descendant"))
+    def test_descendant_test_deployment_and_partial_write_recovery(self, includes_commit):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        descendant = {"databaseId": 51, "headSha": "descendant",
+                      "url": f"{sync.REPO_URL}/actions/runs/51"}
+        unrelated = {"databaseId": 52, "headSha": "unrelated",
+                     "url": f"{sync.REPO_URL}/actions/runs/52"}
+        self.assertEqual(sync.deployment_update(
+            pr, [(unrelated, "Развёрнут"), (descendant, "Развёрнут")], None,
+        ), {"Деплой в test": "Развёрнут", "Запуск test": descendant["url"]})
+        self.assertEqual(sync.deployment_update(
+            pr, [(descendant, "Ошибка")], descendant["url"], "Развёрнут",
+        ), {"Деплой в test": "Ошибка", "Запуск test": descendant["url"]})
+
+    @patch.object(sync, "review_status", return_value="Без замечаний")
+    @patch.object(sync, "get_pull")
+    @patch.object(sync, "environment_runs")
+    @patch.object(sync, "discover_linked_pulls", return_value={(74, "test"): 120, (74, "main"): 125})
+    def test_replacement_pr_and_historical_production_run(self, discover, runs, get_pull, review):
+        get_pull.side_effect = [
+            {"number": 120, "state": "OPEN", "headRefOid": "source", "isDraft": False},
+            {"number": 125, "state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": "old"}},
+        ]
+        historic = {"databaseId": 5, "headSha": "old", "url": f"{sync.REPO_URL}/actions/runs/5"}
+        runs.side_effect = [[], [], [(historic, "Развёрнут")]]
+        current = {"PR реализации": sync.project_pull_link(100), "Деплой в test": "Развёрнут",
+                   "Запуск test": f"{sync.REPO_URL}/actions/runs/50"}
+        actual = {field: value for _, _, field, value in sync.changes_for([(74, "id", current)])}
+        self.assertEqual(actual["PR реализации"], sync.project_pull_link(120))
+        self.assertEqual(actual["Запуск test"], "")
+        self.assertEqual(actual["Деплой в test"], "Не сверено")
+        self.assertEqual(actual["Деплой в прод"], "Развёрнут")
+        self.assertEqual(actual["Запуск прод"], historic["url"])
+        runs.assert_called_with("main", "push", "old")

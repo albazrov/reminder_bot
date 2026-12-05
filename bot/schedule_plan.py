@@ -43,7 +43,7 @@ from .readiness import (
     summarize,
     task_lines,
 )
-from .service_registry import plan_target_thread, schedule_publications
+from .service_registry import StaleDraftRefresh, plan_target_thread, schedule_publications
 from .services import (
     ScheduleColumn, normalized_name, split_day_key, task_day_key,
     sort_tasks_for_display,
@@ -332,21 +332,26 @@ async def build_draft(
     registry, run: dict, events_loader, logger: logging.Logger,
     *, save: bool = True, existing: dict | None = None,
     can_save: Callable[[], bool] | None = None,
+    expected_updated_at: str | None = None,
 ) -> dict:
     """Вернуть временный прогноз или сохранить черновик, если запрос ещё актуален."""
     plan, _ = await prepare_draft(registry, run, events_loader, logger)
     if not save:
         return plan
-    fields = ("run_id", "dates", "tasks", "slots", "last_served", "note")
-    if existing is not None and all(plan[key] == existing[key] for key in fields):
-        return existing
     if can_save is not None and not can_save():
         return plan
+    fields = ("run_id", "dates", "tasks", "slots", "last_served", "note")
+    if existing is not None and all(plan[key] == existing[key] for key in fields):
+        current = registry.get_schedule_plan(plan["service_id"], plan["month"])
+        if not current or current["updated_at"] != existing["updated_at"]:
+            raise StaleDraftRefresh("График изменился во время расчёта.")
+        return existing
+    save_options = {"expected_updated_at": expected_updated_at} if can_save is not None else {}
     return registry.save_schedule_draft(
         plan["service_id"], plan["month"],
         run_id=plan["run_id"], dates=plan["dates"], tasks=plan["tasks"],
         slots=plan["slots"], last_served=plan["last_served"],
-        note=plan["note"],
+        note=plan["note"], **save_options,
     )
 
 

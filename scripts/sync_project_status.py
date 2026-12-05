@@ -255,15 +255,22 @@ def deployment_result(run, jobs):
     return None
 
 
-def environment_runs(branch, event):
+@lru_cache(maxsize=None)
+def run_jobs(run_id):
+    return gh("run", "view", str(run_id), "--repo", REPOSITORY, "--json", "jobs")["jobs"]
+
+
+@lru_cache(maxsize=None)
+def environment_runs(branch, event, commit=None):
+    commit_filter = ["--commit", commit] if commit else []
     runs = gh(
         "run", "list", "--repo", REPOSITORY, "--workflow", "deploy.yml", "--branch", branch,
         "--event", event, "--limit", "12", "--json", "databaseId,headSha,status,url,createdAt",
+        *commit_filter,
     )
     results = []
     for run in sorted(runs, key=lambda entry: (entry["createdAt"], entry["databaseId"]), reverse=True):
-        jobs = gh("run", "view", str(run["databaseId"]), "--repo", REPOSITORY, "--json", "jobs")
-        status = deployment_result(run, jobs["jobs"])
+        status = deployment_result(run, run_jobs(run["databaseId"]))
         if status:
             results.append((run, status))
     return results
@@ -292,7 +299,13 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
     previous_id = link_number(existing_url, "actions/runs") or 0
     # Keep the evidence for an already released change. Subsequent releases
     # that merely inherit its commit do not replace the original run link.
-    exact_only = production or (pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут")
+    exact_only = production
+    if not production and pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут":
+        # A previous attempt can write a new URL while leaving the old status.
+        recorded = next((status for run, status in runs if run["databaseId"] == previous_id), None)
+        if recorded is None:
+            recorded = deployment_result({"status": "in_progress"}, run_jobs(previous_id))
+        exact_only = recorded == "Развёрнут"
     for run, status in runs:
         if run["databaseId"] < previous_id:
             continue
@@ -344,18 +357,37 @@ def changes_for(rows):
     test_runs = environment_runs("dev", "pull_request")
     prod_runs = environment_runs("main", "push")
     for number, item_id, current in rows:
-        impl_number = link_number(current.get("PR реализации"), "pull") or matches.get((number, "test"))
-        prod_number = link_number(current.get("PR в main"), "pull") or matches.get((number, "main"))
+        stored_impl = link_number(current.get("PR реализации"), "pull")
+        stored_prod = link_number(current.get("PR в main"), "pull")
+        impl_number = matches.get((number, "test"), stored_impl)
+        prod_number = matches.get((number, "main"), stored_prod)
         implementation = get_pull(impl_number) if impl_number else None
         release = get_pull(prod_number) if prod_number else None
         values = initial_updates(current, implementation, release)
+        test_url = current.get("Запуск test")
+        test_status = current.get("Деплой в test")
+        if stored_impl and impl_number != stored_impl:
+            test_url = test_status = None
+            values.update({"Деплой в test": "Не сверено", "Запуск test": ""})
         values.update(deployment_update(
-            implementation, test_runs, current.get("Запуск test"), current.get("Деплой в test"),
+            implementation, test_runs, test_url, test_status,
         ))
         if release and release["baseRefName"] == "main":
-            values.update(deployment_update(release, prod_runs, current.get("Запуск прод"), production=True))
-        # Record the run URL first so a retry can recover a partially written update.
-        ordered_values = sorted(values.items(), key=lambda entry: not entry[0].startswith("Запуск "))
+            prod_url = current.get("Запуск прод")
+            if stored_prod and prod_number != stored_prod:
+                prod_url = None
+                values.update({"Деплой в прод": "Не сверено", "Запуск прод": ""})
+            evidence = deployment_update(release, prod_runs, prod_url, production=True)
+            merge_sha = (release.get("mergeCommit") or {}).get("oid")
+            if not evidence and release["state"] == "MERGED" and merge_sha:
+                evidence = deployment_update(
+                    release, environment_runs("main", "push", merge_sha), prod_url, production=True,
+                )
+            values.update(evidence)
+        # Publish evidence before PR associations, so retries still recognize a changed PR.
+        ordered_values = sorted(values.items(), key=lambda entry: (
+            0 if entry[0].startswith("Запуск ") else 2 if entry[0].startswith("PR ") else 1
+        ))
         for field, value in ordered_values:
             if current.get(field) != value:
                 yield number, item_id, field, value

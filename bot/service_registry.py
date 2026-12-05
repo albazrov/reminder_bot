@@ -244,6 +244,10 @@ class StaleReplacementRequest(ValueError):
     """Запрос замены создан до изменения потенциально связанного графика."""
 
 
+class StaleDraftRefresh(ValueError):
+    """График изменился после начала автоматического расчёта."""
+
+
 class ServiceRegistry:
     def __init__(
         self, path: Path, on_change: Callable[[], None] | None = None
@@ -7713,10 +7717,19 @@ class ServiceRegistry:
         slots: dict,
         last_served: dict,
         note: str | None = None,
+        expected_updated_at=_UNSET,
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection() as connection:
+            if expected_updated_at is not _UNSET:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT updated_at FROM schedule_plans WHERE service_id = ? AND month = ?",
+                    (service_id, month),
+                ).fetchone()
+                if (current["updated_at"] if current else None) != expected_updated_at:
+                    raise StaleDraftRefresh("График изменился во время расчёта.")
             self._require_service(connection, service_id)
             connection.execute(
                 "INSERT INTO schedule_plans (service_id, month, run_id, "
