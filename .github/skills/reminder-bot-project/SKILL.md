@@ -93,6 +93,19 @@ Raspberry Pi specifics:
 - Record user suggestions for functional improvements in GitHub Issues when
   they are not implemented in the current work. Check for duplicates first;
   update an existing issue when appropriate and share the issue link.
+- After creating an issue, verify it appears in the «Выпуски reminder_bot»
+  [GitHub Project #3](https://github.com/users/albazrov/projects/3/views/1).
+  Add it if missing, fill «Кратко» and «Приёмка», and sync the initial PR
+  and deployment statuses. Verify the row fields before reporting it.
+  Store PR links as HTML anchors with a `#123` label in «PR реализации»
+  and «PR в main». Keep Actions run URLs in their deployment fields.
+- For the initial Project sync, save a classic PAT with `project` and
+  `repo` scopes as the repository Actions secret `PROJECT_SYNC_TOKEN`. Preview with
+  `gh workflow run sync-project-status.yml --ref dev`. Read the planned
+  updates in the Actions log, then apply with
+  `gh workflow run sync-project-status.yml --ref dev -f dry_run=false`.
+  The repository variable `PROJECT_SYNC_ENABLED=true` enables eligible
+  automatic writes.
 
 ## Release checkpoint (26.11.2026)
 

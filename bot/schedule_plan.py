@@ -43,7 +43,7 @@ from .readiness import (
     summarize,
     task_lines,
 )
-from .service_registry import plan_target_thread, schedule_publications
+from .service_registry import StaleDraftRefresh, plan_target_thread, schedule_publications
 from .services import (
     ScheduleColumn, normalized_name, split_day_key, task_day_key,
     sort_tasks_for_display,
@@ -330,17 +330,31 @@ async def prepare_draft(
 
 async def build_draft(
     registry, run: dict, events_loader, logger: logging.Logger,
-    *, save: bool = True,
+    *, save: bool = True, existing: dict | None = None,
+    can_save: Callable[[], bool] | None = None,
+    expected_updated_at: str | None = None,
 ) -> dict:
-    """Подготовить черновик; save=False возвращает только временный прогноз."""
-    plan, _ = await prepare_draft(registry, run, events_loader, logger)
+    """Вернуть временный прогноз или сохранить черновик, если запрос ещё актуален."""
+    plan, summary = await prepare_draft(registry, run, events_loader, logger)
     if not save:
         return plan
+    if can_save is not None and not can_save():
+        return plan
+    fields = ("run_id", "dates", "tasks", "slots", "last_served", "note")
+    if existing is not None and all(plan[key] == existing[key] for key in fields):
+        current = registry.get_schedule_plan(plan["service_id"], plan["month"])
+        if not current or current["updated_at"] != existing["updated_at"]:
+            raise StaleDraftRefresh("График изменился во время расчёта.")
+        return existing
+    save_options = (
+        {"expected_updated_at": expected_updated_at, "expected_people": summary.people}
+        if can_save is not None else {}
+    )
     return registry.save_schedule_draft(
         plan["service_id"], plan["month"],
         run_id=plan["run_id"], dates=plan["dates"], tasks=plan["tasks"],
         slots=plan["slots"], last_served=plan["last_served"],
-        note=plan["note"],
+        note=plan["note"], **save_options,
     )
 
 
@@ -1084,7 +1098,7 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
                  *, service_id: str | None = None) -> list[str]:
     """Отличия нового графика от опубликованного — для «обновлён»: кто
     кого заменил («• 08.11 Денис → Филипп»; при нескольких задачах — с
-    задачей), кто добавлен («никого → Анна») и кто убран («Анна → никого»).
+    задачей), кто добавлен или убран. «Никого» означает пустую смену.
     Имена без склонения. show — как показать
     человека (упоминание), по умолчанию имя.
     Единственная задача сменила название (служение без задач переименовано
@@ -1122,12 +1136,13 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
                 f"{where}{show(old_key)} → {show(new_key)}"
                 for new_key, old_key in zip(came, gone)
             ]
-            lines += [
-                f"{where}{nobody} → {show(key)}" for key in came[len(gone):]
-            ]
-            lines += [
-                f"{where}{show(key)} → {nobody}" for key in gone[len(came):]
-            ]
+            added = "добавлен — " if before else f"{nobody} → "
+            lines += [f"{where}{added}{show(key)}" for key in came[len(gone):]]
+            removed = gone[len(came):]
+            if after:
+                lines += [f"{where}удалён — {show(key)}" for key in removed]
+            else:
+                lines += [f"{where}{show(key)} → {nobody}" for key in removed]
     return lines
 
 
@@ -2562,6 +2577,23 @@ def publication_policy(service: dict) -> tuple[str, str, bool]:
         service.get("schedule_publication_switch", "replace"),
         service.get("schedule_publication_show_changes", True),
     )
+
+
+def current_publication_mode(service: dict, plan: dict) -> str | None:
+    """Choose the format of an already posted schedule for an in-place update."""
+    if plan["approved"] is None or publication_policy(service)[0] != "edit":
+        return None
+    publications = schedule_publications(plan)
+    mode = next((
+        mode for mode, reference in publications.items()
+        if publication_in_current_chat(service, reference)
+    ), None)
+    if mode is not None and all(
+        publication_in_current_chat(service, publications[choice])
+        for choice in publication_modes(service, plan, mode, approved_only=False)
+    ):
+        return mode
+    return None
 
 
 def publication_modes(service: dict, plan: dict, mode: str, *, approved_only: bool) -> tuple[str, ...]:

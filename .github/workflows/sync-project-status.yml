@@ -1,0 +1,45 @@
+name: Статусы задач в GitHub Project
+
+on:
+  workflow_run:
+    workflows: ["CI/CD бота-напоминателя"]
+    types: [completed]
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Предпросмотр без записи в Project
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  issues: read
+  checks: read
+
+concurrency:
+  group: reminder-bot-project-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'albazrov/reminder_bot' &&
+      github.ref == 'refs/heads/dev' &&
+      (github.event_name == 'workflow_dispatch' || vars.PROJECT_SYNC_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получение доверенного кода
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Сверка статусов
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT_SYNC_TOKEN: ${{ secrets.PROJECT_SYNC_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: python3 scripts/sync_project_status.py

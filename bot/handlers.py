@@ -99,6 +99,7 @@ from .service_registry import (
     PERSONAL_TEMPLATE_FIELDS,
     READINESS_PHRASES,
     ServiceRegistry,
+    StaleDraftRefresh,
     USER_REMINDER_BODY_LIMIT,
     USER_REMINDERS_PER_SERVICE,
     SHORT_NAME_LIMIT,
@@ -1196,7 +1197,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # (админ, служение) -> (чат, ID всех сообщений карточки).
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
-    async def clean_and_clear_pending_actor(actor_id: int) -> None:
+    async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
         pending = pending_inputs.get(actor_id)
         if pending is not None:
             if pending.get("operation", "").startswith("my_notifications"):
@@ -1208,7 +1209,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     pending.get("menu_message_id"),
                     debug,
                 )
+        if owns_screen is not None and not owns_screen():
+            return False
         clear_pending_actor(actor_id)
+        return True
 
     def service_registry():
         registry = getattr(context, "service_registry", None)
@@ -6083,7 +6087,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ], [
             readiness_button("🗳 Опрос", "open", service_id),
             readiness_button(
-                "🧮 Авто", "pfree", service_id, month.strftime("%Y%m"),
+                "🧮 Авто", "automonths", service_id, month.strftime("%Y%m"),
             ),
             InlineKeyboardButton(
                 text="📥 Загрузить",
@@ -6316,7 +6320,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "months", "settings", "set", "changes", "policy", "policyset", "help",
                 "open", *schedule_send_formats,
             }:
-                month_arg, _, mode_arg = arg.partition(".")
+                month_with_origin, _, mode_arg = arg.partition(".")
+                from_month_picker = month_with_origin.endswith("-send")
+                month_arg = month_with_origin.removesuffix("-send")
                 months = excel_months()
                 month = next((
                     date(year, number, 1) for year, number in months
@@ -6332,6 +6338,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if service is None:
                     raise ValueError("Служение больше не существует.")
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
+                if from_month_picker:
+                    back = publication_button("⬅️ Назад", "months", service_id, month_arg)
                 heading = f"{service_label(service)} › График"
                 if action in {"settings", "set", "changes", "policy", "policyset"}:
                     async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
@@ -6367,9 +6375,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             selected = service.get(f"schedule_publication_{mode_arg}", next(iter(options)))
                             rows = [[publication_button(
                                 ("✅ " if value == selected else "") + label, "policyset", service_id,
-                                f"{month_arg}.{mode_arg}.{value}",
+                                f"{month_with_origin}.{mode_arg}.{value}",
                             )] for value, label in options.items()]
-                            rows.append([publication_button("⬅️ Назад", "settings", service_id, month_arg)])
+                            rows.append([publication_button(
+                                "⬅️ Назад", "settings", service_id, month_with_origin,
+                            )])
                             await _send_dialog_locked(
                                 message, f"⚙️ {heading} › Вид отправки › {title}",
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -6381,21 +6391,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         rows = [[
                             publication_button(
                                 ("✅ " if choice == mode else "") + label,
-                                "set", service_id, f"{month_arg}.{choice}",
+                                "set", service_id, f"{month_with_origin}.{choice}",
                             )
                             for choice, label in schedule_send_formats.items()
                         ]]
                         rows.append([publication_button(
                             f"Показать изменения · {'да' if show_changes else 'нет'}",
-                            "changes", service_id, f"{month_arg}.{int(not show_changes)}",
+                            "changes", service_id, f"{month_with_origin}.{int(not show_changes)}",
                         )])
                         for setting, (title, options) in publication_policy_options.items():
                             selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
                             rows.append([publication_button(
                                 f"{title} · {options[selected]}", "policy", service_id,
-                                f"{month_arg}.{setting}",
+                                f"{month_with_origin}.{setting}",
                             )])
-                        rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.settings")])
+                        rows.append([back, publication_button(
+                            "❓ Справка", "help", service_id, f"{month_with_origin}.settings",
+                        )])
                         await _send_dialog_locked(
                             message, f"⚙️ {heading} › Вид отправки\n\n"
                             "Выберите формат и способ обновления.",
@@ -6418,9 +6430,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         for year, number in months
                     ]]
+                    rows.append([publication_button(
+                        "⚙️ Вид отправки", "settings", service_id, f"{month_arg}-send",
+                    )])
                     rows.append([back, publication_button("❓ Справка", "help", service_id, f"{month_arg}.months")])
                     await _send_dialog(
-                        message, f"📤 {heading} › Отправить\n\nВыберите месяц.",
+                        message, f"📤 {heading} › Отправить\n\n"
+                        f"Формат отправки — {schedule_send_formats[mode].lower()}.\n"
+                        "Выберите месяц.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=True, _dialog_add_button_icons=False,
                     )
@@ -6431,6 +6448,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "months": (
                             "Отправить",
                             "Выберите месяц, проверьте утверждённый график и подтвердите отправку. "
+                            "Изменить формат можно кнопкой «Вид отправки». "
                             "Если прошлое сообщение удалили, бот опубликует график заново.",
                         ),
                         "settings": (
@@ -6447,7 +6465,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         message, f"❓ {heading} › {title} › Справка\n\n{body}",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                            publication_button("⬅️ Назад", mode_arg, service_id, month_arg),
+                            publication_button("⬅️ Назад", mode_arg, service_id, month_with_origin),
                         ]]),
                     )
                     await _answer_callback(callback)
@@ -7220,6 +7238,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_readiness_progress(
         message: Message, service: dict, run: dict, notice: str | None = None,
+        *, from_auto: bool = False, owns_screen=None,
     ) -> None:
         """Ход опроса / итог; у ответивших вне состава — «➕ В состав»."""
         registry = service_registry()
@@ -7263,15 +7282,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "addm", service["id"],
                 f"{year:04d}{month:02d}.{answer['telegram_id']}",
             )]
-            for answer in summary.outside[:20]
+            for answer in (() if from_auto else summary.outside[:20])
         ]
         if run["status"] == "closed":
             rows.append([readiness_button(
                 "📋 График", "plan", service["id"], f"{year:04d}{month:02d}"
             )])
-        rows.append([readiness_button("⬅️ К опросу", "open", service["id"])])
+        rows.append([
+            readiness_button("⬅️ К выбору месяца", "automonths", service["id"], f"{year:04d}{month:02d}")
+            if from_auto else readiness_button("⬅️ К опросу", "open", service["id"]),
+        ])
         await _send_dialog(
             message, text,
+            _dialog_guard=owns_screen,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -8446,6 +8469,28 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             and (nav_state.get(actor_id) or {}).get("screen") == owner.screen
         )
 
+    async def show_auto_months(
+        message, service, *, month_arg=None, notice=None, owns_screen=None,
+    ) -> None:
+        months = excel_months()
+        month_keys = [f"{year:04d}{number:02d}" for year, number in months]
+        month_arg = month_arg if month_arg in month_keys else month_keys[0]
+        service_id = service["id"]
+        rows = [[readiness_button(
+            f"🧮 Авто {month_title(year, number).split()[0][:3]} ({label})",
+            "pfree", service_id, key,
+        ) for (year, number), key, label in zip(months, month_keys, ("тек", "след"))]]
+        rows.append([
+            readiness_button("⬅️ К графику", "month", service_id, f"{month_arg}.0"),
+            readiness_button("❓ Справка", "autohelp", service_id, month_arg),
+        ])
+        text = f"🧮 {service_label(service)} › График › Авто\n\n"
+        text += notice or "Выберите месяц."
+        await _send_dialog(
+            message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_keep_rows=True, _dialog_guard=owns_screen,
+        )
+
     async def on_plan_action(
         callback: CallbackQuery, action: str, service: dict, arg: str | None,
         actor_id: int, now: datetime, *, save_snapshot=None,
@@ -8471,6 +8516,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             key = plan_month((pending.get("month") or "").replace("-", ""), now)
         else:
             key = plan_month(arg, now)
+        if action == "pfree" and key not in {
+            f"{year:04d}-{number:02d}" for year, number in excel_months()
+        }:
+            await _answer_callback(callback)
+            await show_auto_months(
+                callback.message, service,
+                notice="⚠️ Месяц в этой кнопке устарел. Выберите текущий или следующий месяц.",
+                owns_screen=initial_guard,
+            )
+            return
         if key is None:
             await show_readiness(
                 callback.message, service_id, "⚠️ Экран устарел — откройте график заново",
@@ -8484,6 +8539,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             year, month = map(int, key.split("-"))
             notice = "🧮 График составлен без опроса — проверьте и утвердите"
             async with readiness.service_lock(service_id):
+                if not initial_guard():
+                    return
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
                 if run is not None and run["status"] != "skipped":
@@ -8492,17 +8549,43 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "по его ответам"
                     )
                     plan = None
-                elif plan_current(run, plan):
+                elif plan_current(run, plan) and (plan["approved"] is not None or plan["edited"]):
                     notice = "ℹ️ График уже составлен"
                 else:
-                    plan = await schedule_plan.build_draft(
-                        registry, schedule_plan.free_run(service_id, year, month),
-                        None, debug,
-                    )
-            if plan is None:
-                await show_readiness(callback.message, service_id, notice)
+                    existing = plan if plan_current(run, plan) else None
+                    try:
+                        plan = await schedule_plan.build_draft(
+                            registry, schedule_plan.free_run(service_id, year, month),
+                            None, debug, existing=existing, can_save=initial_guard,
+                            expected_updated_at=plan["updated_at"] if plan else None,
+                        )
+                    except StaleDraftRefresh as error:
+                        notice = f"⚠️ {error}"
+                        plan = registry.get_schedule_plan(service_id, key)
+                        if plan is not None:
+                            notice += " Показана текущая версия."
+                    else:
+                        if plan is existing:
+                            notice = "ℹ️ Автоматический график актуален"
+                        elif existing is not None:
+                            notice = "🔄 Черновик обновлён по текущим задачам и составу"
+            if not initial_guard():
+                return
+            if plan is None and (run is None or run["status"] == "skipped"):
+                await show_auto_months(
+                    callback.message, service, month_arg=arg,
+                    notice=f"{notice} Выберите месяц заново.",
+                    owns_screen=initial_guard,
+                )
+            elif plan is None and key == now.strftime("%Y-%m"):
+                await show_readiness_progress(
+                    callback.message, service, run, notice, from_auto=True,
+                    owns_screen=initial_guard,
+                )
+            elif plan is None:
+                await show_readiness(callback.message, service_id, notice, owns_screen=initial_guard)
             else:
-                await show_plan(callback.message, service, run, plan, notice)
+                await show_plan(callback.message, service, run, plan, notice, owns_screen=initial_guard)
             return
         if action == "pprev":
             # Пока опрос идёт — каким получится график по текущим ответам
@@ -8607,9 +8690,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message,
                 f"❓ {service_label(service)} › График › {route} › "
                 f"{month_title(year, month)} › Справка\n\n"
-                "«Авто» открывает существующий график выбранного месяца. "
-                "Если его нет, создаёт черновик без Excel и опроса: "
-                "все участники считаются доступными по воскресеньям.\n\n"
+                "«Авто» открывает выбор месяца. Для выбранного месяца бот "
+                "составляет или обновляет автоматический черновик по текущим задачам "
+                "и составу. Утверждённый график и ручные правки открываются как есть.\n\n"
                 "✏️ Изменить — вручную выбрать ответственных и дни; "
                 "автоподбор не запускается.\n\n"
                 "🔄 Пересчитать — заново распределить задачи по текущему "
@@ -8634,9 +8717,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_plan(callback.message, service, run, plan)
         elif action == "precalc" and plan["edited"]:
             month_arg = key.replace("-", "")
+            year, month = map(int, key.split("-"))
             await _send_dialog(
                 callback.message,
-                "🔄 Пересчитать график заново?\n\nРучные правки "
+                f"🔄 Пересчитать график на {month_title(year, month)}?\n\nРучные правки "
                 "сбросятся (утверждённый график в чате не изменится, пока "
                 "вы его снова не утвердите).",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -9114,16 +9198,36 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "pok":
             month_arg = key.replace("-", "")
             year, month = map(int, key.split("-"))
+            current_mode = schedule_plan.current_publication_mode(service, plan)
+            what = "изменения графика" if current_mode else "график"
             lines = [
-                "✅ Утвердить график "
-                f"{service_label(service)} на {month_title(year, month)}?",
+                f"✅ Утвердить {what} {service_label(service)} на {month_title(year, month)}?",
                 "",
-                (
-                    "Выберите вид отправки, затем проверьте предпросмотр. "
-                    "График появится в чате служения после подтверждения"
-                )
-                + "; вам — блок для переноса в Excel.",
             ]
+            if current_mode:
+                lines.append("Бот обновит график в чате служения.")
+                if service.get("schedule_publication_show_changes", True):
+                    notice = schedule_plan.update_notice(
+                        service, schedule_plan.visible_schedule(registry, plan),
+                        registry.readiness_people(service_id),
+                        registry.get_readiness_settings(service_id),
+                    )
+                    if notice:
+                        lines.append("Участники получат текстовое уведомление об изменениях.")
+                rows = [[readiness_button(
+                    "👁 Предпросмотр", "pformat", service_id, plan_arg(plan, "current"),
+                )]]
+            else:
+                lines.append(
+                    "Выберите вид отправки, затем проверьте предпросмотр. "
+                    "График появится в чате служения после подтверждения. "
+                    "Блок для Excel придёт в личный чат."
+                )
+                rows = [[readiness_button(
+                    ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
+                    + label, "pformat", service_id, plan_arg(plan, mode),
+                ) for mode, label in schedule_send_actions.items()]]
+            rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
             problems = schedule_plan.gaps(plan)
             if problems:
                 lines += ["", f"Не закрыто мест: {len(problems)}"] + problems[:10]
@@ -9143,23 +9247,34 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     debug.info("Excel для сверки не загружен", exc_info=True)
             await _send_dialog(
                 callback.message, "\n".join(lines),
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [readiness_button(
-                        ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
-                        + label, "pformat", service_id, plan_arg(plan, mode),
-                    ) for mode, label in schedule_send_actions.items()],
-                    [readiness_button("⬅️ К графику", "plan", service_id, month_arg)],
-                ]),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                 _dialog_keep_rows=True,
                 _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                 parse_mode=None,
             )
         elif action == "pformat":
             mode = parts[1] if len(parts) == 2 else None
+            current = mode == "current"
+            if current:
+                mode = schedule_plan.current_publication_mode(service, plan)
+                if mode is None:
+                    await _answer_callback(callback)
+                    await _send_dialog(
+                        callback.message,
+                        "⚠️ Изменились условия обновления графика. Откройте утверждение заново.",
+                        _dialog_guard=initial_guard,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", "")),
+                        ]]),
+                        _dialog_keep_rows=True,
+                    )
+                    return
             if mode not in schedule_send_formats:
                 await _answer_callback(callback, "⚠️ Неизвестный вид отправки.")
                 return
             await _answer_callback(callback)
+            if not initial_guard():
+                return
             token = secrets.token_hex(4)
             preview = {
                 "mode": mode, "version": plan_version(plan),
@@ -9211,6 +9326,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 body = preview["text"]
             else:
                 body = preview["png_title"] + "\n\nГрафик будет отправлен картинкой."
+            if current and preview["policy"][2]:
+                notice = schedule_plan.update_notice(
+                    service, schedule_plan.visible_schedule(registry, plan),
+                    registry.readiness_people(service_id),
+                    registry.get_readiness_settings(service_id),
+                )
+                if notice:
+                    body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
             update = schedule_plan.publication_edit_source(service, plan, mode) is not None
             publication_action = schedule_plan.publication_preview_action(service, plan, modes)
             if publication_action:
@@ -9557,6 +9680,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not owns_plan_screen(actor_id, publication_owner):
                     raise PlanEditorStale()
                 member_pending.pop("menu_message_id", None)
+            elif action in {"pfree", "pformat"}:
+                publication_owner = SimpleNamespace(
+                    pending=member_pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
+                )
+                publication_guard = lambda: owns_plan_screen(actor_id, publication_owner)
+                source_id = getattr(callback.message, "message_id", None)
+                if source_id is not None and source_id != publication_owner.screen:
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                if not await clean_and_clear_pending_actor(actor_id, owns_screen=publication_guard):
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                publication_owner.pending = None
+                await clean_previous_menu(callback.message, debug)
+                if not publication_guard():
+                    await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                    return
             elif action in {
                 "addmt", "addms", "padd", "prem", "pclear", "pnew", "pday",
                 "pdset", "pslotother", "pslotmain", "pslothelp", "pslotreturn",
@@ -9617,7 +9757,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "🔁 Замены — заменить участника в утверждённом графике.\n\n"
                     "📥 Загрузить с диска — загрузить график из Excel.\n\n"
                     "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
-                    "🧮 Авто — составить черновик текущего месяца без опроса.\n\n"
+                    "🧮 Авто — выбрать текущий или следующий месяц и составить черновик без опроса.\n\n"
                     "📊 Сводка — посмотреть график и нагрузку участников "
                     "за текущий или следующий месяц.\n\n"
                     "🖼 картинка — открыть PNG этого месяца в личном чате с ботом.\n\n"
@@ -9629,6 +9769,29 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         ),
                     ]]),
                     _dialog_keep_rows=True, _dialog_text_limit=TELEGRAM_TEXT_LIMIT, parse_mode=None,
+                )
+                await _answer_callback(callback)
+                return
+            if action == "automonths":
+                await show_auto_months(callback.message, service, month_arg=arg)
+                await _answer_callback(callback)
+                return
+            if action == "autohelp":
+                months = excel_months()
+                month_keys = [f"{year:04d}{number:02d}" for year, number in months]
+                month_arg = arg if arg in month_keys else month_keys[0]
+                path = f"{service_label(service)} › График › Авто"
+                text = (
+                    f"❓ {path} › Справка\n\n"
+                    "Выберите месяц. Бот обновит автоматический черновик по актуальным "
+                    "задачам и составу и учтёт утверждённый график предыдущего месяца. "
+                    "Утверждённые графики и ручные правки открываются как есть."
+                )
+                await _send_dialog(
+                    callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        readiness_button("⬅️ Назад", "automonths", service_id, month_arg),
+                    ]]),
+                    _dialog_keep_rows=True,
                 )
                 await _answer_callback(callback)
                 return

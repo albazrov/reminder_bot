@@ -1408,7 +1408,8 @@ def improve_plan(plan: Plan, data: PlanInput) -> None:
     Ходы — замена человека и обмен назначениями двух людей. Собранные
     связки переносятся целиком; занятость и нагрузка — по фактическим
     дням. Превышение мягких лимитов не растёт. Ход оценивается по вкладу
-    затронутых людей; план меняется лишь лучшим ходом.
+    затронутых людей; при равной стоимости выбирается меньше повторов
+    сложных задач одним человеком.
     """
     served: dict[str, set[tuple[date, str]]] = {}
     for key, people in plan.slots.items():
@@ -1433,13 +1434,26 @@ def improve_plan(plan: Plan, data: PlanInput) -> None:
             task_counts: dict[str, int] = {}
             for _, task in positions:
                 task_counts[task] = task_counts.get(task, 0) + 1
-            costs[cache_key] = _person_cost(
+            base = _person_cost(
                 data, person,
                 {actual_day(person, key) for key in positions},
                 {key[0] for key in positions},
                 task_counts,
             )
+            repeats = 0 if person in data.personal_limits else sum(
+                max(0, data.task_difficulty.get(task, 1) - 1) * count * (count - 1) // 2
+                for task, count in task_counts.items()
+            )
+            costs[cache_key] = base, repeats
         return costs[cache_key]
+
+    def cost_change(person, before, after):
+        base_before, repeats_before = cost_of(person, before)
+        base_after, repeats_after = cost_of(person, after)
+        return base_after - base_before, repeats_after - repeats_before
+
+    def combined_change(first, second):
+        return first[0] + second[0], first[1] + second[1]
 
     def excess_of(person, positions):
         high = _limit(data, person)[1]
@@ -1520,12 +1534,11 @@ def improve_plan(plan: Plan, data: PlanInput) -> None:
                 if (person, keys) not in seen:
                     seen.add((person, keys))
                     positions.append((keys, person))
-        best_delta = 0
+        best_delta = (0, 0)
         best_move = None
         for keys, person in positions:
             mine = served[person]
-            before_mine = cost_of(person, mine)
-            after_mine = cost_of(person, mine - keys)
+            my_change = cost_change(person, mine, mine - keys)
             for other in people_all:
                 theirs = served.get(other, set())
                 if (
@@ -1536,10 +1549,7 @@ def improve_plan(plan: Plan, data: PlanInput) -> None:
                     > excess_of(person, mine) + excess_of(other, theirs)
                 ):
                     continue
-                delta = (
-                    after_mine - before_mine
-                    + cost_of(other, theirs | keys) - cost_of(other, theirs)
-                )
+                delta = combined_change(my_change, cost_change(other, theirs, theirs | keys))
                 if delta < best_delta and extras_valid([(keys, person, other)]):
                     best_delta = delta
                     best_move = [(keys, person, other)]
@@ -1566,11 +1576,13 @@ def improve_plan(plan: Plan, data: PlanInput) -> None:
                     )
                 ):
                     continue
-                delta = (
-                    cost_of(person_first, (first_positions - keys_first) | keys_second)
-                    + cost_of(person_second, (second_positions - keys_second) | keys_first)
-                    - cost_of(person_first, first_positions)
-                    - cost_of(person_second, second_positions)
+                delta = combined_change(
+                    cost_change(
+                        person_first, first_positions, (first_positions - keys_first) | keys_second,
+                    ),
+                    cost_change(
+                        person_second, second_positions, (second_positions - keys_second) | keys_first,
+                    ),
                 )
                 if delta < best_delta and extras_valid([
                     (keys_first, person_first, person_second),
