@@ -335,7 +335,7 @@ async def build_draft(
     expected_updated_at: str | None = None,
 ) -> dict:
     """Вернуть временный прогноз или сохранить черновик, если запрос ещё актуален."""
-    plan, _ = await prepare_draft(registry, run, events_loader, logger)
+    plan, summary = await prepare_draft(registry, run, events_loader, logger)
     if not save:
         return plan
     if can_save is not None and not can_save():
@@ -346,7 +346,10 @@ async def build_draft(
         if not current or current["updated_at"] != existing["updated_at"]:
             raise StaleDraftRefresh("График изменился во время расчёта.")
         return existing
-    save_options = {"expected_updated_at": expected_updated_at} if can_save is not None else {}
+    save_options = (
+        {"expected_updated_at": expected_updated_at, "expected_people": summary.people}
+        if can_save is not None else {}
+    )
     return registry.save_schedule_draft(
         plan["service_id"], plan["month"],
         run_id=plan["run_id"], dates=plan["dates"], tasks=plan["tasks"],

@@ -6757,8 +6757,8 @@ class ServiceRegistry:
                 {"name": name, "short_name": short_name},
             )
 
-    def service_display_names(self, service_id: str) -> dict[str, str]:
-        with self._connection() as connection:
+    def service_display_names(self, service_id: str, *, connection=None) -> dict[str, str]:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             rows = connection.execute(
                 "SELECT name, short_name FROM service_display_names WHERE service_id = ?",
                 (service_id,),
@@ -7335,6 +7335,7 @@ class ServiceRegistry:
                 "ORDER BY task, name",
                 (service_id,),
             ).fetchall()
+            display_names = self.service_display_names(service_id, connection=connection)
         # Человек — Telegram ID, а у непривязанного — имя: два аккаунта с
         # одинаковым именем остаются разными людьми.
         people: list[dict] = []
@@ -7391,7 +7392,6 @@ class ServiceRegistry:
                 person["username"] = row["username"] or ""
             if row["task"] in enabled:
                 person["tasks"].add(row["task"])
-        display_names = self.service_display_names(service_id)
         names = [person["name"] for person in people]
         result = []
         for person in people:
@@ -7718,6 +7718,7 @@ class ServiceRegistry:
         last_served: dict,
         note: str | None = None,
         expected_updated_at=_UNSET,
+        expected_people: list[dict] | None = None,
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
@@ -7730,6 +7731,10 @@ class ServiceRegistry:
                 ).fetchone()
                 if (current["updated_at"] if current else None) != expected_updated_at:
                     raise StaleDraftRefresh("График изменился во время расчёта.")
+                if expected_people is not None and self.readiness_people(
+                    service_id, connection=connection,
+                ) != expected_people:
+                    raise StaleDraftRefresh("Состав изменился во время расчёта.")
             self._require_service(connection, service_id)
             connection.execute(
                 "INSERT INTO schedule_plans (service_id, month, run_id, "

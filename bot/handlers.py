@@ -8559,16 +8559,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             None, debug, existing=existing, can_save=initial_guard,
                             expected_updated_at=plan["updated_at"] if plan else None,
                         )
-                    except StaleDraftRefresh:
-                        notice = "⚠️ График изменился во время расчёта. Показана текущая версия."
+                    except StaleDraftRefresh as error:
+                        notice = f"⚠️ {error}"
                         plan = registry.get_schedule_plan(service_id, key)
-                        if plan is None:
-                            await show_auto_months(
-                                callback.message, service, month_arg=arg,
-                                notice="⚠️ График изменился во время расчёта. Выберите месяц заново.",
-                                owns_screen=initial_guard,
-                            )
-                            return
+                        if plan is not None:
+                            notice += " Показана текущая версия."
                     else:
                         if plan is existing:
                             notice = "ℹ️ Автоматический график актуален"
@@ -8576,7 +8571,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             notice = "🔄 Черновик обновлён по текущим задачам и составу"
             if not initial_guard():
                 return
-            if plan is None and key == now.strftime("%Y-%m"):
+            if plan is None and (run is None or run["status"] == "skipped"):
+                await show_auto_months(
+                    callback.message, service, month_arg=arg,
+                    notice=f"{notice} Выберите месяц заново.",
+                    owns_screen=initial_guard,
+                )
+            elif plan is None and key == now.strftime("%Y-%m"):
                 await show_readiness_progress(
                     callback.message, service, run, notice, from_auto=True,
                     owns_screen=initial_guard,
