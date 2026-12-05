@@ -184,7 +184,7 @@ class ProjectStatusSyncTests(unittest.TestCase):
     @patch.object(sync, "discover_linked_pulls", return_value={(74, "test"): 120, (74, "main"): 125})
     def test_replacement_pr_and_historical_production_run(self, discover, runs, get_pull, review):
         get_pull.side_effect = [
-            {"number": 120, "state": "OPEN", "headRefOid": "source", "isDraft": False},
+            {"number": 120, "state": "OPEN", "headRefOid": "source", "isDraft": False, "baseRefName": "test"},
             {"number": 125, "state": "MERGED", "baseRefName": "main", "mergeCommit": {"oid": "old"}},
         ]
         historic = {"databaseId": 5, "headSha": "old", "url": f"{sync.REPO_URL}/actions/runs/5"}
@@ -249,3 +249,21 @@ class ProjectStatusSyncTests(unittest.TestCase):
                         current[field] = value
                 self.assertEqual(current["PR реализации"], sync.project_pull_link(100))
                 self.assertNotEqual(current["CodeRabbit"], "Без замечаний")
+
+    @patch.object(sync, "saved_deployment", return_value=None)
+    @patch.object(sync, "get_pull")
+    @patch.object(sync, "environment_runs", return_value=[])
+    @patch.object(sync, "discover_linked_pulls", return_value={(74, "main"): 125})
+    def test_retargeted_release_is_rejected_and_old_link_is_checked(self, discover, runs, get_pull, saved):
+        get_pull.side_effect = lambda number: {
+            "number": number, "state": "OPEN", "baseRefName": "test" if number == 125 else "main",
+        }
+        for stored, expected in ((100, {}), (125, {
+            "PR в main": "", "Деплой в прод": "Не запускался", "Запуск прод": "",
+        })):
+            with self.subTest(stored=stored):
+                current = {"PR в main": sync.project_pull_link(stored), "Деплой в прод": "Развёрнут",
+                           "Запуск прод": f"{sync.REPO_URL}/actions/runs/50"}
+                actual = {field: value for _, _, field, value in sync.changes_for([(74, "id", current)])
+                          if field in current}
+                self.assertEqual(actual, expected)

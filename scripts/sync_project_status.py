@@ -374,6 +374,18 @@ def discover_linked_pulls():
     return matches
 
 
+def associated_pull(discovered, stored, base):
+    if discovered:
+        pull = get_pull(discovered)
+        if pull["baseRefName"] == base:
+            return pull
+    if stored:
+        pull = get_pull(stored)
+        if pull["baseRefName"] == base or (base == "test" and pull["baseRefName"] == "dev"):
+            return pull
+    return None
+
+
 def changes_for(rows):
     matches = discover_linked_pulls()
     test_runs = environment_runs("dev", "pull_request")
@@ -381,10 +393,10 @@ def changes_for(rows):
     for number, item_id, current in rows:
         stored_impl = link_number(current.get("PR реализации"), "pull")
         stored_prod = link_number(current.get("PR в main"), "pull")
-        impl_number = matches.get((number, "test"), stored_impl)
-        prod_number = matches.get((number, "main"), stored_prod)
-        implementation = get_pull(impl_number) if impl_number else None
-        release = get_pull(prod_number) if prod_number else None
+        implementation = associated_pull(matches.get((number, "test")), stored_impl, "test")
+        release = associated_pull(matches.get((number, "main")), stored_prod, "main")
+        impl_number = implementation["number"] if implementation else None
+        prod_number = release["number"] if release else None
         values = initial_updates(
             current, implementation, release, same_implementation=stored_impl == impl_number,
         )
@@ -394,16 +406,24 @@ def changes_for(rows):
         if impl_number != stored_impl:
             test_url = test_status = None
             invalidations.update({
-                "CodeRabbit": "Не сверено", "Деплой в test": "Не сверено", "Запуск test": "",
+                "CodeRabbit": "Не сверено",
+                "Деплой в test": "Не сверено" if implementation else "Не запускался",
+                "Запуск test": "",
             })
+            if not implementation:
+                values["PR реализации"] = ""
         values.update(deployment_update(
             implementation, test_runs, test_url, test_status,
         ))
-        if release and release["baseRefName"] == "main":
-            prod_url = current.get("Запуск прод")
-            if prod_number != stored_prod:
-                prod_url = None
-                invalidations.update({"Деплой в прод": "Не сверено", "Запуск прод": ""})
+        prod_url = current.get("Запуск прод")
+        if prod_number != stored_prod:
+            prod_url = None
+            invalidations.update({
+                "Деплой в прод": "Не сверено" if release else "Не запускался", "Запуск прод": "",
+            })
+            if not release:
+                values["PR в main"] = ""
+        if release:
             evidence = deployment_update(release, prod_runs, prod_url, production=True)
             merge_sha = (release.get("mergeCommit") or {}).get("oid")
             if not evidence and release["state"] == "MERGED" and merge_sha:
