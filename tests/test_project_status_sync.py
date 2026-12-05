@@ -157,6 +157,15 @@ class ProjectStatusSyncTests(unittest.TestCase):
             pr, [(descendant, "Ошибка")], descendant["url"], "Развёрнут",
         ), {"Деплой в test": "Ошибка", "Запуск test": descendant["url"]})
 
+    @patch.object(sync, "run_jobs", side_effect=RuntimeError("Run unavailable"))
+    def test_unavailable_saved_run_keeps_evidence_and_allows_exact_replacement(self, jobs):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        url = f"{sync.REPO_URL}/actions/runs/50"
+        self.assertEqual(sync.deployment_update(pr, [], url, "Развёрнут"), {})
+        run = {"databaseId": 51, "headSha": "merge", "url": f"{sync.REPO_URL}/actions/runs/51"}
+        self.assertEqual(sync.deployment_update(pr, [(run, "Развёрнут")], url, "Развёрнут"),
+                         {"Деплой в test": "Развёрнут", "Запуск test": run["url"]})
+
     @patch.object(sync, "review_status", return_value="Без замечаний")
     @patch.object(sync, "get_pull")
     @patch.object(sync, "environment_runs")
@@ -177,3 +186,24 @@ class ProjectStatusSyncTests(unittest.TestCase):
         self.assertEqual(actual["Деплой в прод"], "Развёрнут")
         self.assertEqual(actual["Запуск прод"], historic["url"])
         runs.assert_called_with("main", "push", "old")
+
+    @patch.object(sync, "review_status", return_value="Не сверено")
+    @patch.object(sync, "get_pull")
+    @patch.object(sync, "environment_runs", return_value=[])
+    @patch.object(sync, "discover_linked_pulls", return_value={(74, "test"): 120, (74, "main"): 125})
+    def test_first_association_resets_orphaned_evidence(self, discover, runs, get_pull, review):
+        pulls = {
+            120: {"number": 120, "state": "MERGED", "baseRefName": "test", "headRefOid": "source"},
+            125: {"number": 125, "state": "OPEN", "baseRefName": "main"},
+        }
+        get_pull.side_effect = pulls.__getitem__
+        current = {"Деплой в test": "Развёрнут", "Деплой в прод": "Развёрнут",
+                   "Запуск test": f"{sync.REPO_URL}/actions/runs/50",
+                   "Запуск прод": f"{sync.REPO_URL}/actions/runs/51",
+                   "CodeRabbit": "Без замечаний"}
+        actual = {field: value for _, _, field, value in sync.changes_for([(74, "id", current)])}
+        self.assertEqual(actual["Запуск test"], "")
+        self.assertEqual(actual["Запуск прод"], "")
+        self.assertEqual(actual["Деплой в test"], "Не сверено")
+        self.assertEqual(actual["Деплой в прод"], "Не сверено")
+        self.assertEqual(actual["CodeRabbit"], "Не сверено")

@@ -304,8 +304,11 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
         # A previous attempt can write a new URL while leaving the old status.
         recorded = next((status for run, status in runs if run["databaseId"] == previous_id), None)
         if recorded is None:
-            recorded = deployment_result({"status": "in_progress"}, run_jobs(previous_id))
-        exact_only = recorded == "Развёрнут"
+            try:
+                recorded = deployment_result({"status": "in_progress"}, run_jobs(previous_id))
+            except (RuntimeError, subprocess.TimeoutExpired):
+                print(f"Не удалось сверить сохранённый запуск {previous_id}", flush=True)
+        exact_only = recorded in {None, "Развёрнут"}
     for run, status in runs:
         if run["databaseId"] < previous_id:
             continue
@@ -319,12 +322,13 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
     return {}
 
 
-def initial_updates(current, implementation, release):
+def initial_updates(current, implementation, release, *, same_implementation):
     values = {"Статус PR": pull_status(implementation, release)}
     if implementation:
         values["PR реализации"] = project_pull_link(implementation["number"])
         review = review_status(implementation["number"])
-        if review != "Не сверено" or implementation["state"] == "OPEN" or "CodeRabbit" not in current:
+        if (review != "Не сверено" or implementation["state"] == "OPEN"
+                or not same_implementation or "CodeRabbit" not in current):
             values["CodeRabbit"] = review
     else:
         values["CodeRabbit"] = "Не применимо"
@@ -363,10 +367,12 @@ def changes_for(rows):
         prod_number = matches.get((number, "main"), stored_prod)
         implementation = get_pull(impl_number) if impl_number else None
         release = get_pull(prod_number) if prod_number else None
-        values = initial_updates(current, implementation, release)
+        values = initial_updates(
+            current, implementation, release, same_implementation=stored_impl == impl_number,
+        )
         test_url = current.get("Запуск test")
         test_status = current.get("Деплой в test")
-        if stored_impl and impl_number != stored_impl:
+        if impl_number != stored_impl:
             test_url = test_status = None
             values.update({"Деплой в test": "Не сверено", "Запуск test": ""})
         values.update(deployment_update(
@@ -374,7 +380,7 @@ def changes_for(rows):
         ))
         if release and release["baseRefName"] == "main":
             prod_url = current.get("Запуск прод")
-            if stored_prod and prod_number != stored_prod:
+            if prod_number != stored_prod:
                 prod_url = None
                 values.update({"Деплой в прод": "Не сверено", "Запуск прод": ""})
             evidence = deployment_update(release, prod_runs, prod_url, production=True)
