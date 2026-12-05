@@ -14,6 +14,7 @@ REPO_URL = f"https://github.com/{REPOSITORY}"
 PULL_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,mergeCommit,headRepositoryOwner,headRepository,body,statusCheckRollup"
 DEPLOY_JOB = "Развертывание тестовой или рабочей версии"
 DEPLOY_STEP = "Развертывание и запуск бота"
+DEPLOY_WORKFLOW = "CI/CD бота-напоминателя"
 BOT = "coderabbitai[bot]"
 SHA = re.compile(r"[0-9a-f]{40}")
 ISSUE_LINE = re.compile(r"^Связанные задачи\s*:\s*(#[0-9]+(?:\s*,\s*#[0-9]+)*)\s*$", re.MULTILINE)
@@ -289,6 +290,22 @@ def includes_commit(commit, deployed):
     return result.returncode == 0
 
 
+@lru_cache(maxsize=None)
+def saved_deployment(run_id, branch, event):
+    try:
+        run = gh(
+            "run", "view", str(run_id), "--repo", REPOSITORY, "--json",
+            "databaseId,headSha,status,url,event,headBranch,workflowName,jobs",
+        )
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print(f"Не удалось сверить сохранённый запуск {run_id}", flush=True)
+        return None
+    if (run["workflowName"], run["headBranch"], run["event"]) != (DEPLOY_WORKFLOW, branch, event):
+        return None
+    status = deployment_result(run, run["jobs"])
+    return (run, status) if status else None
+
+
 def deployment_update(pr, runs, existing_url, existing_status=None, *, production=False):
     if not pr or (production and pr["state"] != "MERGED"):
         return {}
@@ -297,18 +314,19 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
     if not production:
         candidates.append(pr["headRefOid"])
     previous_id = link_number(existing_url, "actions/runs") or 0
+    recorded = next((status for run, status in runs if run["databaseId"] == previous_id), None)
+    if previous_id and recorded is None:
+        branch, event = ("main", "push") if production else ("dev", "pull_request")
+        previous = saved_deployment(previous_id, branch, event)
+        if previous is not None:
+            runs = [*runs, previous]
+            recorded = previous[1]
     # Keep the evidence for an already released change. Subsequent releases
     # that merely inherit its commit do not replace the original run link.
-    exact_only = production
-    if not production and pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут":
-        # A previous attempt can write a new URL while leaving the old status.
-        recorded = next((status for run, status in runs if run["databaseId"] == previous_id), None)
-        if recorded is None:
-            try:
-                recorded = deployment_result({"status": "in_progress"}, run_jobs(previous_id))
-            except (RuntimeError, subprocess.TimeoutExpired):
-                print(f"Не удалось сверить сохранённый запуск {previous_id}", flush=True)
-        exact_only = recorded in {None, "Развёрнут"}
+    exact_only = production or (
+        pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут"
+        and recorded in {None, "Развёрнут"}
+    )
     for run, status in runs:
         if run["databaseId"] < previous_id:
             continue
@@ -372,9 +390,12 @@ def changes_for(rows):
         )
         test_url = current.get("Запуск test")
         test_status = current.get("Деплой в test")
+        invalidations = {}
         if impl_number != stored_impl:
             test_url = test_status = None
-            values.update({"Деплой в test": "Не сверено", "Запуск test": ""})
+            invalidations.update({
+                "CodeRabbit": "Не сверено", "Деплой в test": "Не сверено", "Запуск test": "",
+            })
         values.update(deployment_update(
             implementation, test_runs, test_url, test_status,
         ))
@@ -382,7 +403,7 @@ def changes_for(rows):
             prod_url = current.get("Запуск прод")
             if prod_number != stored_prod:
                 prod_url = None
-                values.update({"Деплой в прод": "Не сверено", "Запуск прод": ""})
+                invalidations.update({"Деплой в прод": "Не сверено", "Запуск прод": ""})
             evidence = deployment_update(release, prod_runs, prod_url, production=True)
             merge_sha = (release.get("mergeCommit") or {}).get("oid")
             if not evidence and release["state"] == "MERGED" and merge_sha:
@@ -390,13 +411,15 @@ def changes_for(rows):
                     release, environment_runs("main", "push", merge_sha), prod_url, production=True,
                 )
             values.update(evidence)
-        # Publish evidence before PR associations, so retries still recognize a changed PR.
-        ordered_values = sorted(values.items(), key=lambda entry: (
-            0 if entry[0].startswith("Запуск ") else 2 if entry[0].startswith("PR ") else 1
+        # A stopped sync must leave evidence either with its own PR or unset.
+        staged = sorted(values.items(), key=lambda entry: (
+            0 if entry[0].startswith("PR ") else 1 if entry[0].startswith("Запуск ") else 2
         ))
-        for field, value in ordered_values:
-            if current.get(field) != value:
+        written = dict(current)
+        for field, value in [*invalidations.items(), *staged]:
+            if written.get(field) != value:
                 yield number, item_id, field, value
+                written[field] = value
 
 
 def main():
