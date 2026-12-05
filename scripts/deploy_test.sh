@@ -98,21 +98,43 @@ filters=(
     --exclude='/.runtime' --exclude='/logs_backup' --exclude='/reminder_bot_logs_backup'
     --exclude='/venv' --exclude='/.venv' --exclude='__pycache__' --exclude='*.log'
 )
+# Pin the same database used by the running instance, even for custom paths.
+database=$(
+    cd -- "$target"
+    ./venv/bin/python - <<'PYCODE'
+from bot.config import service_registry_path
+
+path = service_registry_path().absolute()
+if path.resolve(strict=True) != path or not path.is_file() or "\n" in str(path):
+    raise SystemExit("Путь к SQLite должен указывать на обычный файл без ссылок")
+print(path)
+PYCODE
+)
+if [[ "$database" == "$target/"* ]]; then
+    relative=${database#"$target/"}
+    if [[ "$relative" == *[\*\?\[\\]* ]]; then
+        echo 'Путь к SQLite содержит управляющие символы rsync.' >&2
+        exit 1
+    fi
+    for suffix in '' -wal -shm -journal; do
+        filters+=("--exclude=/$relative$suffix")
+    done
+fi
 rollback=$(mktemp -d "$state/rollback.XXXXXX")
 mkdir "$rollback/source"
 rsync -a "${filters[@]}" -- "$target/" "$rollback/source/"
 (
     cd -- "$target"
-    ./venv/bin/python - "$rollback/database.sqlite3" <<'PY'
+    ./venv/bin/python - "$database" "$rollback/database.sqlite3" <<'PY'
 import sqlite3
 import sys
 from contextlib import closing
-from bot.config import service_registry_path
+from pathlib import Path
 
-path = service_registry_path().resolve(strict=True)
+path = Path(sys.argv[1])
 with (
     closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source,
-    closing(sqlite3.connect(sys.argv[1])) as copy,
+    closing(sqlite3.connect(sys.argv[2])) as copy,
 ):
     source.backup(copy)
     if copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -120,7 +142,9 @@ with (
 PY
 )
 printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending"
+touch "$state/installing"
 rsync -a --checksum --delete "${filters[@]}" -- "$release/source/" "$target/"
 mv -T -- "$target/venv" "$rollback/venv"
 ln -s -- "$release/venv" "$target/venv"
+rm -- "$state/installing"
 printf 'Установлен код %s. Копия для отката: %s\n' "$sha" "$rollback"

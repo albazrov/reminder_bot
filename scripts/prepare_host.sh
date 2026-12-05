@@ -113,14 +113,21 @@ clone_instance() {
     sha256sum < "$target/requirements.txt" | awk '{print $1}' > "$target/venv/.requirements.sha256"
     (
         cd -- "$target"
-        unset REMINDER_BOT_DB_PATH
         if ! ./venv/bin/python - 2>/dev/null <<'PY'
 from pathlib import Path
-from bot.config import load_credentials, service_registry_path
+from bot.config import _parse_env_file, load_credentials, service_registry_path
 
 load_credentials()
 project = Path.cwd().resolve()
-raise SystemExit(not service_registry_path().resolve().is_relative_to(project))
+database = service_registry_path().resolve()
+if not database.is_relative_to(project) or "\n" in str(database):
+    raise SystemExit(1)
+credentials = next(path for path in (
+    project / "reminder_bot_credentials.env", project / "credentials.env"
+) if path.is_file())
+if not _parse_env_file(credentials).get("REMINDER_BOT_DB_PATH"):
+    with credentials.open("a", encoding="utf-8") as settings:
+        settings.write(f'\nREMINDER_BOT_DB_PATH="{database.relative_to(project)}"\n')
 PY
         then
             die 'Проверьте credentials и REMINDER_BOT_DB_PATH. База должна находиться внутри каталога экземпляра.'

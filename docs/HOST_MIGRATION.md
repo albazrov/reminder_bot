@@ -84,7 +84,11 @@ credentials и используемые локальные JSON конфигур
 его путём внутри нового экземпляра. Проверьте конфигурацию cron/runner на
 переопределения переменных старого хоста.
 
-На новом хосте из репозитория, где доступны оба SHA:
+На новом хосте из репозитория, где доступны оба SHA, выполните команды
+ниже. Для локального каталога снимков выбирайте SHA с поддержкой
+`REMINDER_BOT_BACKUP_DIR` в `bot/config.py` и `bot/backup.py`. Старый SHA
+ожидает внешний диск и завершит восстановление ошибкой после подготовки
+каталога клона.
 
 ```bash
 bash scripts/prepare_host.sh clone test "$TEST_SHA" "$TEST_CONFIG_DIR" "$TEST_SNAPSHOT"
@@ -179,8 +183,11 @@ python3 ~/export_test_db.py
 и manifest с размером и SHA-256. Это отдельный формат экспорта базы.
 
 Перенесите архив в `/srv/reminder_bot/` на новом сервере. Перед установкой
-проверьте SHA-256 и целостность SQLite, остановите `reminderbot-test.service`
-и сохраните текущую базу для отката. На новом test остаются его собственные
+остановите `reminderbot-test-deploy.timer`, дождитесь завершения
+`reminderbot-test-deploy.service` и затем остановите `reminderbot-test.service`.
+Импортёр проверит SHA-256 и целостность SQLite, сохранит текущую базу для
+отката и удержит блокировку экземпляра до завершения подмены. После
+проверки импорта возобновите сервис и таймер. На новом test остаются его собственные
 файлы credentials, шаблоны и настройки сервиса. В импортированной SQLite
 сохраняются привязки чатов и пользователей, расписания и правила
 уведомлений старого test. Проверьте их перед возобновлением рассылок.
@@ -418,7 +425,7 @@ cat /mnt/external_data/reminder_bot/.test-deploy/installed
 
 ```bash
 sudo install -d -m 755 /usr/local/lib/reminderbot
-sudo install -m 755 scripts/test_release.py scripts/deploy_test.sh scripts/refresh_test_debian.sh /usr/local/lib/reminderbot/
+sudo install -m 755 scripts/test_release.py scripts/deploy_test.sh scripts/refresh_test_debian.sh scripts/prepare_test_start.py /usr/local/lib/reminderbot/
 sudo install -m 644 scripts/systemd/reminderbot-test.service scripts/systemd/reminderbot-test-deploy.service scripts/systemd/reminderbot-test-deploy.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl start reminderbot-test-deploy.service
@@ -433,6 +440,8 @@ cat /srv/reminder_bot/.test-deploy/installed
 файлов, подготовленные окружения и копии для отката. Файл `pending`
 содержит SHA незавершённого деплоя и путь к копии предыдущего релиза.
 При сбое после начала подмены следующий автоматический проход остановится
-до разбора сбоя. Храните предыдущую копию и контролируйте свободное место.
+до разбора сбоя. На Debian маркер `installing` также блокирует запуск бота
+после прерванной подмены. Удалите маркер после проверки и восстановления
+целостной версии кода и окружения. Храните предыдущую копию и контролируйте свободное место.
 Каталог окружения, на который указывает текущий `test/venv`, используется
 работающим ботом.

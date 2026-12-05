@@ -26,7 +26,7 @@ def require_stopped_service():
 
 
 def check_database(path):
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise RuntimeError("SQLite не прошла проверку целостности")
         tables = {name for name, in db.execute(
@@ -64,6 +64,15 @@ def stage_archive(path, target):
     return digest.hexdigest()
 
 
+def require_stopped_deployment():
+    states = subprocess.check_output(
+        ["systemctl", "show", "reminderbot-test-deploy.timer", "reminderbot-test-deploy.service",
+         "-p", "ActiveState", "--value"], text=True
+    ).split()
+    if states != ["inactive", "inactive"]:
+        raise RuntimeError("Остановите таймер и дождитесь завершения службы обновления")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -73,9 +82,11 @@ def main():
         parser.error("Запустите из /srv/reminder_bot/test от пользователя reminderbot")
 
     sys.path.insert(0, str(project))
+    from bot.backup import application_instance_lock
     from bot.config import backup_directory, service_registry_path
 
     os.umask(0o077)
+    require_stopped_deployment()
     require_stopped_service()
     database = service_registry_path()
     if (database.is_symlink() or not database.is_file()
@@ -92,15 +103,18 @@ def main():
             or backups.stat().st_uid != os.getuid() or backups.stat().st_mode & 0o077):
         raise RuntimeError("Каталог копий для отката должен быть приватным")
 
-    with tempfile.TemporaryDirectory(prefix=".import-test-db-", dir=database.parent) as temp:
+    with (
+        application_instance_lock(Path("/run/reminderbot-test")),
+        tempfile.TemporaryDirectory(prefix=".import-test-db-", dir=database.parent) as temp,
+    ):
         target = Path(temp) / "database.sqlite3"
         digest = stage_archive(args.archive, target)
-        check_database(database)
-
+        require_stopped_deployment()
         require_stopped_service()
         if any(Path(f"{database}{suffix}").exists() or Path(f"{database}{suffix}").is_symlink()
                for suffix in ("-wal", "-shm", "-journal")):
             raise RuntimeError("Обнаружены SQLite sidecar-файлы. Убедитесь, что все процессы остановлены.")
+        check_database(database)
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         rollback = backups / f"database-before-import-{timestamp}.sqlite3"
         with database.open("rb") as source, rollback.open("xb") as destination:

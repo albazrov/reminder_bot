@@ -446,9 +446,10 @@ SHM_DIR=/dev/shm/reminder_bot/test LOG_DIR=/dev/shm/reminder_bot/test/logs ./man
 изменения и синхронизируйте `dev` с `origin/dev`. Не отправляйте напрямую
 изменения в `test` или `main`.
 
-1. PR `dev → test` запускает тесты и, если проверки успешны, развёртывание
-   на self-hosted runner в `/mnt/external_data/reminder_bot/test`.
-2. Проверьте работу тестового бота.
+1. PR `dev → test` запускает CI. После merge и успешной проверки SHA
+   ветки `test` Raspberry Pi и Debian забирают этот релиз.
+2. Проверьте установленный SHA и работу бота на обоих тестовых хостах.
+   [Инструкция по деплою test](docs/HOST_MIGRATION.md#защищённый-деплой-test-на-raspberry-pi-и-debian).
 3. Для выпуска создаётся PR `test → main`; push в `main` запускает prod
    deploy в `/home/pi/app/reminder_bot/prod`.
 
