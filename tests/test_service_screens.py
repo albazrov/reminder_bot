@@ -1810,6 +1810,35 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_auto_rejects_roster_changes_even_without_an_existing_assignment(self):
+        from bot import schedule_plan
+
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
+        prepare_draft = schedule_plan.prepare_draft
+
+        async def check(month, day, existing_draft):
+            self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
+            if existing_draft:
+                self.plan({day: {"звук": []}}, approved=False, month=month,
+                          tasks=[{"name": "звук", "needed": 1}])
+            before = self.registry.get_schedule_plan("sound", month)
+
+            async def remove_after_calculation(*args, **kwargs):
+                result = await prepare_draft(*args, **kwargs)
+                self.assertIn("Анна", result[0]["slots"][day]["звук"])
+                self.registry.remove_service_member(2001, "sound", "Анна")
+                self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
+                return result
+
+            with patch("bot.schedule_plan.prepare_draft", side_effect=remove_after_calculation):
+                result = await self.press(f"rdy:pfree:sound:{month.replace('-', '')}")
+            self.assertIn("Состав изменился во время расчёта", self.text(result))
+            self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
+
+        for month, day, existing in (("2026-11", "2026-11-01", True), ("2026-12", "2026-12-06", False)):
+            with self.subTest(existing_draft=existing):
+                asyncio.run(check(month, day, existing))
+
     def test_auto_next_month_does_not_bypass_existing_readiness_poll(self):
         run = self.registry.create_readiness_run(
             "sound", "2026-12", status="open", dates=["2026-12-06"],
