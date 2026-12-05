@@ -8566,6 +8566,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
     def test_excel_warning_confirmation_and_validation_error_keep_navigation(self):
         from bot.excel_parser import RosterMember
 
+        self.registry.set_group_chat(67890, "kitchen", -20002, enabled=True)
         self.registry.set_service_task_enabled(67890, "kitchen", "пироги", False)
         self.registry.add_service_task(67890, "kitchen", "Скатерти")
         self.registry.set_task_dependency(
@@ -8627,7 +8628,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNotNone(saved["approved"])
             self.assertTrue(saved["approval_warnings"])
 
-        asyncio.run(run())
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
 
     def test_error_screen_preserves_back_and_home(self):
         from bot.navigation import back_callback
