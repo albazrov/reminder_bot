@@ -1785,6 +1785,31 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_auto_refresh_preserves_member_removal_during_preparation(self):
+        from bot import schedule_plan
+
+        self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
+        self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
+        prepare_draft = schedule_plan.prepare_draft
+
+        async def remove_after_calculation(*args, **kwargs):
+            result = await prepare_draft(*args, **kwargs)
+            self.assertIn("Анна", result[0]["slots"]["2026-12-06"]["звук"])
+            self.registry.remove_service_member(2001, "sound", "Анна")
+            return result
+
+        async def check():
+            await self.press("rdy:pfree:sound:202612")
+            self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
+            with patch("bot.schedule_plan.prepare_draft", side_effect=remove_after_calculation):
+                result = await self.press("rdy:pfree:sound:202612")
+            self.assertIn("График изменился во время расчёта", self.text(result))
+            stored = self.registry.get_schedule_plan("sound", "2026-12")
+            self.assertEqual(stored["slots"]["2026-12-06"]["звук"], [])
+            self.assertTrue(stored["edited"])
+
+        asyncio.run(check())
+
     def test_auto_next_month_does_not_bypass_existing_readiness_poll(self):
         run = self.registry.create_readiness_run(
             "sound", "2026-12", status="open", dates=["2026-12-06"],

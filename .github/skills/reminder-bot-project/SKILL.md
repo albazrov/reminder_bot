@@ -99,6 +99,13 @@ Raspberry Pi specifics:
   and deployment statuses. Verify the row fields before reporting it.
   Store PR links as HTML anchors with a `#123` label in «PR реализации»
   and «PR в main». Keep Actions run URLs in their deployment fields.
+- For the initial Project sync, save a classic PAT with `project` and
+  `repo` scopes as the repository Actions secret `PROJECT_SYNC_TOKEN`. Preview with
+  `gh workflow run sync-project-status.yml --ref dev`. Read the planned
+  updates in the Actions log, then apply with
+  `gh workflow run sync-project-status.yml --ref dev -f dry_run=false`.
+  The repository variable `PROJECT_SYNC_ENABLED=true` enables eligible
+  automatic writes.
 
 ## Release checkpoint (26.11.2026)
 

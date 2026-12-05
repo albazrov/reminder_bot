@@ -14,6 +14,7 @@ REPO_URL = f"https://github.com/{REPOSITORY}"
 PULL_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,mergeCommit,headRepositoryOwner,headRepository,body,statusCheckRollup"
 DEPLOY_JOB = "Развертывание тестовой или рабочей версии"
 DEPLOY_STEP = "Развертывание и запуск бота"
+DEPLOY_WORKFLOW = "CI/CD бота-напоминателя"
 BOT = "coderabbitai[bot]"
 SHA = re.compile(r"[0-9a-f]{40}")
 ISSUE_LINE = re.compile(r"^Связанные задачи\s*:\s*(#[0-9]+(?:\s*,\s*#[0-9]+)*)\s*$", re.MULTILINE)
@@ -255,15 +256,22 @@ def deployment_result(run, jobs):
     return None
 
 
-def environment_runs(branch, event):
+@lru_cache(maxsize=None)
+def run_jobs(run_id):
+    return gh("run", "view", str(run_id), "--repo", REPOSITORY, "--json", "jobs")["jobs"]
+
+
+@lru_cache(maxsize=None)
+def environment_runs(branch, event, commit=None):
+    commit_filter = ["--commit", commit] if commit else []
     runs = gh(
         "run", "list", "--repo", REPOSITORY, "--workflow", "deploy.yml", "--branch", branch,
         "--event", event, "--limit", "12", "--json", "databaseId,headSha,status,url,createdAt",
+        *commit_filter,
     )
     results = []
     for run in sorted(runs, key=lambda entry: (entry["createdAt"], entry["databaseId"]), reverse=True):
-        jobs = gh("run", "view", str(run["databaseId"]), "--repo", REPOSITORY, "--json", "jobs")
-        status = deployment_result(run, jobs["jobs"])
+        status = deployment_result(run, run_jobs(run["databaseId"]))
         if status:
             results.append((run, status))
     return results
@@ -282,6 +290,22 @@ def includes_commit(commit, deployed):
     return result.returncode == 0
 
 
+@lru_cache(maxsize=None)
+def saved_deployment(run_id, branch, event):
+    try:
+        run = gh(
+            "run", "view", str(run_id), "--repo", REPOSITORY, "--json",
+            "databaseId,headSha,status,url,event,headBranch,workflowName,jobs",
+        )
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print(f"Не удалось сверить сохранённый запуск {run_id}", flush=True)
+        return None
+    if (run["workflowName"], run["headBranch"], run["event"]) != (DEPLOY_WORKFLOW, branch, event):
+        return None
+    status = deployment_result(run, run["jobs"])
+    return (run, status) if status else None
+
+
 def deployment_update(pr, runs, existing_url, existing_status=None, *, production=False):
     if not pr or (production and pr["state"] != "MERGED"):
         return {}
@@ -290,9 +314,19 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
     if not production:
         candidates.append(pr["headRefOid"])
     previous_id = link_number(existing_url, "actions/runs") or 0
+    recorded = next((status for run, status in runs if run["databaseId"] == previous_id), None)
+    if previous_id and recorded is None:
+        branch, event = ("main", "push") if production else ("dev", "pull_request")
+        previous = saved_deployment(previous_id, branch, event)
+        if previous is not None:
+            runs = [*runs, previous]
+            recorded = previous[1]
     # Keep the evidence for an already released change. Subsequent releases
     # that merely inherit its commit do not replace the original run link.
-    exact_only = production or (pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут")
+    exact_only = production or (
+        pr["state"] == "MERGED" and previous_id and existing_status == "Развёрнут"
+        and recorded in {None, "Развёрнут"}
+    )
     for run, status in runs:
         if run["databaseId"] < previous_id:
             continue
@@ -306,12 +340,13 @@ def deployment_update(pr, runs, existing_url, existing_status=None, *, productio
     return {}
 
 
-def initial_updates(current, implementation, release):
+def initial_updates(current, implementation, release, *, same_implementation):
     values = {"Статус PR": pull_status(implementation, release)}
     if implementation:
         values["PR реализации"] = project_pull_link(implementation["number"])
         review = review_status(implementation["number"])
-        if review != "Не сверено" or implementation["state"] == "OPEN" or "CodeRabbit" not in current:
+        if (review != "Не сверено" or implementation["state"] == "OPEN"
+                or not same_implementation or "CodeRabbit" not in current):
             values["CodeRabbit"] = review
     else:
         values["CodeRabbit"] = "Не применимо"
@@ -339,26 +374,72 @@ def discover_linked_pulls():
     return matches
 
 
+def associated_pull(discovered, stored, base):
+    if discovered:
+        pull = get_pull(discovered)
+        if pull["baseRefName"] == base:
+            return pull
+    if stored:
+        pull = get_pull(stored)
+        if pull["baseRefName"] == base or (base == "test" and pull["baseRefName"] == "dev"):
+            return pull
+    return None
+
+
 def changes_for(rows):
     matches = discover_linked_pulls()
     test_runs = environment_runs("dev", "pull_request")
     prod_runs = environment_runs("main", "push")
     for number, item_id, current in rows:
-        impl_number = link_number(current.get("PR реализации"), "pull") or matches.get((number, "test"))
-        prod_number = link_number(current.get("PR в main"), "pull") or matches.get((number, "main"))
-        implementation = get_pull(impl_number) if impl_number else None
-        release = get_pull(prod_number) if prod_number else None
-        values = initial_updates(current, implementation, release)
+        stored_impl = link_number(current.get("PR реализации"), "pull")
+        stored_prod = link_number(current.get("PR в main"), "pull")
+        implementation = associated_pull(matches.get((number, "test")), stored_impl, "test")
+        release = associated_pull(matches.get((number, "main")), stored_prod, "main")
+        impl_number = implementation["number"] if implementation else None
+        prod_number = release["number"] if release else None
+        values = initial_updates(
+            current, implementation, release, same_implementation=stored_impl == impl_number,
+        )
+        test_url = current.get("Запуск test")
+        test_status = current.get("Деплой в test")
+        invalidations = {}
+        if impl_number != stored_impl:
+            test_url = test_status = None
+            invalidations.update({
+                "CodeRabbit": "Не сверено",
+                "Деплой в test": "Не сверено" if implementation else "Не запускался",
+                "Запуск test": "",
+            })
+            if not implementation:
+                values["PR реализации"] = ""
         values.update(deployment_update(
-            implementation, test_runs, current.get("Запуск test"), current.get("Деплой в test"),
+            implementation, test_runs, test_url, test_status,
         ))
-        if release and release["baseRefName"] == "main":
-            values.update(deployment_update(release, prod_runs, current.get("Запуск прод"), production=True))
-        # Record the run URL first so a retry can recover a partially written update.
-        ordered_values = sorted(values.items(), key=lambda entry: not entry[0].startswith("Запуск "))
-        for field, value in ordered_values:
-            if current.get(field) != value:
+        prod_url = current.get("Запуск прод")
+        if prod_number != stored_prod:
+            prod_url = None
+            invalidations.update({
+                "Деплой в прод": "Не сверено" if release else "Не запускался", "Запуск прод": "",
+            })
+            if not release:
+                values["PR в main"] = ""
+        if release:
+            evidence = deployment_update(release, prod_runs, prod_url, production=True)
+            merge_sha = (release.get("mergeCommit") or {}).get("oid")
+            if not evidence and release["state"] == "MERGED" and merge_sha:
+                evidence = deployment_update(
+                    release, environment_runs("main", "push", merge_sha), prod_url, production=True,
+                )
+            values.update(evidence)
+        # A stopped sync must leave evidence either with its own PR or unset.
+        staged = sorted(values.items(), key=lambda entry: (
+            0 if entry[0].startswith("PR ") else 1 if entry[0].startswith("Запуск ") else 2
+        ))
+        written = dict(current)
+        for field, value in [*invalidations.items(), *staged]:
+            if written.get(field) != value:
                 yield number, item_id, field, value
+                written[field] = value
 
 
 def main():
