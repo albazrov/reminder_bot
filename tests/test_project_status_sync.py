@@ -1,0 +1,137 @@
+import unittest
+from unittest.mock import patch
+
+from scripts import sync_project_status as sync
+
+
+class ProjectStatusSyncTests(unittest.TestCase):
+    @patch.object(sync, "gh")
+    def test_discovery_finds_old_pulls_and_prefers_newest_per_base(self, gh):
+        def pull(number, issue):
+            return {
+                "number": number,
+                "headRepositoryOwner": {"login": sync.OWNER},
+                "headRepository": {"name": "reminder_bot"},
+                "body": f"Связанные задачи: #{issue}",
+            }
+
+        def page(*pulls):
+            return {"data": {"repository": {"pullRequests": {"nodes": pulls}}}}
+
+        gh.side_effect = [
+            [page(pull(122, 120)), page(pull(40, 74), pull(28, 120))],
+            [page(pull(55, 74))],
+        ]
+        self.assertEqual(sync.discover_linked_pulls(), {
+            (120, "test"): 122, (74, "test"): 40, (74, "main"): 55,
+        })
+        self.assertEqual([call.args[-1] for call in gh.call_args_list], ["base=test", "base=main"])
+        self.assertTrue(all("--paginate" in call.args for call in gh.call_args_list))
+
+    def test_project_pull_link_round_trips_and_accepts_old_urls(self):
+        self.assertEqual(
+            sync.project_pull_link(122),
+            '<a href="https://github.com/albazrov/reminder_bot/pull/122">#122</a>',
+        )
+        self.assertEqual(sync.link_number(sync.project_pull_link(122), "pull"), 122)
+        self.assertEqual(sync.link_number(f"{sync.REPO_URL}/pull/122", "pull"), 122)
+        self.assertIsNone(sync.link_number(sync.project_pull_link(122).replace(">#122", ">#123"), "pull"))
+        self.assertEqual(
+            sync.link_number(f"{sync.REPO_URL}/actions/runs/47367898949", "actions/runs"),
+            47367898949,
+        )
+
+    def test_release_links_only_explicit_same_repository_issues(self):
+        pr = {
+            "headRepositoryOwner": {"login": sync.OWNER},
+            "headRepository": {"name": "reminder_bot"},
+            "body": "See #5 and #6\n\nСвязанные задачи: #74, #95\n",
+        }
+        self.assertEqual(sync.linked_issues(pr), {74, 95})
+        pr["headRepositoryOwner"] = {"login": "fork-owner"}
+        self.assertEqual(sync.linked_issues(pr), set())
+
+    def test_successful_check_is_not_a_clean_review(self):
+        pr = {"headRefOid": "current"}
+        previous = {
+            "id": 1, "user": {"login": sync.BOT}, "commit_id": "previous",
+            "state": "COMMENTED", "body": "No actionable comments.",
+        }
+        self.assertEqual(sync.review_result(pr, [previous], []), "Не сверено")
+        review = dict(previous, commit_id="current")
+        self.assertEqual(sync.review_result(pr, [review], []), "Без замечаний")
+        review["body"] = "## Actionable comments\n\nOne finding outside the diff."
+        self.assertEqual(sync.review_result(pr, [review], []), "Есть замечания")
+
+    def test_old_inline_findings_do_not_belong_to_current_review(self):
+        pr = {"headRefOid": "current"}
+        review = {
+            "id": 2, "user": {"login": sync.BOT}, "commit_id": "current",
+            "state": "COMMENTED", "body": "No actionable comments.",
+        }
+        comment = {"pull_request_review_id": 1, "user": {"login": sync.BOT}}
+        self.assertEqual(sync.review_result(pr, [review], [comment]), "Без замечаний")
+        comment["pull_request_review_id"] = 2
+        self.assertEqual(sync.review_result(pr, [review], [comment]), "Есть замечания")
+
+    @patch.object(sync, "repository_api", return_value=[])
+    @patch.object(sync, "get_pull")
+    def test_skipped_automatic_review_awaits_manual_start(self, get_pull, api):
+        get_pull.return_value = {
+            "headRefOid": "current", "state": "OPEN", "isDraft": False,
+            "statusCheckRollup": [{"name": "CodeRabbit", "status": "COMPLETED", "conclusion": "SKIPPED"}],
+        }
+        self.addCleanup(sync.review_status.cache_clear)
+        self.assertEqual(sync.review_status(115), "Ожидает запуска")
+
+    @patch.object(sync, "repository_api")
+    @patch.object(sync, "get_pull")
+    def test_clean_bot_summary_can_be_the_only_review_report(self, get_pull, api):
+        get_pull.return_value = {
+            "headRefOid": "current", "state": "OPEN", "isDraft": False,
+            "statusCheckRollup": [{"name": "CodeRabbit", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        bot_summary = {
+            "user": {"login": sync.BOT},
+            "body": "No actionable comments were generated in the recent review.\n"
+                    '<!-- change_assessment_commit:"current" -->',
+        }
+        api.side_effect = lambda path: [bot_summary] if path.startswith("issues/") else []
+        self.addCleanup(sync.review_status.cache_clear)
+        self.assertEqual(sync.review_status(113), "Без замечаний")
+        self.assertFalse(sync.clean_review_summary({"headRefOid": "next"}, [bot_summary]))
+
+    def test_deploy_step_required_and_skipped_job_ignored(self):
+        run = {"status": "completed"}
+        job = {"name": sync.DEPLOY_JOB, "status": "completed", "conclusion": "skipped", "steps": []}
+        self.assertIsNone(sync.deployment_result(run, [job]))
+        job["conclusion"] = "success"
+        self.assertIsNone(sync.deployment_result(run, [job]))
+        job["steps"] = [{"name": sync.DEPLOY_STEP, "conclusion": "success"}]
+        self.assertEqual(sync.deployment_result(run, [job]), "Развёрнут")
+        job["conclusion"] = "failure"
+        job["steps"][0]["conclusion"] = "failure"
+        self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+
+    @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: commit == deployed)
+    def test_only_newer_matching_deployment_updates_environment(self, includes_commit):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        recorded_url = f"{sync.REPO_URL}/actions/runs/50"
+        old = {"databaseId": 49, "headSha": "merge", "url": f"{sync.REPO_URL}/actions/runs/49"}
+        wrong = {"databaseId": 52, "headSha": "source", "url": f"{sync.REPO_URL}/actions/runs/52"}
+        recent = {"databaseId": 51, "headSha": "merge", "url": f"{sync.REPO_URL}/actions/runs/51"}
+
+        self.assertEqual(sync.deployment_update(pr, [(old, "Ошибка")], recorded_url), {})
+        self.assertEqual(sync.deployment_update(pr, [(wrong, "Развёрнут")], recorded_url, production=True), {})
+        self.assertEqual(sync.deployment_update(pr, [(recent, "Ошибка")], recorded_url, production=True),
+                         {"Деплой в прод": "Ошибка", "Запуск прод": recent["url"]})
+
+    @patch.object(sync, "includes_commit", return_value=True)
+    def test_existing_success_keeps_its_run_when_new_release_inherits_change(self, includes_commit):
+        pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}
+        newer = {"databaseId": 52, "headSha": "unrelated-release",
+                 "url": f"{sync.REPO_URL}/actions/runs/52"}
+        self.assertEqual(sync.deployment_update(
+            pr, [(newer, "Развёрнут")], f"{sync.REPO_URL}/actions/runs/50", "Развёрнут",
+        ), {})
+        includes_commit.assert_not_called()

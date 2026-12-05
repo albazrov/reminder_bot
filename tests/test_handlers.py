@@ -8159,8 +8159,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
             self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
-            self.assertEqual(auto, f"rdy:pfree:sound:{month}")
-            built = await press(auto)
+            self.assertEqual(auto, f"rdy:automonths:sound:{month}")
+            chooser = await press(auto)
+            key = month[:4] + "-" + month[4:]
+            self.assertIsNone(self.registry.get_schedule_plan("sound", key))
+            choice = f"rdy:pfree:sound:{month}"
+            self.assertIn(choice, self.callback_data_list(chooser.message))
+            built = await press(choice)
             self.assertIn("Без опроса", built.message.answer.await_args.args[0])
             def back_button(callback):
                 return next(
@@ -8175,13 +8180,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             returned = await press(back.callback_data)
             self.assertIn("ЗВУК › График", returned.message.answer.await_args.args[0])
             self.assertNotIn("График › Опрос", returned.message.answer.await_args.args[0])
-            key = month[:4] + "-" + month[4:]
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertIsNone(plan["run_id"])
             self.assertIsNone(plan["approved"])
             self.assertIsNone(self.registry.get_readiness_run("sound", key))
             self.assertTrue(any(values.get("звук") for values in plan["slots"].values()))
-            reopened = await press(auto)
+            reopened = await press(choice)
             self.assertEqual(back_button(reopened).callback_data, "rdy:month:sound")
             dates = await press(f"rdy:pedit:sound:{month}")
             self.assertEqual(back_button(dates).callback_data, f"rdy:plan:sound:{month}")
@@ -8192,6 +8196,46 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_poll.assert_not_awaited()
 
         asyncio.run(run())
+
+    def test_failed_auto_calculation_does_not_replace_newer_screen(self):
+        async def run(failure, message_id):
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def fail_draft(*args, **kwargs):
+                started.set()
+                await release.wait()
+                raise failure
+
+            def callback(data, message_id):
+                message = self.message(67890, "")
+                message.answer.return_value = SimpleNamespace(message_id=message_id)
+                return SimpleNamespace(
+                    data=data, from_user=SimpleNamespace(id=67890),
+                    message=message, answer=AsyncMock(),
+                )
+
+            handler = self.callback_handler("on_readiness")
+            await handler(callback("rdy:automonths:sound:202611", message_id))
+            old = callback("rdy:pfree:sound:202611", message_id + 1)
+            newer = callback("rdy:automonths:sound:202612", message_id + 2)
+            with patch("bot.handlers.schedule_plan.build_draft", side_effect=fail_draft):
+                pending = asyncio.create_task(handler(old))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    await handler(newer)
+                finally:
+                    release.set()
+                    await pending
+
+            self.assertIn("Выберите месяц", newer.message.answer.await_args.args[0])
+            old.message.answer.assert_not_awaited()
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
+            for index, failure in enumerate((ValueError("Проверка"), RuntimeError("Сбой"))):
+                with self.subTest(failure=type(failure).__name__):
+                    asyncio.run(run(failure, 7100 + index * 10))
 
     def test_manual_duty_outside_team_is_available_and_saved_in_draft(self):
         from bot.excel_parser import RosterMember
@@ -9401,6 +9445,78 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ]
             self.assertEqual(len(group_messages), 1)
             self.assertIn('добавлен — <a href="tg://user?id=502">Борис</a>', group_messages[0])
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
+    def test_approval_can_reopen_after_update_policy_changes(self):
+        actor_id, chat_id = 67890, -1005555
+        month, day = "2026-12", "2026-12-13"
+        self.registry.set_group_chat(actor_id, "sound", chat_id, enabled=True)
+        plan = self.registry.import_excel_plan(
+            actor_id, "sound", month, dates=[day],
+            tasks=[{"name": "звук", "needed": 1}],
+            slots={day: {"звук": ["Алексей"]}}, days={},
+        )
+        self.registry.save_schedule_publication(
+            actor_id, "sound", plan, chat_id=chat_id, message_ids=[41],
+            thread_id=None, target_thread_id=None, publication_format="text",
+            baseline=schedule_plan.published_baseline(plan),
+        )
+        updated = self.registry.set_schedule_slots(
+            actor_id, "sound", month, {day: {"звук": ["Борис"]}},
+        )
+
+        async def run():
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202612.{schedule_plan.revision(updated)}",
+                from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            self.registry.set_schedule_publication_policy(actor_id, "sound", "update", "new")
+            stale = await self._click(
+                clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
+            )
+            self.assertIn("Изменились условия обновления графика", stale.message.answer.await_args.args[0])
+            graph = await self._click(
+                stale.message, lambda button: button.text == "⬅️ К графику", actor_id=actor_id,
+            )
+            approval = await self._click(
+                graph.message, lambda button: button.text == "✅ Утвердить изменения",
+                actor_id=actor_id,
+            )
+            self.assertIn("Выберите вид отправки", approval.message.answer.await_args.args[0])
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def delay_answer():
+                started.set()
+                await release.wait()
+
+            delayed = SimpleNamespace(
+                data=stale.data, from_user=SimpleNamespace(id=actor_id),
+                message=self.message(actor_id, ""), answer=AsyncMock(side_effect=delay_answer),
+            )
+            handler = self.callback_handler("on_readiness")
+            pending = asyncio.create_task(handler(delayed))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                newer = SimpleNamespace(
+                    data="rdy:automonths:sound:202612", from_user=SimpleNamespace(id=actor_id),
+                    message=self.message(actor_id, ""), answer=AsyncMock(),
+                )
+                newer.message.answer.return_value = SimpleNamespace(message_id=9501)
+                await handler(newer)
+            finally:
+                release.set()
+                await pending
+
+            self.assertIn("Выберите месяц", newer.message.answer.await_args.args[0])
+            delayed.message.answer.assert_not_awaited()
+            self.context.bot.send_message.assert_not_awaited()
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
