@@ -64,6 +64,8 @@ cp webapp_config.example.json webapp_config.json
 Совместимость: Python 3.10+, aiogram 3.x, APScheduler 3.x,
 openpyxl 3.1+. Raspberry Pi OS (Bookworm, 64-bit).
 
+Для переезда на другой Linux-хост используйте [сценарий аудита и клонирования test и prod](docs/HOST_MIGRATION.md).
+
 ## Управление
 
 ### Бот
@@ -124,7 +126,9 @@ public_url). Test и prod используют разные порты. Публ
 `backup` сохраняет interaction-лог. `backup-data` создаёт проверенный
 снимок SQLite, SQL-экспорта, кэша, XLSX и JSON. Снимки хранятся в
 `/mnt/external_data/reminder_bot/backups/{test|prod}/`. При отсутствии
-внешнего диска операция завершается ошибкой.
+внешнего диска операция завершается ошибкой. Для локального хранилища
+укажите абсолютный `REMINDER_BOT_BACKUP_DIR` в credentials. В нём создаются
+отдельные подкаталоги `test` и `prod`.
 
 Excel дополнительно сохраняется после проверенной загрузки в
 `backups/{test|prod}/latest-schedule.xlsx` (права 600, атомарная замена).

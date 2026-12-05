@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for an approved Reminder Bot test release
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
