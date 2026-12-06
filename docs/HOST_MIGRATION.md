@@ -447,3 +447,28 @@ cat /srv/reminder_bot/.test-deploy/installed
 целостной версии кода и окружения. Храните предыдущую копию и контролируйте свободное место.
 Каталог окружения, на который указывает текущий `test/venv`, используется
 работающим ботом.
+
+### Проверка установленного SHA после обновления
+
+Сверьте SHA текущей ветки `test` в GitHub:
+
+```bash
+gh api repos/albazrov/reminder_bot/branches/test --jq .commit.sha
+```
+
+Затем проверьте маркер релиза на каждом хосте от имени пользователя бота:
+
+```bash
+# Raspberry Pi
+cat /mnt/external_data/reminder_bot/.test-deploy/installed
+test ! -e /mnt/external_data/reminder_bot/.test-deploy/pending
+
+# Debian
+cat /srv/reminder_bot/.test-deploy/installed
+test ! -e /srv/reminder_bot/.test-deploy/pending
+```
+
+При повторной проверке схемы сначала дождитесь успеха CI открытого PR.
+Установленные SHA должны остаться прежними. После merge и успешного
+push-CI дождитесь следующего запуска cron на Pi и таймера на Debian.
+Оба маркера должны совпасть с новым SHA ветки `test`.
