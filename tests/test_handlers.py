@@ -2861,6 +2861,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             other.message.answer.return_value = SimpleNamespace(message_id=88)
             await self.callback_handler("on_service_selected")(other)
+            self.assertIn("<code>/here broadcast</code>", other.message.answer.await_args.args[0])
             group.text = "/here Звук"
             # Личный чат недоступен: ссылка на старую карточку сохраняется.
             self.context.bot.send_message.side_effect = RuntimeError("blocked")
@@ -2892,6 +2893,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(
                 self.registry.get_service("broadcast")["group_thread_id"]
             )
+
+            services = self.registry.list_services()
+            broadcast = next(service for service in services if service["id"] == "broadcast")
+            broadcast["aliases"].append("sound")
+            group.text = "/here sound"
+            group.message_thread_id = 43
+            with patch.object(self.registry, "list_services", return_value=services):
+                await handler(group)
+            self.assertEqual(self.registry.get_service("sound")["group_thread_id"], 43)
+            self.assertIsNone(self.registry.get_service("broadcast")["group_thread_id"])
 
             stranger = self.message(55555, "/here sound", chat_type="supergroup")
             stranger.chat.id = -100777
@@ -5548,7 +5559,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
     def test_shared_group_chat_is_saved_and_service_can_be_disabled(self):
         async def run():
-            command = self.message(67890, "/service_chat sound")
+            command = self.message(67890, "/service_chat broadcast")
             await self.admin_router.message.handlers[4].callback(command)
             keyboard = command.answer.await_args.kwargs["reply_markup"]
             request = keyboard.keyboard[0][0].request_chat
@@ -5559,31 +5570,31 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             shared_chat.chat_shared = SimpleNamespace(
                 request_id=request.request_id,
                 chat_id=-1002233,
-                title="Звук",
+                title="Трансляция",
                 username=None,
             )
             await self.admin_router.message.handlers[10].callback(shared_chat)
-            sound = self.registry.get_service("sound")
-            self.assertEqual(sound["group_chat_id"], -1002233)
-            self.assertTrue(sound["enabled"])
+            broadcast = self.registry.get_service("broadcast")
+            self.assertEqual(broadcast["group_chat_id"], -1002233)
+            self.assertTrue(broadcast["enabled"])
             self.assertIn(
                 "-1002233",
                 shared_chat.answer.await_args_list[0].args[0],
             )
-            self.assertIn("<code>/here sound</code>", shared_chat.answer.await_args_list[0].args[0])
+            self.assertIn("<code>/here broadcast</code>", shared_chat.answer.await_args_list[0].args[0])
 
-            disable = self.message(67890, "/service_chat sound off")
+            disable = self.message(67890, "/service_chat broadcast off")
             await self.admin_router.message.handlers[4].callback(disable)
-            self.assertTrue(self.registry.get_service("sound")["enabled"])
+            self.assertTrue(self.registry.get_service("broadcast")["enabled"])
             confirmation = SimpleNamespace(
                 data=self.callback_data_list(disable)[0],
                 from_user=SimpleNamespace(id=67890),
                 message=disable, answer=AsyncMock(),
             )
             await self.callback_handler("on_service_disable")(confirmation)
-            sound = self.registry.get_service("sound")
-            self.assertEqual(sound["group_chat_id"], -1002233)
-            self.assertFalse(sound["enabled"])
+            broadcast = self.registry.get_service("broadcast")
+            self.assertEqual(broadcast["group_chat_id"], -1002233)
+            self.assertFalse(broadcast["enabled"])
 
         asyncio.run(run())
 

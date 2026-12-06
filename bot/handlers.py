@@ -17165,11 +17165,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         if registry is None:
             return
-        bound = [
+        services_in_chat = [
             service for service in registry.list_services()
             if service["group_chat_id"] == message.chat.id
         ]
-        if not bound:
+        if not services_in_chat:
             await message.answer(
                 "К этому чату не привязано ни одно служение.", parse_mode=None
             )
@@ -17177,11 +17177,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         argument = normalized_name(
             (message.text or "").partition(" ")[2]
         )
+        bound = services_in_chat
         if argument:
             bound = [
-                service for service in bound
+                service for service in services_in_chat
+                if argument == normalized_name(service["id"])
+            ] or [
+                service for service in services_in_chat
                 if argument in {
-                    normalized_name(service["id"]),
                     normalized_name(service["name"]),
                     *(normalized_name(alias) for alias in service["aliases"]),
                 }
@@ -17189,8 +17192,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if len(bound) != 1:
             choices = ", ".join(
                 f"/here {service['id']} ({service['name']})"
-                for service in registry.list_services()
-                if service["group_chat_id"] == message.chat.id
+                for service in services_in_chat
             )
             await message.answer(
                 (
