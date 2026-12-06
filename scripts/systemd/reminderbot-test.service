@@ -1,0 +1,24 @@
+[Unit]
+Description=Reminder Bot test
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=reminderbot
+Group=reminderbot
+WorkingDirectory=/srv/reminder_bot/test
+RuntimeDirectory=reminderbot-test
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LogsDirectory=reminderbot-test
+LogsDirectoryMode=0700
+UMask=0077
+ExecCondition=/usr/bin/test ! -e /srv/reminder_bot/.test-deploy/installing
+ExecStartPre=/srv/reminder_bot/test/venv/bin/python /usr/local/lib/reminderbot/prepare_test_start.py
+ExecStart=/srv/reminder_bot/test/venv/bin/python -u /srv/reminder_bot/test/reminder_bot.py --shm-dir /run/reminderbot-test --log-dir /var/log/reminderbot-test
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

@@ -64,6 +64,8 @@ cp webapp_config.example.json webapp_config.json
 Совместимость: Python 3.10+, aiogram 3.x, APScheduler 3.x,
 openpyxl 3.1+. Raspberry Pi OS (Bookworm, 64-bit).
 
+Для переезда на другой Linux-хост используйте [сценарий аудита и клонирования test и prod](docs/HOST_MIGRATION.md).
+
 ## Управление
 
 ### Бот
@@ -124,7 +126,9 @@ public_url). Test и prod используют разные порты. Публ
 `backup` сохраняет interaction-лог. `backup-data` создаёт проверенный
 снимок SQLite, SQL-экспорта, кэша, XLSX и JSON. Снимки хранятся в
 `/mnt/external_data/reminder_bot/backups/{test|prod}/`. При отсутствии
-внешнего диска операция завершается ошибкой.
+внешнего диска операция завершается ошибкой. Для локального хранилища
+укажите абсолютный `REMINDER_BOT_BACKUP_DIR` в credentials. В нём создаются
+отдельные подкаталоги `test` и `prod`.
 
 Excel дополнительно сохраняется после проверенной загрузки в
 `backups/{test|prod}/latest-schedule.xlsx` (права 600, атомарная замена).
@@ -442,9 +446,10 @@ SHM_DIR=/dev/shm/reminder_bot/test LOG_DIR=/dev/shm/reminder_bot/test/logs ./man
 изменения и синхронизируйте `dev` с `origin/dev`. Не отправляйте напрямую
 изменения в `test` или `main`.
 
-1. PR `dev → test` запускает тесты и, если проверки успешны, развёртывание
-   на self-hosted runner в `/mnt/external_data/reminder_bot/test`.
-2. Проверьте работу тестового бота.
+1. PR `dev → test` запускает CI. После merge и успешной проверки SHA
+   ветки `test` Raspberry Pi и Debian забирают этот релиз.
+2. Проверьте установленный SHA и работу бота на обоих тестовых хостах.
+   [Инструкция по деплою test](docs/HOST_MIGRATION.md#защищённый-деплой-test-на-raspberry-pi-и-debian).
 3. Для выпуска создаётся PR `test → main`; push в `main` запускает prod
    deploy в `/home/pi/app/reminder_bot/prod`.
 

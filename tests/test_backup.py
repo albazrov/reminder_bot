@@ -74,6 +74,25 @@ class BackupManagerTest(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_configured_local_backup_directory_allows_unmounted_storage(self):
+        local_backup = self.root / "backup"
+        (self.root / "reminder_bot_credentials.env").write_text(
+            f"REMINDER_BOT_BACKUP_DIR={local_backup}\n", encoding="utf-8"
+        )
+        with patch("bot.config.PROJECT_DIR", self.root):
+            manager = BackupManager(
+                "test",
+                self.shm_dir,
+                ZoneInfo("Europe/Moscow"),
+                logging.getLogger("test.backup"),
+                mount_point=self.root / "unmounted",
+                registry_path=self.database,
+            )
+
+        snapshot = asyncio.run(manager.create_snapshot("test"))
+        self.assertEqual(snapshot.parent, local_backup / "test")
+        manager.restore_snapshot(snapshot)
+
     @staticmethod
     def _write_workbook(path):
         now = datetime.now(ZoneInfo("Europe/Moscow")).date()
