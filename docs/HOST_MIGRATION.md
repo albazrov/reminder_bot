@@ -150,10 +150,12 @@ YANDEX_PUBLIC_URL=...
 REMINDER_BOT_BACKUP_DIR=/srv/reminder_bot/backup
 ```
 
-Установите unit из `scripts/systemd/reminderbot-test.service` и включите его
-после заполнения конфигурации:
+После заполнения конфигурации установите вспомогательный скрипт проверки
+PID и unit. Сервис вызывает скрипт перед запуском бота:
 
 ```bash
+sudo install -d -m 755 /usr/local/lib/reminderbot
+sudo install -m 755 scripts/prepare_test_start.py /usr/local/lib/reminderbot/
 sudo install -m 644 scripts/systemd/reminderbot-test.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now reminderbot-test.service

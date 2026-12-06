@@ -102,10 +102,14 @@ filters=(
 database=$(
     cd -- "$target"
     ./venv/bin/python - <<'PYCODE'
+from os.path import abspath
+from pathlib import Path
+
 from bot.config import service_registry_path
 
-path = service_registry_path().absolute()
-if path.resolve(strict=True) != path or not path.is_file() or "\n" in str(path):
+configured = service_registry_path()
+path = Path(abspath(configured))
+if configured.resolve(strict=True) != path or not path.is_file() or "\n" in str(path):
     raise SystemExit("Путь к SQLite должен указывать на обычный файл без ссылок")
 print(path)
 PYCODE
