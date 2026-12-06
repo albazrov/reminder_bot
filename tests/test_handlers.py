@@ -2852,6 +2852,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             card.message.answer.return_value = SimpleNamespace(message_id=77)
             await self.callback_handler("on_service_selected")(card)
+            self.assertIn("<code>/here sound</code>", card.message.answer.await_args.args[0])
             other = SimpleNamespace(
                 data="service:service_settings:broadcast",
                 from_user=SimpleNamespace(id=67890),
@@ -5569,6 +5570,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "-1002233",
                 shared_chat.answer.await_args_list[0].args[0],
             )
+            self.assertIn("<code>/here sound</code>", shared_chat.answer.await_args_list[0].args[0])
 
             disable = self.message(67890, "/service_chat sound off")
             await self.admin_router.message.handlers[4].callback(disable)
@@ -9960,6 +9962,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             command = self.message(24680, "/service_chat sound -100555 on")
             await self.message_handler("on_service_chat")(command)
+            self.assertIn("<code>/here sound</code>", command.answer.await_args.args[0])
             self.assertEqual(
                 self.registry.get_service("sound")["group_chat_id"], -100555
             )
