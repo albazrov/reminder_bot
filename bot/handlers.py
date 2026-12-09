@@ -2067,55 +2067,62 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def show_excel_schedule(
         message: Message, actor_id: int, service: dict,
         notice: str | None = None,
-        *, publication_month: str | None = None,
+        *, publication_month: str | None = None, owns_screen=None,
     ) -> None:
-        """«📊 График Excel» (решение 15): откуда график месяцев, загрузка
-        графика из Excel в бот, сверка «кто не привязан»."""
+        """Выбор листа Excel, сверка привязок и отправка после импорта."""
         registry = service_registry()
         service_id = service["id"]
         lines = [f"📥 {service_label(service)} › График › Загрузить с диска", ""]
-        rows = []
+        month_buttons = []
+        imported_plan = None
         for year, month in excel_months():
-            plan = registry.get_schedule_plan(service_id, f"{year:04d}-{month:02d}")
+            key = f"{year:04d}-{month:02d}"
+            plan = registry.get_schedule_plan(service_id, key)
+            if key == publication_month:
+                imported_plan = plan
             title = month_title(year, month)
             lines.append(f"🗓 {title}: {plan_source_line(plan)}")
-            rows.append([InlineKeyboardButton(
-                text=f"📥 Загрузить: {title}"[:60],
+            month_buttons.append(InlineKeyboardButton(
+                text=title.split()[0].capitalize(),
                 callback_data=f"xls:load:{service_id}:{year:04d}{month:02d}",
-            )])
+            ))
+        rows = [month_buttons]
         lines += [
             "",
-            "ℹ️ График месяца готовится в Excel или опросом в боте. "
-            "«📥 Загрузить» — бот прочитает лист месяца и покажет график; "
-            "после «✅ Подтвердить» он станет итоговым графиком в боте: "
-            "по нему напоминания и замены, править — в «📅 График». Вернуть "
-            "график по опросу — «🔄 Пересчитать» там же и «✅ Утвердить».",
+            "Выберите месяц, чтобы прочитать лист Excel и проверить график.",
         ]
         if notice:
             lines = [notice, ""] + lines
-        if publication_month is not None:
-            service = registry.get_service(service_id) or service
-            lines += ["", "График сохранён. Если нужно, выберите вид отправки в чат."]
+        help_arg = "-"
+        if (
+            imported_plan and imported_plan["approved"] and imported_plan["source"] == "excel"
+            and service.get("enabled", True) and service.get("group_chat_id")
+        ):
+            help_arg = publication_month.replace("-", "")
+            year, month = map(int, publication_month.split("-"))
+            lines += ["", f"Выберите вид отправки графика на {month_title(year, month)}."]
             mode = service.get("schedule_publication_format", "text")
             rows.append([
                 publication_button(
                     ("✅ " if choice == mode else "") + label, choice, service_id,
-                    publication_month.replace("-", ""),
+                    help_arg,
                 )
                 for choice, label in schedule_send_actions.items()
             ])
         rows.append([InlineKeyboardButton(
-            text="🔄 Сверить: кто не привязан",
+            text="У кого нет тг",
             callback_data=f"service:service_sync:{service_id}",
         )])
-        rows.append([InlineKeyboardButton(
-            text="⬅️ К графику",
-            callback_data=f"rdy:month:{service_id}",
-        )])
+        rows.append([
+            readiness_button("⬅️ Назад", "month", service_id),
+            InlineKeyboardButton(text="❓ Справка", callback_data=f"xls:help:{service_id}:{help_arg}"),
+        ])
         await _send_dialog(
             message, "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keyboard_limit=sum(len(row) for row in rows),
+            _dialog_keep_rows=True, _dialog_add_button_icons=False,
+            _dialog_guard=owns_screen,
             parse_mode=None,
         )
 
@@ -10712,9 +10719,40 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
         message = callback.message
+        dialog_owner = None
+        if action in {"help", "menu"}:
+            dialog_owner = SimpleNamespace(
+                pending=pending_inputs.get(actor_id),
+                screen=(nav_state.get(actor_id) or {}).get("screen"),
+            )
+            source_id = getattr(message, "message_id", None)
+            if source_id is not None and source_id != dialog_owner.screen:
+                await _answer_callback(callback, "⚠️ Откройте экран загрузки заново.")
+                return
         await _answer_callback(callback)
         await clean_previous_menu(message, debug)
         try:
+            if action == "help":
+                await _send_dialog(
+                    message,
+                    f"❓ {service_label(service)} › График › Загрузить с диска › Справка\n\n"
+                    "Выберите месяц и проверьте график с листа Excel. После подтверждения "
+                    "бот использует его для напоминаний и замен.\n\n"
+                    "«Текстом» и «Картинкой» открывают предпросмотр перед отправкой в чат. "
+                    "«У кого нет тг» открывает сверку привязок.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="⬅️ Назад", callback_data=f"xls:menu:{service_id}:{arg}"),
+                    ]]),
+                    _dialog_guard=lambda: owns_plan_screen(actor_id, dialog_owner),
+                )
+                return
+            if action == "menu":
+                publication_month = f"{arg[:4]}-{arg[4:]}" if re.fullmatch(r"\d{6}", arg) else None
+                await show_excel_schedule(
+                    message, actor_id, service, publication_month=publication_month,
+                    owns_screen=lambda: owns_plan_screen(actor_id, dialog_owner),
+                )
+                return
             if action == "load" and re.fullmatch(r"\d{6}", arg):
                 await clean_and_clear_pending_actor(actor_id)
                 year, month = int(arg[:4]), int(arg[4:])
