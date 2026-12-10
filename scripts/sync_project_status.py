@@ -1,5 +1,6 @@
 """Synchronize the existing issue rows in the reminder_bot release project."""
 
+import argparse
 import json
 import os
 import re
@@ -13,6 +14,7 @@ PROJECT_NUMBER = 3
 REPO_URL = f"https://github.com/{REPOSITORY}"
 PULL_FIELDS = "number,url,state,isDraft,baseRefName,headRefOid,mergeCommit,headRepositoryOwner,headRepository,body,statusCheckRollup"
 DEPLOY_JOB = "Развертывание тестовой или рабочей версии"
+PROD_DEPLOY_JOB = "Развертывание prod"
 DEPLOY_STEP = "Развертывание и запуск бота"
 DEPLOY_WORKFLOW = "CI/CD бота-напоминателя"
 BOT = "coderabbitai[bot]"
@@ -241,7 +243,7 @@ def review_status(number):
 
 
 def deployment_result(run, jobs):
-    job = next((job for job in jobs if job["name"] == DEPLOY_JOB), None)
+    job = next((job for job in jobs if job["name"] in {DEPLOY_JOB, PROD_DEPLOY_JOB}), None)
     if not job or job["conclusion"] == "skipped":
         return None
     step = next((step for step in job["steps"] if step["name"] == DEPLOY_STEP), None)
@@ -287,6 +289,8 @@ def includes_commit(commit, deployed):
         ["git", "merge-base", "--is-ancestor", commit, deployed], capture_output=True,
         check=False, timeout=15,
     )
+    if result.returncode not in {0, 1}:
+        print(f"Не удалось сверить историю {commit} → {deployed}. Обновите checkout.", flush=True)
     return result.returncode == 0
 
 
@@ -386,7 +390,48 @@ def associated_pull(discovered, stored, base):
     return None
 
 
-def changes_for(rows):
+def verified_test_run(run_id, raspberry, debian):
+    if raspberry == debian:
+        raise RuntimeError("Укажите отдельные SSH-подключения для обоих серверов")
+    run = gh(
+        "api", f"repos/{REPOSITORY}/actions/runs/{run_id}",
+    )
+    if (run["head_branch"], run["event"], run["path"], run["status"], run["conclusion"]) != (
+        "test", "push", ".github/workflows/deploy.yml", "completed", "success",
+    ) or run["head_repository"]["full_name"] != REPOSITORY:
+        raise RuntimeError("Запуск не подтверждает релизный CI ветки test")
+    sha = run["head_sha"]
+    if not SHA.fullmatch(sha) or not any(
+        job["name"] == "Модульные тесты" and job["conclusion"] == "success"
+        for job in run_jobs(run_id)
+    ):
+        raise RuntimeError("Для указанного SHA не подтверждены модульные тесты")
+    hosts = (
+        (raspberry, "pi", "/mnt/external_data/reminder_bot", (
+            'cd -- "$root/test" && SHM_DIR=/dev/shm/reminder_bot/test ./manage.sh status >/dev/null'
+        )),
+        (debian, "reminderbot", "/srv/reminder_bot", "systemctl is-active --quiet reminderbot-test.service"),
+    )
+    for host, account, root, status in hosts:
+        if host.startswith("-") or any(char.isspace() for char in host):
+            raise RuntimeError("Некорректный SSH-адрес тестового хоста")
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+             "-o", "ConnectTimeout=10", host,
+             f'root={root}; state="$root/.test-deploy"; '
+             f'test "$(id -un)" = {account} && test ! -e "$state/pending" && '
+             f'{status} && cat "$state/installed" && '
+             'test ! -e "$state/pending"'],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        if result.returncode or result.stdout.strip() != sha:
+            raise RuntimeError(f"На {host} не подтверждён установленный test {sha}")
+    if gh("api", f"repos/{REPOSITORY}/branches/test")["commit"]["sha"] != sha:
+        raise RuntimeError("Ветка test изменилась во время проверки хостов")
+    return {"databaseId": run_id, "headSha": sha, "url": run["html_url"]}
+
+
+def changes_for(rows, verified_test=None):
     matches = discover_linked_pulls()
     test_runs = environment_runs("dev", "pull_request")
     prod_runs = environment_runs("main", "push")
@@ -412,9 +457,14 @@ def changes_for(rows):
             })
             if not implementation:
                 values["PR реализации"] = ""
-        values.update(deployment_update(
-            implementation, test_runs, test_url, test_status,
-        ))
+        candidates = test_runs
+        if verified_test and implementation and implementation["state"] == "MERGED":
+            candidates = [(verified_test, "Развёрнут"), *test_runs]
+        test_evidence = deployment_update(implementation, candidates, test_url, test_status)
+        if (verified_test and test_evidence.get("Запуск test") == verified_test["url"]
+                and test_url != verified_test["url"]):
+            invalidations.setdefault("Деплой в test", "Не сверено")
+        values.update(test_evidence)
         prod_url = current.get("Запуск прод")
         if prod_number != stored_prod:
             prod_url = None
@@ -443,14 +493,24 @@ def changes_for(rows):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-test", nargs=3, metavar=("RUN_ID", "RASPBERRY_SSH", "DEBIAN_SSH"),
+                        help="подтвердить установленный test по SSH и сверить релизный CI")
+    args = parser.parse_args()
     dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
     if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("PROJECT_SYNC_TOKEN"):
         raise RuntimeError("Set the PROJECT_SYNC_TOKEN repository secret")
+    evidence = None
+    if args.verify_test:
+        run_id, raspberry, debian = args.verify_test
+        if not re.fullmatch(r"[1-9][0-9]*", run_id):
+            parser.error("--verify-test требует числовой RUN_ID")
+        evidence = verified_test_run(int(run_id), raspberry, debian)
     project, rows = get_project()
     print(f"{project['title']} (#{PROJECT_NUMBER}): {len(rows)} issues", flush=True)
     fields = {field["name"]: field for field in project["fields"]["nodes"] if field}
     plans = []
-    for number, item_id, name, value in changes_for(rows):
+    for number, item_id, name, value in changes_for(rows, verified_test=evidence):
         field = fields[name]
         if "options" in field:
             option = next(option["id"] for option in field["options"] if option["name"] == value)

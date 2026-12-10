@@ -1126,7 +1126,7 @@ class BackupManager:
                 raise RuntimeError("Кэш состояния имеет неверный формат")
         with closing(
             sqlite3.connect(
-                f"file:{snapshot / 'database.sqlite3'}?mode=ro", uri=True
+                f"{(snapshot / 'database.sqlite3').absolute().as_uri()}?mode=ro", uri=True
             )
         ) as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
