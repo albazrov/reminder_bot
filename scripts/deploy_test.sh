@@ -88,6 +88,16 @@ require_clear
 "$python" "$here/test_release.py" --expected "$sha" >/dev/null
 stopped || { echo 'Сначала штатно остановите test.' >&2; exit 1; }
 
+# Match the interpreter fallbacks of the already deployed manage.sh.
+bot_python=$python
+for candidate in "$target/venv/bin/python3" "$target/.venv/bin/python3" \
+    /home/pi/.venv/bin/python3 "$HOME/.venv/bin/python3"; do
+    if [[ -x "$candidate" ]]; then
+        bot_python=$candidate
+        break
+    fi
+done
+
 # Одинаковые исключения при сохранении старого кода и установке нового.
 filters=(
     --exclude='/.git' --exclude='/.env' --exclude='/.env.*'
@@ -101,7 +111,7 @@ filters=(
 # Pin the same database used by the running instance, even for custom paths.
 database=$(
     cd -- "$target"
-    ./venv/bin/python - <<'PYCODE'
+    "$bot_python" - <<'PYCODE'
 from os.path import abspath
 from pathlib import Path
 
@@ -114,22 +124,54 @@ if configured.resolve(strict=True) != path or not path.is_file() or "\n" in str(
 print(path)
 PYCODE
 )
-if [[ "$database" == "$target/"* ]]; then
-    relative=${database#"$target/"}
-    if [[ "$relative" == *[\*\?\[\\]* ]]; then
-        echo 'Путь к SQLite содержит управляющие символы rsync.' >&2
+exclude_runtime_path() {
+    local path=$1 relative suffix
+    shift
+    [[ -n "$path" ]] || return 0
+    if [[ "$path" == "$target" ]]; then
+        echo 'Каталог данных совпадает с каталогом релиза.' >&2
         exit 1
     fi
-    for suffix in '' -wal -shm -journal; do
+    [[ "$path" == "$target/"* ]] || return 0
+    relative=${path#"$target/"}
+    if [[ "$relative" == *[\*\?\[\\]* || "$relative" == *$'\n'* ]]; then
+        echo 'Путь к данным содержит управляющие символы rsync.' >&2
+        exit 1
+    fi
+    for suffix in "$@"; do
         filters+=("--exclude=/$relative$suffix")
     done
-fi
+}
+exclude_runtime_path "$database" '' -wal -shm -journal
+
+# Read the new release's backup setting against the live configuration.
+# Protect both an in-tree link and its referent inside the checkout.
+backup_paths=$(
+    cd -- "$release/source"
+    "$release/venv/bin/python" - "$target" <<'PYCODE'
+import sys
+from pathlib import Path
+
+from bot import config
+
+config.PROJECT_DIR = Path(sys.argv[1])
+directory = config.backup_directory()
+if directory is not None:
+    for path in dict.fromkeys((directory, directory.resolve())):
+        if "\n" in str(path):
+            raise SystemExit("Недопустимый путь к каталогу резервных копий")
+        print(path)
+PYCODE
+)
+while IFS= read -r backup_path; do
+    exclude_runtime_path "$backup_path" ''
+done <<< "$backup_paths"
 rollback=$(mktemp -d "$state/rollback.XXXXXX")
 mkdir "$rollback/source"
 rsync -a "${filters[@]}" -- "$target/" "$rollback/source/"
 (
     cd -- "$target"
-    ./venv/bin/python - "$database" "$rollback/database.sqlite3" <<'PY'
+    "$bot_python" - "$database" "$rollback/database.sqlite3" <<'PY'
 import sqlite3
 import sys
 from contextlib import closing
@@ -148,7 +190,9 @@ PY
 printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending"
 touch "$state/installing"
 rsync -a --checksum --delete "${filters[@]}" -- "$release/source/" "$target/"
-mv -T -- "$target/venv" "$rollback/venv"
+if [[ -e "$target/venv" || -L "$target/venv" ]]; then
+    mv -T -- "$target/venv" "$rollback/venv"
+fi
 ln -s -- "$release/venv" "$target/venv"
 rm -- "$state/installing"
 printf 'Установлен код %s. Копия для отката: %s\n' "$sha" "$rollback"

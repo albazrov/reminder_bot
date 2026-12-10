@@ -1,4 +1,5 @@
 import unittest
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from scripts import sync_project_status as sync
@@ -112,6 +113,27 @@ class ProjectStatusSyncTests(unittest.TestCase):
         job["conclusion"] = "failure"
         job["steps"][0]["conclusion"] = "failure"
         self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+        job["name"] = sync.PROD_DEPLOY_JOB
+        self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+        job["conclusion"] = job["steps"][0]["conclusion"] = "success"
+        self.assertEqual(sync.deployment_result(run, [job]), "Развёрнут")
+
+    @patch.object(sync, "run_jobs", return_value=[{"name": "Модульные тесты", "conclusion": "success"}])
+    @patch.object(sync.subprocess, "run")
+    @patch.object(sync, "gh")
+    def test_verified_test_requires_both_hosts_on_the_same_sha(self, gh, ssh, jobs):
+        sha = "a" * 40
+        url = f"{sync.REPO_URL}/actions/runs/50"
+        run = {"head_branch": "test", "event": "push", "path": ".github/workflows/deploy.yml",
+               "status": "completed", "conclusion": "success", "head_sha": sha, "html_url": url,
+               "head_repository": {"full_name": sync.REPOSITORY}}
+        gh.side_effect = [run, {"commit": {"sha": sha}}, run]
+        installed = CompletedProcess([], 0, stdout=f"{sha}\n")
+        ssh.side_effect = [installed, installed, installed, CompletedProcess([], 1, stdout="")]
+        self.assertEqual(sync.verified_test_run(50, "pi", "debian"),
+                         {"databaseId": 50, "headSha": sha, "url": url})
+        with self.assertRaisesRegex(RuntimeError, "debian"):
+            sync.verified_test_run(50, "pi", "debian")
 
     @patch.object(sync, "saved_deployment", return_value=None)
     @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: commit == deployed)
