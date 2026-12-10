@@ -159,6 +159,10 @@ def _status_text(text: str, icon: str) -> str:
     return f"{icon} {text}"
 
 
+def _service_topic_hint(service_id: str) -> str:
+    return f"🧵 Чтобы выбрать тему, отправьте в ней {ui_code(f'/here {service_id}')}."
+
+
 def _telegram_text_chunks(text: str, limit: int = 4000) -> list[str]:
     chunks = []
     current = []
@@ -1351,7 +1355,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines.append(
                 f"🧵 Тема · {ui_code(thread_id)}"
                 if thread_id
-                else "🧵 Тема · общая (/here в нужной теме — сменить)"
+                else f"🧵 Тема · общая ({ui_code(f'/here {service_id}')} в нужной теме — сменить)"
             )
         lines.append(f"⏰ Напоминания групп · {reminders_status}")
         now = datetime.now(context.timezone)
@@ -13890,7 +13894,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
             if service_id == "assembly":
                 context.group_chat_id = chat_id
-            return "Групповой чат и статус служения сохранены."
+            return f"Групповой чат и статус служения сохранены.\n\n{_service_topic_hint(service_id)}"
 
         await run_registry_command(message, update_chat)
 
@@ -15524,7 +15528,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             f"✅ Чат сохранён · {title}\n"
             f"📡 ID чата · {ui_code(shared_chat.chat_id)}\n"
-            "🟢 Служение включено",
+            f"🟢 Служение включено\n\n{_service_topic_hint(pending[2])}",
             parse_mode=None,
             reply_markup=ReplyKeyboardRemove(),
         )
@@ -17161,11 +17165,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         if registry is None:
             return
-        bound = [
+        services_in_chat = [
             service for service in registry.list_services()
             if service["group_chat_id"] == message.chat.id
         ]
-        if not bound:
+        if not services_in_chat:
             await message.answer(
                 "К этому чату не привязано ни одно служение.", parse_mode=None
             )
@@ -17173,11 +17177,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         argument = normalized_name(
             (message.text or "").partition(" ")[2]
         )
+        bound = services_in_chat
         if argument:
             bound = [
-                service for service in bound
+                service for service in services_in_chat
+                if argument == normalized_name(service["id"])
+            ] or [
+                service for service in services_in_chat
                 if argument in {
-                    normalized_name(service["id"]),
                     normalized_name(service["name"]),
                     *(normalized_name(alias) for alias in service["aliases"]),
                 }
@@ -17185,8 +17192,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if len(bound) != 1:
             choices = ", ".join(
                 f"/here {service['id']} ({service['name']})"
-                for service in registry.list_services()
-                if service["group_chat_id"] == message.chat.id
+                for service in services_in_chat
             )
             await message.answer(
                 (
@@ -18216,7 +18222,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 if service_id == "assembly":
                     context.group_chat_id = chat_id
-                response = "Групповой чат и статус служения сохранены."
+                response = f"Групповой чат и статус служения сохранены.\n\n{_service_topic_hint(service_id)}"
             elif operation == "service_contact":
                 step = pending.get("step")
                 if text == CONTACT_BACK_TEXT and step in {

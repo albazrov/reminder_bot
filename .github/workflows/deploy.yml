@@ -12,6 +12,7 @@ on:
       - main
   push:
     branches:
+      - test
       - main
 
 permissions:
@@ -42,18 +43,12 @@ jobs:
         run: python -m unittest discover -s tests
 
   deploy:
-    name: Развертывание тестовой или рабочей версии
+    name: Развертывание prod
     needs: unit-tests
-    if: >-
-      (github.event_name == 'pull_request' &&
-       github.base_ref == 'test' &&
-       github.head_ref == 'dev' &&
-       !github.event.pull_request.draft &&
-       github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, raspberry]
     concurrency:
-      group: reminder-bot-deploy-${{ github.event_name == 'pull_request' && github.base_ref || github.ref }}
+      group: reminder-bot-deploy-refs/heads/main
       cancel-in-progress: false
     steps:
       - name: Получение версии для развертывания
@@ -67,22 +62,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            if [ "$GITHUB_BASE_REF" != "test" ] || [ "$GITHUB_HEAD_REF" != "dev" ]; then
-              echo "В тестовое окружение можно развернуть только PR из dev в test." >&2
-              exit 1
-            fi
-            TARGET_DIR="/mnt/external_data/reminder_bot/test"
-            SHM_DIR="/dev/shm/reminder_bot/test"
-            echo "Развертывается проверяемый commit из dev в тестовое окружение."
-          elif [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            TARGET_DIR="/home/pi/app/reminder_bot/prod"
-            SHM_DIR="/dev/shm/reminder_bot/prod"
-            echo "Развертывается commit из main в рабочее окружение."
-          else
-            echo "Неподдерживаемое событие развертывания: $GITHUB_EVENT_NAME $GITHUB_REF" >&2
-            exit 1
-          fi
+          TARGET_DIR="/home/pi/app/reminder_bot/prod"
+          SHM_DIR="/dev/shm/reminder_bot/prod"
           LOG_DIR="$SHM_DIR"
 
           mkdir -p "$TARGET_DIR"

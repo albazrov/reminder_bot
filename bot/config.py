@@ -134,6 +134,23 @@ def load_timezone() -> ZoneInfo:
     )
 
 
+def backup_directory() -> Path | None:
+    env_path = _first_existing(
+        PROJECT_DIR / "reminder_bot_credentials.env",
+        PROJECT_DIR / "credentials.env",
+    )
+    file_data = _parse_env_file(env_path) if env_path else {}
+    value = file_data.get("REMINDER_BOT_BACKUP_DIR") or os.environ.get(
+        "REMINDER_BOT_BACKUP_DIR"
+    )
+    if not value:
+        return None
+    directory = Path(value)
+    if not directory.is_absolute() or ".." in directory.parts or directory == Path("/"):
+        raise ValueError("REMINDER_BOT_BACKUP_DIR должен быть абсолютным путём к каталогу")
+    return directory
+
+
 def service_registry_path() -> Path:
     env_path = _first_existing(
         PROJECT_DIR / "reminder_bot_credentials.env",

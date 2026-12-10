@@ -1,0 +1,8 @@
+[Unit]
+Description=Install approved Reminder Bot test release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/lib/reminderbot/refresh_test_debian.sh

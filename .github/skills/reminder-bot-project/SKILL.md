@@ -49,9 +49,9 @@ Raspberry Pi specifics:
 
 - Test and prod have separate directories, configs, databases and tokens.
 - `.github/workflows/deploy.yml` uses the self-hosted runner
-  `[self-hosted, raspberry]`: a PR with head `dev` and base `test` deploys to
-  **test**; a push to `main` deploys to **prod**. A PR from another head into
-  `test` does not trigger the test deployment.
+  `[self-hosted, raspberry]` for **prod** on a push to `main`. Test hosts pull
+  the protected `test` SHA after an authorized merge and successful push CI.
+  See `docs/HOST_MIGRATION.md` for the Raspberry Pi cron and Debian timer.
 - Never edit files on the Pi by hand; fix in `dev` and ship through a PR.
 
 ## Git flow and the local `dev` branch
@@ -80,12 +80,11 @@ Raspberry Pi specifics:
 - After fixing a bug and passing local tests, review the complete fix diff,
   commit and push it to `dev`, and check CI and review findings on the PR for
   the pushed commit. Use the existing `dev → test` PR or open one if needed.
-  Opening or updating this PR triggers automatic deployment to `test`.
-  The standing bug-fix workflow authorizes this automatic test deployment.
+  Opening or updating this PR runs CI. After an authorized merge and successful
+  push CI on `test`, both test hosts pull the same approved SHA.
   Keep unrelated local changes outside the commit.
 - For changes outside the bug-fix workflow, commit and push only on explicit
-  request. Opening a PR that triggers a test deployment also requires an
-  explicit request outside the bug-fix workflow.
+  request.
 - Merge PRs, run manual deployments or restarts, and deploy to production
   only when the user explicitly asks. Approval for a previous release
   applies only to that release.

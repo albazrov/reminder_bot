@@ -1,4 +1,5 @@
 import unittest
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from scripts import sync_project_status as sync
@@ -112,6 +113,48 @@ class ProjectStatusSyncTests(unittest.TestCase):
         job["conclusion"] = "failure"
         job["steps"][0]["conclusion"] = "failure"
         self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+        job["name"] = sync.PROD_DEPLOY_JOB
+        self.assertEqual(sync.deployment_result(run, [job]), "Ошибка")
+        job["conclusion"] = job["steps"][0]["conclusion"] = "success"
+        self.assertEqual(sync.deployment_result(run, [job]), "Развёрнут")
+
+    @patch.object(sync, "run_jobs", return_value=[{"name": "Модульные тесты", "conclusion": "success"}])
+    @patch.object(sync.subprocess, "run")
+    @patch.object(sync, "gh")
+    def test_verified_test_requires_both_hosts_on_the_same_sha(self, gh, ssh, jobs):
+        sha = "a" * 40
+        url = f"{sync.REPO_URL}/actions/runs/50"
+        run = {"head_branch": "test", "event": "push", "path": ".github/workflows/deploy.yml",
+               "status": "completed", "conclusion": "success", "head_sha": sha, "html_url": url,
+               "head_repository": {"full_name": sync.REPOSITORY}}
+        gh.side_effect = [run, {"commit": {"sha": sha}}, run]
+        installed = CompletedProcess([], 0, stdout=f"{sha}\n")
+        ssh.side_effect = [installed, installed, installed, CompletedProcess([], 1, stdout="")]
+        self.assertEqual(sync.verified_test_run(50, "pi", "debian"),
+                         {"databaseId": 50, "headSha": sha, "url": url})
+        self.assertIn('test "$(id -un)" = pi', ssh.call_args_list[0].args[0][-1])
+        self.assertIn('test "$(id -un)" = reminderbot', ssh.call_args_list[1].args[0][-1])
+        with self.assertRaisesRegex(RuntimeError, "debian"):
+            sync.verified_test_run(50, "pi", "debian")
+        with self.assertRaisesRegex(RuntimeError, "отдельные"):
+            sync.verified_test_run(50, "pi", "pi")
+
+    @patch.object(sync, "saved_deployment", return_value=None)
+    @patch.object(sync, "review_status", return_value="Без замечаний")
+    @patch.object(sync, "get_pull")
+    @patch.object(sync, "environment_runs", return_value=[])
+    @patch.object(sync, "discover_linked_pulls", return_value={})
+    def test_verified_test_clears_previous_status_before_replacing_run(self, discover, runs, get_pull, review, saved):
+        sha = "a" * 40
+        get_pull.return_value = {"number": 130, "state": "MERGED", "baseRefName": "test",
+                                 "headRefOid": "b" * 40, "mergeCommit": {"oid": sha}}
+        evidence = {"databaseId": 51, "headSha": sha, "url": f"{sync.REPO_URL}/actions/runs/51"}
+        current = {"PR реализации": sync.project_pull_link(130), "Деплой в test": "Ошибка",
+                   "Запуск test": f"{sync.REPO_URL}/actions/runs/50"}
+        actual = [(field, value) for _, _, field, value in sync.changes_for([(131, "id", current)], evidence)
+                  if field in {"Деплой в test", "Запуск test"}]
+        self.assertEqual(actual, [("Деплой в test", "Не сверено"), ("Запуск test", evidence["url"]),
+                                  ("Деплой в test", "Развёрнут")])
 
     @patch.object(sync, "saved_deployment", return_value=None)
     @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: commit == deployed)

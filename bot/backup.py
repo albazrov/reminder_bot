@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, TypeVar
 from zoneinfo import ZoneInfo
 
-from .config import service_registry_path
+from .config import backup_directory, service_registry_path
 from .excel_parser import parse_people, parse_schedule
 from .secure_fs import open_private_directory
 
@@ -242,7 +242,7 @@ class BackupManager:
         timezone: ZoneInfo,
         logger: logging.Logger,
         *,
-        backup_base: Path = BACKUP_BASE,
+        backup_base: Path | None = None,
         mount_point: Path = BACKUP_MOUNT,
         require_mount: bool = True,
         debounce_seconds: int = 600,
@@ -254,9 +254,10 @@ class BackupManager:
         self.shm_dir = shm_dir
         self.timezone = timezone
         self.logger = logger
-        self.backup_base = backup_base
+        configured_directory = backup_directory() if backup_base is None else None
+        self.backup_base = backup_base or configured_directory or BACKUP_BASE
         self.mount_point = mount_point
-        self.require_mount = require_mount
+        self.require_mount = require_mount and configured_directory is None
         self.debounce_seconds = debounce_seconds
         self.registry_path = registry_path or service_registry_path()
         self._debounce_handle: asyncio.TimerHandle | None = None
@@ -1125,7 +1126,7 @@ class BackupManager:
                 raise RuntimeError("Кэш состояния имеет неверный формат")
         with closing(
             sqlite3.connect(
-                f"file:{snapshot / 'database.sqlite3'}?mode=ro", uri=True
+                f"{(snapshot / 'database.sqlite3').absolute().as_uri()}?mode=ro", uri=True
             )
         ) as connection:
             result = connection.execute("PRAGMA integrity_check").fetchone()
