@@ -132,8 +132,12 @@ class ProjectStatusSyncTests(unittest.TestCase):
         ssh.side_effect = [installed, installed, installed, CompletedProcess([], 1, stdout="")]
         self.assertEqual(sync.verified_test_run(50, "pi", "debian"),
                          {"databaseId": 50, "headSha": sha, "url": url})
+        self.assertIn('test "$(id -un)" = pi', ssh.call_args_list[0].args[0][-1])
+        self.assertIn('test "$(id -un)" = reminderbot', ssh.call_args_list[1].args[0][-1])
         with self.assertRaisesRegex(RuntimeError, "debian"):
             sync.verified_test_run(50, "pi", "debian")
+        with self.assertRaisesRegex(RuntimeError, "отдельные"):
+            sync.verified_test_run(50, "pi", "pi")
 
     @patch.object(sync, "saved_deployment", return_value=None)
     @patch.object(sync, "review_status", return_value="Без замечаний")

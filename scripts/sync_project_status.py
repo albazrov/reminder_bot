@@ -391,6 +391,8 @@ def associated_pull(discovered, stored, base):
 
 
 def verified_test_run(run_id, raspberry, debian):
+    if raspberry == debian:
+        raise RuntimeError("Укажите отдельные SSH-подключения для обоих серверов")
     run = gh(
         "api", f"repos/{REPOSITORY}/actions/runs/{run_id}",
     )
@@ -405,19 +407,20 @@ def verified_test_run(run_id, raspberry, debian):
     ):
         raise RuntimeError("Для указанного SHA не подтверждены модульные тесты")
     hosts = (
-        (raspberry, "/mnt/external_data/reminder_bot", (
+        (raspberry, "pi", "/mnt/external_data/reminder_bot", (
             'cd -- "$root/test" && SHM_DIR=/dev/shm/reminder_bot/test ./manage.sh status >/dev/null'
         )),
-        (debian, "/srv/reminder_bot", "systemctl is-active --quiet reminderbot-test.service"),
+        (debian, "reminderbot", "/srv/reminder_bot", "systemctl is-active --quiet reminderbot-test.service"),
     )
-    for host, root, status in hosts:
+    for host, account, root, status in hosts:
         if host.startswith("-") or any(char.isspace() for char in host):
             raise RuntimeError("Некорректный SSH-адрес тестового хоста")
         result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
              "-o", "ConnectTimeout=10", host,
              f'root={root}; state="$root/.test-deploy"; '
-             f'test ! -e "$state/pending" && {status} && cat "$state/installed" && '
+             f'test "$(id -un)" = {account} && test ! -e "$state/pending" && '
+             f'{status} && cat "$state/installed" && '
              'test ! -e "$state/pending"'],
             capture_output=True, text=True, timeout=20, check=False,
         )

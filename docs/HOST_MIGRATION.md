@@ -490,8 +490,10 @@ git fetch origin test
 python3 scripts/sync_project_status.py --verify-test "$TEST_RUN_ID" "$PI_SSH" "$DEBIAN_SSH"
 ```
 
-`PI_SSH` и `DEBIAN_SSH` задают SSH-имена или `пользователь@хост` из
-административной сети. Проверка не требует `sudo`. Обычный GitHub sync
+`PI_SSH` и `DEBIAN_SSH` задают два доверенных SSH-адреса из
+административной сети. У каждого должен быть свой заранее проверенный
+ключ хоста, а пользователи подключения — `pi` и `reminderbot` соответственно.
+Проверка не требует `sudo`. Обычный GitHub sync
 использует Actions для prod, но не считает успех CI доказательством
 фактической установки `test` на серверах.
 

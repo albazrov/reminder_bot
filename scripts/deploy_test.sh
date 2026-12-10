@@ -98,6 +98,30 @@ for candidate in "$target/venv/bin/python3" "$target/.venv/bin/python3" \
     fi
 done
 
+if [[ "$host" == raspberry ]]; then
+    mkdir -p -- "$shm"
+    [[ ! -L "$shm" && $(stat -c '%u:%a' "$shm") == "$EUID:700" ]]
+    instance_lock="$shm/reminder_bot_instance.lock"
+    [[ ! -L "$instance_lock" ]]
+    if [[ -e "$instance_lock" ]]; then
+        [[ -f "$instance_lock" && $(stat -c '%u:%a:%h' "$instance_lock") == "$EUID:600:1" ]]
+    fi
+    exec 8>>"$instance_lock"
+    flock -n 8 || { echo 'Экземпляр test удерживает блокировку.' >&2; exit 1; }
+    # manage.sh status returns failure for legacy processes without a PID file.
+    (
+        cd -- "$target"
+        "$bot_python" - "$target" "$shm" <<'PY'
+import sys
+from pathlib import Path
+
+from bot.backup import assert_bot_stopped
+
+assert_bot_stopped(Path(sys.argv[1]), Path(sys.argv[2]))
+PY
+    )
+fi
+
 # Одинаковые исключения при сохранении старого кода и установке нового.
 filters=(
     --exclude='/.git' --exclude='/.env' --exclude='/.env.*'
@@ -157,10 +181,14 @@ from bot import config
 config.PROJECT_DIR = Path(sys.argv[1])
 directory = config.backup_directory()
 if directory is not None:
-    for path in dict.fromkeys((directory, directory.resolve())):
+    snapshots = directory / "test"
+    if snapshots.resolve() == config.PROJECT_DIR.resolve():
+        raise SystemExit("Каталог снимков совпадает с каталогом test")
+    for path in dict.fromkeys((directory, directory.resolve(), snapshots, snapshots.resolve())):
         if "\n" in str(path):
             raise SystemExit("Недопустимый путь к каталогу резервных копий")
-        print(path)
+        if path != config.PROJECT_DIR:
+            print(path)
 PYCODE
 )
 while IFS= read -r backup_path; do
