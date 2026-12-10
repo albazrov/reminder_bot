@@ -152,6 +152,10 @@ exclude_runtime_path() {
     local path=$1 relative suffix
     shift
     [[ -n "$path" ]] || return 0
+    if [[ "$path" == "$target/venv" || "$path" == "$target/venv/"* ]]; then
+        echo 'Перенесите каталог данных за пределы заменяемого venv.' >&2
+        exit 1
+    fi
     if [[ "$path" == "$target" ]]; then
         echo 'Каталог данных совпадает с каталогом релиза.' >&2
         exit 1
