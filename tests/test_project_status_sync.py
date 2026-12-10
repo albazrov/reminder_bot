@@ -136,6 +136,23 @@ class ProjectStatusSyncTests(unittest.TestCase):
             sync.verified_test_run(50, "pi", "debian")
 
     @patch.object(sync, "saved_deployment", return_value=None)
+    @patch.object(sync, "review_status", return_value="Без замечаний")
+    @patch.object(sync, "get_pull")
+    @patch.object(sync, "environment_runs", return_value=[])
+    @patch.object(sync, "discover_linked_pulls", return_value={})
+    def test_verified_test_clears_previous_status_before_replacing_run(self, discover, runs, get_pull, review, saved):
+        sha = "a" * 40
+        get_pull.return_value = {"number": 130, "state": "MERGED", "baseRefName": "test",
+                                 "headRefOid": "b" * 40, "mergeCommit": {"oid": sha}}
+        evidence = {"databaseId": 51, "headSha": sha, "url": f"{sync.REPO_URL}/actions/runs/51"}
+        current = {"PR реализации": sync.project_pull_link(130), "Деплой в test": "Ошибка",
+                   "Запуск test": f"{sync.REPO_URL}/actions/runs/50"}
+        actual = [(field, value) for _, _, field, value in sync.changes_for([(131, "id", current)], evidence)
+                  if field in {"Деплой в test", "Запуск test"}]
+        self.assertEqual(actual, [("Деплой в test", "Не сверено"), ("Запуск test", evidence["url"]),
+                                  ("Деплой в test", "Развёрнут")])
+
+    @patch.object(sync, "saved_deployment", return_value=None)
     @patch.object(sync, "includes_commit", side_effect=lambda commit, deployed: commit == deployed)
     def test_only_newer_matching_deployment_updates_environment(self, includes_commit, saved):
         pr = {"state": "MERGED", "headRefOid": "source", "mergeCommit": {"oid": "merge"}}

@@ -289,6 +289,8 @@ def includes_commit(commit, deployed):
         ["git", "merge-base", "--is-ancestor", commit, deployed], capture_output=True,
         check=False, timeout=15,
     )
+    if result.returncode not in {0, 1}:
+        print(f"Не удалось сверить историю {commit} → {deployed}. Обновите checkout.", flush=True)
     return result.returncode == 0
 
 
@@ -455,7 +457,11 @@ def changes_for(rows, verified_test=None):
         candidates = test_runs
         if verified_test and implementation and implementation["state"] == "MERGED":
             candidates = [(verified_test, "Развёрнут"), *test_runs]
-        values.update(deployment_update(implementation, candidates, test_url, test_status))
+        test_evidence = deployment_update(implementation, candidates, test_url, test_status)
+        if (verified_test and test_evidence.get("Запуск test") == verified_test["url"]
+                and test_url != verified_test["url"]):
+            invalidations.setdefault("Деплой в test", "Не сверено")
+        values.update(test_evidence)
         prod_url = current.get("Запуск прод")
         if prod_number != stored_prod:
             prod_url = None

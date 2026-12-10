@@ -486,6 +486,7 @@ push-CI дождитесь следующего запуска cron на Pi и �
 повторите с `DRY_RUN=false`, если изменения таблицы соответствуют релизу.
 
 ```bash
+git fetch origin test
 python3 scripts/sync_project_status.py --verify-test "$TEST_RUN_ID" "$PI_SSH" "$DEBIAN_SSH"
 ```
 

@@ -89,9 +89,10 @@ class BackupManagerTest(unittest.TestCase):
             )
 
     def test_configured_local_backup_directory_allows_unmounted_storage(self):
-        manager = self._local_backup_manager(self.root / "backup")
+        directory = self.root / "backup%2Fdata"
+        manager = self._local_backup_manager(directory)
         snapshot = asyncio.run(manager.create_snapshot("test"))
-        self.assertEqual(snapshot.parent, self.root / "backup" / "test")
+        self.assertEqual(snapshot.parent, directory / "test")
 
     @NEEDS_PROC
     def test_restore_from_configured_local_backup_directory_with_percent(self):
