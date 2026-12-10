@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 REPOSITORY = "albazrov/reminder_bot"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 WORKFLOW = ".github/workflows/deploy.yml"
+TEST_CHECK = "Модульные тесты"
 
 
 def request(path):
@@ -46,7 +47,17 @@ def approved_sha():
         return None
     # Workflow может завершиться успехом и при пропущенных job.
     jobs = request(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs")["jobs"]
-    if not any(job["name"] == "Модульные тесты" and job["conclusion"] == "success" for job in jobs):
+    if not any(job["name"] == TEST_CHECK and job["conclusion"] == "success" for job in jobs):
+        return None
+    rules = request("rules/branches/test")
+    if not any(rule["type"] == "pull_request" for rule in rules) or not any(
+        rule["type"] == "required_status_checks"
+        and any(check["context"] == TEST_CHECK
+                for check in rule["parameters"]["required_status_checks"])
+        for rule in rules
+    ):
+        raise RuntimeError("Для test обязательны pull request и модульные тесты")
+    if request("branches/test")["commit"]["sha"] != sha:
         return None
     return sha
 

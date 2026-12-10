@@ -20,14 +20,34 @@ class ApprovedTestReleaseTest(unittest.TestCase):
             "conclusion": "success",
         }
         self.jobs = {"jobs": [{"name": "Модульные тесты", "conclusion": "success"}]}
+        self.rules = [
+            {"type": "pull_request"},
+            {"type": "required_status_checks", "parameters": {"required_status_checks": [
+                {"context": "Модульные тесты"},
+            ]}},
+        ]
 
     def test_accepts_successful_push_and_passed_ci_job(self):
         with patch.object(test_release, "request", side_effect=[
-            self.branch, {"workflow_runs": [self.run]}, self.jobs
+            self.branch, {"workflow_runs": [self.run]}, self.jobs, self.rules, self.branch
         ]) as request:
             self.assertEqual(test_release.approved_sha(), self.sha)
         self.assertIn(f"head_sha={self.sha}", request.call_args_list[1].args[0])
-        self.assertEqual(request.call_args.args[0], "actions/runs/13/attempts/2/jobs")
+        self.assertEqual(request.call_args_list[2].args[0], "actions/runs/13/attempts/2/jobs")
+
+    def test_requires_pr_and_module_test_rules(self):
+        for rules in (self.rules[:1], self.rules[1:]):
+            with self.subTest(rules=rules), patch.object(test_release, "request", side_effect=[
+                self.branch, {"workflow_runs": [self.run]}, self.jobs, rules,
+            ]), self.assertRaises(RuntimeError):
+                test_release.approved_sha()
+
+    def test_branch_change_while_verifying_ci_is_not_approved(self):
+        next_branch = {"protected": True, "commit": {"sha": "b" * 40}}
+        with patch.object(test_release, "request", side_effect=[
+            self.branch, {"workflow_runs": [self.run]}, self.jobs, self.rules, next_branch,
+        ]):
+            self.assertIsNone(test_release.approved_sha())
 
     def test_rejects_unprotected_branch_and_pull_request_run(self):
         self.branch["protected"] = False

@@ -199,6 +199,7 @@ while IFS= read -r backup_path; do
     exclude_runtime_path "$backup_path" ''
 done <<< "$backup_paths"
 rollback=$(mktemp -d "$state/rollback.XXXXXX")
+trap 'rm -rf -- "$rollback"' EXIT
 mkdir "$rollback/source"
 rsync -a "${filters[@]}" -- "$target/" "$rollback/source/"
 (
@@ -219,7 +220,10 @@ with (
         raise SystemExit("Резервная SQLite не прошла проверку")
 PY
 )
+# The branch can advance while rsync or the SQLite backup is running.
+"$python" "$here/test_release.py" --expected "$sha" >/dev/null
 printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending"
+trap - EXIT
 touch "$state/installing"
 rsync -a --checksum --delete "${filters[@]}" -- "$release/source/" "$target/"
 if [[ -e "$target/venv" || -L "$target/venv" ]]; then
