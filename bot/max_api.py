@@ -35,6 +35,11 @@ def message_parts(text: str) -> list[str]:
     return screen_text_chunks(plain_text(text), limit=4000)
 
 
+def reminder_message_parts(text: str) -> list[str]:
+    # Use the same boundaries when rendering a correction and leave room for its heading.
+    return screen_text_chunks(plain_text(text), limit=3900)
+
+
 class MaxClient:
     def __init__(self, token: str, session: ClientSession):
         self._token = token

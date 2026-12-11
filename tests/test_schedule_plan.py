@@ -172,6 +172,56 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_max_signature_keeps_legacy_hash_for_empty_warnings_and_normalizes_fixed_days(self):
+        import hashlib
+
+        week = "2026-11-01"
+        assignments = {week: {"звук": ["Алексей"]}}
+        task = {"name": "звук", "needed": 1}
+        slots = {week: {"звук": ["Алексей"]}}
+        plan = {"approved": slots, "tasks": [task], "approved_fixed_days": {week: {}}, "max_legacy_warnings": []}
+        task_format = {"звук": {key: task.get(key) for key in ("window", "needed", "max", "default_day", "day")}}
+
+        def old_hash(days):
+            return hashlib.sha256(json.dumps([assignments, task_format, days, slots], sort_keys=True).encode()).hexdigest()
+
+        with unittest.mock.patch.object(schedule_plan, "_max_schedule_assignments", return_value=assignments):
+            canonical, _ = schedule_plan.max_schedule_version(self.registry, plan, [])
+            compatible, _ = schedule_plan.max_schedule_version(
+                self.registry, plan, [], previous_signature=old_hash({week: {}}),
+            )
+            with_warning, _ = schedule_plan.max_schedule_version(
+                self.registry, {**plan, "approval_warnings": ["Предупреждение"]}, [],
+            )
+
+            saved_warning = {**plan, "approval_warnings": ["Предупреждение"], "max_legacy_warnings": ["Предупреждение"]}
+            legacy = old_hash({week: {}})
+            self.assertEqual(schedule_plan.max_schedule_version(
+                self.registry, saved_warning, [], previous_signature=legacy,
+            )[0], legacy)
+            self.assertEqual(schedule_plan.max_schedule_version(
+                self.registry, {**saved_warning, "max_legacy_warnings": []}, [], previous_signature=legacy,
+            )[0], with_warning)
+        self.assertNotEqual(canonical, old_hash({}))
+        self.assertEqual(compatible, old_hash({week: {}}))
+        self.assertNotEqual(with_warning, canonical)
+
+    def test_upgrade_captures_legacy_warnings_once(self):
+        plan = self.max_schedule_draft()
+        self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=None, message_id=None,
+        )
+        with self.registry._connection() as connection:
+            connection.execute("ALTER TABLE schedule_plans DROP COLUMN max_legacy_warnings_json")
+            connection.execute("UPDATE schedule_plans SET approval_warnings_json=?", (json.dumps(["Прежнее"]),))
+        self.registry.initialize(1001, -10001)
+        with self.registry._connection() as connection:
+            connection.execute("UPDATE schedule_plans SET approval_warnings_json='[]'")
+        self.registry.initialize(1001, -10001)
+        current = self.registry.get_schedule_plan("sound", plan["month"])
+        self.assertEqual(current["max_legacy_warnings"], ["Прежнее"])
+        self.assertEqual(current["approval_warnings"], [])
+
     def test_max_publication_updates_range_boundary_and_fixed_day(self):
         from tests.test_max_api import mock_max
 
@@ -560,6 +610,36 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_new_approval_rechecks_enabled_tasks_before_queuing_max(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            draft = self.max_schedule_draft()
+            original = self.bot.send_message.return_value
+
+            async def disable_during_send(*args, **kwargs):
+                self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+                return original
+
+            with unittest.mock.patch.object(self.bot.send_message, "side_effect", disable_during_send):
+                result = await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), draft, 1001, LOG, 4096,
+                )
+
+            self.assertTrue(result["telegram_sent"])
+            self.assertTrue(result["max_failed"])
+            self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
     def test_max_publication_rechecks_replacement_after_telegram_send(self):
         from tests.test_max_api import mock_max
 
@@ -592,17 +672,73 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_max_queue_failure_keeps_successful_telegram_publication(self):
+    def test_retry_after_rebinding_max_keeps_the_telegram_publication(self):
+        self.check_rebind_during_publication(self.bot.send_message)
+
+    def test_retry_after_rebinding_during_pin_keeps_the_telegram_publication(self):
+        self.check_rebind_during_publication(self.bot.pin_chat_message)
+
+    def check_rebind_during_publication(self, telegram_operation):
+        from tests.test_max_api import mock_max
+
         async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
             self.registry.redeem_max_link_code(
                 self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
             )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            plan = self.max_schedule_draft()
+            original = self.bot.send_message.return_value
+
+            async def rebind(*args, **kwargs):
+                self.registry.redeem_max_link_code(
+                    self.registry.issue_max_link_code(1001, "sound"), -9002, "Другой чат",
+                )
+                pending = self.registry.pending_max_link(1001, "sound")
+                self.registry.confirm_max_link(1001, "sound", pending["digest"][:12])
+                return original
+
+            with unittest.mock.patch.object(telegram_operation, "side_effect", rebind):
+                first = await schedule_plan.publish(
+                    self.bot, self.registry, {**self.service(), "schedule_publication_update": "new"},
+                    plan, 1001, LOG, 4096,
+                )
+            self.assertTrue(first["telegram_sent"])
+            self.assertTrue(first["max_failed"])
+
+            retry = await schedule_plan.publish(
+                self.bot, self.registry, {**self.service(), "schedule_publication_update": "new"},
+                first, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertFalse(retry["max_failed"])
+            self.bot.send_message.assert_awaited_once()
+            self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9002")
+            self.assertIn("График", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_max_queue_failure_keeps_successful_telegram_publication(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
             plan = self.import_max_excel_schedule("Алексей")
+            service = {**self.service(), "schedule_publication_update": "new"}
             with unittest.mock.patch.object(
                 self.registry, "_queue_max_message", side_effect=OSError("очередь недоступна"),
             ):
                 result = await schedule_plan.publish(
-                    self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                    self.bot, self.registry, service, plan, 1001, LOG, 4096,
                     approved_only=True,
                 )
             saved = self.registry.get_schedule_plan("sound", "2026-11")
@@ -610,6 +746,12 @@ class SchedulePlanTest(unittest.TestCase):
             self.assertTrue(result["max_failed"])
             self.assertTrue(saved["message_ids"])
             self.assertIsNone(self.registry.max_schedule_publication("sound", "2026-11"))
+            retry = await schedule_plan.publish(
+                self.bot, self.registry, service, saved, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertFalse(retry["max_failed"])
+            self.bot.send_message.assert_awaited_once()
+            session.request.assert_called_once()
 
         asyncio.run(run())
 

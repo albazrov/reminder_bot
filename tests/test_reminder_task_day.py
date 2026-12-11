@@ -287,7 +287,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
 
-        new_names = [*old_names[:-1], "Новый участник"]
+        new_names = ["Новый участник", *old_names[:-1]]
         self.process(reminder_id, None, {"спевка": new_names})
         self.assertEqual(len(sent_parts), 3)
         self.assertIn("Новый участник", sent_parts[2])
@@ -296,6 +296,194 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
+
+    def test_max_retry_with_removed_task_cancels_only_confirmed_parts(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        key = reminder_id, WEDNESDAY.isoformat(), -9001
+        self.registry.prepare_max_group_reminder(
+            *key, ["спевка — Анна", "спевка — Борис"], run_date=WEDNESDAY, ordinary_only=False,
+        )
+        self.registry.advance_max_group_reminder(*key, 0, complete=False)
+        bot, _, _ = self.process(reminder_id, None, {"звук": ["Иван"]})
+        session.request.assert_called_once()
+        self.assertIn("Больше не актуально:\nспевка — Анна", session.request.call_args.kwargs["json"]["text"])
+        self.assertTrue(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
+        bot.send_message.assert_not_called()
+
+    def test_legacy_max_retry_finishes_with_original_parts(self):
+        from tests.test_max_api import mock_max
+        from bot.max_api import message_parts
+        from bot.app import _render_group_reminder
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        template = "{sunday_date}\n{task_assignments}"
+        self.registry.update_group_reminder(SUPER, reminder_id, body=template)
+        assignments = {"спевка": [f"Участник {index} " + "А" * 230 for index in range(20)]}
+        text = _render_group_reminder(
+            template, self.registry.get_group_reminder(reminder_id), self.registry.get_service("sound"),
+            assignments, {}, "28.10.2026",
+        )
+        parts = message_parts(text)
+        self.assertEqual(len(parts), 2)
+        key = reminder_id, WEDNESDAY.isoformat(), -9001
+        self.registry.prepare_max_group_reminder(*key, parts, run_date=WEDNESDAY, ordinary_only=False)
+        with self.registry._connection() as connection:
+            connection.execute("UPDATE max_group_reminder_parts SET contextual=0, next_part=1, last_day=NULL")
+        self.process(reminder_id, None, assignments)
+        session.request.assert_called_once()
+        self.assertEqual(session.request.call_args.kwargs["json"]["text"], parts[1])
+
+    def test_max_retry_is_removed_when_task_is_excluded_from_period(self):
+        from tests.test_max_api import mock_max
+
+        client, session, response = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        response.status = 503
+        self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        self.assertTrue(self.registry.pending_max_group_reminders())
+
+        session.request.reset_mock()
+        with patch("bot.app._ordinary_task_sources", return_value=({SUNDAY.isoformat()}, set())):
+            self.process(reminder_id, None, {"спевка": ["Елисей"]})
+
+        session.request.assert_not_called()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
+    def test_max_retry_sends_corrections_without_repeating_acknowledged_lines(self):
+        reminder_id = self.reminder("спевка")
+        key = (reminder_id, WEDNESDAY.isoformat(), -9001)
+
+        def prepare(parts):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=WEDNESDAY, ordinary_only=False,
+            )
+
+        prepare(["• Анна\n• Борис", "• Виктор"])
+        self.registry.advance_max_group_reminder(*key, 0, complete=False)
+        parts, cursor = prepare(["• Борис\n• Дарья\n• Виктор"])
+        self.assertIn("Больше не актуально:\n• Анна", parts[cursor])
+        self.assertEqual(parts[cursor + 1], "• Дарья\n• Виктор")
+
+        self.registry.advance_max_group_reminder(*key, cursor, complete=False)
+        parts, cursor = prepare(["• Борис\n• Елисей"])
+        self.assertEqual(parts[cursor:], ["• Елисей"])
+
+    def test_max_correction_preserves_task_context_when_people_swap(self):
+        from bot.presentation import format_task_assignments
+
+        reminder_id = self.reminder(None)
+        key = (reminder_id, WEDNESDAY.isoformat(), -9001)
+
+        def prepare(assignments):
+            return self.registry.prepare_max_group_reminder(
+                *key, [format_task_assignments(assignments, assignment_date="28.10.2026"), "Заметка"],
+                run_date=WEDNESDAY, ordinary_only=False,
+            )
+
+        prepare({"звук": ["Анна"], "сборка": ["Борис"]})
+        self.registry.advance_max_group_reminder(*key, 0, complete=False)
+        parts, cursor = prepare({"звук": ["Борис"], "сборка": ["Анна"]})
+
+        self.assertIn("звук: Анна", parts[cursor])
+        self.assertIn("сборка: Борис", parts[cursor])
+        self.assertIn("звук: Борис", parts[cursor + 1])
+        self.assertIn("сборка: Анна", parts[cursor + 1])
+
+    def test_expired_retry_is_discarded_before_reading_the_schedule(self):
+        from bot import app
+        from bot.service_registry import ReplacementResolutionError
+        from tests.test_max_api import mock_max
+
+        client, _, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        self.registry.prepare_max_group_reminder(
+            reminder_id, SUNDAY.isoformat(), -9001, ["Напоминание"],
+            run_date=WEDNESDAY, ordinary_only=False, last_day=date(2026, 11, 2),
+        )
+        with patch.object(app, "_range_reminder_week", side_effect=ReplacementResolutionError("test")) as read:
+            self.process(reminder_id, None, {}, today=date(2026, 11, 3))
+
+        read.assert_not_called()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
+    def test_slow_max_reminder_chat_does_not_block_another_chat(self):
+        from bot.app import _retry_max_group_reminders
+
+        release = asyncio.Event()
+        fast_done = asyncio.Event()
+        reminders = [
+            {"chat_id": -9001, "service_id": "sound", "reminder_id": 1, "run_date": "2026-10-28"},
+            {"chat_id": -9002, "service_id": "assembly", "reminder_id": 2, "run_date": "2026-10-28"},
+        ]
+
+        async def send(service_id, reminder_id, run_date, *, max_retry):
+            if reminder_id == 1:
+                await release.wait()
+            else:
+                fast_done.set()
+
+        async def run():
+            registry = SimpleNamespace(pending_max_group_reminders=lambda: reminders)
+            task = asyncio.create_task(_retry_max_group_reminders(registry, send))
+            try:
+                await asyncio.wait_for(fast_done.wait(), timeout=1)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                await task
+
+        asyncio.run(run())
+
+    def test_max_retry_poll_accepts_new_chat_while_previous_chat_is_active(self):
+        from bot.app import _retry_max_group_reminders
+
+        release_slow = asyncio.Event()
+        fast_done = asyncio.Event()
+        reminders = [{"chat_id": -9001, "service_id": "sound", "reminder_id": 1,
+                      "run_date": WEDNESDAY.isoformat()}]
+
+        async def send(service_id, reminder_id, run_date, *, max_retry):
+            if reminder_id == 1:
+                await release_slow.wait()
+            else:
+                fast_done.set()
+
+        async def run():
+            registry = SimpleNamespace(pending_max_group_reminders=lambda: reminders)
+            active = {}
+            slots = asyncio.Semaphore(4)
+            await _retry_max_group_reminders(registry, send, active=active, slots=slots)
+            try:
+                reminders.append({"chat_id": -9002, "service_id": "assembly", "reminder_id": 2,
+                                  "run_date": WEDNESDAY.isoformat()})
+                await _retry_max_group_reminders(registry, send, active=active, slots=slots)
+                await asyncio.wait_for(fast_done.wait(), timeout=1)
+                self.assertFalse(active[-9001].done())
+            finally:
+                release_slow.set()
+                await asyncio.gather(*active.values())
+
+        asyncio.run(run())
 
     def test_group_reminder_max_rechecks_rule_during_rate_limit_wait(self):
         from tests.test_max_api import mock_max

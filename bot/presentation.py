@@ -117,6 +117,7 @@ def format_task_assignments(
     service_id: str | None = None,
     show_task_names: bool = True,
     visible_task_labels: set[str] | None = None,
+    assignment_date: str | None = None,
 ) -> str:
     if not assignments:
         return "⚪ Ответственные не указаны"
@@ -129,12 +130,13 @@ def format_task_assignments(
         show_label = show_task_names and (
             visible_task_labels is None or normalized_name(task) in visible_task_labels
         )
-        lines = [f"{task_emoji(task)} {task}"] if show_label else []
+        prefix = f"• {assignment_date} · {task}: " if assignment_date else "• "
+        lines = [f"{task_emoji(task)} {task}"] if show_label and not assignment_date else []
         if not names:
-            lines.append("• Ответственные не указаны")
+            lines.append(prefix + "Ответственные не указаны")
         for name in names:
             lines.append(
-                "• " + person_label(
+                prefix + person_label(
                     task, name, contacts, mark_unlinked=mark_unlinked,
                     display_names=display_names,
                 )

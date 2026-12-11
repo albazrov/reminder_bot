@@ -2780,7 +2780,9 @@ def max_approved_range_text(registry, plan, people, *, connection=None) -> str |
     )
 
 
-def max_schedule_version(registry, plan, people, *, draft=False, connection=None):
+def max_schedule_version(
+    registry, plan, people, *, draft=False, connection=None, previous_signature=None,
+):
     assignments = _max_schedule_assignments(
         registry, plan, people, draft=draft, connection=connection,
     )
@@ -2801,9 +2803,22 @@ def max_schedule_version(registry, plan, people, *, draft=False, connection=None
         week: {task: sorted(keys) for task, keys in by_task.items()}
         for week, by_task in slots.items()
     }
-    values = [canonical, task_format, fixed_days, by_week]
-    signature = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-    return signature, assignments
+    normalized_days = {week: tasks for week, tasks in fixed_days.items() if tasks}
+    warnings = plan.get("approval_warnings") or []
+
+    def digest(days, warnings=None):
+        values = [canonical, task_format, days, by_week]
+        if warnings is not None:
+            values.append(warnings)
+        return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+    if (
+        not draft and previous_signature is not None
+        and plan.get("max_legacy_warnings") == warnings
+        and previous_signature == digest(fixed_days)
+    ):
+        return previous_signature, assignments
+    return digest(normalized_days, warnings), assignments
 
 
 def _max_publication(registry, service, plan, *, approved_only, same_approval, people, settings):
@@ -2812,7 +2827,10 @@ def _max_publication(registry, service, plan, *, approved_only, same_approval, p
     previous_signature = previous["signature"] if previous and previous["queued"] else None
     display_plan = visible_schedule(registry, plan)
     use_approved = approved_only or same_approval
-    signature, assignments = max_schedule_version(registry, display_plan, people, draft=not use_approved)
+    signature, assignments = max_schedule_version(
+        registry, display_plan, people, draft=not use_approved,
+        previous_signature=previous_signature,
+    )
     parts = None
     if signature != previous_signature:
         text = None
@@ -3014,7 +3032,10 @@ async def publish(
             and old_signature == plan.get("telegram_publication_signature")
             and mode == plan.get("publication_format")
             and max_chat_id is not None
-            and registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id)
+            and (
+                registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id)
+                or registry.max_schedule_failed_after_telegram(service["id"], plan["month"], old_signature)
+            )
         ))
         and not plan.get("publication_stale")
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
@@ -3114,6 +3135,7 @@ async def publish(
                     thread_id=published_thread, target_thread_id=target_thread,
                     publication_format=mode, additional_publication=additional,
                     max_publication=max_publication,
+                    max_preparation_failed_chat=max_chat_id if max_failed else None,
                     telegram_signature=signature,
                 )
                 break
@@ -3132,6 +3154,7 @@ async def publish(
                 acknowledged_warnings=warnings,
                 publication_format=mode, additional_publication=additional,
                 max_publication=max_publication, telegram_pending=telegram_failed,
+                max_preparation_failed_chat=max_chat_id if max_failed else None,
                 # Explicit publication can still recover an edited post that was removed.
                 telegram_signature=signature if telegram_sent and update_policy == "new" else None,
             )

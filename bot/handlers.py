@@ -9345,12 +9345,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service, key, plan["approved"] is not None and preview["policy"][2],
                     registry.get_readiness_settings(service_id),
                 )
-                png = await render_publication_png(registry, plan, working=True)
-                preview["png_digest"] = hashlib.sha256(png).digest()
+                try:
+                    png = await render_publication_png(registry, plan, working=True)
+                except Exception:
+                    if not service.get("max_chat_id"):
+                        raise
+                    debug.exception("Не удалось подготовить предпросмотр PNG для Telegram")
+                    preview["telegram_png_failed"] = True
+                    header += "\n⚠️ Не удалось подготовить PNG для Telegram. Доступна отправка в MAX."
+                else:
+                    preview["png_digest"] = hashlib.sha256(png).digest()
+                    document = publication_document(service_id, key, png)
                 if not owns_plan_screen(actor_id, owner):
                     return
-                document = publication_document(service_id, key, png)
-            if "text" in modes:
+            if "text" in modes or preview.get("telegram_png_failed"):
                 warnings = registry.task_assignment_warnings(
                     service_id, plan["slots"], complete=True, month=key, days=plan.get("days"),
                 )
@@ -9475,12 +9483,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             return
                         png = None
                         if "png_digest" in preview:
-                            png = await render_publication_png(registry, plan, working=True)
+                            try:
+                                png = await render_publication_png(registry, plan, working=True)
+                            except Exception:
+                                if not service.get("max_chat_id"):
+                                    raise
+                                debug.exception("Не удалось подготовить PNG для Telegram")
+                                preview["telegram_png_failed"] = True
                             if not owns_screen():
                                 return
-                            if hashlib.sha256(png).digest() != preview["png_digest"] or plan_version(
-                                registry.get_schedule_plan(service_id, key)
-                            ) != preview["version"] or registry.get_service(service_id) != service:
+                            png_changed = (
+                                png is not None and hashlib.sha256(png).digest() != preview["png_digest"]
+                            )
+                            current_plan = registry.get_schedule_plan(service_id, key)
+                            if (png_changed or plan_version(current_plan) != preview["version"]
+                                    or registry.get_service(service_id) != service):
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
@@ -9495,6 +9512,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             png_data=png, expected_text=preview.get("text"),
                             expected_png_title=preview.get("png_title"),
                             mode=preview["mode"],
+                            telegram_png_failed=preview.get("telegram_png_failed", False),
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
