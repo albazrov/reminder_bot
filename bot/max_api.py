@@ -203,7 +203,12 @@ async def poll_updates(registry, client, account_key, logger):
             # Keep even the initial page on a temporary processing or SQLite error:
             # GET without a marker returns the latest update.
             for update in page["updates"]:
-                await handle_update(registry, client, update)
+                try:
+                    await handle_update(registry, client, update)
+                except MaxHTTPError as exc:
+                    if not exc.permanent:
+                        raise
+                    logger.warning("Событие MAX пропущено: %s", exc)
             if following is not None and marker != following:
                 registry.save_max_poll_marker(account_key, following)
             if not connected:

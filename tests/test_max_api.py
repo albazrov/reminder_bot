@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
-from bot.max_api import MaxAPIError, MaxClient, max_runtime, poll_updates, webhook_app
+from bot.max_api import MaxAPIError, MaxHTTPError, MaxClient, max_runtime, poll_updates, webhook_app
 from bot.service_registry import ServiceRegistry
 
 
@@ -71,6 +71,26 @@ class MaxWebhookTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(started.wait(), 1)
             listener.assert_not_called()
         self.assertTrue(stopped.is_set())
+
+    async def test_terminal_update_error_allows_next_binding_on_page(self):
+        code = self.registry.issue_max_link_code(2001, "sound")
+        updates = [
+            {"update_type": "message_created", "message": {
+                "sender": {"user_id": 41}, "recipient": {"chat_id": chat, "chat_type": "chat"},
+                "body": {"text": f"/here {code}"},
+            }}
+            for chat in (-9000, -9001)
+        ]
+        self.client.request = AsyncMock(side_effect=[
+            {"updates": updates, "marker": 22},
+            {"members": [{"user_id": 41}]}, MaxHTTPError(404),
+            {"members": [{"user_id": 41}]}, {"type": "chat", "title": "test"},
+            asyncio.CancelledError(),
+        ])
+        with self.assertRaises(asyncio.CancelledError):
+            await poll_updates(self.registry, self.client, "test", self.logger)
+        self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+        self.assertEqual(self.registry.max_poll_marker("test"), 22)
 
     async def test_poll_retries_before_checkpoint_and_resumes(self):
         code = self.registry.issue_max_link_code(2001, "sound")
