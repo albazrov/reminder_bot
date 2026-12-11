@@ -4272,7 +4272,7 @@ async def _run_locked(args: CliArgs) -> None:
                     max_runtime(service_registry, credentials, debug_logger),
                 )
             except (MaxAPIError, OSError) as exc:
-                debug_logger.error("Не удалось запустить вебхук MAX: %s", exc)
+                debug_logger.error("Не удалось запустить интеграцию MAX: %s", exc)
             else:
                 service_registry.max_client = max_client
 

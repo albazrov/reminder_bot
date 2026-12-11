@@ -59,6 +59,8 @@ class Credentials:
     max_bot_token: str | None = field(default=None, repr=False)
     max_webhook_secret: str | None = field(default=None, repr=False)
     max_webhook_port: str = "8091"
+    max_update_mode: str = "webhook"
+    max_ca_file: str | None = None
 
 
 def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
@@ -116,6 +118,8 @@ def load_credentials() -> Credentials:
         bot_token=token,
         max_bot_token=get("MAX_BOT_TOKEN"),
         max_webhook_secret=get("MAX_WEBHOOK_SECRET"),
+        max_ca_file=get("MAX_CA_FILE"),
+        max_update_mode=get("MAX_UPDATE_MODE", "webhook").strip().lower(),
         max_webhook_port=get("MAX_WEBHOOK_PORT", "8091"),
         admin_tg_id=int(admin),
         group_chat_id=int(group),

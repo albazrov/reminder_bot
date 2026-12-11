@@ -1,13 +1,15 @@
-"""MAX group delivery and the authenticated /here webhook."""
+"""MAX group delivery and /here updates via webhook or test polling."""
 
 import asyncio
+import hashlib
 import hmac
 import json
 import re
+import ssl
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 
 from .ui import plain_text, screen_text_chunks
 
@@ -49,11 +51,11 @@ class MaxClient:
         self._background_chat_slots = asyncio.Semaphore(4)
         self._next_send: dict[int, float] = {}
 
-    async def request(self, method, path, **kwargs):
+    async def request(self, method, path, *, timeout_seconds=10, **kwargs):
         try:
             async with self._session.request(
                 method, API_URL + path, headers={"Authorization": self._token},
-                timeout=ClientTimeout(total=10), allow_redirects=False, **kwargs,
+                timeout=ClientTimeout(total=timeout_seconds), allow_redirects=False, **kwargs,
             ) as response:
                 if not 200 <= response.status < 300:
                     raise MaxHTTPError(response.status)
@@ -147,6 +149,80 @@ class MaxClient:
         return delivered
 
 
+async def handle_update(registry, client, update):
+    if not isinstance(update, dict) or update.get("update_type") != "message_created":
+        return
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return
+    recipient, sender, body = (message.get(field) for field in ("recipient", "sender", "body"))
+    if not all(isinstance(value, dict) for value in (recipient, sender, body)):
+        return
+    chat_id, user_id, text = recipient.get("chat_id"), sender.get("user_id"), body.get("text")
+    if (
+        recipient.get("chat_type") != "chat"
+        or type(chat_id) is not int or not chat_id or not -(2**63) <= chat_id < 2**63
+        or type(user_id) is not int or sender.get("is_bot")
+        or not isinstance(text, str)
+    ):
+        return
+    command = LINK_COMMAND.fullmatch(text.strip())
+    if not command:
+        return
+    code = command[1]
+    if not registry.has_max_link_code(code):
+        return
+    if await client.is_group_admin(chat_id, user_id):
+        chat = await client.request("GET", f"/chats/{chat_id}")
+        if chat.get("type") == "chat":
+            title = chat.get("title")
+            registry.redeem_max_link_code(
+                code, chat_id, title[:150] if isinstance(title, str) and title else "Групповой чат",
+            )
+
+
+async def poll_updates(registry, client, account_key, logger):
+    delay = 1
+    page = None
+    connected = False
+    while True:
+        try:
+            if page is None:
+                marker = registry.max_poll_marker(account_key)
+                params = {"types": "message_created", "timeout": "30"}
+                if marker is not None:
+                    params["marker"] = str(marker)
+                result = await client.request("GET", "/updates", params=params, timeout_seconds=45)
+                following = result.get("marker")
+                if not isinstance(result.get("updates"), list) or (
+                    following is not None and
+                    (type(following) is not int or not -(2**63) <= following < 2**63)
+                ):
+                    raise MaxAPIError("Некорректная страница событий MAX")
+                page = result
+            # Keep even the initial page on a temporary processing or SQLite error:
+            # GET without a marker returns the latest update.
+            for update in page["updates"]:
+                try:
+                    await handle_update(registry, client, update)
+                except MaxHTTPError as exc:
+                    if not exc.permanent:
+                        raise
+                    logger.warning("Событие MAX пропущено: %s", exc)
+            if following is not None and marker != following:
+                registry.save_max_poll_marker(account_key, following)
+            if not connected:
+                logger.info("MAX polling: получена страница событий")
+                connected = True
+            page = None
+            delay = 1
+        except Exception as exc:
+            reason = exc if isinstance(exc, MaxAPIError) else type(exc).__name__
+            logger.warning("Сбой polling MAX (%s), повтор через %s с", reason, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
 def webhook_app(registry, client: MaxClient, secret: str, logger) -> web.Application:
     async def webhook(request: web.Request) -> web.Response:
         supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
@@ -156,36 +232,8 @@ def webhook_app(registry, client: MaxClient, secret: str, logger) -> web.Applica
             update = await request.json()
         except (ValueError, UnicodeError):
             raise web.HTTPBadRequest() from None
-        if not isinstance(update, dict) or update.get("update_type") != "message_created":
-            return web.Response()
-        message = update.get("message")
-        if not isinstance(message, dict):
-            return web.Response()
-        recipient, sender, body = (message.get(field) for field in ("recipient", "sender", "body"))
-        if not all(isinstance(value, dict) for value in (recipient, sender, body)):
-            return web.Response()
-        chat_id, user_id, text = recipient.get("chat_id"), sender.get("user_id"), body.get("text")
-        if (
-            recipient.get("chat_type") != "chat"
-            or type(chat_id) is not int or not chat_id or not -(2**63) <= chat_id < 2**63
-            or type(user_id) is not int or sender.get("is_bot")
-            or not isinstance(text, str)
-        ):
-            return web.Response()
-        command = LINK_COMMAND.fullmatch(text.strip())
-        if not command:
-            return web.Response()
-        code = command[1]
-        if not registry.has_max_link_code(code):
-            return web.Response()
         try:
-            if await client.is_group_admin(chat_id, user_id):
-                chat = await client.request("GET", f"/chats/{chat_id}")
-                if chat.get("type") == "chat":
-                    title = chat.get("title")
-                    registry.redeem_max_link_code(
-                        code, chat_id, title[:150] if isinstance(title, str) and title else "Групповой чат",
-                    )
+            await handle_update(registry, client, update)
         except MaxAPIError:
             logger.warning("Не удалось проверить администратора чата MAX")
             raise web.HTTPServiceUnavailable() from None
@@ -198,18 +246,34 @@ def webhook_app(registry, client: MaxClient, secret: str, logger) -> web.Applica
 
 @asynccontextmanager
 async def max_runtime(registry, credentials, logger):
-    secret = credentials.max_webhook_secret
-    if not secret or not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", secret):
-        raise MaxAPIError("Для MAX_BOT_TOKEN задайте подходящий MAX_WEBHOOK_SECRET")
-    try:
-        port = int(credentials.max_webhook_port)
-    except ValueError:
-        port = 0
-    if not 1 <= port <= 65535:
-        raise MaxAPIError("MAX_WEBHOOK_PORT должен быть от 1 до 65535")
-
-    async with ClientSession() as session:
+    mode = credentials.max_update_mode
+    if mode not in {"polling", "webhook"}:
+        raise MaxAPIError("MAX_UPDATE_MODE: укажите webhook или polling")
+    connector = None
+    if credentials.max_ca_file:
+        context = ssl.create_default_context(cafile=credentials.max_ca_file)
+        connector = TCPConnector(ssl=context)
+    async with ClientSession(connector=connector) as session:
         client = MaxClient(credentials.max_bot_token, session)
+        if mode == "polling":
+            key = hashlib.sha256(credentials.max_bot_token.encode()).hexdigest()
+            task = asyncio.create_task(poll_updates(registry, client, key, logger))
+            try:
+                yield client
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+            return
+        secret = credentials.max_webhook_secret
+        if not secret or not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", secret):
+            raise MaxAPIError("Для MAX_BOT_TOKEN задайте подходящий MAX_WEBHOOK_SECRET")
+        try:
+            port = int(credentials.max_webhook_port)
+        except ValueError:
+            port = 0
+        if not 1 <= port <= 65535:
+            raise MaxAPIError("MAX_WEBHOOK_PORT должен быть от 1 до 65535")
         runner = web.AppRunner(
             webhook_app(registry, client, secret, logger),
             access_log=None,
