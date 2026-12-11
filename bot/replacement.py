@@ -406,10 +406,12 @@ async def assign_replacement(
     уведомлений после сохранения записываются в журнал. False — с
     expect_current человека уже заменили (экран устарел)."""
     event_iso = event_date.isoformat()
+    max_errors: list[Exception] = []
     if not registry.set_replacement(
         service["id"], event_iso, task, old_name, substitute["name"],
         substitute.get("telegram_id"), substitute.get("username") or "",
         source, actor_id, expect_current=expect_current, request_id=request_id,
+        on_max_error=max_errors.append,
     ):
         return False
     try:
@@ -421,6 +423,17 @@ async def assign_replacement(
     except Exception:  # noqa: BLE001
         logger.exception("Замена сохранена, но оповещение о ней не завершено")
         failed = ["оповещение прервано"]
+    if service.get("max_chat_id"):
+        try:
+            if max_errors:
+                logger.error("Не удалось подготовить график с заменой для MAX", exc_info=max_errors[0])
+            client = registry.max_client
+            delivered = client is not None and await client.deliver(registry, logger, service_id=service["id"])
+            if max_errors or not delivered:
+                failed.append("MAX")
+        except Exception:
+            logger.exception("Не удалось обработать доставку замены в MAX")
+            failed.append("MAX")
     if failed:
         try:
             # Предупреждение — и админам служения, и тому, кто назначил.
@@ -482,13 +495,14 @@ async def _announce_replacement(
     )
     how = "по опросу" if source == "poll" else "назначил админ"
     failed: list[str] = []
-    if service.get("group_chat_id") and service.get("enabled", True):
+    chat_id = service.get("group_chat_id")
+    if chat_id and service.get("enabled", True):
         try:
             await send_to_service_group(
                 lambda target, text, **kwargs: send_telegram_screen(
                     bot.send_message, target, text, limit=4096, **kwargs,
                 ),
-                service["group_chat_id"], group_text, service,
+                chat_id, group_text, service,
                 registry=registry, logger=logger,
             )
         except Exception:  # noqa: BLE001

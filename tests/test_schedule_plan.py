@@ -101,6 +101,682 @@ class SchedulePlanTest(unittest.TestCase):
             schedule_plan.build_draft(self.registry, self.run, loader, LOG)
         )
 
+    def max_schedule_draft(self):
+        dates = self.run["dates"]
+        return self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=self.run["id"], dates=dates,
+            tasks=schedule_plan.plan_tasks(self.registry, "sound"),
+            slots={day: {"звук": ["Алексей"], "сборка": ["Дмитрий"]} for day in dates},
+            last_served={},
+        )
+
+    def test_max_publication_retries_independently_and_ignores_unchanged_schedule(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            code = self.registry.issue_max_link_code(1001, "sound")
+            self.registry.redeem_max_link_code(code, -9001, "Команда")
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            plan = self.max_schedule_draft()
+            session.request.assert_not_called()
+            self.bot.send_message.reset_mock()
+            response.status = 503
+            first = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            )
+            self.assertTrue(first["telegram_sent"])
+            self.assertTrue(first["max_failed"])
+            self.bot.send_message.assert_awaited_once()
+            response.status = 200
+            self.assertTrue(await client.deliver(self.registry, LOG))
+            first_text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("График на ноябрь 2026 утверждён", first_text)
+            self.assertIn("Алексей", first_text)
+            self.assertNotIn("tg://", first_text)
+
+            session.request.reset_mock()
+            repeated = await schedule_plan.publish(
+                self.bot, self.registry, {**self.service(), "schedule_publication_update": "new"},
+                first, 1001, LOG, 4096,
+            )
+            self.assertTrue(repeated["telegram_sent"])
+            self.assertTrue(repeated["max_unchanged"])
+            self.bot.send_message.assert_awaited_once()
+            session.request.assert_not_called()
+
+            slots = first["slots"]
+            slots["2026-11-15"]["сборка"] = ["Глеб"]
+            changed = self.registry.set_schedule_slots(1001, "sound", "2026-11", slots)
+            self.bot.edit_message_text.side_effect = OSError("Telegram offline")
+            second = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), changed, 1001, LOG, 4096,
+            )
+            self.assertTrue(second["telegram_failed"])
+            self.assertFalse(second["max_failed"])
+            self.assertEqual(second["approved"], changed["slots"])
+            updated_text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("График на ноябрь 2026 обновлён", updated_text)
+            self.assertIn("Глеб", updated_text)
+
+            session.request.reset_mock()
+            self.bot.edit_message_text.side_effect = None
+            self.bot.send_message.return_value = SimpleNamespace(message_id=12)
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), second, 1001, LOG, 4096,
+                approved_only=True,
+            )
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
+    def test_max_publication_updates_range_boundary_and_fixed_day(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            day = "2026-11-08"
+
+            async def publish_draft(end, *, fixed=False):
+                plan = self.registry.save_schedule_draft(
+                    "sound", "2026-11", run_id=None, dates=[day],
+                    tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-1, end], "default_day": -1}],
+                    slots={day: {"звук": ["Алексей"]}}, last_served={},
+                )
+                if fixed:
+                    plan = self.registry.set_schedule_day(1001, "sound", "2026-11", day, "Алексей", -1)
+                return await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                )
+
+            await publish_draft(1)
+            changed = await publish_draft(2)
+            self.assertFalse(changed["max_unchanged"])
+            self.assertIn("10.11 (вт)", session.request.call_args.kwargs["json"]["text"])
+            fixed = await publish_draft(2, fixed=True)
+            self.assertFalse(fixed["max_unchanged"])
+            text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("07.11 (сб)", text)
+            self.assertNotIn("10.11 (вт)", text)
+            self.assertEqual(session.request.call_count, 3)
+
+        asyncio.run(run())
+
+    def test_max_binding_does_not_send_previously_published_replacement(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            plan = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            unchanged = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertTrue(unchanged["max_unchanged"])
+            session.request.assert_not_called()
+
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Борис", {"name": "Глеб"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            session.request.assert_called_once()
+            self.assertIn("Борис → Глеб", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_max_replacement_rendering_failure_preserves_replacement_and_telegram(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            with unittest.mock.patch.object(schedule_plan, "max_publication_payload", side_effect=ValueError):
+                self.assertTrue(await assign_replacement(
+                    self.bot, self.registry, self.service(), date(2026, 11, 1),
+                    "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                    admin_actor_id=1001, logger=LOG, report_limit=4096,
+                ))
+            telegram_group = [
+                call.args[1] for call in self.bot.send_message.await_args_list if call.args[0] == -1005555
+            ]
+            self.assertEqual(len(telegram_group), 1)
+            self.assertIn("Борис", telegram_group[0])
+            self.assertEqual(self.registry.list_replacements("sound", "2026-11-01")[0]["new_name"], "Борис")
+            session.request.assert_not_called()
+            self.assertTrue(await client.deliver(self.registry, LOG))
+            session.request.assert_called_once()
+            self.assertIn("Алексей → Борис", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_max_replacement_snapshot_failure_preserves_replacement_and_telegram(self):
+        from bot.replacement import assign_replacement
+        from bot.service_registry import ReplacementResolutionError
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            plan = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            list_replacements = self.registry.list_replacements
+
+            def replacements(service_id, event_date, **kwargs):
+                if event_date == "2026-11-08":
+                    raise ReplacementResolutionError("Неоднозначная неделя старой замены")
+                return list_replacements(service_id, event_date, **kwargs)
+
+            with unittest.mock.patch.object(self.registry, "list_replacements", side_effect=replacements):
+                self.assertTrue(await assign_replacement(
+                    self.bot, self.registry, self.service(), date(2026, 11, 1),
+                    "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                    admin_actor_id=1001, logger=LOG, report_limit=4096,
+                ))
+            messages = self.bot.send_message.await_args_list
+            telegram_group = [call.args[1] for call in messages if call.args[0] == -1005555]
+            self.assertEqual(len(telegram_group), 1)
+            self.assertIn("Борис", telegram_group[0])
+            self.assertTrue(any("MAX" in call.args[1] for call in messages if call.args[0] == 1001))
+            self.assertEqual(self.registry.list_replacements("sound", "2026-11-01")[0]["new_name"], "Борис")
+            session.request.assert_not_called()
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+            )
+            session.request.assert_called_once()
+            self.assertIn("Алексей → Борис", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_max_replacement_preserves_flexible_and_fixed_dates(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            dates = ["2026-11-08", "2026-11-15"]
+            self.registry.save_schedule_draft(
+                "sound", "2026-11", run_id=None, dates=dates,
+                tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-1, 2], "default_day": -1}],
+                slots={day: {"звук": ["Алексей"]} for day in dates}, last_served={},
+            )
+            plan = self.registry.set_schedule_day(1001, "sound", "2026-11", dates[1], "Алексей", -1)
+            await schedule_plan.publish(self.bot, self.registry, self.service(), plan, 1001, LOG, 4096)
+            session.request.reset_mock()
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 7),
+                "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            session.request.assert_called_once()
+            text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("07.11 (сб) – 10.11 (вт)", text)
+            self.assertIn("14.11 (сб)", text)
+            self.assertNotIn("17.11 (вт)", text)
+            self.assertIn("Алексей → Борис", text)
+
+        asyncio.run(run())
+
+    def test_telegram_publication_and_replacement_keep_legacy_positive_chat_address(self):
+        from bot.replacement import assign_replacement
+
+        async def run():
+            self.registry.set_group_chat(1001, "sound", 1005555, enabled=True)
+            self.bot.send_message.reset_mock()
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            self.bot.send_message.assert_awaited_once()
+            self.assertEqual(self.bot.send_message.await_args.args[0], 1005555)
+            self.bot.send_message.reset_mock()
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            self.assertTrue(any(call.args[0] == 1005555 for call in self.bot.send_message.await_args_list))
+
+        asyncio.run(run())
+
+    def test_max_only_publication_and_replacement(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            code = self.registry.issue_max_link_code(1001, "sound")
+            self.registry.redeem_max_link_code(code, -9001, "Команда")
+            with self.registry._connection() as connection:
+                connection.execute("UPDATE services SET group_chat_id=NULL WHERE id='sound'")
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            plan = self.max_schedule_draft()
+            published = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            )
+            self.assertIsNotNone(published["approved"])
+            self.assertFalse(published["telegram_sent"])
+            self.bot.send_message.assert_not_awaited()
+            session.request.assert_called_once()
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", published["approved"]["2026-11-01"]["звук"][0],
+                {"name": "Новый участник"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            self.assertEqual(session.request.call_count, 2)
+            text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("График на ноябрь 2026 обновлён", text)
+            self.assertIn("→ Новый участник", text)
+            self.assertIn("01.11.2026", text)
+            self.assertIn("08.11.2026", text)
+
+            current = self.registry.get_schedule_plan("sound", "2026-11")
+            with unittest.mock.patch.object(
+                self.registry, "approve_schedule_plan", wraps=self.registry.approve_schedule_plan,
+            ) as approve:
+                await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+                )
+                approve.assert_not_called()
+            self.assertEqual(session.request.call_count, 2)
+            self.assertEqual(
+                self.registry.list_replacements("sound", "2026-11-01")[0]["new_name"],
+                "Новый участник",
+            )
+
+        asyncio.run(run())
+
+    def import_max_excel_schedule(self, name):
+        imported = schedule_plan.excel_plan(
+            self.registry, "sound", 2026, 11,
+            [event(date(2026, 11, 1), ("звук", name), ("сборка", "Дмитрий"))],
+        )
+        return self.registry.import_excel_plan(
+            1001, "sound", "2026-11", dates=imported["dates"],
+            tasks=imported["tasks"], slots=imported["slots"], days=imported["days"],
+            approved_slot_days=schedule_plan.approved_slot_days(imported, self.people()),
+        )
+
+    def test_first_max_binding_preserves_unpublished_excel_update(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            first = self.import_max_excel_schedule("Алексей")
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), first, 1001, LOG, 4096, approved_only=True,
+            )
+            updated = self.import_max_excel_schedule("Борис")
+            self.assertTrue(updated["publication_stale"])
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), updated, 1001, LOG, 4096, approved_only=True,
+            )
+            session.request.assert_called_once()
+            text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("График на ноябрь 2026 обновлён", text)
+            self.assertIn("Борис", text)
+
+        asyncio.run(run())
+
+    def test_max_only_excel_publication_compares_successive_imports(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            for name in ("Алексей", "Борис", "Борис"):
+                plan = self.import_max_excel_schedule(name)
+                await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                    approved_only=True,
+                )
+            first, second = [call.kwargs["json"]["text"] for call in session.request.call_args_list]
+            self.assertIn("График на ноябрь 2026 утверждён", first)
+            self.assertIn("График на ноябрь 2026 обновлён", second)
+            self.assertIn("01.11 «звук»: Алексей → Борис", second)
+            self.assertIn("Борис", second.partition("Алексей → Борис")[0])
+            self.bot.send_message.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_max_replacement_does_not_publish_unannounced_excel_import(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            plan = self.import_max_excel_schedule("Алексей")
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True,
+            )
+            session.request.reset_mock()
+            self.import_max_excel_schedule("Борис")
+
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Борис", {"name": "Новый участник"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+
+            session.request.assert_not_called()
+            self.assertEqual(
+                self.registry.list_replacements("sound", "2026-11-01")[0]["new_name"],
+                "Новый участник",
+            )
+
+        asyncio.run(run())
+
+    def test_max_publication_continues_when_telegram_png_preparation_fails(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            plan = self.import_max_excel_schedule("Алексей")
+            self.bot.send_message.reset_mock()
+            result = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True, mode="png", telegram_png_failed=True,
+            )
+
+            self.assertTrue(result["telegram_failed"])
+            self.assertFalse(result["max_failed"])
+            self.assertFalse(any(call.args[0] == -1005555
+                                 for call in self.bot.send_message.await_args_list))
+            session.request.assert_called_once()
+            self.assertIn("Алексей", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_max_queue_failure_keeps_successful_telegram_publication(self):
+        async def run():
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            plan = self.import_max_excel_schedule("Алексей")
+            with unittest.mock.patch.object(
+                self.registry, "_queue_max_message", side_effect=OSError("очередь недоступна"),
+            ):
+                result = await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                    approved_only=True,
+                )
+            saved = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertTrue(result["telegram_sent"])
+            self.assertTrue(result["max_failed"])
+            self.assertTrue(saved["message_ids"])
+            self.assertIsNone(self.registry.max_schedule_publication("sound", "2026-11"))
+
+        asyncio.run(run())
+
+    def test_max_reapproval_of_same_version_after_cancellation_does_not_send_duplicate(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            plan = self.max_schedule_draft()
+            await schedule_plan.publish(self.bot, self.registry, self.service(), plan, 1001, LOG, 4096)
+            session.request.reset_mock()
+            self.registry.cancel_schedule_approval("sound", "2026-11")
+            draft = self.registry.get_schedule_plan("sound", "2026-11")
+
+            result = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), draft, 1001, LOG, 4096,
+            )
+
+            self.assertTrue(result["max_unchanged"])
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
+    def test_max_excel_reimport_publishes_cancellation_of_replacement(self):
+        from bot.replacement import assign_replacement
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            plan = self.import_max_excel_schedule("Алексей")
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Алексей", {"name": "Борис"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            self.assertIn("Алексей → Борис", session.request.call_args.kwargs["json"]["text"])
+            session.request.reset_mock()
+
+            plan = self.import_max_excel_schedule("Алексей")
+            self.assertEqual(self.registry.list_replacements("sound", "2026-11-01"), [])
+            result = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertFalse(result["max_unchanged"])
+            session.request.assert_called_once()
+            text = session.request.call_args.kwargs["json"]["text"]
+            self.assertIn("График на ноябрь 2026 обновлён", text)
+            self.assertIn("Борис → Алексей", text)
+            self.assertIn("Алексей", text.partition("Борис → Алексей")[0])
+
+        asyncio.run(run())
+
+    def test_max_binding_preserves_manual_telegram_publication_recovery(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            plan = self.max_schedule_draft()
+            published = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            )
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            self.bot.send_message.return_value = SimpleNamespace(message_id=21)
+            self.bot.edit_message_text.side_effect = TelegramBadRequest(
+                method=unittest.mock.MagicMock(), message="Bad Request: message to edit not found",
+            )
+            recovered = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), published, 1001, LOG, 4096,
+                approved_only=True,
+            )
+            self.assertEqual(recovered["message_ids"], [21])
+            self.bot.send_message.assert_awaited_once()
+            self.bot.pin_chat_message.assert_awaited_with(-1005555, 21, disable_notification=True)
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
+    def test_sending_approved_schedule_twice_retries_only_max(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            draft = self.max_schedule_draft()
+            plan = self.registry.approve_schedule_plan(
+                1001, "sound", draft["month"], draft["slots"], chat_id=None, message_id=None,
+            )
+            service = {**self.service(), "schedule_publication_update": "new"}
+            response.status = 503
+            first = await schedule_plan.publish(
+                self.bot, self.registry, service, plan, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertTrue(first["telegram_sent"])
+            self.assertTrue(first["max_failed"])
+            self.assertEqual(first["message_ids"], [11])
+            response.status = 200
+            self.assertTrue(await client.deliver(self.registry, LOG))
+            retry = await schedule_plan.publish(
+                self.bot, self.registry, service, first, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertTrue(retry["telegram_sent"])
+            self.assertFalse(retry["max_failed"])
+            self.assertEqual(retry["message_ids"], [11])
+            self.bot.send_message.assert_awaited_once()
+            self.assertEqual(session.request.call_count, 2)
+
+        asyncio.run(run())
+
+    def test_republishing_resumes_rejected_max_schedule_after_confirmed_part(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            request = session.request.return_value
+            sent_parts = []
+
+            def respond(method, url, *, json, **kwargs):
+                sent_parts.append(json["text"])
+                response.status = 400 if len(sent_parts) == 2 else 200
+                return request
+
+            session.request.side_effect = respond
+            with unittest.mock.patch("bot.max_api.message_parts", return_value=["Часть 1", "Часть 2"]):
+                published = await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+                )
+            self.assertTrue(published["max_failed"])
+            self.assertTrue(await client.deliver(self.registry, LOG))
+            self.assertEqual(sent_parts, ["Часть 1", "Часть 2"])
+            retried = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), published, 1001, LOG, 4096,
+            )
+            self.assertFalse(retried["max_failed"])
+            self.assertEqual(sent_parts, ["Часть 1", "Часть 2", "Часть 2"])
+            self.bot.send_message.assert_awaited_once()
+
+        asyncio.run(run())
+
+    def test_new_poll_discards_failed_schedule_publication(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            response.status = 503
+            plan = self.max_schedule_draft()
+            published = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+            )
+            self.assertTrue(published["max_failed"])
+            self.assertTrue(self.registry.pending_max_messages())
+            self.registry.move_readiness_run(self.run["id"], "2026-11#old")
+            self.bot.send_poll.return_value = SimpleNamespace(
+                message_id=13, poll=SimpleNamespace(id="new-poll"),
+            )
+            await readiness.launch_run(
+                self.bot, self.registry, self.service(), 2026, 11,
+                datetime(2026, 10, 23, 20, 0, tzinfo=TZ), TZ, LOG, 4096,
+            )
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            response.status = 200
+            session.request.reset_mock()
+            self.assertTrue(await client.deliver(self.registry, LOG))
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
     def test_prepare_draft_keeps_task_day_snapshot_during_calculation(self):
         real_summarize = readiness.summarize
         seen = {}

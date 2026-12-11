@@ -103,6 +103,48 @@ class ServiceScreensTest(unittest.TestCase):
             self.registry, 1001, "sound", self.now.date(),
         ))
 
+    def test_max_settings_issue_code_and_confirm_replacement(self):
+        import re
+
+        from bot.max_api import LINK_COMMAND
+        from tests.test_max_api import mock_max
+
+        self.registry.max_client, _, _ = mock_max()
+
+        async def run():
+            menu = await self.press("service:service_chat:sound", actor=2001)
+            self.assertEqual(
+                [button.text for button in self.buttons(menu)],
+                ["Telegram", "MAX", "⬅️ К настройкам", "? справка"],
+            )
+            self.assertIn("MAX · чат ещё не назначен", self.text(menu))
+
+            async def get_code():
+                page = await self.press("service:service_max:sound", actor=2001)
+                self.assertEqual(
+                    [button.text for button in self.buttons(page)], ["⬅️ К групповому чату"],
+                )
+                match = re.search(LINK_COMMAND.pattern, plain_text(self.text(page)))
+                self.assertIsNotNone(match)
+                return match[1]
+
+            self.registry.redeem_max_link_code(await get_code(), -9001, "Прежний чат")
+            self.registry.redeem_max_link_code(await get_code(), -9002, "Новый чат")
+            pending = self.registry.pending_max_link(2001, "sound")
+            menu = await self.press("service:service_max:sound", actor=2001)
+            self.assertEqual(self.registry.pending_max_link(2001, "sound"), pending)
+            self.assertIn("MAX · «Прежний чат»", self.text(menu))
+            self.assertIn("«Новый чат»", self.text(menu))
+            confirm = next(
+                button for button in self.buttons(menu) if button.text == "✅ Подтвердить замену"
+            )
+            await self.press(confirm.callback_data, actor=3001)
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+            await self.press(confirm.callback_data, actor=2001)
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9002)
+
+        asyncio.run(run())
+
     def test_poll_card_keeps_current_range_after_settings_change(self):
         from bot import readiness
         from bot.excel_parser import RosterMember

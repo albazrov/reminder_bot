@@ -56,6 +56,9 @@ class Credentials:
     timezone: str
     yandex_public_url: str
     telegram_proxy_url: str | None = field(default=None, repr=False)
+    max_bot_token: str | None = field(default=None, repr=False)
+    max_webhook_secret: str | None = field(default=None, repr=False)
+    max_webhook_port: str = "8091"
 
 
 def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
@@ -111,6 +114,9 @@ def load_credentials() -> Credentials:
 
     return Credentials(
         bot_token=token,
+        max_bot_token=get("MAX_BOT_TOKEN"),
+        max_webhook_secret=get("MAX_WEBHOOK_SECRET"),
+        max_webhook_port=get("MAX_WEBHOOK_PORT", "8091"),
         admin_tg_id=int(admin),
         group_chat_id=int(group),
         timezone=get("TIMEZONE", "Europe/Moscow"),

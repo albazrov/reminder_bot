@@ -2811,7 +2811,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 ].inline_keyboard
                 for button in row
             ]
-            self.assertIn("⬅️ К карточке служения", labels)
+            self.assertEqual(labels, ["Telegram", "MAX", "⬅️ К настройкам", "? справка"])
 
             picker = SimpleNamespace(
                 data="service:service_chat_set:sound",
@@ -2824,7 +2824,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(keyboard.keyboard[1][0].text, "⬅️ Назад")
             back = self.message(67890, "⬅️ Назад")
             await self.message_handler("on_service_parameter")(back)
-            self.assertIn("выберите действие", back.answer.await_args.args[0])
+            self.assertIn("› Групповой чат", back.answer.await_args.args[0])
 
         asyncio.run(run())
 
@@ -5919,6 +5919,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertNotIn("Ближайшая отправка", text)
             self.assertIn("не задан групповой чат", text)
 
+            code = self.registry.issue_max_link_code(67890, "sound")
+            self.registry.redeem_max_link_code(code, -100778, "Команда MAX")
+            message = self.message(67890, "/service_settings sound")
+            await self.message_handler("on_service_settings")(message)
+            text = message.answer.await_args.args[0]
+            self.assertIn("MAX · «Команда MAX»", text)
+            self.assertIn("✉️ Ближайшая отправка", text)
+            self.assertNotIn("не задан групповой чат", text)
+
         asyncio.run(run())
 
     def test_settings_card_falls_back_to_chat_id(self):
@@ -6664,14 +6673,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_admin_name")(forbidden)
             forbidden.answer.assert_awaited_once_with("Недостаточно прав.")
             forbidden.message.answer.assert_not_awaited()
-            # Проверка доставки — в «📡 Групповой чат», когда чат назначен.
-            chat = callback("service:service_chat:sound")
+            # Проверка доставки — в «📡 Групповой чат» → «Telegram», когда чат назначен.
+            chat = callback("service:service_tg:sound")
             await self.callback_handler("on_service_selected")(chat)
             self.assertNotIn(
                 "service:test_notify:sound", self.callback_data_list(chat.message)
             )
             self.registry.set_group_chat(67890, "sound", -200, enabled=True)
-            chat = callback("service:service_chat:sound")
+            chat = callback("service:service_tg:sound")
             await self.callback_handler("on_service_selected")(chat)
             buttons = self.callback_data_list(chat.message)
             self.assertEqual(
@@ -9615,7 +9624,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
             chat = await press("service:service_chat:sound")
             self.assertIn(
-                "выберите действие", chat.message.answer.await_args.args[0]
+                "› Групповой чат", chat.message.answer.await_args.args[0]
             )
             contact = await press("service:service_contact:sound")
             self.assertTrue(contact.message.answer.await_args_list)
@@ -10023,7 +10032,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
     def test_service_card_hub_buttons_open_sections(self):
         async def run():
             for operation, expected in (
-                ("service_chat", "выберите действие"),
+                ("service_chat", "› Групповой чат"),
                 ("service_admin_remove", "введите Telegram ID"),
             ):
                 callback = SimpleNamespace(
