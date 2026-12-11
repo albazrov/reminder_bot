@@ -1962,18 +1962,18 @@ async def _process_service_reminder(
     range_snapshot = range_week[1] if range_week is not None else None
     if range_week is not None:
         event_date = range_week[0]
-    if _max_retry is not None:
-        if event_date.isoformat() != _max_retry["event_date"]:
-            return
-        last_day = event_date
-        if range_snapshot is not None:
-            last_day = max(
-                event_date + timedelta(days=range_snapshot[0][1]),
-                max(range_snapshot[2], default=event_date),
-            )
-        if last_day < datetime.now(tz).date():
-            registry.discard_max_group_reminder(reminder_id, _max_retry["event_date"], max_chat_id)
-            return
+    last_max_day = event_date
+    if range_snapshot is not None:
+        last_max_day = max(
+            event_date + timedelta(days=range_snapshot[0][1]),
+            max(range_snapshot[2], default=event_date),
+        )
+    if _max_retry is not None and (
+        event_date.isoformat() != _max_retry["event_date"]
+        or last_max_day < datetime.now(tz).date()
+    ):
+        registry.discard_max_group_reminder(reminder_id, _max_retry["event_date"], max_chat_id)
+        return
     source_sunday = (
         event_date.isoformat() if range_week else
         next(iter(ordinary_sources)) if len(ordinary_sources) == 1 else None
@@ -2297,6 +2297,7 @@ async def _process_service_reminder(
     def current_max_reminder() -> bool:
         return (
             current_group("max_chat_id", max_chat_id)
+            and (_max_retry is None or datetime.now(tz).date() <= last_max_day)
             and all(current_approval())
         )
 

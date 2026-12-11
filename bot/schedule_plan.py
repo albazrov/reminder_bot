@@ -2689,7 +2689,8 @@ def _max_plan_signature(slots, days, offsets, fixed_days, tasks) -> str:
         {day: {task: sorted(keys) for task, keys in by_task.items()}
          for day, by_task in slots.items()},
         days, offsets, fixed_days,
-        sorted((task["name"], task.get("day"), task.get("default_day"), task.get("window") or [])
+        sorted((task["name"], task.get("day"), task.get("default_day"), task.get("window") or [],
+                task.get("needed"), task.get("max"))
                for task in tasks),
     ]
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -2703,10 +2704,23 @@ def max_publication_title(service: dict, month: str, update: bool) -> str:
 
 def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
                               draft: bool = False, connection=None, with_replacements: bool = True) -> dict:
-    assignments = _effective_plan_assignments(
-        registry, plan, people, draft=draft, connection=connection, with_replacements=with_replacements,
-    )
-    return {day.isoformat(): tasks for day, tasks in assignments.items()}
+    if draft or not with_replacements:
+        assignments = _effective_plan_assignments(
+            registry, plan, people, draft=draft, connection=connection, with_replacements=False,
+        )
+        return {day.isoformat(): tasks for day, tasks in assignments.items()}
+
+    result = {}
+    for week in plan["approved"]:
+        assignments = _effective_plan_assignments(
+            registry, plan, people, source_sunday=week, connection=connection,
+        )
+        for day, tasks in assignments.items():
+            merged = result.setdefault(day.isoformat(), {})
+            for task, names in tasks.items():
+                target = merged.setdefault(task, [])
+                target.extend(name for name in names if name not in target)
+    return result
 
 
 def max_publication_payload(
@@ -2778,13 +2792,16 @@ def max_schedule_version(registry, plan, people, *, draft=False, connection=None
         day: {task: sorted(names) for task, names in tasks.items()}
         for day, tasks in assignments.items()
     }
-    windows = sorted((task["name"], task["window"]) for task in tasks if "window" in task)
+    task_format = {
+        task["name"]: {key: task.get(key) for key in ("window", "needed", "max", "default_day", "day")}
+        for task in tasks
+    }
     slots = plan["slots"] if draft else plan["approved"]
     by_week = {
         week: {task: sorted(keys) for task, keys in by_task.items()}
         for week, by_task in slots.items()
     }
-    values = [canonical, windows, fixed_days, by_week]
+    values = [canonical, task_format, fixed_days, by_week]
     signature = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     return signature, assignments
 
@@ -2792,7 +2809,7 @@ def max_schedule_version(registry, plan, people, *, draft=False, connection=None
 def _max_publication(registry, service, plan, *, approved_only, same_approval, people, settings):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
-    previous_signature = previous["signature"] if previous else None
+    previous_signature = previous["signature"] if previous and previous["queued"] else None
     display_plan = visible_schedule(registry, plan)
     use_approved = approved_only or same_approval
     signature, assignments = max_schedule_version(registry, display_plan, people, draft=not use_approved)
@@ -2903,6 +2920,7 @@ async def publish(
             caption=caption, parse_mode=None,
         )
     people = None
+    saved_warnings = plan.get("approval_warnings") or []
     if approved_only:
         text = approved_publication_preview(registry, service, plan)
     else:
@@ -2936,7 +2954,7 @@ async def publish(
     same_approval = (
         not approved_only and signature is not None and signature == old_signature
         and not plan.get("republish")
-        and warnings == (plan.get("approval_warnings") or [])
+        and warnings == saved_warnings
     )
     max_publication = None
     max_failed = False
@@ -2995,6 +3013,8 @@ async def publish(
             approved_only and update_policy == "new" and old_signature is not None
             and old_signature == plan.get("telegram_publication_signature")
             and mode == plan.get("publication_format")
+            and max_chat_id is not None
+            and registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id)
         ))
         and not plan.get("publication_stale")
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)

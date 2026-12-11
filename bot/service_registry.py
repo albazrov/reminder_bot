@@ -247,6 +247,10 @@ def schedule_publications(plan: dict) -> dict[str, dict]:
     return publications
 
 
+class MaxScheduleNeedsRepublish(ValueError):
+    """An explicit publication is needed before sending further replacements."""
+
+
 class ReplacementResolutionError(ValueError):
     """Невозможно безопасно сопоставить замену с утверждённым графиком."""
 
@@ -2817,10 +2821,10 @@ class ServiceRegistry:
             self._require_service(connection, service_id)
             self._require_service_editor(connection, actor_id, service_id)
             pending = connection.execute(
-                "SELECT 1 FROM max_link_codes WHERE service_id=? AND expires_at>? "
+                "SELECT candidate_id FROM max_link_codes WHERE service_id=? AND expires_at>? "
                 "AND candidate_id IS NOT NULL", (service_id, datetime.now(timezone.utc).timestamp()),
             ).fetchone()
-            if pending:
+            if pending and not self._max_chat_in_use(connection, service_id, pending["candidate_id"]):
                 raise ValueError("Откройте настройки группового чата и подтвердите уже принятую замену.")
             connection.execute(
                 "INSERT INTO max_link_codes (service_id, digest, actor_id, expires_at) "
@@ -2879,8 +2883,10 @@ class ServiceRegistry:
     def pending_max_link(self, actor_id: int, service_id: str) -> dict | None:
         with self._connection(notify=False) as connection:
             row = connection.execute(
-                "SELECT candidate_title, digest FROM max_link_codes WHERE service_id=? "
-                "AND actor_id=? AND expires_at>? AND candidate_id IS NOT NULL",
+                "SELECT candidate_title, digest FROM max_link_codes c WHERE service_id=? "
+                "AND actor_id=? AND expires_at>? AND candidate_id IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM max_group_chats g "
+                "WHERE g.chat_id=c.candidate_id AND g.service_id<>c.service_id)",
                 (service_id, actor_id, datetime.now(timezone.utc).timestamp()),
             ).fetchone()
             return dict(row) if row else None
@@ -2985,8 +2991,14 @@ class ServiceRegistry:
             return
         people = self.readiness_people(service_id, connection=connection)
         for row in rows:
-            plan = visible_schedule(self, self._schedule_plan(row), connection=connection)
-            signature, assignments = max_schedule_version(self, plan, people, connection=connection)
+            try:
+                plan = visible_schedule(self, self._schedule_plan(row), connection=connection)
+                signature, assignments = max_schedule_version(self, plan, people, connection=connection)
+            except ReplacementResolutionError:
+                logging.getLogger(__name__).exception(
+                    "Пропущен исторический график MAX для %s на %s", service_id, row["month"],
+                )
+                continue
             connection.execute(
                 "INSERT INTO max_schedule_publications (service_id, month, signature, assignments_json) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT(service_id, month) DO NOTHING",
@@ -2994,31 +3006,35 @@ class ServiceRegistry:
             )
 
     @staticmethod
-    def _queue_max_message(connection, service_id, chat_id, event_key, parts, *, replacement=None) -> None:
-        connection.execute(
+    def _queue_max_message(connection, service_id, chat_id, event_key, parts, *, replacement=None) -> int | None:
+        cursor = connection.execute(
             "INSERT OR IGNORE INTO max_messages (service_id, chat_id, event_key, parts_json, replacement_json) "
             "SELECT ?, ?, ?, ?, ? FROM max_group_chats WHERE service_id=? AND chat_id=?",
             (service_id, chat_id, event_key, json.dumps(parts, ensure_ascii=False) if parts is not None else None,
              json.dumps(replacement, ensure_ascii=False) if replacement is not None else None, service_id, chat_id),
         )
+        return cursor.lastrowid if cursor.rowcount else None
 
     def max_schedule_publication(self, service_id: str, month: str, *, connection=None) -> dict | None:
         with nullcontext(connection) if connection is not None else self._connection(notify=False) as connection:
             row = connection.execute(
-                "SELECT signature, assignments_json FROM max_schedule_publications "
-                "WHERE service_id=? AND month=?",
-                (service_id, month),
+                "SELECT p.signature, p.assignments_json, EXISTS (SELECT 1 FROM max_messages m "
+                "JOIN max_group_chats c USING(service_id, chat_id) "
+                "WHERE m.service_id=p.service_id AND m.event_key LIKE ?) AS queued "
+                "FROM max_schedule_publications p WHERE p.service_id=? AND p.month=?",
+                (f"schedule:{month}:%", service_id, month),
             ).fetchone()
             if row:
                 return {
                     "signature": row["signature"],
+                    "queued": bool(row["queued"]),
                     "assignments": json.loads(row["assignments_json"]),
                 }
             return None
 
     def _record_max_schedule(
         self, connection, service_id, month, publication: MaxSchedulePublication | None,
-    ) -> None:
+    ) -> int | None:
         if publication is None:
             return
         chat_id = publication.chat_id
@@ -3043,17 +3059,30 @@ class ServiceRegistry:
             (service_id, month, signature, json.dumps(publication.assignments, ensure_ascii=False),
              service_id, chat_id),
         )
-        if cursor.rowcount:
+        current = self.max_schedule_publication(service_id, month, connection=connection)
+        if cursor.rowcount or (
+            publication.parts is not None and current is not None
+            and current["signature"] == signature and not current["queued"]
+        ):
             event_key = f"schedule:{month}:{secrets.token_hex(12)}"
-            self._queue_max_message(
+            return self._queue_max_message(
                 connection, service_id, chat_id, event_key, publication.parts, replacement=publication.replacement,
             )
+        return None
 
-    def _try_record_max_schedule(self, connection, service_id, month, publication) -> bool:
+    def _try_record_max_schedule(self, connection, service_id, month, publication, *, revalidate=False) -> bool:
         if publication is None:
             return True
         connection.execute("SAVEPOINT max_schedule_queue")
         try:
+            if revalidate:
+                signature, _, _ = self._max_replacement_snapshot(connection, service_id, month)
+                binding = connection.execute(
+                    "SELECT chat_id FROM max_group_chats WHERE service_id=?", (service_id,),
+                ).fetchone()
+                if signature != publication.signature or not binding or binding["chat_id"] != publication.chat_id:
+                    logging.getLogger(__name__).info("Публикация MAX устарела для %s на %s", service_id, month)
+                    return False
             self._record_max_schedule(connection, service_id, month, publication)
         except Exception:
             connection.execute("ROLLBACK TO max_schedule_queue")
@@ -3063,18 +3092,26 @@ class ServiceRegistry:
             connection.execute("RELEASE max_schedule_queue")
         return True
 
-    def pending_max_messages(self, service_id=None) -> list[dict]:
+    def pending_max_messages(self, service_id=None, *, chat_id=None) -> list[dict]:
         with self._connection(notify=False) as connection:
             rows = connection.execute(
                 "SELECT m.* FROM max_messages m JOIN max_group_chats c USING(service_id, chat_id) "
                 "JOIN services s ON s.id=m.service_id "
                 "WHERE m.rejected=0 AND (m.parts_json IS NOT NULL OR m.replacement_json IS NOT NULL) "
                 "AND s.archived=0 AND (s.enabled=1 OR m.event_key LIKE 'link:%') "
-                "AND (? IS NULL OR m.service_id=?) "
+                "AND (? IS NULL OR m.service_id=?) AND (? IS NULL OR m.chat_id=?) "
                 "ORDER BY m.id",
-                (service_id, service_id),
+                (service_id, service_id, chat_id, chat_id),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def max_message_delivered(self, message_id: int) -> bool:
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT next_part, parts_json, rejected FROM max_messages WHERE id=?",
+                (message_id,),
+            ).fetchone()
+            return bool(row and row["next_part"] > 0 and row["parts_json"] is None and not row["rejected"])
 
     def set_max_message_parts(self, message_id: int, parts: list[str]) -> None:
         with self._connection() as connection:
@@ -4230,6 +4267,7 @@ class ServiceRegistry:
         expect_current: bool = False,
         request_id: str | None = None,
         on_max_error: Callable[[Exception], None] | None = None,
+        on_max_queued: Callable[[int], None] | None = None,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4328,6 +4366,10 @@ class ServiceRegistry:
                         signature, _, _ = self._max_replacement_snapshot(connection, service_id, month)
                         if signature == previous["signature"]:
                             max_source = previous
+                        else:
+                            on_max_error(MaxScheduleNeedsRepublish(
+                                "График изменился. Опубликуйте утверждённый график в MAX вручную."
+                            ))
                 except Exception as exc:
                     on_max_error(exc)
             connection.execute(
@@ -4390,9 +4432,11 @@ class ServiceRegistry:
                 # не должна откатывать назначение или его привязку.
                 connection.execute("SAVEPOINT max_replacement_publication")
                 try:
-                    self._record_max_replacement(
+                    queued_id = self._record_max_replacement(
                         connection, service_id, source_sunday[:7], event_date, task, old_name, new_name, max_source,
                     )
+                    if queued_id is not None and on_max_queued is not None:
+                        on_max_queued(queued_id)
                 except Exception as exc:
                     connection.execute("ROLLBACK TO max_replacement_publication")
                     on_max_error(exc)
@@ -4424,7 +4468,7 @@ class ServiceRegistry:
         signature, assignments, (plan, people) = self._max_replacement_snapshot(
             connection, service_id, month,
         )
-        self._record_max_schedule(
+        return self._record_max_schedule(
             connection, service_id, month,
             MaxSchedulePublication(
                 chat["chat_id"], signature, previous["signature"] if previous else None, assignments,
@@ -8921,7 +8965,9 @@ class ServiceRegistry:
             if (current is None or current["approved"] is None
                     or any(current.get(key) != plan.get(key) for key in publication_fields)):
                 raise ValueError("График изменился. Откройте предпросмотр заново.")
-            queued_max = self._try_record_max_schedule(connection, service_id, plan["month"], max_publication)
+            queued_max = self._try_record_max_schedule(
+                connection, service_id, plan["month"], max_publication, revalidate=True,
+            )
             if chat_id is not None:
                 connection.execute(
                     "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "

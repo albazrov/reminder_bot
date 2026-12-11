@@ -39,7 +39,8 @@ class MaxClient:
     def __init__(self, token: str, session: ClientSession):
         self._token = token
         self._session = session
-        self._delivery_lock = asyncio.Lock()
+        self._chat_locks: dict[int, asyncio.Lock] = {}
+        self._background_chat_slots = asyncio.Semaphore(4)
         self._next_send: dict[int, float] = {}
 
     async def request(self, method, path, **kwargs):
@@ -91,14 +92,21 @@ class MaxClient:
         )
 
     async def deliver(self, registry, logger, *, service_id=None) -> bool:
-        """Retry pending parts. A failed chat does not delay delivery to other chats."""
-        failed_chats = set()
-        permanent_failure = False
-        async with self._delivery_lock:
-            for item in registry.pending_max_messages(service_id):
-                chat_id = item["chat_id"]
-                if chat_id in failed_chats:
-                    continue
+        """Drain each chat in order, independently of other chats."""
+        chats = dict.fromkeys(item["chat_id"] for item in registry.pending_max_messages(service_id))
+
+        async def deliver_chat(chat_id):
+            if service_id is not None:
+                return await self._deliver_chat(registry, logger, chat_id)
+            async with self._background_chat_slots:
+                return await self._deliver_chat(registry, logger, chat_id)
+
+        return all(await asyncio.gather(*(deliver_chat(chat_id) for chat_id in chats)))
+
+    async def _deliver_chat(self, registry, logger, chat_id) -> bool:
+        delivered = True
+        async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
+            for item in registry.pending_max_messages(chat_id=chat_id):
                 try:
                     if item["replacement_json"] is not None:
                         from .schedule_plan import render_max_replacement
@@ -114,22 +122,23 @@ class MaxClient:
                             chat_id, part,
                             is_current=lambda: registry.max_message_pending(item["id"], chat_id),
                         ):
+                            delivered = False
                             break
                         registry.advance_max_message(item["id"])
                 except MaxAPIError as exc:
                     logger.warning("Сообщение MAX для %s: %s", item["service_id"], exc)
                     if isinstance(exc, MaxHTTPError) and exc.permanent:
                         registry.reject_max_message(item["id"])
-                        permanent_failure = True
+                        delivered = False
                     else:
-                        failed_chats.add(chat_id)
+                        return False
                 except Exception as exc:
                     logger.error(
                         "Не удалось обработать сообщение MAX %s для %s (%s)",
                         item["id"], item["service_id"], type(exc).__name__,
                     )
-                    failed_chats.add(chat_id)
-        return not (failed_chats or permanent_failure)
+                    return False
+        return delivered
 
 
 def webhook_app(registry, client: MaxClient, secret: str, logger) -> web.Application:

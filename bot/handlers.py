@@ -2103,13 +2103,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if publication_month is not None:
             service = registry.get_service(service_id) or service
             lines += ["", "График сохранён. Если нужно, выберите вид отправки в чат."]
+            formats = schedule_plan.publication_formats(service)
             mode = service.get("schedule_publication_format", "text")
+            if mode not in formats:
+                mode = formats[0]
             rows.append([
                 publication_button(
                     ("✅ " if choice == mode else "") + label, choice, service_id,
                     publication_month.replace("-", ""),
                 )
-                for choice, label in schedule_send_actions.items()
+                for choice, label in schedule_send_actions.items() if choice in formats
             ])
         rows.append([InlineKeyboardButton(
             text="🔄 Сверить: кто не привязан",
@@ -6431,6 +6434,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         await _answer_callback(callback)
                         return
                 mode = service.get("schedule_publication_format", "text")
+                if mode not in formats:
+                    mode = formats[0]
                 show_changes = service.get("schedule_publication_show_changes", True)
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(message, debug)

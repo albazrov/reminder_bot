@@ -101,6 +101,43 @@ class MaxWebhookTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.registry.pending_max_link(2001, "sound"))
         self.assertEqual([item["chat_id"] for item in self.registry.pending_max_messages()], [-9002])
 
+    async def test_invalid_candidate_does_not_block_issuing_another_code(self):
+        await self.command(self.registry.issue_max_link_code(2001, "sound"))
+        await self.command(self.registry.issue_max_link_code(2001, "sound"), chat=-9002)
+        pending = self.registry.pending_max_link(2001, "sound")
+        await self.command(self.registry.issue_max_link_code(1001, "assembly"), chat=-9002)
+
+        with self.assertRaises(ValueError):
+            self.registry.confirm_max_link(2001, "sound", pending["digest"][:12])
+        self.assertIsNone(self.registry.pending_max_link(2001, "sound"))
+        self.assertTrue(self.registry.has_max_link_code(self.registry.issue_max_link_code(2001, "sound")))
+        self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+
+    async def test_slow_chat_does_not_block_targeted_delivery(self):
+        await self.command(self.registry.issue_max_link_code(2001, "sound"))
+        await self.command(self.registry.issue_max_link_code(1001, "assembly"), chat=-9002)
+        slow_started = asyncio.Event()
+        release_slow = asyncio.Event()
+
+        async def send(chat_id, text, *, is_current):
+            if chat_id == -9001:
+                slow_started.set()
+                await release_slow.wait()
+            return is_current()
+
+        with patch.object(self.client, "send_message", side_effect=send):
+            background = asyncio.create_task(self.client.deliver(self.registry, self.logger))
+            try:
+                await asyncio.wait_for(slow_started.wait(), timeout=1)
+                self.assertTrue(await asyncio.wait_for(
+                    self.client.deliver(self.registry, self.logger, service_id="assembly"),
+                    timeout=1,
+                ))
+                self.assertEqual(self.registry.pending_max_messages("assembly"), [])
+            finally:
+                release_slow.set()
+                await background
+
     async def test_returning_to_previous_chat_reuses_schedule_progress(self):
         from bot.service_registry import MaxSchedulePublication
 
