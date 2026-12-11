@@ -3,12 +3,13 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
-from bot.max_api import MaxClient, webhook_app
+from bot.max_api import MaxAPIError, MaxClient, max_runtime, poll_updates, webhook_app
 from bot.service_registry import ServiceRegistry
 
 
@@ -50,6 +51,67 @@ class MaxWebhookTest(unittest.IsolatedAsyncioTestCase):
             },
         })
         return await self.handle(request)
+
+    async def test_polling_requires_no_webhook_and_stops_before_session_close(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def receive(registry, client, key, logger):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        config = SimpleNamespace(max_update_mode="polling", max_bot_token="token", max_ca_file=None)
+        with patch("bot.max_api.poll_updates", side_effect=receive), patch(
+            "bot.max_api.web.TCPSite",
+        ) as listener:
+            async with max_runtime(self.registry, config, self.logger):
+                await asyncio.wait_for(started.wait(), 1)
+            listener.assert_not_called()
+        self.assertTrue(stopped.is_set())
+
+    async def test_poll_retries_before_checkpoint_and_resumes(self):
+        code = self.registry.issue_max_link_code(2001, "sound")
+        update = {
+            "update_type": "message_created",
+            "message": {"sender": {"user_id": 41},
+                        "recipient": {"chat_id": -9001, "chat_type": "chat"},
+                        "body": {"text": f"/here {code}"}},
+        }
+        page = {"updates": [update], "marker": 22}
+        markers = []
+        self.registry.save_max_poll_marker("test", 11)
+
+        admin_requests = 0
+
+        async def request(method, path, **kwargs):
+            nonlocal admin_requests
+            if path == "/updates":
+                marker = kwargs["params"]["marker"]
+                markers.append(marker)
+                if marker == "22":
+                    raise asyncio.CancelledError()
+                return page
+            if path.endswith("/admins"):
+                admin_requests += 1
+                if admin_requests == 1:
+                    raise MaxAPIError("Повтор")
+                return {"members": [{"user_id": 41}]}
+            return {"type": "chat", "title": "test"}
+
+        with patch.object(self.client, "request", side_effect=request), patch(
+            "bot.max_api.asyncio.sleep", new_callable=AsyncMock,
+        ) as sleep:
+            with self.assertRaises(asyncio.CancelledError):
+                await poll_updates(self.registry, self.client, "test", self.logger)
+        self.assertEqual(markers, ["11", "22"])
+        self.assertEqual(admin_requests, 2)
+        sleep.assert_awaited_once_with(1)
+        self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+        self.assertEqual(self.registry.max_poll_marker("test"), 22)
+        self.assertIsNone(self.registry.max_poll_marker("another"))
 
     async def test_group_only_admin_code_and_replay(self):
         with self.assertRaises(PermissionError):

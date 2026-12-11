@@ -308,6 +308,10 @@ class ServiceRegistry:
                         CHECK (group_reminder_ttl_hours BETWEEN 1 AND 47)
                 );
 
+                CREATE TABLE IF NOT EXISTS max_poll_cursors (
+                    account_key TEXT PRIMARY KEY,
+                    marker INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS max_group_chats (
                     service_id TEXT PRIMARY KEY REFERENCES services(id),
                     chat_id INTEGER NOT NULL UNIQUE,
@@ -2862,6 +2866,21 @@ class ServiceRegistry:
                 (service_id, digest, actor_id, int(datetime.now(timezone.utc).timestamp()) + 600),
             )
         return code
+
+    def max_poll_marker(self, account_key: str) -> int | None:
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT marker FROM max_poll_cursors WHERE account_key=?", (account_key,),
+            ).fetchone()
+            return row[0] if row else None
+
+    def save_max_poll_marker(self, account_key: str, marker: int) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute(
+                "INSERT INTO max_poll_cursors(account_key, marker) VALUES (?, ?) "
+                "ON CONFLICT(account_key) DO UPDATE SET marker=excluded.marker",
+                (account_key, marker),
+            )
 
     def has_max_link_code(self, code: str) -> bool:
         with self._connection(notify=False) as connection:
