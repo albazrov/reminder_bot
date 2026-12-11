@@ -43,7 +43,9 @@ from .readiness import (
     summarize,
     task_lines,
 )
-from .service_registry import StaleDraftRefresh, plan_target_thread, schedule_publications
+from .service_registry import (
+    MaxSchedulePublication, StaleDraftRefresh, plan_target_thread, schedule_publications,
+)
 from .services import (
     ScheduleColumn, normalized_name, split_day_key, task_day_key,
     sort_tasks_for_display,
@@ -202,9 +204,9 @@ def _show_task_label(plan: dict, task: str) -> bool:
     return len(plan["tasks"]) > 1 if labels is None else normalized_name(task) in labels
 
 
-def visible_schedule(registry, plan: dict) -> dict:
+def visible_schedule(registry, plan: dict, *, connection=None) -> dict:
     """Apply live display settings without changing saved assignments."""
-    catalog = registry.list_service_tasks(plan["service_id"])
+    catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = {
         normalized_name(name)
         for task in catalog if not task["enabled"]
@@ -1631,6 +1633,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
                                 source_sunday: str | None = None,
                                 replacement_people: dict[str, dict] | None = None,
                                 replacement_sources: dict[str, list[str]] | None = None,
+                                connection=None, with_replacements: bool = True,
                                 ) -> dict[date, dict[str, list[str]]]:
     if draft:
         plan = {
@@ -1678,6 +1681,11 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
                 days=slot_offset(saved_tasks, None, day_key, task) or 0,
             )
             assignments.setdefault(moment, {}).setdefault(task, [])
+    replacement_scope = {}
+    if source_sunday is not None:
+        replacement_scope["source_sunday"] = source_sunday
+    if connection is not None:
+        replacement_scope["connection"] = connection
     for event in plan_events(plan, people, keyed=keyed):
         if not event.assignments:
             continue
@@ -1685,9 +1693,8 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
         event_tasks: dict[str, list[str]] = {}
         for assignment in event.assignments:
             event_tasks.setdefault(assignment.task, []).append(assignment.name)
-        replacements = [] if draft else registry.list_replacements(
-            plan["service_id"], event.event_date.isoformat(),
-            **({"source_sunday": source_sunday} if source_sunday is not None else {}),
+        replacements = [] if draft or not with_replacements else registry.list_replacements(
+            plan["service_id"], event.event_date.isoformat(), **replacement_scope,
         )
         if replacement_sources is not None:
             replacements = replacements_for_assignments(
@@ -1819,7 +1826,7 @@ def range_assignment_roles(
 
 def _range_overview_entries(
     registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
-    draft: bool, bounds: tuple[date, date] | None = None,
+    draft: bool, bounds: tuple[date, date] | None = None, connection=None,
 ) -> Iterator[tuple[date, list[str]]]:
     """Render saved weekly ranges with the same replacements for text and PNG."""
     task = shown_tasks[0]["name"]
@@ -1871,7 +1878,7 @@ def _range_overview_entries(
             )
             replacements = [] if draft else registry.list_replacements(
                 plan["service_id"], moment.isoformat(),
-                source_sunday=sunday,
+                source_sunday=sunday, connection=connection,
             )
             replacements = replacements_for_assignments(
                 {task: [original_person["name"]]}, replacements,
@@ -1949,6 +1956,7 @@ def _range_overview_entries(
                 registry, plan, people, keyed=True,
                 source_sunday=sunday,
                 replacement_people=replacement_people,
+                connection=connection,
             )
             effective_people = {
                 **source_people_by_key, **replacement_people,
@@ -2596,7 +2604,15 @@ def current_publication_mode(service: dict, plan: dict) -> str | None:
     return None
 
 
+def publication_formats(service: dict) -> tuple[str, ...]:
+    if service.get("max_chat_id") and not service.get("group_chat_id"):
+        return ("text",)
+    return ("text", "png")
+
+
 def publication_modes(service: dict, plan: dict, mode: str, *, approved_only: bool) -> tuple[str, ...]:
+    if publication_formats(service) == ("text",):
+        return ("text",)
     other = "png" if mode == "text" else "text"
     previous = schedule_publications(plan).get(other)
     if (
@@ -2660,12 +2676,183 @@ def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]
     return "После отправки бот удалит прежнюю публикацию графика."
 
 
-def _publication_chat(service: dict) -> int:
-    if not service.get("group_chat_id"):
+def _publication_chat(service: dict) -> int | None:
+    if not (service.get("group_chat_id") or service.get("max_chat_id")):
         raise ValueError("Чат служения не привязан — график не опубликован.")
     if not service.get("enabled", True):
         raise ValueError("Служение выключено — график не опубликован.")
-    return service["group_chat_id"]
+    return service.get("group_chat_id")
+
+
+def _max_plan_signature(slots, days, offsets, fixed_days, tasks) -> str:
+    values = [
+        {day: {task: sorted(keys) for task, keys in by_task.items()}
+         for day, by_task in slots.items()},
+        days, offsets, fixed_days,
+        sorted((task["name"], task.get("day"), task.get("default_day"), task.get("window") or [],
+                task.get("needed"), task.get("max"))
+               for task in tasks),
+    ]
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def max_publication_title(service: dict, month: str, update: bool) -> str:
+    year, number = map(int, month.split("-"))
+    status = "обновлён" if update else "утверждён"
+    return f"📅 {service['name'].upper()} · График на {month_title(year, number)} {status}"
+
+
+def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
+                              draft: bool = False, connection=None, with_replacements: bool = True) -> dict:
+    if draft or not with_replacements:
+        assignments = _effective_plan_assignments(
+            registry, plan, people, draft=draft, connection=connection, with_replacements=False,
+        )
+        return {day.isoformat(): tasks for day, tasks in assignments.items()}
+
+    result = {}
+    for week in plan["approved"]:
+        assignments = _effective_plan_assignments(
+            registry, plan, people, source_sunday=week, connection=connection,
+        )
+        for day, tasks in assignments.items():
+            merged = result.setdefault(day.isoformat(), {})
+            for task, names in tasks.items():
+                target = merged.setdefault(task, [])
+                target.extend(name for name in names if name not in target)
+    return result
+
+
+def max_publication_payload(
+    registry, service, month, assignments, previous, *,
+    settings, text=None, fallback_changes=(), updated=False,
+):
+    from .max_api import message_parts
+
+    service_id = service["id"]
+    published = previous is not None
+    baseline = previous["assignments"] if published else None
+    title = max_publication_title(service, month, published or updated)
+    names = registry.service_display_names(service_id)
+    if text is None:
+        text = "\n\n".join(
+            f"🗓 {date.fromisoformat(day):%d.%m.%Y}\n"
+            + format_task_assignments(
+                tasks, display_names=names, service_id=service_id,
+            )
+            for day, tasks in sorted(assignments.items())
+        )
+    if service.get("schedule_publication_show_changes", True):
+        changes = (
+            plan_changes(
+                baseline, assignments, names, phrase(settings, "nobody"), service_id=service_id,
+            ) if baseline is not None else fallback_changes
+        )
+        if changes:
+            text += "\n\n" + phrase(settings, "changes") + "\n" + "\n".join(changes)
+    return message_parts(title + "\n\n" + text.strip())
+
+
+def render_max_replacement(registry, service_id: str, replacement: dict) -> list[str]:
+    day = date.fromisoformat(replacement["event_date"])
+    change = (
+        f"• {day:%d.%m.%Y} «{replacement['task']}»: "
+        f"{replacement['old_name']} → {replacement['new_name']}"
+    )
+    return max_publication_payload(
+        registry, registry.get_service(service_id), replacement["month"],
+        replacement["assignments"], replacement["previous"],
+        settings=registry.get_readiness_settings(service_id), text=replacement.get("text"),
+        fallback_changes=[change], updated=True,
+    )
+
+
+def max_approved_range_text(registry, plan, people, *, connection=None) -> str | None:
+    tasks = plan.get("approved_tasks") or plan["tasks"]
+    if len(tasks) != 1 or "window" not in tasks[0]:
+        return None
+    snapshot = {**plan, "dates": sorted(plan["approved"])}
+    return "\n\n".join(
+        "\n".join(lines)
+        for _, lines in _range_overview_entries(
+            registry, snapshot, people, tasks, draft=False, connection=connection,
+        )
+    )
+
+
+def max_schedule_version(
+    registry, plan, people, *, draft=False, connection=None, previous_signature=None,
+):
+    assignments = _max_schedule_assignments(
+        registry, plan, people, draft=draft, connection=connection,
+    )
+    tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
+    fixed_days = (
+        approved_fixed_days(plan, people) if draft else plan.get("approved_fixed_days") or {}
+    )
+    canonical = {
+        day: {task: sorted(names) for task, names in tasks.items()}
+        for day, tasks in assignments.items()
+    }
+    task_format = {
+        task["name"]: {key: task.get(key) for key in ("window", "needed", "max", "default_day", "day")}
+        for task in tasks
+    }
+    slots = plan["slots"] if draft else plan["approved"]
+    by_week = {
+        week: {task: sorted(keys) for task, keys in by_task.items()}
+        for week, by_task in slots.items()
+    }
+    normalized_days = {week: tasks for week, tasks in fixed_days.items() if tasks}
+    warnings = plan.get("approval_warnings") or []
+
+    def digest(days, warnings=None):
+        values = [canonical, task_format, days, by_week]
+        if warnings is not None:
+            values.append(warnings)
+        return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+    if (
+        not draft and previous_signature is not None
+        and plan.get("max_legacy_warnings") == warnings
+        and previous_signature == digest(fixed_days)
+    ):
+        return previous_signature, assignments
+    return digest(normalized_days, warnings), assignments
+
+
+def _max_publication(registry, service, plan, *, approved_only, same_approval, people, settings):
+    service_id, month = service["id"], plan["month"]
+    previous = registry.max_schedule_publication(service_id, month)
+    previous_signature = previous["signature"] if previous and previous["queued"] else None
+    display_plan = visible_schedule(registry, plan)
+    use_approved = approved_only or same_approval
+    signature, assignments = max_schedule_version(
+        registry, display_plan, people, draft=not use_approved,
+        previous_signature=previous_signature,
+    )
+    parts = None
+    if signature != previous_signature:
+        text = None
+        if not use_approved or assignments == _max_schedule_assignments(
+            registry, display_plan, people, with_replacements=False,
+        ):
+            preview_service = {**service, "schedule_publication_show_changes": False}
+            preview = (
+                approved_publication_preview(registry, preview_service, plan)
+                if use_approved else
+                publication_text(preview_service, display_plan, people, window_of(registry, service_id), settings)
+            )
+            text = preview.partition("\n")[2]
+        elif use_approved:
+            text = max_approved_range_text(registry, display_plan, people)
+        parts = max_publication_payload(
+            registry, service, month, assignments, previous,
+            text=text, settings=settings, updated=bool(plan.get("message_ids")),
+        )
+    return MaxSchedulePublication(
+        service["max_chat_id"], signature, previous_signature, assignments, parts,
+    )
 
 
 def approved_publication_preview(registry, service: dict, plan: dict | None) -> str:
@@ -2714,6 +2901,7 @@ async def publish(
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
     mode: str | None = None,
+    telegram_png_failed: bool = False,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2722,14 +2910,17 @@ async def publish(
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
+    max_chat_id = service.get("max_chat_id")
+    max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
     modes = publication_modes(service, plan, mode, approved_only=approved_only)
-    if "png" in modes and png_data is None:
+    telegram_png_failed = bool(max_chat_id and telegram_png_failed and "png" in modes)
+    if "png" in modes and png_data is None and not telegram_png_failed:
         raise ValueError("Картинка графика изменилась. Откройте предпросмотр заново.")
     media = None
     continuation = ""
     settings = registry.get_readiness_settings(service["id"])
-    _, switch, show_changes = publication_policy(service)
+    update_policy, switch, show_changes = publication_policy(service)
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
@@ -2746,6 +2937,8 @@ async def publish(
             media=BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png"),
             caption=caption, parse_mode=None,
         )
+    people = None
+    saved_warnings = plan.get("approval_warnings") or []
     if approved_only:
         text = approved_publication_preview(registry, service, plan)
     else:
@@ -2761,6 +2954,38 @@ async def publish(
         )
     if expected_text is not None and text != expected_text:
         raise ValueError("График изменился. Откройте предпросмотр заново.")
+    offsets = fixed_days = None
+    old_signature = signature = None
+    if not approved_only:
+        offsets = approved_slot_days(plan, people)
+        fixed_days = approved_fixed_days(plan, people)
+    if max_chat_id:
+        if plan["approved"] is not None:
+            old_signature = _max_plan_signature(
+                plan["approved"], plan.get("approved_days") or {},
+                plan.get("approved_slot_days") or {}, plan.get("approved_fixed_days") or {},
+                plan.get("approved_tasks") or plan["tasks"],
+            )
+        signature = old_signature if approved_only else _max_plan_signature(
+            plan["slots"], plan.get("days") or {}, offsets, fixed_days, plan["tasks"],
+        )
+    same_approval = (
+        not approved_only and signature is not None and signature == old_signature
+        and not plan.get("republish")
+        and warnings == saved_warnings
+    )
+    max_publication = None
+    max_failed = False
+    if max_chat_id:
+        try:
+            max_publication = _max_publication(
+                registry, service, plan, approved_only=approved_only, same_approval=same_approval,
+                people=people if people is not None else registry.readiness_people(service["id"]),
+                settings=settings,
+            )
+        except Exception:
+            logger.exception("Не удалось подготовить график для MAX")
+            max_failed = True
     thread_id = service.get("group_thread_id") or None
     old_publications = schedule_publications(plan)
     publications = {
@@ -2795,9 +3020,30 @@ async def publish(
         sent.append(message)
         return message
 
+    telegram_failed = telegram_png_failed
+    if telegram_failed:
+        publications = old_publications
+    max_unchanged = bool(
+        max_publication and max_publication.signature == max_publication.previous_signature
+    )
+    telegram_already_sent = bool(
+        (same_approval or (
+            approved_only and update_policy == "new" and old_signature is not None
+            and old_signature == plan.get("telegram_publication_signature")
+            and mode == plan.get("publication_format")
+            and max_chat_id is not None
+            and (
+                registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id)
+                or registry.max_schedule_failed_after_telegram(service["id"], plan["month"], old_signature)
+            )
+        ))
+        and not plan.get("publication_stale")
+        and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
+    )
+    send_telegram = chat_id is not None and not telegram_already_sent and not telegram_failed
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
-        for fmt in sorted(modes, key=edit_sources.__contains__):
+        for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
             reference = edit_sources.get(fmt)
             if reference is not None:
                 ids = reference["message_ids"]
@@ -2845,17 +3091,26 @@ async def publish(
                 await bot.delete_message(chat_id, message.message_id)
             except Exception:
                 logger.info("Часть графика не удалена", exc_info=True)
-        if edited_message and isinstance(exc, Exception):
+        if max_chat_id and isinstance(exc, Exception):
+            logger.warning("График не отправлен в Telegram", exc_info=True)
+            telegram_failed = True
+            publications = old_publications
+        elif edited_message and isinstance(exc, Exception):
             notice = "График в чате мог обновиться частично. Откройте предпросмотр и повторите отправку."
             if not stale_saved:
                 notice += " Отметка о частичном обновлении не сохранилась."
             raise ValueError(notice) from exc
-        raise
+        else:
+            raise
 
-    primary = publications[mode]
-    message_ids = primary["message_ids"]
-    published_thread = primary["thread_id"]
-    target_thread = primary["target_thread_id"]
+    telegram_sent = send_telegram and not telegram_failed
+    primary = publications.get(mode) if telegram_sent else old_publications.get(plan.get("publication_format"))
+    primary = primary or {}
+    message_ids = primary.get("message_ids", [])
+    published_thread = primary.get("thread_id")
+    target_thread = primary.get("target_thread_id")
+    if not telegram_sent:
+        mode = plan.get("publication_format") or mode
     additional = next(
         ({**ref, "format": fmt} for fmt, ref in publications.items() if fmt != mode), None,
     )
@@ -2873,17 +3128,20 @@ async def publish(
         }
     for attempt in range(2):
         try:
-            if approved_only:
+            if approved_only or same_approval:
                 result = registry.save_schedule_publication(
-                    actor_id, service["id"], plan, chat_id=chat_id, message_ids=message_ids,
+                    actor_id, service["id"], plan, chat_id=chat_id if telegram_sent else None, message_ids=message_ids,
                     baseline=baseline or published_baseline(plan),
                     thread_id=published_thread, target_thread_id=target_thread,
                     publication_format=mode, additional_publication=additional,
+                    max_publication=max_publication,
+                    max_preparation_failed_chat=max_chat_id if max_failed else None,
+                    telegram_signature=signature,
                 )
                 break
             result = registry.approve_schedule_plan(
                 actor_id, service["id"], plan["month"], plan["slots"],
-                chat_id=chat_id,
+                chat_id=chat_id if telegram_sent else primary.get("chat_id"),
                 message_id=message_ids[0] if message_ids else None,
                 message_ids=message_ids,
                 baseline=baseline,
@@ -2891,10 +3149,14 @@ async def publish(
                 target_thread_id=target_thread,
                 updated_at=plan["updated_at"], days=plan.get("days", {}),
                 served_offsets=served_offsets(plan, people),
-                approved_slot_days=approved_slot_days(plan, people),
-                approved_fixed_days=approved_fixed_days(plan, people),
+                approved_slot_days=offsets,
+                approved_fixed_days=fixed_days,
                 acknowledged_warnings=warnings,
                 publication_format=mode, additional_publication=additional,
+                max_publication=max_publication, telegram_pending=telegram_failed,
+                max_preparation_failed_chat=max_chat_id if max_failed else None,
+                # Explicit publication can still recover an edited post that was removed.
+                telegram_signature=signature if telegram_sent and update_policy == "new" else None,
             )
             break
         except Exception as exc:  # noqa: BLE001
@@ -2905,7 +3167,7 @@ async def publish(
             logger.warning("Утверждение графика не сохранено, повтор",
                            exc_info=True)
     pinned = True
-    for fmt in modes:
+    for fmt in modes if telegram_sent else ():
         try:
             await bot.pin_chat_message(
                 chat_id, publications[fmt]["message_ids"][0], disable_notification=True,
@@ -2921,7 +3183,7 @@ async def publish(
         for message_id in ref["message_ids"] if message_id not in kept
     }
     cleanup_failed = False
-    for message_id in sorted(stale):
+    for message_id in sorted(stale) if telegram_sent else ():
         try:
             await bot.delete_message(chat_id, message_id)
         except Exception as exc:
@@ -2935,7 +3197,7 @@ async def publish(
                 logger.info("Прежний график не откреплён", exc_info=True)
 
     unsent_notice = None
-    if not approved_only and show_changes and len(edited_modes) == len(modes):
+    if telegram_sent and not approved_only and show_changes and len(edited_modes) == len(modes):
         notice = update_notice(service, display_plan, people, settings)
         if notice:
             try:
@@ -2952,9 +3214,26 @@ async def publish(
             except Exception:
                 logger.warning("Изменения графика не отправлены ответом", exc_info=True)
                 unsent_notice = plain_text(notice)
+    if result.get("max_queue_failed"):
+        max_failed = True
+        max_unchanged = False
+    elif max_publication is not None:
+        try:
+            if max_client is not None:
+                await max_client.deliver(registry, logger, service_id=service["id"])
+            max_failed = registry.max_schedule_delivery_failed(
+                service["id"], plan["month"], max_chat_id,
+            )
+        except Exception:
+            logger.exception("Не удалось обработать доставку графика в MAX")
+            max_failed = True
     result = {
         **result, "pinned": pinned, "unsent_notice": unsent_notice,
         "publication_cleanup_failed": cleanup_failed,
+        "max_failed": max_failed, "telegram_failed": telegram_failed,
+        "max_unchanged": max_unchanged,
+        "max_sent": max_publication is not None and not max_failed and not max_unchanged,
+        "telegram_sent": telegram_sent or telegram_already_sent,
     }
     if approved_only:
         result["publication_edited"] = mode in edited_modes

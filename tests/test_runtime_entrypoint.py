@@ -2572,6 +2572,54 @@ class ReminderBotEntrypointTest(unittest.TestCase):
 
         asyncio.run(run_bot())
 
+    @NEEDS_PROC
+    def test_invalid_max_configuration_allows_telegram_startup(self):
+        from bot import app, config
+
+        async def run_bot(max_env, setting):
+            with tempfile.TemporaryDirectory() as tmp_dir, ExitStack() as stack:
+                root = Path(tmp_dir)
+                bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+                dispatcher = SimpleNamespace(start_polling=AsyncMock())
+                scheduler = MagicMock(running=True)
+                scheduler.get_jobs.return_value = []
+                logger = MagicMock()
+                stack.enter_context(patch.dict(os.environ, {
+                    "BOT_TOKEN": "test-token", "ADMIN_TG_ID": "2",
+                    "GROUP_CHAT_ID": "-1001", "TIMEZONE": "UTC",
+                    "YANDEX_PUBLIC_URL": "https://example.invalid/schedule",
+                    "MAX_BOT_TOKEN": "max-test-token", **max_env,
+                }, clear=True))
+                stack.enter_context(patch.object(config, "PROJECT_DIR", root))
+                for name, value in {
+                    "setup_loggers": (MagicMock(), logger),
+                    "service_registry_path": root / "registry.sqlite3",
+                    "load_templates": {},
+                    "Bot": bot,
+                    "Dispatcher": dispatcher,
+                    "build_scheduler": scheduler,
+                }.items():
+                    stack.enter_context(patch.object(app, name, return_value=value))
+                stack.enter_context(patch.object(app, "BackupManager", side_effect=RuntimeError))
+                stack.enter_context(patch.object(app, "register"))
+                stack.enter_context(patch.object(app, "sync_admin_commands", AsyncMock()))
+                stack.enter_context(patch.object(app, "_wait_for_telegram", AsyncMock(return_value=True)))
+                stack.enter_context(patch.object(app, "_configure_webapp_menu", AsyncMock()))
+                await app.run(SimpleNamespace(shm_dir=str(root / "shm"), log_dir=str(root / "logs")))
+
+                scheduler.start.assert_called_once()
+                dispatcher.start_polling.assert_awaited_once_with(bot, close_bot_session=False)
+                logger.error.assert_called_once()
+                self.assertIn(setting, str(logger.error.call_args.args[1]))
+
+        for max_env, setting in (
+            ({}, "MAX_WEBHOOK_SECRET"),
+            ({"MAX_WEBHOOK_SECRET": "valid-secret", "MAX_WEBHOOK_PORT": "incorrect"}, "MAX_WEBHOOK_PORT"),
+            ({"MAX_WEBHOOK_SECRET": "valid-secret", "MAX_WEBHOOK_PORT": "65536"}, "MAX_WEBHOOK_PORT"),
+        ):
+            with self.subTest(setting=setting, port=max_env.get("MAX_WEBHOOK_PORT")):
+                asyncio.run(run_bot(max_env, setting))
+
     def test_wait_for_telegram_retries_until_get_me_succeeds(self):
         from aiogram.exceptions import TelegramNetworkError, TelegramServerError
 

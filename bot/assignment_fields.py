@@ -41,6 +41,8 @@ class AssignmentFields:
     services: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     state: tuple = ()
+    dated_week: str = ""
+    dated_services: dict[str, str] = field(default_factory=dict)
 
 
 def resolve_assignment_fields(
@@ -73,9 +75,9 @@ def resolve_assignment_fields(
             "Не найдено воскресное событие утверждённого графика."
         )
     states = []
-    cache: dict[tuple[str, str | None, bool], str] = {}
+    cache: dict[tuple[str, str | None, bool], tuple[str, str]] = {}
 
-    def render(source_id: str, token: str | None, *, own: bool) -> str:
+    def render(source_id: str, token: str | None, *, own: bool) -> tuple[str, str]:
         cache_key = source_id, token, own
         if cache_key in cache:
             return cache[cache_key]
@@ -90,8 +92,8 @@ def resolve_assignment_fields(
                 f"«{service['name']}»: нет утверждённого графика; поле пустое."
             )
             states.append((cache_key, "unapproved"))
-            cache[cache_key] = ""
-            return ""
+            cache[cache_key] = ("", "")
+            return cache[cache_key]
         names = {
             entry["name"] for entry in plan.get("approved_tasks") or []
         } | {
@@ -180,6 +182,7 @@ def resolve_assignment_fields(
             for task_name, keys in tasks.items()
             for key in keys
         }
+        dated_lines = []
         lines = []
         rows = []
         for day, tasks in sorted(assignments.items()):
@@ -220,16 +223,18 @@ def resolve_assignment_fields(
                                 if own and day.isoformat() != sunday else ""
                             )
                         lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
+                        dated_label = day_label if own and window and not is_fixed else f" — {day:%d.%m.%Y}"
+                        dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
                         rows.append((day.isoformat(), name, key, label, day_label))
-        value = "\n".join(lines)
+        value = "\n".join(lines), "\n".join(dated_lines)
         states.append((cache_key, "approved", tuple(rows)))
         cache[cache_key] = value
         return value
 
     if "week_task_assignments" in fields:
-        result.week = render(service_id, None, own=True)
+        result.week, result.dated_week = render(service_id, None, own=True)
     for reference, (source_id, token) in references.items():
         key = reference[len("service_assignments["):-1]
-        result.services[key] = render(source_id, token, own=False)
+        result.services[key], result.dated_services[key] = render(source_id, token, own=False)
     result.state = (sunday, cutoff.isoformat(), tuple(states))
     return result

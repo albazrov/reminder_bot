@@ -1309,7 +1309,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return None
         try:
             chat = await get_chat(chat_id)
-        except (TelegramAPIError, asyncio.TimeoutError):
+        except (TelegramAPIError, OSError, asyncio.TimeoutError):
             debug.exception("Не удалось получить название группового чата")
             return None
         return getattr(chat, "title", None) or None
@@ -1350,6 +1350,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "",
             f"📡 Групповой чат · {chat_status}",
         ]
+        if service.get("max_chat_title"):
+            lines.append(f"MAX · «{service['max_chat_title']}»")
         if chat_id is not None:
             thread_id = service.get("group_thread_id")
             lines.append(
@@ -1382,7 +1384,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     f"⚠️ Отправка не выполняется: служение выключено "
                     f"· по расписанию {schedule}"
                 )
-            elif chat_id is None:
+            elif chat_id is None and not service.get("max_chat_id"):
                 lines.append(
                     f"⚠️ Отправка не выполняется: не задан групповой чат "
                     f"· по расписанию {schedule}"
@@ -1857,7 +1859,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             f"⚙️ {service_label(service)} › Настройки\n\n"
             f"📡 Чат: {chat_label}\n"
-            "👤 Администраторы: " + (", ".join(admin_lines) or "не назначены")
+            + (f"MAX · «{service['max_chat_title']}»\n" if service.get("max_chat_title") else "")
+            + "👤 Администраторы: " + (", ".join(admin_lines) or "не назначены")
             + ("\n⛔ Служение выключено." if not service["enabled"] else "")
             + (f"\n\n{notice}" if notice else ""),
             reply_markup=service_setup_keyboard(service["id"], actor_id),
@@ -2100,13 +2103,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if publication_month is not None:
             service = registry.get_service(service_id) or service
             lines += ["", "График сохранён. Если нужно, выберите вид отправки в чат."]
+            formats = schedule_plan.publication_formats(service)
             mode = service.get("schedule_publication_format", "text")
+            if mode not in formats:
+                mode = formats[0]
             rows.append([
                 publication_button(
                     ("✅ " if choice == mode else "") + label, choice, service_id,
                     publication_month.replace("-", ""),
                 )
-                for choice, label in schedule_send_actions.items()
+                for choice, label in schedule_send_actions.items() if choice in formats
             ])
         rows.append([InlineKeyboardButton(
             text="🔄 Сверить: кто не привязан",
@@ -6344,6 +6350,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
                 if from_month_picker:
                     back = publication_button("⬅️ Назад", "months", service_id, month_arg)
+                formats = schedule_plan.publication_formats(service)
                 heading = f"{service_label(service)} › График"
                 if action in {"settings", "set", "changes", "policy", "policyset"}:
                     async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
@@ -6353,6 +6360,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
                         if action == "set":
+                            if mode_arg not in schedule_plan.publication_formats(service):
+                                raise ValueError("Этот формат недоступен для текущего чата.")
                             registry.set_schedule_publication_format(actor_id, service_id, mode_arg)
                         elif action == "changes":
                             if mode_arg not in {"0", "1"}:
@@ -6371,6 +6380,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if service is None:
                             raise ValueError("Служение больше не существует.")
                         mode = service.get("schedule_publication_format", "text")
+                        if mode not in formats:
+                            mode = formats[0]
                         show_changes = service.get("schedule_publication_show_changes", True)
                         if action == "policy":
                             if mode_arg not in publication_policy_options:
@@ -6397,7 +6408,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 ("✅ " if choice == mode else "") + label,
                                 "set", service_id, f"{month_with_origin}.{choice}",
                             )
-                            for choice, label in schedule_send_formats.items()
+                            for choice, label in schedule_send_formats.items() if choice in formats
                         ]]
                         rows.append([publication_button(
                             f"Показать изменения · {'да' if show_changes else 'нет'}",
@@ -6423,6 +6434,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         await _answer_callback(callback)
                         return
                 mode = service.get("schedule_publication_format", "text")
+                if mode not in formats:
+                    mode = formats[0]
                 show_changes = service.get("schedule_publication_show_changes", True)
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(message, debug)
@@ -6474,8 +6487,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                     await _answer_callback(callback)
                     return
-                if action in schedule_send_formats:
+                if action in formats:
                     mode = action
+                if mode not in formats:
+                    mode = formats[0]
                 plan = registry.get_schedule_plan(service_id, publication_month)
                 text = schedule_plan.approved_publication_preview(registry, service, plan)
                 modes = schedule_plan.publication_modes(service, plan, mode, approved_only=True)
@@ -6486,7 +6501,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "version": plan_version(plan), "update": update,
                     "mode": mode, "policy": schedule_plan.publication_policy(service),
                     "show_text": "text" in modes,
-                    "target": (service.get("group_chat_id"), service.get("group_thread_id")),
+                    "target": (service.get("group_chat_id"), service.get("group_thread_id"), service.get("max_chat_id")),
                 }
                 pending_inputs[actor_id] = pending
                 png = None
@@ -6495,17 +6510,28 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         service, publication_month, bool(plan.get("message_ids")) and show_changes,
                         registry.get_readiness_settings(service_id),
                     )
-                    png = await render_publication_png(registry, plan)
-                    pending["png_digest"] = hashlib.sha256(png).digest()
+                    try:
+                        png = await render_publication_png(registry, plan)
+                    except Exception:
+                        if not service.get("max_chat_id"):
+                            raise
+                        debug.exception("Не удалось подготовить предпросмотр PNG для Telegram")
+                        pending["telegram_png_failed"] = True
+                        pending["show_text"] = True
+                    else:
+                        pending["png_digest"] = hashlib.sha256(png).digest()
                 title = await group_chat_title(service.get("group_chat_id"))
                 if not publication_preview_is_current():
                     await _answer_callback(callback)
                     return
                 publication_action = schedule_plan.publication_preview_action(service, plan, modes)
+                targets = publication_targets(service, title)
                 pending["header"] = (
                     f"📤 {heading} › Отправить › {month_title(month.year, month.month)}"
-                    "\n\nЧат служения" + (f" · «{title}»" if title else "")
+                    f"\n\n{targets}"
                     + (f"\n{publication_action}" if publication_action else "")
+                    + ("\n⚠️ Не удалось подготовить PNG для Telegram. Доступна отправка в MAX."
+                       if pending.get("telegram_png_failed") else "")
                 )
                 await show_schedule_publication_preview(
                     message, actor_id, pending, 0, owns_screen=publication_preview_is_current, png=png,
@@ -6537,19 +6563,28 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         service = registry.get_service(service_id)
                         plan = registry.get_schedule_plan(service_id, pending["month"])
                         if (service is None or plan_version(plan) != pending["version"]
-                                or (service.get("group_chat_id"), service.get("group_thread_id"))
+                                or (service.get("group_chat_id"), service.get("group_thread_id"), service.get("max_chat_id"))
                                 != pending["target"]):
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if schedule_plan.publication_policy(service) != pending["policy"]:
                             raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
                         png = None
                         if "png_digest" in pending:
-                            png = await render_publication_png(registry, plan)
+                            try:
+                                png = await render_publication_png(registry, plan)
+                            except Exception:
+                                if not service.get("max_chat_id"):
+                                    raise
+                                debug.exception("Не удалось подготовить PNG для Telegram")
+                                pending["telegram_png_failed"] = True
                             if not publication_preview_is_current():
                                 return
-                            if hashlib.sha256(png).digest() != pending["png_digest"] or plan_version(
-                                registry.get_schedule_plan(service_id, pending["month"])
-                            ) != pending["version"]:
+                            png_changed = (
+                                png is not None
+                                and hashlib.sha256(png).digest() != pending["png_digest"]
+                            )
+                            current_plan = registry.get_schedule_plan(service_id, pending["month"])
+                            if png_changed or plan_version(current_plan) != pending["version"]:
                                 raise ValueError("График изменился. Откройте предпросмотр заново.")
                             if registry.get_service(service_id) != service:
                                 raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
@@ -6561,6 +6596,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             TELEGRAM_TEXT_LIMIT, approved_only=True, expected_text=pending["text"],
                             png_data=png, expected_png_title=pending.get("png_title"),
                             mode=pending["mode"],
+                            telegram_png_failed=pending.get("telegram_png_failed", False),
                         )
             else:
                 await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
@@ -6581,8 +6617,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if result is None:
                 await _answer_callback(callback)
                 return
-            notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
-                      else "✅ График отправлен в чат служения")
+            notice = publication_delivery_notice(result)
             if not result["pinned"]:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
             if result.get("publication_cleanup_failed"):
@@ -9230,7 +9265,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 rows = [[readiness_button(
                     ("✅ " if mode == service.get("schedule_publication_format", "text") else "")
                     + label, "pformat", service_id, plan_arg(plan, mode),
-                ) for mode, label in schedule_send_actions.items()]]
+                ) for mode, label in schedule_send_actions.items()
+                          if mode in schedule_plan.publication_formats(service)]]
             rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
             problems = schedule_plan.gaps(plan)
             if problems:
@@ -9273,7 +9309,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         _dialog_keep_rows=True,
                     )
                     return
-            if mode not in schedule_send_formats:
+            if mode not in schedule_plan.publication_formats(service):
                 await _answer_callback(callback, "⚠️ Неизвестный вид отправки.")
                 return
             await _answer_callback(callback)
@@ -9282,7 +9318,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             token = secrets.token_hex(4)
             preview = {
                 "mode": mode, "version": plan_version(plan),
-                "target": (service.get("group_chat_id"), service.get("group_thread_id")),
+                "target": (service.get("group_chat_id"), service.get("group_thread_id"), service.get("max_chat_id")),
                 "policy": schedule_plan.publication_policy(service),
             }
             modes = schedule_plan.publication_modes(service, plan, mode, approved_only=False)
@@ -9301,8 +9337,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             header = (
                 f"📤 {service_label(service)} › График › {month_title(year, month)}"
-                + ("\n\nЧат служения" + (f" · «{title}»" if title else "")
-                   if service.get("group_chat_id") else "\n\nЧат служения не привязан.")
+                f"\n\n{publication_targets(service, title)}"
             )
             document = None
             if "png" in modes:
@@ -9310,12 +9345,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service, key, plan["approved"] is not None and preview["policy"][2],
                     registry.get_readiness_settings(service_id),
                 )
-                png = await render_publication_png(registry, plan, working=True)
-                preview["png_digest"] = hashlib.sha256(png).digest()
+                try:
+                    png = await render_publication_png(registry, plan, working=True)
+                except Exception:
+                    if not service.get("max_chat_id"):
+                        raise
+                    debug.exception("Не удалось подготовить предпросмотр PNG для Telegram")
+                    preview["telegram_png_failed"] = True
+                    header += "\n⚠️ Не удалось подготовить PNG для Telegram. Доступна отправка в MAX."
+                else:
+                    preview["png_digest"] = hashlib.sha256(png).digest()
+                    document = publication_document(service_id, key, png)
                 if not owns_plan_screen(actor_id, owner):
                     return
-                document = publication_document(service_id, key, png)
-            if "text" in modes:
+            if "text" in modes or preview.get("telegram_png_failed"):
                 warnings = registry.task_assignment_warnings(
                     service_id, plan["slots"], complete=True, month=key, days=plan.get("days"),
                 )
@@ -9397,7 +9440,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if not owns_screen():
                             return
                         service = registry.get_service(service_id)
-                        target = (service.get("group_chat_id"), service.get("group_thread_id"))
+                        target = (service.get("group_chat_id"), service.get("group_thread_id"), service.get("max_chat_id"))
                         if target != preview["target"] or plan_version(plan) != preview["version"]:
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if schedule_plan.publication_policy(service) != preview["policy"]:
@@ -9440,12 +9483,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             return
                         png = None
                         if "png_digest" in preview:
-                            png = await render_publication_png(registry, plan, working=True)
+                            try:
+                                png = await render_publication_png(registry, plan, working=True)
+                            except Exception:
+                                if not service.get("max_chat_id"):
+                                    raise
+                                debug.exception("Не удалось подготовить PNG для Telegram")
+                                preview["telegram_png_failed"] = True
                             if not owns_screen():
                                 return
-                            if hashlib.sha256(png).digest() != preview["png_digest"] or plan_version(
-                                registry.get_schedule_plan(service_id, key)
-                            ) != preview["version"] or registry.get_service(service_id) != service:
+                            png_changed = (
+                                png is not None and hashlib.sha256(png).digest() != preview["png_digest"]
+                            )
+                            current_plan = registry.get_schedule_plan(service_id, key)
+                            if (png_changed or plan_version(current_plan) != preview["version"]
+                                    or registry.get_service(service_id) != service):
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
@@ -9460,6 +9512,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             png_data=png, expected_text=preview.get("text"),
                             expected_png_title=preview.get("png_title"),
                             mode=preview["mode"],
+                            telegram_png_failed=preview.get("telegram_png_failed", False),
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
@@ -9475,7 +9528,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         debug.exception("Не удалось опубликовать график")
                         notice = "❌ Не удалось опубликовать график в чате"
                     else:
-                        notice = "✅ График утверждён и опубликован в чате служения"
+                        notice = publication_delivery_notice(plan, approval=True)
                         if plan.get("approval_warnings"):
                             notice += "\n⚠️ Предупреждения сохранены вместе с графиком."
                         if plan.get("publication_cleanup_failed"):
@@ -13172,6 +13225,74 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ]
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
+    def publication_targets(service, telegram_title):
+        targets = []
+        if service.get("group_chat_id"):
+            targets.append("Чат служения" + (f" · «{telegram_title}»" if telegram_title else ""))
+        if service.get("max_chat_id"):
+            targets.append(f"MAX · «{service['max_chat_title']}»")
+        return "\n".join(targets) or "Чат служения не привязан."
+
+    def publication_delivery_notice(result, *, approval=False):
+        if result.get("telegram_sent", True):
+            if approval:
+                notice = "✅ График утверждён и опубликован в чате служения"
+            else:
+                notice = ("✅ График обновлён в чате служения" if result["publication_edited"]
+                          else "✅ График отправлен в чат служения")
+        elif result.get("telegram_failed") or result.get("max_failed"):
+            notice = "✅ График утверждён." if approval else "📋 График готов к отправке."
+        elif result.get("max_unchanged"):
+            notice = "ℹ️ Эта версия графика уже опубликована."
+        else:
+            notice = "✅ График утверждён и опубликован в MAX." if approval else "✅ График отправлен в MAX."
+        if result.get("telegram_failed"):
+            notice += "\n⚠️ Telegram: график не доставлен."
+            if result.get("max_sent"):
+                notice += "\n✅ MAX: график опубликован."
+            elif result.get("max_unchanged") and not result.get("max_failed"):
+                notice += "\nℹ️ MAX: эта версия графика уже опубликована."
+        if result.get("max_failed"):
+            notice += "\n⚠️ MAX: график не доставлен."
+        return notice
+
+    async def show_group_chat_settings(message, actor_id, service, notice=""):
+        registry = service_registry()
+        service_id = service["id"]
+        telegram_id = service.get("group_chat_id")
+        telegram_title = await group_chat_title(telegram_id)
+        if not is_service_admin(actor_id, service_id):
+            raise PermissionError("Недостаточно прав.")
+        service = registry.get_service(service_id)
+        max_title = service.get("max_chat_title")
+        telegram_status = (
+            f"«{telegram_title}»" if telegram_title else
+            "чат назначен" if telegram_id is not None else "чат ещё не назначен"
+        )
+        max_status = f"«{max_title}»" if max_title else "чат ещё не назначен"
+        rows = [[
+            InlineKeyboardButton(text="Telegram", callback_data=f"service:service_tg:{service_id}"),
+            InlineKeyboardButton(text="MAX", callback_data=f"service:service_max:{service_id}"),
+        ], [
+            InlineKeyboardButton(text="⬅️ К настройкам", callback_data=f"service:service_setup:{service_id}"),
+            InlineKeyboardButton(text="? справка", callback_data=f"service:service_chat_help:{service_id}"),
+        ]]
+        pending = registry.pending_max_link(actor_id, service_id)
+        if pending:
+            notice += f"\nНовый чат MAX · «{pending['candidate_title']}». Подтвердите замену."
+            rows.insert(1, [InlineKeyboardButton(
+                text="✅ Подтвердить замену",
+                callback_data=f"service:maxok_{pending['digest'][:12]}:{service_id}",
+            )])
+        await _send_dialog(
+            message,
+            f"📡 {service_label(service)} › Групповой чат\n\n"
+            f"Telegram · {telegram_status}\nMAX · {max_status}"
+            + (f"\n\n{notice.strip()}" if notice else ""),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode=None,
+            _dialog_keep_rows=True, _dialog_add_button_icons=False,
+        )
+
     async def begin_notify_template(
         message: Message, actor_id: int, service_id: str, task: str
     ) -> None:
@@ -14277,8 +14398,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
             await _answer_callback(callback,)
             return
+        max_confirm_token = operation.removeprefix("maxok_") if operation.startswith("maxok_") else None
+        if max_confirm_token is not None:
+            operation = "service_max_confirm"
         if operation not in {
             "service_settings",
+            "service_tg",
+            "service_max",
+            "service_max_confirm",
+            "service_chat_help",
             "service_setup",
             "service_excel",
             "service_help",
@@ -14386,17 +14514,59 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service_id,
                     service_label(service),
                 )
-            elif operation == "service_chat":
-                if not is_service_admin(callback.from_user.id, service_id):
+            elif operation in {
+                "service_chat", "service_tg", "service_max", "service_max_confirm", "service_chat_help",
+            }:
+                actor_id = callback.from_user.id
+                if not is_service_admin(actor_id, service_id):
                     raise PermissionError(
                         "Настройки доступны только администратору этого служения."
                     )
-                await _send_dialog(callback.message, f"{service_label(service)}: выберите действие.",
-                    reply_markup=service_chat_keyboard(
-                        service_id, callback.from_user.id
-                    ),
-                    parse_mode=None,
-                )
+                back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="⬅️ К групповому чату", callback_data=f"service:service_chat:{service_id}",
+                )]])
+                if operation == "service_chat":
+                    await show_group_chat_settings(callback.message, actor_id, service)
+                elif operation == "service_tg":
+                    await _send_dialog(
+                        callback.message, f"📡 {service_label(service)} › Групповой чат › Telegram",
+                        reply_markup=service_chat_keyboard(service_id, actor_id), parse_mode=None,
+                    )
+                elif operation == "service_chat_help":
+                    await _send_dialog(
+                        callback.message,
+                        "Групповые чаты получают утверждённые графики, изменения и напоминания. "
+                        "Выберите Telegram или MAX, чтобы назначить чат. Чтобы заменить чат MAX, "
+                        "отправьте новый код и подтвердите замену здесь.",
+                        reply_markup=back, parse_mode=None,
+                    )
+                elif registry.max_client is None:
+                    await show_group_chat_settings(
+                        callback.message, actor_id, service,
+                        "MAX сейчас недоступен. Обратитесь к суперадминистратору.",
+                    )
+                elif operation == "service_max":
+                    if registry.pending_max_link(actor_id, service_id):
+                        await show_group_chat_settings(callback.message, actor_id, service)
+                        await _answer_callback(callback)
+                        return
+                    link_code = registry.issue_max_link_code(actor_id, service_id)
+                    await _send_dialog(
+                        callback.message,
+                        f"📡 {service_label(service)} › Назначить чат MAX\n\n"
+                        "Добавьте бота в общий чат MAX и назначьте его администратором.\n"
+                        f"Отправьте в этом чате команду {ui_code('/here ' + link_code)}.\n"
+                        "Код действует 10 минут."
+                        + ("\nВернитесь к групповому чату здесь и подтвердите замену."
+                           if service.get("max_chat_id") else ""),
+                        reply_markup=back, parse_mode=None,
+                    )
+                else:
+                    async with readiness.service_lock(service_id):
+                        registry.confirm_max_link(actor_id, service_id, max_confirm_token)
+                    await show_group_chat_settings(
+                        callback.message, actor_id, service, "Чат MAX заменён.",
+                    )
             elif operation == "service_chat_set":
                 if not is_service_admin(callback.from_user.id, service_id):
                     raise PermissionError(
@@ -18192,14 +18362,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         message, "↩️ Выбор чата отменён.", parse_mode=None,
                         reply_markup=ReplyKeyboardRemove(),
                     )
-                    await _send_dialog(
-                        message,
-                        f"{service_label(service)}: выберите действие.",
-                        reply_markup=service_chat_keyboard(
-                            service_id, message.from_user.id
-                        ),
-                        parse_mode=None,
-                    )
+                    await show_group_chat_settings(message, message.from_user.id, service)
                     return
                 parts = text.split()
                 if len(parts) != 2 or parts[1] not in {"on", "off"}:

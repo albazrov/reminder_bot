@@ -90,6 +90,12 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertEqual(self.resolve(cutoff=date(2027, 1, 4)).week, "")
         self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01"), before)
 
+    def test_max_dates_weekly_and_referenced_assignments(self):
+        fields = self.resolve("{week_task_assignments} {service_assignments[sound]}")
+        for text in (fields.dated_week, fields.dated_services["sound"]):
+            self.assertIn("звук — 03.01.2027 — A", plain_text(text))
+            self.assertIn("спевка — 31.12.2026 — C", plain_text(text))
+
     def test_week_in_task_reminder_includes_all_local_tasks(self):
         text = self.resolve(event=date(2026, 12, 31), task="спевка").week
         for name in ("звук", "сборка", "спевка"):
