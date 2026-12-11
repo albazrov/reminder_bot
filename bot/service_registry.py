@@ -1261,6 +1261,7 @@ class ServiceRegistry:
                 ("max_group_reminder_parts", "removed_parts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("max_group_reminder_parts", "last_day", "TEXT"),
                 ("max_group_reminder_parts", "contextual", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_group_reminder_parts", "generation", "TEXT NOT NULL DEFAULT ''"),
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
                 ("max_schedule_failures", "telegram_signature", "TEXT"),
@@ -1297,6 +1298,9 @@ class ServiceRegistry:
                         connection.execute(
                             "UPDATE readiness_runs SET all_dates_option = reverse_poll"
                         )
+            connection.execute(
+                "UPDATE max_group_reminder_parts SET generation=lower(hex(randomblob(16))) WHERE generation=''"
+            )
             # Ранняя миграция ошибочно записывала флаг завершения и в
             # новые поля вариантов/режима старых закрытых опросов.
             connection.execute(
@@ -5189,11 +5193,15 @@ class ServiceRegistry:
                 "ORDER BY p.run_date, p.reminder_id, p.event_date",
             )]
 
-    def max_group_reminder_pending(self, reminder_id: int, event_date: str, chat_id: int) -> bool:
+    def max_group_reminder_pending(
+        self, reminder_id: int, event_date: str, chat_id: int, *,
+        generation: str | None = None, index: int | None = None,
+    ) -> bool:
         with self._connection(notify=False) as connection:
             return connection.execute(
-                "SELECT 1 FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?",
-                (reminder_id, event_date, chat_id),
+                "SELECT 1 FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=? "
+                "AND (? IS NULL OR (generation=? AND next_part=?))",
+                (reminder_id, event_date, chat_id, generation, generation, index),
             ).fetchone() is not None
 
     def max_reminder_uses_legacy_text(self, reminder_id, event_date, chat_id) -> bool:
@@ -5213,7 +5221,7 @@ class ServiceRegistry:
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
         run_date: date, ordinary_only: bool, last_day: date | None = None,
-    ) -> tuple[list[str], int]:
+    ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
         from .ui import visible_units
@@ -5226,24 +5234,26 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT parts_json, next_part, version, removed_parts_json, last_day FROM max_group_reminder_parts "
+                "SELECT parts_json, next_part, version, removed_parts_json, last_day, generation "
+                "FROM max_group_reminder_parts "
                 "WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
             ).fetchone()
             if row is None:
                 if not parts:
-                    return [], 0
+                    return [], 0, None
+                generation = secrets.token_hex(16)
                 connection.execute(
-                    "INSERT INTO max_group_reminder_parts "
-                    "(reminder_id, event_date, chat_id, parts_json, version, run_date, ordinary_only, last_day, contextual) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
-                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline),
+                    "INSERT INTO max_group_reminder_parts (reminder_id, event_date, chat_id, "
+                    "parts_json, version, run_date, ordinary_only, last_day, contextual, generation) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation),
                 )
-                return parts, 0
+                return parts, 0, generation
             if not parts and row["next_part"] == 0:
                 connection.execute(
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
                 )
-                return [], 0
+                return [], 0, None
             if row["last_day"] != deadline:
                 connection.execute(
                     "UPDATE max_group_reminder_parts SET last_day=? "
@@ -5252,14 +5262,15 @@ class ServiceRegistry:
             saved_parts = json.loads(row["parts_json"])
             next_part = row["next_part"]
             if row["version"] == version:
-                return saved_parts, next_part
+                return saved_parts, next_part, row["generation"]
 
+            generation = secrets.token_hex(16)
             if next_part == 0:
                 connection.execute(
-                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='[]' "
-                    "WHERE reminder_id=? AND event_date=? AND chat_id=?", (rendered, version, *key),
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='[]', generation=? "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?", (rendered, version, generation, *key),
                 )
-                return parts, 0
+                return parts, 0, generation
 
             saved_removals = json.loads(row["removed_parts_json"])
             if isinstance(saved_removals, list):
@@ -5341,33 +5352,35 @@ class ServiceRegistry:
                     "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
                     (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
                 )
-                return [], 0
+                return [], 0, None
             parts = saved_parts[:next_part] + pending
             connection.execute(
-                "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json=? "
+                "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json=?, generation=? "
                 "WHERE reminder_id=? AND event_date=? AND chat_id=?",
-                (json.dumps(parts, ensure_ascii=False), version, json.dumps(removal_parts), *key),
+                (json.dumps(parts, ensure_ascii=False), version, json.dumps(removal_parts), generation, *key),
             )
-            return parts, next_part
+            return parts, next_part, generation
 
     def advance_max_group_reminder(
-        self, reminder_id: int, event_date: str, chat_id: int, index: int, *, complete: bool,
-    ) -> None:
+        self, reminder_id: int, event_date: str, chat_id: int, index: int, *,
+        generation: str, complete: bool,
+    ) -> bool:
         with self._connection() as connection:
-            key = (reminder_id, event_date, chat_id, index)
-            match = "WHERE reminder_id=? AND event_date=? AND chat_id=? AND next_part=?"
+            key = (reminder_id, event_date, chat_id, generation, index)
+            match = "WHERE reminder_id=? AND event_date=? AND chat_id=? AND generation=? AND next_part=?"
             if complete:
                 deleted = connection.execute("DELETE FROM max_group_reminder_parts " + match, key)
-                if deleted.rowcount:
-                    connection.execute(
-                        "INSERT OR IGNORE INTO group_reminder_deliveries "
-                        "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
-                        (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
-                    )
-            else:
+                if not deleted.rowcount:
+                    return False
                 connection.execute(
-                    "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
+                    "INSERT OR IGNORE INTO group_reminder_deliveries "
+                    "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
+                    (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
                 )
+                return True
+            return bool(connection.execute(
+                "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
+            ).rowcount)
 
     def is_group_reminder_delivered(
         self,

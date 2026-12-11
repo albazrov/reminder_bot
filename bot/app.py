@@ -2407,21 +2407,27 @@ async def _process_service_reminder(
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = reminder_message_parts(max_text)
             if current_max_reminder():
-                parts, next_part = registry.prepare_max_group_reminder(
+                parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
                 )
                 if client is None:
                     raise MaxAPIError("Доставка в MAX не настроена")
-                for index in range(next_part, len(parts)):
-                    if not await client.send_message(
-                        max_chat_id, parts[index], is_current=current_max_reminder,
-                    ):
-                        break
-                    if _same_reminder_slot(registry, reminder):
-                        registry.advance_max_group_reminder(
-                            reminder_id, event_iso, max_chat_id, index, complete=index == len(parts) - 1,
-                        )
+                if generation is not None:
+                    for index in range(next_part, len(parts)):
+                        if not await client.send_message(
+                            max_chat_id, parts[index],
+                            is_current=lambda index=index: current_max_reminder() and registry.max_group_reminder_pending(
+                                reminder_id, event_iso, max_chat_id, generation=generation, index=index,
+                            ),
+                        ):
+                            break
+                        # MAX мог принять сообщение, пока правило редактировали.
+                        if not registry.advance_max_group_reminder(
+                            reminder_id, event_iso, max_chat_id, index,
+                            generation=generation, complete=index == len(parts) - 1,
+                        ):
+                            break
         except Exception:
             debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
             await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
