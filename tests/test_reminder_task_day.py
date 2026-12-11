@@ -202,6 +202,46 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn("Алексей", text)
         self.assertNotIn("01.11.2026", text)
 
+    def test_max_range_retry_can_send_after_approval_extends_deadline(self):
+        from tests.test_max_api import mock_max
+
+        client, session, response = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        self.registry.set_service_task_enabled(SUPER, "sound", "спевка", False)
+        self.registry.set_service_task_enabled(SUPER, "sound", "сборка", False)
+        self.registry.set_responsible_contact(SUPER, "sound", "звук", "Алексей", 501)
+        sunday = SUNDAY.isoformat()
+        slots = {sunday: {"звук": ["Алексей"]}}
+
+        def approve(end):
+            self.registry.save_schedule_draft(
+                "sound", "2026-11", run_id=None, dates=[sunday],
+                tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-4, end], "default_day": -4}],
+                slots=slots, last_served={},
+            )
+            self.registry.approve_schedule_plan(
+                SUPER, "sound", "2026-11", slots, chat_id=None, message_id=None,
+                approved_slot_days={sunday: {"звук": {"Алексей": -4}}},
+            )
+
+        approve(0)
+        reminder_id = self.reminder("звук")
+        response.status = 503
+        self.process(reminder_id, WEDNESDAY, {"звук": ["Алексей"]})
+        self.assertEqual(self.registry.pending_max_group_reminders()[0]["last_day"], sunday)
+        approve(2)
+        response.status = 200
+        session.request.reset_mock()
+        bot, _, _ = self.process(reminder_id, None, {}, today=date(2026, 11, 2))
+
+        session.request.assert_called_once()
+        self.assertIn("03.11.2026", session.request.call_args.kwargs["json"]["text"])
+        bot.send_message.assert_not_awaited()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
     def test_group_reminder_max_retries_without_resending_telegram(self):
         from tests.test_max_api import mock_max
 
@@ -421,10 +461,70 @@ class TaskDayProcessingTest(unittest.TestCase):
             run_date=WEDNESDAY, ordinary_only=False, last_day=date(2026, 11, 2),
         )
         with patch.object(app, "_range_reminder_week", side_effect=ReplacementResolutionError("test")) as read:
-            self.process(reminder_id, None, {}, today=date(2026, 11, 3))
+            self.process(reminder_id, None, {}, today=date(2026, 11, 8))
 
         read.assert_not_called()
         self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
+    def test_max_retry_recomputes_range_after_stored_deadline(self):
+        from bot import app
+        from bot.service_registry import ReplacementResolutionError
+        from tests.test_max_api import mock_max
+
+        client, _, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        self.registry.prepare_max_group_reminder(
+            reminder_id, SUNDAY.isoformat(), -9001, ["Напоминание"],
+            run_date=WEDNESDAY, ordinary_only=False, last_day=SUNDAY,
+        )
+        with patch.object(app, "_range_reminder_week", side_effect=ReplacementResolutionError("test")) as read:
+            _, _, notify = self.process(reminder_id, None, {}, today=date(2026, 11, 2))
+
+        read.assert_called_once()
+        notify.assert_not_awaited()
+        self.assertEqual(len(self.registry.pending_max_group_reminders()), 1)
+
+    def test_max_retry_keeps_repeated_lines_in_template_order(self):
+        key = self.reminder(None), SUNDAY.isoformat(), -9001
+
+        def prepare(parts):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=WEDNESDAY, ordinary_only=False,
+            )
+
+        prepare(["Старая версия"])
+        current = ["Первая смена\nБоковой вход", "Вторая смена\nБоковой вход"]
+        self.assertEqual(prepare(current), (current, 0))
+
+        self.registry.advance_max_group_reminder(*key, 0, complete=False)
+        updated = ["Первая смена\nБоковой вход\nТретья смена\nБоковой вход"]
+        parts, cursor = prepare(updated)
+        self.assertEqual(parts[cursor:], ["Третья смена\nБоковой вход"])
+
+    def test_max_retry_withdraws_a_split_legacy_line_once(self):
+        key = self.reminder(None), SUNDAY.isoformat(), -9001
+
+        def prepare(parts):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=WEDNESDAY, ordinary_only=False,
+            )
+
+        legacy_line = "А" * 3901
+        prepare([legacy_line, "Старый текст"])
+        self.registry.advance_max_group_reminder(*key, 0, complete=False)
+        parts, cursor = prepare(["Новое назначение"])
+        self.assertEqual(len(parts[cursor:]), 3)
+        self.registry.advance_max_group_reminder(*key, cursor, complete=False)
+        parts, cursor = prepare(["Другое назначение"])
+        self.assertIn("Больше не актуально", parts[cursor])
+        self.assertEqual(parts[cursor + 1:], ["Другое назначение"])
+        self.registry.advance_max_group_reminder(*key, cursor, complete=False)
+        parts, cursor = prepare(["Последнее назначение"])
+        self.assertEqual(parts[cursor:], ["Последнее назначение"])
 
     def test_slow_max_reminder_chat_does_not_block_another_chat(self):
         from bot.app import _retry_max_group_reminders

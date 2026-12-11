@@ -13248,6 +13248,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             notice = "✅ График утверждён и опубликован в MAX." if approval else "✅ График отправлен в MAX."
         if result.get("telegram_failed"):
             notice += "\n⚠️ Telegram: график не доставлен."
+            if result.get("max_sent"):
+                notice += "\n✅ MAX: график опубликован."
+            elif result.get("max_unchanged") and not result.get("max_failed"):
+                notice += "\nℹ️ MAX: эта версия графика уже опубликована."
         if result.get("max_failed"):
             notice += "\n⚠️ MAX: график не доставлен."
         return notice

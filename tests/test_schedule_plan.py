@@ -496,6 +496,40 @@ class SchedulePlanTest(unittest.TestCase):
             approved_slot_days=schedule_plan.approved_slot_days(imported, self.people()),
         )
 
+    def test_max_candidate_from_former_editor_does_not_block_new_code(self):
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(1001, "sound"), -9001, "Первый чат",
+        )
+        self.registry.add_service_admin(1001, "sound", 2002)
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(2002, "sound"), -9002, "Кандидат",
+        )
+        with self.assertRaises(ValueError):
+            self.registry.issue_max_link_code(1001, "sound")
+        self.registry.remove_service_admin(1001, "sound", 2002)
+
+        code = self.registry.issue_max_link_code(1001, "sound")
+        self.registry.redeem_max_link_code(code, -9003, "Новый кандидат")
+        self.assertEqual(self.service()["max_chat_id"], -9001)
+        pending = self.registry.pending_max_link(1001, "sound")
+        self.registry.confirm_max_link(1001, "sound", pending["digest"][:12])
+        self.assertEqual(self.service()["max_chat_id"], -9003)
+
+    def test_first_max_binding_survives_history_rendering_failure(self):
+        plan = self.import_max_excel_schedule("Алексей")
+        asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+        ))
+        with unittest.mock.patch.object(schedule_plan, "max_schedule_version", side_effect=RuntimeError("test")):
+            with self.assertLogs("bot.service_registry", level="ERROR"):
+                self.registry.redeem_max_link_code(
+                    self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+                )
+
+        self.assertEqual(self.service()["max_chat_id"], -9001)
+        self.assertIsNone(self.registry.max_schedule_publication("sound", plan["month"]))
+        self.assertEqual(len(self.registry.pending_max_messages("sound")), 1)
+
     def test_first_max_binding_preserves_unpublished_excel_update(self):
         from tests.test_max_api import mock_max
 
@@ -717,6 +751,75 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot.send_message.assert_awaited_once()
             self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9002")
             self.assertIn("График", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_rebinding_after_failed_post_with_pending_replacement_retries_only_max(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            response.status = 503
+            service = {**self.service(), "schedule_publication_update": "new"}
+            result = await schedule_plan.publish(
+                self.bot, self.registry, service, self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            self.assertTrue(result["max_failed"])
+            queued, errors = [], []
+            self.registry.set_replacement(
+                "sound", result["dates"][0], "звук", "Алексей", "Глеб", None, "", "admin", 1001,
+                on_max_error=errors.append, on_max_queued=queued.append,
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(len(queued), 1)
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9002, "Другой чат",
+            )
+            pending = self.registry.pending_max_link(1001, "sound")
+            self.registry.confirm_max_link(1001, "sound", pending["digest"][:12])
+            self.assertTrue(self.registry.max_schedule_failed_after_telegram(
+                "sound", result["month"], result["telegram_publication_signature"],
+            ))
+            self.bot.send_message.reset_mock()
+            session.request.reset_mock()
+            response.status = 200
+            retry = await schedule_plan.publish(
+                self.bot, self.registry, {**self.service(), "schedule_publication_update": "new"},
+                result, 1001, LOG, 4096, approved_only=True,
+            )
+            self.assertFalse(retry["max_failed"])
+            self.bot.send_message.assert_not_awaited()
+            self.assertIn("Глеб", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_schedule_queue_collision_rolls_back_max_baseline(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, _, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            first = self.import_max_excel_schedule("Алексей")
+            with unittest.mock.patch("bot.service_registry.secrets.token_hex", return_value="fixed"):
+                await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), first, 1001, LOG, 4096, approved_only=True,
+                )
+                baseline = self.registry.max_schedule_publication("sound", first["month"])
+                changed = self.import_max_excel_schedule("Борис")
+                with self.assertLogs("bot.service_registry", level="ERROR"):
+                    failed = await schedule_plan.publish(
+                        self.bot, self.registry, self.service(), changed, 1001, LOG, 4096, approved_only=True,
+                    )
+            self.assertTrue(failed["max_failed"])
+            self.assertEqual(self.registry.max_schedule_publication("sound", first["month"]), baseline)
 
         asyncio.run(run())
 

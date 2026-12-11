@@ -3232,6 +3232,7 @@ async def publish(
         "publication_cleanup_failed": cleanup_failed,
         "max_failed": max_failed, "telegram_failed": telegram_failed,
         "max_unchanged": max_unchanged,
+        "max_sent": max_publication is not None and not max_failed and not max_unchanged,
         "telegram_sent": telegram_sent or telegram_already_sent,
     }
     if approved_only:

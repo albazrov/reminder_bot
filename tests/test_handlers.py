@@ -8057,7 +8057,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             confirm = next(
                 data for data in self.callback_data_list(preview) if data.startswith("rdy:pokok:")
             )
-            await press(confirm)
+            published = await press(confirm)
+            notice = published.answer.await_args.args[0]
+            self.assertIn("Telegram: график не доставлен", notice)
+            self.assertIn("MAX: график опубликован", notice)
 
             self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
             session.request.assert_called_once()

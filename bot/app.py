@@ -1907,6 +1907,12 @@ async def _process_service_reminder(
         or not reminder["enabled"]
     ):
         return
+
+    async def notify_admin(message: str) -> bool:
+        if _max_retry is not None:
+            return False
+        return await _notify_admin(bot, credentials.admin_tg_id, message, debug_logger)
+
     run_date = run_date or datetime.now(tz).date()
     max_chat_id = service.get("max_chat_id")
     if _max_retry is not None and (
@@ -1920,11 +1926,8 @@ async def _process_service_reminder(
 
     if _max_retry is not None:
         stored_date = date.fromisoformat(_max_retry["event_date"])
-        saved_last_day = _max_retry.get("last_day")
-        retry_deadline = (
-            date.fromisoformat(saved_last_day) if saved_last_day else
-            stored_date + timedelta(days=6)
-        )
+        # Утверждённое окно могло измениться, пока бот был выключен.
+        retry_deadline = stored_date + timedelta(days=0 if _ordinary_only else 6)
         if retry_deadline < datetime.now(tz).date():
             discard_retry()
             return
@@ -1971,11 +1974,7 @@ async def _process_service_reminder(
                     report_source = next(iter(date_report_sources))
     except (ValueError, sqlite3.Error, ReplacementResolutionError, EventNoteResolutionError) as exc:
         debug_logger.exception("Не удалось определить неделю диапазона для напоминания")
-        await _notify_admin(
-            bot, credentials.admin_tg_id,
-            f"Напоминание «{service['name']}» не отправлено: {exc}",
-            debug_logger,
-        )
+        await notify_admin(f"Напоминание «{service['name']}» не отправлено: {exc}")
         return
     range_snapshot = range_week[1] if range_week is not None else None
     if range_week is not None:
@@ -2036,13 +2035,10 @@ async def _process_service_reminder(
             "Не удалось проверить утверждённый график служения %s",
             service_id,
         )
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Напоминание для служения «{service['name']}» на "
             f"{event_date:%d.%m.%Y} не отправлено: не удалось проверить, "
             "утверждён ли график в БД бота.",
-            debug_logger,
         )
         return
     if not approved_plan:
@@ -2050,9 +2046,10 @@ async def _process_service_reminder(
             "Напоминание служения %s пропущено: график на %s не утверждён",
             service_id, event_date.strftime("%Y-%m"),
         )
-        await _notify_unapproved_schedule(
-            bot, credentials, registry, service_id, event_date, debug_logger
-        )
+        if _max_retry is None:
+            await _notify_unapproved_schedule(
+                bot, credentials, registry, service_id, event_date, debug_logger
+            )
         return
     if range_week is not None and approved_state != range_snapshot:
         debug_logger.info("Диапазон графика изменился во время подготовки напоминания")
@@ -2108,12 +2105,9 @@ async def _process_service_reminder(
             # Проверка разового дня идёт ежедневно — сбой только в лог,
             # админ узнает о нём в день задачи.
             return
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось подготовить уведомление «{service['name']}» "
             f"на {event_date:%d.%m.%Y}: {type(exc).__name__}: {exc}",
-            debug_logger,
         )
         return
     no_task_assignments = _reminder_task_names(reminder, assignments) == []
@@ -2144,13 +2138,10 @@ async def _process_service_reminder(
         reminder["id"], event_date.isoformat(), issues_recipient
     ):
         unique_issues = list(dict.fromkeys(schedule_issues))
-        notified = await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        notified = await notify_admin(
             f"Проверьте график «{service['name']}» на "
             f"{event_date:%d.%m.%Y}:\n"
             + "\n".join(f"• {issue}" for issue in unique_issues),
-            debug_logger,
         )
         if notified:
             registry.mark_group_reminder_delivered(
@@ -2168,12 +2159,9 @@ async def _process_service_reminder(
         debug_logger.exception(
             "Не удалось загрузить контакты служения %s", service_id
         )
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось загрузить контакты служения «{service['name']}»: "
             f"{type(exc).__name__}: {exc}",
-            debug_logger,
         )
         return
     contacts_by_name = {
@@ -2242,12 +2230,9 @@ async def _process_service_reminder(
             )
     except (AttributeError, IndexError, KeyError, ValueError, sqlite3.Error) as exc:
         debug_logger.exception("Не удалось подготовить групповое напоминание")
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось подготовить текст напоминания служения «{service['name']}»: "
             f"{type(exc).__name__}",
-            debug_logger,
         )
         return
 
@@ -2256,13 +2241,10 @@ async def _process_service_reminder(
         missing_recipient = "admin:no-task-responsibles"
         if not registry.is_group_reminder_delivered(
             reminder["id"], event_date.isoformat(), missing_recipient
-        ) and await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        ) and await notify_admin(
             f"⚠️ Напоминание «{service['name']}» для задачи "
             f"«{reminder['task']}» на {date_text} не отправлено: "
             "в графике никто не назначен.",
-            debug_logger,
         ):
             registry.mark_group_reminder_delivered(
                 reminder["id"], event_date.isoformat(), missing_recipient
@@ -2270,12 +2252,9 @@ async def _process_service_reminder(
         return
 
     if no_assignments and not cancel_pending:
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"В графике найдено служение «{service['name']}» на "
             f"{date_text}, но задачи не назначены.",
-            debug_logger,
         )
         return
 
@@ -2346,20 +2325,17 @@ async def _process_service_reminder(
                 "служения %s",
                 service_id,
             )
-            await _notify_admin(
-                bot,
-                credentials.admin_tg_id,
+            await notify_admin(
                 f"Групповое уведомление «{service['name']}» на "
                 f"{date_text} не отправлено: не удалось повторно "
                 "проверить утверждённый график в БД бота.",
-                debug_logger,
             )
             return False
         if not still_approved:
-            await _notify_unapproved_schedule(
-                bot, credentials, registry, service_id, event_date,
-                debug_logger,
-            )
+            if _max_retry is None:
+                await _notify_unapproved_schedule(
+                    bot, credentials, registry, service_id, event_date, debug_logger,
+                )
             return False
         if not same_assignments:
             debug_logger.info(
@@ -2448,12 +2424,7 @@ async def _process_service_reminder(
                         )
         except Exception:
             debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
-            if _max_retry is None:
-                await _notify_admin(
-                    bot, credentials.admin_tg_id,
-                    f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.",
-                    debug_logger,
-                )
+            await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
     if _max_retry is not None or cancel_pending:
         return
     if group_chat_id is None and max_chat_id is None:
@@ -3894,13 +3865,14 @@ async def _run_locked(args: CliArgs) -> None:
                         "Ошибка обработки напоминания служения %s",
                         service_id,
                     )
-                    await _notify_admin(
-                        bot,
-                        credentials.admin_tg_id,
-                        f"Ошибка обработки напоминания служения "
-                        f"«{service_id}». Подробности записаны в журнал.",
-                        debug_logger,
-                    )
+                    if max_retry is None:
+                        await _notify_admin(
+                            bot,
+                            credentials.admin_tg_id,
+                            f"Ошибка обработки напоминания служения "
+                            f"«{service_id}». Подробности записаны в журнал.",
+                            debug_logger,
+                        )
                 finally:
                     if task is not None:
                         active_jobs.discard(task)

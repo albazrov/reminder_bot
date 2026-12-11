@@ -2840,11 +2840,16 @@ class ServiceRegistry:
             self._require_service(connection, service_id)
             self._require_service_editor(connection, actor_id, service_id)
             pending = connection.execute(
-                "SELECT candidate_id FROM max_link_codes WHERE service_id=? AND expires_at>? "
+                "SELECT actor_id, candidate_id FROM max_link_codes WHERE service_id=? AND expires_at>? "
                 "AND candidate_id IS NOT NULL", (service_id, datetime.now(timezone.utc).timestamp()),
             ).fetchone()
             if pending and not self._max_chat_in_use(connection, service_id, pending["candidate_id"]):
-                raise ValueError("Откройте настройки группового чата и подтвердите уже принятую замену.")
+                try:
+                    self._require_service_editor(connection, pending["actor_id"], service_id)
+                except PermissionError:
+                    pass  # Текущий администратор может заменить код бывшего администратора.
+                else:
+                    raise ValueError("Откройте настройки группового чата и подтвердите уже принятую замену.")
             connection.execute(
                 "INSERT INTO max_link_codes (service_id, digest, actor_id, expires_at) "
                 "VALUES (?, ?, ?, ?) ON CONFLICT(service_id) DO UPDATE SET "
@@ -2949,9 +2954,10 @@ class ServiceRegistry:
             connection.execute(
                 "INSERT OR REPLACE INTO max_schedule_failures (service_id, month, chat_id, telegram_signature) "
                 "SELECT m.service_id, p.month, m.chat_id, m.telegram_signature FROM schedule_plans p "
-                "JOIN max_messages m ON m.id=(SELECT MAX(id) FROM max_messages WHERE service_id=p.service_id "
-                "AND chat_id=? AND event_key LIKE 'schedule:' || p.month || ':%') "
-                "WHERE p.service_id=? AND m.parts_json IS NOT NULL AND m.telegram_signature=p.telegram_publication_signature",
+                "JOIN max_messages m ON m.service_id=p.service_id AND m.chat_id=? "
+                "AND m.event_key LIKE 'schedule:' || p.month || ':%' "
+                "AND m.parts_json IS NOT NULL AND m.telegram_signature=p.telegram_publication_signature "
+                "WHERE p.service_id=?",
                 (previous_chat, service_id),
             )
             connection.execute(
@@ -2992,7 +2998,16 @@ class ServiceRegistry:
             "(SELECT id FROM group_reminders WHERE service_id=?)", (chat_id, service_id),
         )
         if first_binding:
-            self._snapshot_max_publications(connection, service_id)
+            connection.execute("SAVEPOINT max_link_history")
+            try:
+                self._snapshot_max_publications(connection, service_id)
+            except Exception:
+                connection.execute("ROLLBACK TO max_link_history")
+                logging.getLogger(__name__).exception(
+                    "Не удалось сохранить историю графиков при подключении MAX для %s", service_id,
+                )
+            finally:
+                connection.execute("RELEASE max_link_history")
         name = connection.execute(
             "SELECT name FROM services WHERE id=?", (service_id,),
         ).fetchone()["name"].upper()
@@ -3021,7 +3036,7 @@ class ServiceRegistry:
             try:
                 plan = visible_schedule(self, self._schedule_plan(row), connection=connection)
                 signature, assignments = max_schedule_version(self, plan, people, connection=connection)
-            except ReplacementResolutionError:
+            except ValueError:
                 logging.getLogger(__name__).exception(
                     "Пропущен исторический график MAX для %s на %s", service_id, row["month"],
                 )
@@ -3092,9 +3107,12 @@ class ServiceRegistry:
             and current["signature"] == signature and not current["queued"]
         ):
             event_key = f"schedule:{month}:{secrets.token_hex(12)}"
-            return self._queue_max_message(
+            message_id = self._queue_max_message(
                 connection, service_id, chat_id, event_key, publication.parts, replacement=publication.replacement,
             )
+            if message_id is None:
+                raise RuntimeError("Не удалось поставить график в очередь MAX.")
+            return message_id
         return None
 
     def _try_record_max_schedule(
@@ -5197,7 +5215,8 @@ class ServiceRegistry:
         run_date: date, ordinary_only: bool, last_day: date | None = None,
     ) -> tuple[list[str], int]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
-        from .max_api import reminder_message_parts
+        from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
+        from .ui import visible_units
 
         correction_header = "Уточнение к напоминанию. Больше не актуально:\n"
         rendered = json.dumps(parts, ensure_ascii=False)
@@ -5235,23 +5254,84 @@ class ServiceRegistry:
             if row["version"] == version:
                 return saved_parts, next_part
 
-            confirmed = saved_parts[:next_part]
-            removed_indexes = set(json.loads(row["removed_parts_json"]))
+            if next_part == 0:
+                connection.execute(
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='[]' "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?", (rendered, version, *key),
+                )
+                return parts, 0
+
+            saved_removals = json.loads(row["removed_parts_json"])
+            if isinstance(saved_removals, list):
+                # Снимки, созданные до сохранения исходных строк уточнения.
+                saved_removals = {
+                    str(index): saved_parts[index].removeprefix(correction_header).splitlines()
+                    for index in saved_removals
+                }
+            retained = next_part
+            if saved_removals.get(str(retained - 1)) == []:
+                # Сначала закончим уточнение длинной строки, которое уже начали отправлять.
+                while saved_removals.get(str(retained)) == []:
+                    retained += 1
+                if str(retained) in saved_removals:
+                    retained += 1
+            confirmed = saved_parts[:retained]
             acknowledged: Counter[str] = Counter()
+            acknowledged_order = []
             for index, part in enumerate(confirmed):
-                if index in removed_indexes:
-                    acknowledged.subtract(line for line in part.removeprefix(correction_header).splitlines() if line.strip())
+                if str(index) in saved_removals:
+                    acknowledged.subtract(saved_removals[str(index)])
                 else:
-                    acknowledged.update(line for line in part.splitlines() if line.strip())
-            desired = Counter(line for part in parts for line in part.splitlines() if line.strip())
-            removed = list((acknowledged - desired).elements())
-            added = list((desired - acknowledged).elements())
-            corrections = [
-                correction_header + part
-                for part in (reminder_message_parts("\n".join(removed)) if removed else ())
-            ]
+                    lines = [line for line in part.splitlines() if line.strip()]
+                    acknowledged.update(lines)
+                    acknowledged_order.extend(lines)
+            desired_lines = [line for part in parts for line in part.splitlines() if line.strip()]
+            desired = Counter(desired_lines)
+
+            def unacknowledged_lines(lines, remaining, skipped):
+                for line in lines:
+                    if skipped[line] > 0:
+                        skipped[line] -= 1
+                    elif remaining[line] > 0:
+                        remaining[line] -= 1
+                        yield line
+
+            removed = list(unacknowledged_lines(acknowledged_order, acknowledged - desired, desired.copy()))
+            added = list(unacknowledged_lines(desired_lines, desired - acknowledged, +acknowledged))
+            removal_parts = {
+                index: lines for index, lines in saved_removals.items() if int(index) < retained
+            }
+            corrections = []
+            short_lines = []
+            short_units = 0
+
+            def append_correction(text, lines):
+                removal_parts[str(retained + len(corrections))] = lines
+                corrections.append(correction_header + text)
+
+            def flush_short_lines():
+                nonlocal short_units
+                if short_lines:
+                    append_correction("\n".join(short_lines), short_lines.copy())
+                    short_lines.clear()
+                    short_units = 0
+
+            for line in removed:
+                units = visible_units(line)
+                if units <= MAX_REMINDER_PART_UNITS:
+                    if short_units + 1 + units > MAX_REMINDER_PART_UNITS:
+                        flush_short_lines()
+                    short_units += units + bool(short_lines)
+                    short_lines.append(line)
+                    continue
+                flush_short_lines()
+                fragments = reminder_message_parts(line)
+                for fragment in fragments[:-1]:
+                    append_correction(fragment, [])
+                append_correction(fragments[-1], [line])
+            flush_short_lines()
             additions = reminder_message_parts("\n".join(added)) if added else []
-            pending = corrections + additions
+            pending = saved_parts[next_part:retained] + corrections + additions
             if not pending:
                 connection.execute(
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
@@ -5262,9 +5342,7 @@ class ServiceRegistry:
                     (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
                 )
                 return [], 0
-            parts = confirmed + pending
-            removal_parts = sorted(index for index in removed_indexes if index < next_part)
-            removal_parts.extend(range(next_part, next_part + len(corrections)))
+            parts = saved_parts[:next_part] + pending
             connection.execute(
                 "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json=? "
                 "WHERE reminder_id=? AND event_date=? AND chat_id=?",

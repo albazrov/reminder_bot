@@ -13,6 +13,7 @@ from .ui import plain_text, screen_text_chunks
 
 API_URL = "https://platform-api2.max.ru"
 WEBHOOK_PATH = "/max/webhook"
+MAX_REMINDER_PART_UNITS = 3900
 LINK_COMMAND = re.compile(r"/here\s+([A-Za-z0-9_-]{16})")
 
 
@@ -37,7 +38,7 @@ def message_parts(text: str) -> list[str]:
 
 def reminder_message_parts(text: str) -> list[str]:
     # Use the same boundaries when rendering a correction and leave room for its heading.
-    return screen_text_chunks(plain_text(text), limit=3900)
+    return screen_text_chunks(plain_text(text), limit=MAX_REMINDER_PART_UNITS)
 
 
 class MaxClient:
