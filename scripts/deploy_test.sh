@@ -242,8 +242,9 @@ PY
 )
 # The branch can advance while rsync or the SQLite backup is running.
 "$python" "$here/test_release.py" --branch "$branch" --expected "$sha" >/dev/null
-printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending"
+printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending.tmp"
 trap - EXIT
+mv -T -- "$state/pending.tmp" "$state/pending"
 touch "$state/installing"
 rsync -a --checksum --delete "${filters[@]}" -- "$release/source/" "$target/"
 if [[ -e "$target/venv" || -L "$target/venv" ]]; then

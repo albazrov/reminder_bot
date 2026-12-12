@@ -8,5 +8,5 @@ Type=oneshot
 UMask=0077
 TimeoutStartSec=20min
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/reminderbot/deploy-prod/refresh_prod_debian.py %i
-ExecStopPost=/usr/bin/python3 -I /usr/local/libexec/reminderbot/deploy-prod/refresh_prod_debian.py --recover %i
+ExecStopPost=/usr/bin/systemctl --no-block start reminderbot-prod-recover@%i.service
 TimeoutStopSec=3min

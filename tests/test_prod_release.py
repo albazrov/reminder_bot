@@ -1,8 +1,10 @@
+import fcntl
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import refresh_prod_debian as deploy
@@ -63,6 +65,41 @@ class ProdReleaseTest(unittest.TestCase):
             run.assert_called_once_with("systemctl", "start", deploy.UNIT)
             self.assertEqual((release / "installed").read_text(), "b" * 40)
             self.assertFalse((release / "deploy-intent").exists())
+
+    def test_new_install_with_existing_intent_never_waits_for_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory)
+            (release / "deploy-intent").write_text("b" * 40)
+            with patch.object(deploy, "RELEASE", release), patch.object(deploy, "as_bot") as touch, \
+                 patch.object(deploy.sys, "argv", ["deploy", self.sha]), patch.object(os, "umask"):
+                with self.assertRaisesRegex(RuntimeError, "восстановление"):
+                    deploy.main()
+                touch.assert_not_called()
+
+    def test_recovery_holds_export_lock_through_start_and_health_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "state").mkdir()
+            lock = root / "state/export.lock"
+            lock.touch()
+            (root / "deploy-intent").write_text(self.sha)
+            (root / "installed").write_text("b" * 40)
+
+            def assert_locked(*args):
+                with lock.open("rb") as stream, self.assertRaises(BlockingIOError):
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            with patch.object(deploy, "ROOT", root), patch.object(deploy, "RELEASE", root), \
+                 patch.object(deploy, "STAGING", root), patch.object(deploy, "as_bot"), \
+                 patch.object(deploy.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.getuid())), \
+                 patch.object(deploy.sys, "argv", ["deploy", "--recover", self.sha]), patch.object(os, "umask"), \
+                 patch.object(deploy, "run", side_effect=assert_locked) as start, \
+                 patch.object(deploy, "wait_for_bot", side_effect=assert_locked) as health:
+                deploy.main()
+                start.assert_called_once_with("systemctl", "start", deploy.UNIT)
+                health.assert_called_once()
+            with lock.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_failed_install_keeps_pending_rollback_reference(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -11,7 +11,8 @@ install -d -o root -g root -m 0755 "$dir"
 for file in request_prod_deploy.sh refresh_prod_debian.py deploy_test.sh test_release.py; do
     install -o root -g root -m 0755 "$src/$file" "$dir/$file"
 done
-install -o root -g root -m 0644 "$src/systemd/reminderbot-prod-deploy@.service" /etc/systemd/system/
+install -o root -g root -m 0644 "$src/systemd/reminderbot-prod-deploy@.service" \
+    "$src/systemd/reminderbot-prod-recover@.service" /etc/systemd/system/
 install -d -o root -g root -m 0755 /etc/systemd/system/reminderbot-prod.service.d
 install -o root -g root -m 0644 "$src/systemd/reminderbot-prod-deploy-guard.conf" \
     /etc/systemd/system/reminderbot-prod.service.d/40-release-guard.conf
@@ -31,7 +32,7 @@ printf '%s ALL=(root) NOPASSWD: %s/request_prod_deploy.sh ""\n' "$account" "$dir
 visudo -cf "$tmp/sudoers"
 install -o root -g root -m 0440 "$tmp/sudoers" /etc/sudoers.d/reminderbot-release
 install -d -o reminderbot-prod -g reminderbot-prod -m 0700 /var/lib/reminderbot-prod/.prod-deploy
-systemd-analyze verify /etc/systemd/system/reminderbot-prod-deploy@.service
+systemd-analyze verify /etc/systemd/system/reminderbot-prod-{deploy,recover}@.service
 systemctl daemon-reload
 systemctl is-active --quiet reminderbot-prod.service
 echo 'Контроллер выпуска установлен. Служба бота работает.'

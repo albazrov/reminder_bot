@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover interrupted Reminder Bot prod deployment %i
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/reminderbot/deploy-prod/refresh_prod_debian.py --recover %i

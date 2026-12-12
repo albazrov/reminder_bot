@@ -104,7 +104,7 @@ def install(sha):
 
 
 def recover(sha):
-    """ExecStopPost runs after deployment processes exit, including on timeout."""
+    """Recover under both locks after the deployment process exits."""
     intent = RELEASE / "deploy-intent"
     if not intent.exists() or intent.read_text().strip() != sha:
         return
@@ -135,9 +135,13 @@ def main():
     # Serialize concurrent requests before waiting for a shared export lock.
     with (RELEASE / ".deploy.lock").open("a") as deploy_lock:
         fcntl.flock(deploy_lock, fcntl.LOCK_EX)
+        sha = sys.argv[-1]
+        intent = RELEASE / "deploy-intent"
         if cleanup:
-            recover(sys.argv[-1])
-            return
+            if not intent.exists() or intent.read_text().strip() != sha:
+                return
+        elif intent.exists():
+            raise RuntimeError("Сначала завершите восстановление предыдущей выкладки prod")
         path = ROOT / "state/export.lock"
         as_bot("/usr/bin/touch", "-a", path)
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -146,7 +150,10 @@ def main():
             if not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam(USER).pw_uid or info.st_nlink != 1:
                 raise RuntimeError("Некорректная блокировка экспорта prod")
             fcntl.flock(export_lock, fcntl.LOCK_EX)
-            install(sys.argv[-1])
+            if cleanup:
+                recover(sha)
+            else:
+                install(sha)
 
 
 if __name__ == "__main__":
