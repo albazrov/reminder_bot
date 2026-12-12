@@ -3188,13 +3188,21 @@ class ServiceRegistry:
             )
         return saved
 
+    def queue_manual_max_reminder(self, service_id: str, chat_id: int, request_id: str, text: str) -> bool:
+        from .max_api import reminder_message_parts
+
+        with self._connection(notify=False) as connection:
+            return self._queue_max_message(
+                connection, service_id, chat_id, f"manual:{request_id}", reminder_message_parts(text),
+            ) is not None
+
     def pending_max_messages(self, service_id=None, *, chat_id=None) -> list[dict]:
         with self._connection(notify=False) as connection:
             rows = connection.execute(
                 "SELECT m.* FROM max_messages m JOIN max_group_chats c USING(service_id, chat_id) "
                 "JOIN services s ON s.id=m.service_id "
                 "WHERE m.rejected=0 AND (m.parts_json IS NOT NULL OR m.replacement_json IS NOT NULL) "
-                "AND s.archived=0 AND (s.enabled=1 OR m.event_key LIKE 'link:%') "
+                "AND s.archived=0 AND (s.enabled=1 OR m.event_key LIKE 'link:%' OR m.event_key LIKE 'manual:%') "
                 "AND (? IS NULL OR m.service_id=?) AND (? IS NULL OR m.chat_id=?) "
                 "ORDER BY m.id",
                 (service_id, service_id, chat_id, chat_id),
@@ -3222,7 +3230,7 @@ class ServiceRegistry:
                 "SELECT 1 FROM max_messages m JOIN max_group_chats c USING(service_id, chat_id) "
                 "JOIN services s ON s.id=m.service_id WHERE m.id=? AND m.chat_id=? "
                 "AND m.rejected=0 AND (m.parts_json IS NOT NULL OR m.replacement_json IS NOT NULL) AND s.archived=0 "
-                "AND (s.enabled=1 OR m.event_key LIKE 'link:%')",
+                "AND (s.enabled=1 OR m.event_key LIKE 'link:%' OR m.event_key LIKE 'manual:%')",
                 (message_id, chat_id),
             ).fetchone() is not None
 
