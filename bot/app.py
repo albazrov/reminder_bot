@@ -1363,7 +1363,7 @@ def _range_group_assignment_text(
                     if day_kind else range_label
                 )
                 label = person_label(
-                    task, name, contacts_by_name, mark_unlinked=True,
+                    task, name, contacts_by_name,
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
@@ -1763,7 +1763,7 @@ def _render_group_reminder(
                 task_assignments_text
                 if task_assignments_text is not None
                 else format_task_assignments(
-                    scoped, contacts_by_name, mark_unlinked=True,
+                    scoped, contacts_by_name,
                     display_names=display_names,
                     service_id=service["id"],
                 )
@@ -2390,7 +2390,7 @@ async def _process_service_reminder(
                 else:
                     scoped = {task: assignments[task]} if _reminder_task_names(reminder, assignments) else assignments
                     max_assignments = format_task_assignments(
-                        scoped, contacts_by_name, mark_unlinked=True,
+                        scoped, contacts_by_name,
                         display_names=display_names, service_id=service["id"],
                         assignment_date=max_date,
                     )
@@ -3221,7 +3221,6 @@ async def _prepare_service_test_previews(
     assignment_text = format_task_assignments(
         rendered_assignment_names,
         contacts_by_name,
-        mark_unlinked=True,
         display_names=registry.service_display_names(service["id"]),
         service_id=service["id"],
     )

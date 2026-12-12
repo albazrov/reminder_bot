@@ -46,7 +46,7 @@ class ServicePreviewTest(unittest.TestCase):
                 body="{task_assignments}",
             )
             self.assertNotIn("LINK:3001:", unbound["text"])
-            self.assertIn("не привязан", plain_text(unbound["text"]))
+            self.assertNotIn("не привязан", plain_text(unbound["text"]))
             self.assertIn("Лёша", plain_text(unbound["text"]))
             self.assertNotIn("Алексей Полный", plain_text(unbound["text"]))
 
@@ -553,7 +553,8 @@ class ServicePreviewTest(unittest.TestCase):
                 "".join(render_screen_chunks(preview["group_text"], limit=4096)),
             )
             self.assertNotIn("@alex", preview["group_text"])
-            self.assertIn("• Мария · не привязан", preview["group_text"])
+            self.assertIn("• Мария", group_text)
+            self.assertNotIn("не привязан", group_text)
             self.assertIn("{task_assignments}", preview["example_group_template"])
             example_text = plain_text(preview["example_group_text"])
             self.assertIn("Алексей", example_text)
