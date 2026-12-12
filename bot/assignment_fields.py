@@ -113,7 +113,7 @@ def resolve_assignment_fields(
         replacement_people: dict[str, dict] = {}
         assignments = _effective_plan_assignments(
             registry, plan, people, keyed=True, source_sunday=sunday,
-            replacement_people=replacement_people if own else None,
+            replacement_people=replacement_people,
         )
         by_key.update(replacement_people)
         source_day = date.fromisoformat(sunday)
