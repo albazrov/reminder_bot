@@ -66,6 +66,13 @@ Raspberry Pi specifics:
   production deployment. A successful Greptile check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
+- Before opening a `dev → test` PR, review the complete proposed diff locally.
+  Fix every confirmed finding, run the affected tests, then review the resulting
+  diff again. Repeat until a full local review has no outstanding findings.
+- Apply the same gate before every push of fixes to `dev`, including fixes
+  prompted by CodeRabbit. Push the locally reviewed revision, then obtain
+  CodeRabbit's result for that exact head SHA. If it raises new findings,
+  verify them and repeat the local fix, test, and review cycle before pushing.
 - After opening or updating a PR, check whether CodeRabbit started a review
   for the latest commit. If it did not start automatically, post
   `@coderabbitai review` as a PR comment. Verify the review ran for that commit
