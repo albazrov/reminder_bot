@@ -46,126 +46,29 @@ jobs:
     name: Развертывание prod
     needs: unit-tests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, raspberry]
+    runs-on: ubuntu-latest
+    environment: production-debian
+    timeout-minutes: 25
     concurrency:
       group: reminder-bot-deploy-refs/heads/main
       cancel-in-progress: false
     steps:
-      - name: Получение версии для развертывания
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-
       - name: Развертывание и запуск бота
         shell: bash
+        env:
+          SSH_KEY: ${{ secrets.DEBIAN_PROD_DEPLOY_KEY }}
+          SSH_HOST: ${{ vars.DEBIAN_PROD_SSH_HOST }}
+          KNOWN_HOSTS: ${{ vars.DEBIAN_PROD_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-
-          TARGET_DIR="/home/pi/app/reminder_bot/prod"
-          SHM_DIR="/dev/shm/reminder_bot/prod"
-          LOG_DIR="$SHM_DIR"
-
-          mkdir -p "$TARGET_DIR"
-
-          VENV_DIR="$TARGET_DIR/venv"
-          REQ_FILE="$GITHUB_WORKSPACE/requirements.txt"
-          REQ_HASH_FILE="$VENV_DIR/.requirements.sha256"
-
-          if [ ! -x "$VENV_DIR/bin/python3" ]; then
-            echo "venv отсутствует — создаём..."
-            python3 -m venv "$VENV_DIR"
-          fi
-
-          BOT_PYTHON="$VENV_DIR/bin/python3"
-          CURRENT_HASH=$(sha256sum "$REQ_FILE" | awk '{print $1}')
-
-          NEED_INSTALL=0
-          if [ ! -f "$REQ_HASH_FILE" ]; then
-            echo "Хеш requirements.txt не сохранён — установим зависимости..."
-            NEED_INSTALL=1
-          elif [ "$(cat "$REQ_HASH_FILE")" != "$CURRENT_HASH" ]; then
-            echo "requirements.txt изменился — обновляем зависимости..."
-            NEED_INSTALL=1
-          else
-            echo "requirements.txt не менялся — pip install пропущен."
-          fi
-
-          if [ "$NEED_INSTALL" -eq 1 ]; then
-            "$BOT_PYTHON" -m pip install --upgrade pip
-            "$BOT_PYTHON" -m pip install -r "$REQ_FILE"
-            echo "$CURRENT_HASH" > "$REQ_HASH_FILE"
-          fi
-
-          bot_stopped=0
-          deploy_succeeded=0
-          restart_after_failure() {
-            result=$?
-            if [ "$bot_stopped" -eq 1 ] && [ "$deploy_succeeded" -eq 0 ]; then
-              echo "Ошибка развертывания; пытаемся снова запустить бота." >&2
-              (
-                cd "$TARGET_DIR"
-                SHM_DIR="$SHM_DIR" LOG_DIR="$LOG_DIR" RUNNER_TRACKING_ID=0 \
-                    ./manage.sh start
-              ) || echo "Не удалось автоматически запустить бота." >&2
-            fi
-            exit "$result"
-          }
-          trap restart_after_failure EXIT
-
-          echo "Остановка текущего бота перед синхронизацией файлов..."
-          if [ -f "$TARGET_DIR/manage.sh" ]; then
-            bot_stopped=1
-            (
-              cd "$TARGET_DIR"
-              SHM_DIR="$SHM_DIR" LOG_DIR="$LOG_DIR" bash ./manage.sh stop
-            )
-          fi
-
-          echo "Синхронизация кода проекта в $TARGET_DIR..."
-          rsync -a --checksum --delete \
-            --exclude='/.git/' \
-            --exclude='/.env' \
-            --exclude='/.env.*' \
-            --exclude='/credentials.env' \
-            --exclude='/reminder_bot_credentials.env' \
-            --exclude='/templates.json' \
-            --exclude='/reminder_bot_templates.json' \
-            --exclude='/schedule_config.json' \
-            --exclude='/reminder_bot_schedule_config.json' \
-            --exclude='/webapp_config.json' \
-            --exclude='/reminder_bot_webapp_config.json' \
-            --exclude='/.runtime/' \
-            --exclude='/logs_backup/' \
-            --exclude='/reminder_bot_logs_backup/' \
-            --exclude='*.log' \
-            --exclude='/__pycache__/' \
-            --exclude='/venv/' \
-            --exclude='/.venv/' \
-            --exclude='/test/' \
-            --exclude='/qodo_review.md' \
-            ./ "$TARGET_DIR/"
-
-          chmod +x "$TARGET_DIR/manage.sh"
-
-          cd "$TARGET_DIR"
-          echo "Запуск бота..."
-          SHM_DIR="$SHM_DIR" LOG_DIR="$LOG_DIR" RUNNER_TRACKING_ID=0 ./manage.sh start
-
-          # PID-файл пишется до загрузки напоминаний и запуска polling:
-          # бот должен проработать стабилизационный интервал.
-          echo "Проверка состояния бота..."
-          for _ in $(seq 15); do
-            sleep 1
-            if ! SHM_DIR="$SHM_DIR" LOG_DIR="$LOG_DIR" ./manage.sh status >/dev/null; then
-              echo "❌ Бот остановился вскоре после запуска"
-              # Повторный start при откате очистит sys_nohup.log.
-              cp -p "$LOG_DIR/sys_nohup.log" \
-                "$LOG_DIR/sys_nohup.failed-deploy.log" || true
-              echo "Трейсбек сохранён в $LOG_DIR/sys_nohup.failed-deploy.log"
-              exit 1
-            fi
-          done
-          SHM_DIR="$SHM_DIR" LOG_DIR="$LOG_DIR" ./manage.sh status
-          bot_stopped=0
-          deploy_succeeded=1
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s\n' "$GITHUB_SHA" | ssh -T -i "$dir/key" -o IdentitiesOnly=yes \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            -o UserKnownHostsFile="$dir/known_hosts" "reminderbot-release@$SSH_HOST"

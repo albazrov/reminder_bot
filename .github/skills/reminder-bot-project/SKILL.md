@@ -48,8 +48,8 @@ Mac specifics:
 Raspberry Pi specifics:
 
 - Test and prod have separate directories, configs, databases and tokens.
-- `.github/workflows/deploy.yml` uses the self-hosted runner
-  `[self-hosted, raspberry]` for **prod** on a push to `main`. Test hosts pull
+- On push to `main`, the GitHub-hosted prod job requests deployment on Debian
+  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Test hosts pull
   the protected `test` SHA after an authorized merge and successful push CI.
   See `docs/HOST_MIGRATION.md` for the Raspberry Pi cron and Debian timer.
 - Never edit files on the Pi by hand; fix in `dev` and ship through a PR.
