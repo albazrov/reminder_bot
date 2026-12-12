@@ -201,7 +201,7 @@ def resolve_assignment_fields(
                     for is_fixed in kinds:
                         window = windows.get(name)
                         if day < cutoff and not (
-                            own and window and not is_fixed
+                            window and not is_fixed
                             and source_day + timedelta(days=window[1]) >= cutoff
                         ):
                             continue
@@ -210,20 +210,22 @@ def resolve_assignment_fields(
                             person_label(name, key, {(name, key): person})
                             if own and person else display_name(person, key)
                         )
-                        if own and window and not is_fixed:
+                        if window and not is_fixed:
                             start = source_day + timedelta(days=window[0])
                             end = source_day + timedelta(days=window[1])
-                            day_label = (
+                            dated_label = (
                                 f" — {start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
                                 f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
                             )
+                            day_label = dated_label if own else ""
                         else:
+                            dated_label = f" — {day:%d.%m.%Y}"
                             day_label = (
                                 f" — {day:%d.%m}"
                                 if own and day.isoformat() != sunday else ""
                             )
-                        lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
-                        dated_label = day_label if window and not is_fixed else f" — {day:%d.%m.%Y}"
+                        if own or day >= cutoff:
+                            lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
                         dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
                         rows.append((day.isoformat(), name, key, label, day_label, dated_label))
         value = "\n".join(lines), "\n".join(dated_lines)

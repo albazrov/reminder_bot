@@ -372,6 +372,25 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertEqual(sum("Участник 00" in text for text in texts), 1)
         self.assertFalse(self.registry.pending_max_group_reminders())
 
+    def test_telegram_delivery_write_failure_leaves_max_recoverable(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        with patch.object(self.registry, "mark_group_reminder_delivered",
+                          side_effect=sqlite3.OperationalError("busy")), self.assertRaises(sqlite3.OperationalError):
+            self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        session.request.assert_not_called()
+        self.assertEqual(len(self.registry.pending_max_group_reminders()), 1)
+        retry_bot, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+        retry_bot.send_message.assert_not_awaited()
+        session.request.assert_called_once()
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
     def test_temporary_replacement_read_failure_preserves_max_retry(self):
         from tests.test_max_api import mock_max
 

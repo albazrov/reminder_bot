@@ -2351,6 +2351,14 @@ async def _process_service_reminder(
             )
         return same_assignments
 
+    if max_due:
+        try:
+            registry.defer_max_group_reminder(
+                reminder_id, event_iso, max_chat_id, run_date, _ordinary_only, last_max_day,
+            )
+        except sqlite3.Error:
+            debug_logger.exception("Не удалось сохранить задание повтора MAX для напоминания %s", reminder_id)
+
     if group_chat_id is None and max_chat_id is None:
         await _notify_admin(
             bot,
@@ -2513,11 +2521,6 @@ async def _process_service_reminder(
             from .max_api import MaxAPIError, message_parts, reminder_message_parts
 
             client = registry.max_client
-            # Telegram may already have completed while MAX content changed.
-            # Persist the retry before validating the remaining delivery.
-            registry.defer_max_group_reminder(
-                reminder_id, event_iso, max_chat_id, run_date, _ordinary_only, last_max_day,
-            )
             if max_preparation_failed:
                 raise MaxAPIError("Не удалось проверить замены для MAX")
             if cancel_pending:
