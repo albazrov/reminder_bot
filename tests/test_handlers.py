@@ -2961,6 +2961,29 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_not_awaited()
 
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=101)
+
+            # Telegram подтвердил отправку карточки уже после открытия /services.
+            started, release = asyncio.Event(), asyncio.Event()
+            async def delay_card(*args, **kwargs):
+                if kwargs.get("reply_markup"):
+                    started.set()
+                    await release.wait()
+                return SimpleNamespace(message_id=103)
+            self.context.bot.send_message.side_effect = delay_card
+            refresh = asyncio.create_task(handler(group))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            services_menu.answer.return_value = SimpleNamespace(message_id=104)
+            await self.message_handler("on_services")(services_menu)
+            release.set()
+            await refresh
+            self.context.bot.send_message.side_effect = None
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=103)
+            card.message.message_id = 103
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+
             services = self.registry.list_services()
             broadcast = next(service for service in services if service["id"] == "broadcast")
             broadcast["aliases"].append("sound")

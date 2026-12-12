@@ -1098,7 +1098,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             pending["menu_chat_id"] = target.chat.id
         if nav_actor is not None and sent_message is not None:
             # После нового личного экрана кнопки ранее обновлённых через /here карточек устарели.
-            refreshed_card_ids.pop(nav_actor, None)
+            expired_cards = refreshed_card_ids.pop(nav_actor, {})
             state = nav_state.setdefault(
                 nav_actor, {"shown": False, "helpers": []}
             )
@@ -1112,12 +1112,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             state["menu"] = isinstance(markup, InlineKeyboardMarkup)
             # Сразу, до await: параллельный обработчик увидит этот экран.
             state["screen"] = sent_message.message_id
-            if (
+            close_previous = (
                 clean_previous
                 and previous_menu is not None
                 and (command or same_source or (target.chat.id, previous_menu) in screen_parts)
                 and previous_menu != sent_message.message_id
-            ):
+            )
+            if close_previous:
                 # Экран команды заменяет прежнее меню. Удаление — после
                 # отправки: два быстрых /services не оставят оба экрана.
                 await clean_previous_menu_by_id(
@@ -1134,6 +1135,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 sent_message.message_id, nav_actor, nav_back, nav_action,
                 state["shown"],
             )
+            for expired in expired_cards.values():
+                if expired != previous_menu or not close_previous:
+                    await clean_previous_menu_by_id(context.bot, nav_actor, expired, debug)
         return sent_message
 
     @admin_router.callback_query(F.data.startswith("ui_page:"))
@@ -1202,6 +1206,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     # (админ, служение) -> (чат, ID всех сообщений карточки).
     refreshed_card_ids: dict[int, dict[str, int]] = {}
+    refresh_tickets: dict[tuple[int, str], object] = {}
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
     async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
@@ -2136,8 +2141,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return sum(len(row) for row in markup.inline_keyboard)
 
     async def send_service_card(
-        message: Message, actor_id: int, service: dict
-    ) -> None:
+        message: Message, actor_id: int, service: dict, *, refresh_valid=None,
+    ) -> bool:
         response = settings_text(
             service_registry(),
             actor_id,
@@ -2160,6 +2165,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     _dialog_sent_ids=sent_ids,
                 )
         except Exception:
+            if refresh_valid is not None:
+                for part in sent_ids:
+                    await clean_previous_menu_by_id(context.bot, chat_id, part, debug)
+                raise
             # Недосланные куски удалятся вместе со старой карточкой.
             previous = last_service_cards.get(key)
             if sent_ids and previous is not None and previous[0] == chat_id:
@@ -2167,11 +2176,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             elif sent_ids:
                 last_service_cards[key] = (chat_id, sent_ids)
             raise
+        if refresh_valid is not None and not refresh_valid():
+            for part in sent_ids:
+                await clean_previous_menu_by_id(context.bot, chat_id, part, debug)
+            return False
         # Последняя карточка служения: её заменяет обновлённая после /here
         # в группе.
         last_service_cards[key] = (chat_id, sent_ids)
         if message.chat.type == SERVICE_CARD_CHAT_TYPE and sent_ids:
             refreshed_card_ids.setdefault(actor_id, {})[service["id"]] = sent_ids[-1]
+        return True
 
     def _task_button(
         actor_id: int,
@@ -17437,6 +17451,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ),
         )
         previous = last_service_cards.get((actor_id, service_id))
+        # Привязка живёт только до следующего личного экрана. Отдельный билет
+        # различает два одновременных /here в одном поколении навигации.
+        cards = refreshed_card_ids.setdefault(actor_id, {})
+        key = (actor_id, service_id)
+        ticket = object()
+        refresh_tickets[key] = ticket
+
+        def valid():
+            return refreshed_card_ids.get(actor_id) is cards and refresh_tickets.get(key) is ticket
+
         thread_id = service.get("group_thread_id")
         try:
             await context.bot.send_message(
@@ -17450,7 +17474,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ),
                 parse_mode=None,
             )
-            await send_service_card(private, actor_id, service)
+            if not valid() or not await send_service_card(private, actor_id, service, refresh_valid=valid):
+                return
         except Exception:  # noqa: BLE001
             # Например, личный чат с ботом не начат — хватит ответа в группе.
             debug.warning(
@@ -17458,6 +17483,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 exc_info=True,
             )
             return
+        finally:
+            if refresh_tickets.get(key) is ticket:
+                refresh_tickets.pop(key, None)
         if previous is not None:
             chat_id, message_ids = previous
             state = nav_state.get(actor_id)
