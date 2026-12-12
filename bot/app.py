@@ -764,6 +764,7 @@ async def _load_service_task_assignments(
     services=None,
     issues: list[str] | None = None,
     registry: ServiceRegistry | None = None,
+    saved_notes_out: list | None = None,
     raw_out: dict | None = None,
     own_roster_only: bool = False,
     backup_manager: BackupManager | None = None,
@@ -802,7 +803,10 @@ async def _load_service_task_assignments(
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
-        events += [event for event in notes if event.service_id == service_id]
+        service_notes = [event for event in notes if event.service_id == service_id]
+        if saved_notes_out is not None:
+            saved_notes_out.extend(service_notes)
+        events += service_notes
         result = _service_event_assignments(events)
         registry.ensure_member_contacts(service_id, result)
         if raw_out is not None:
@@ -1342,6 +1346,7 @@ def _range_group_assignments(snapshot: tuple) -> dict:
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
+    *, covered=frozenset(),
 ) -> str:
     task = snapshot[1]
     roles = range_assignment_roles(registry, service_id, sunday, snapshot)
@@ -1358,6 +1363,9 @@ def _range_group_assignment_text(
             continue
         for name in names:
             for day_kind in roles[event_date, name]:
+                first, last = (event_date, event_date) if day_kind else (start, end)
+                if (service_id, task, name, first, last) in covered:
+                    continue
                 day_label = (
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
                     if day_kind else range_label
@@ -1367,7 +1375,7 @@ def _range_group_assignment_text(
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
-    return "\n".join(lines) or "⚪ Ответственные не указаны"
+    return "\n".join(lines) or ("" if covered else "⚪ Ответственные не указаны")
 
 
 def _range_report_assignments(registry, service_id: str, sunday: date) -> dict:
@@ -2069,6 +2077,7 @@ async def _process_service_reminder(
         except Exception:
             debug_logger.exception("Не удалось проверить замены для напоминания MAX")
             max_preparation_failed = True
+    saved_notes = []
     schedule_issues: list[str] = []
     report_assignments: dict = {}
     try:
@@ -2087,6 +2096,7 @@ async def _process_service_reminder(
                 services=registry.service_catalog(),
                 issues=schedule_issues,
                 registry=registry,
+                saved_notes_out=saved_notes,
                 raw_out=report_assignments,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
@@ -2294,8 +2304,17 @@ async def _process_service_reminder(
     def current_max_reminder() -> bool:
         return (
             current_group("max_chat_id", max_chat_id)
-            and (_max_retry is None or datetime.now(tz).date() <= last_max_day)
+            and datetime.now(tz).date() <= last_max_day
             and all(current_approval())
+            and (
+                cancel_pending or "{informational_notes" not in group_template
+                or _range_informational_notes(
+                    registry, credentials.yandex_public_url, service_id, anchor if range_week else event_date,
+                ) == (
+                    render_options["informational_notes"] if range_week else
+                    format_informational_notes(_service_event_assignments(saved_notes), service_id)
+                )
+            )
         )
 
     def current_approval() -> tuple[bool, bool]:
@@ -2572,7 +2591,30 @@ async def _process_service_reminder(
                        "assignment_fields": AssignmentFields(week=field_values.dated_week, services=field_values.dated_services)},
                 )
                 if max_assignments not in max_text:
-                    max_text += "\n\n" + max_assignments
+                    if field_values.coverage and range_text:
+                        missing = _range_group_assignment_text(
+                            registry, service_id, event_date, range_snapshot, contacts_by_name,
+                            display_names, covered=field_values.coverage,
+                        )
+                        max_assignments = "\n".join(
+                            f"• {range_task}: {line.removeprefix('• ')}" for line in missing.splitlines()
+                        )
+                    elif field_values.coverage:
+                        missing = {}
+                        for name, info in scoped.items():
+                            if task_is_informational(info):
+                                continue
+                            people = task_assignment_names(info)
+                            absent = [person for person in people if
+                                      (service_id, name, person, event_date, event_date) not in field_values.coverage]
+                            if absent or not people:
+                                missing[name] = absent
+                        max_assignments = format_task_assignments(
+                            missing, contacts_by_name, display_names=display_names,
+                            service_id=service_id, assignment_date=max_date,
+                        ) if missing else ""
+                    if max_assignments:
+                        max_text += "\n\n" + max_assignments
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = reminder_message_parts(max_text)
@@ -2593,10 +2635,18 @@ async def _process_service_reminder(
                         ):
                             break
                         # MAX мог принять сообщение, пока правило редактировали.
-                        if not registry.advance_max_group_reminder(
-                            reminder_id, event_iso, max_chat_id, index,
-                            generation=generation, complete=index == len(parts) - 1,
-                        ):
+                        for attempt in range(3):
+                            try:
+                                advanced = registry.advance_max_group_reminder(
+                                    reminder_id, event_iso, max_chat_id, index,
+                                    generation=generation, complete=index == len(parts) - 1,
+                                )
+                                break
+                            except sqlite3.OperationalError:
+                                if attempt == 2:
+                                    raise
+                                await asyncio.sleep(0.1 * (attempt + 1))
+                        if not advanced:
                             break
         except Exception:
             debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])

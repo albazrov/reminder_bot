@@ -43,6 +43,8 @@ class AssignmentFields:
     state: tuple = ()
     dated_week: str = ""
     dated_services: dict[str, str] = field(default_factory=dict)
+    # Service, task, full name and effective date interval rendered by dated fields.
+    coverage: set[tuple[str, str, str, date, date]] = field(default_factory=set)
 
 
 def resolve_assignment_fields(
@@ -198,6 +200,7 @@ def resolve_assignment_fields(
                     kinds = [record in fixed_records]
                     if kinds[0] and record in flexible_records:
                         kinds.append(False)
+                    undated_added = False
                     for is_fixed in kinds:
                         window = windows.get(name)
                         if day < cutoff and not (
@@ -224,8 +227,11 @@ def resolve_assignment_fields(
                                 f" — {day:%d.%m}"
                                 if own and day.isoformat() != sunday else ""
                             )
-                        if own or day >= cutoff:
+                        if own or (day >= cutoff and not undated_added):
+                            undated_added = True
                             lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
+                        first, last = (start, end) if window and not is_fixed else (day, day)
+                        result.coverage.add((source_id, name, (person or {}).get("name") or key, first, last))
                         dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
                         rows.append((day.isoformat(), name, key, label, day_label, dated_label))
         value = "\n".join(lines), "\n".join(dated_lines)

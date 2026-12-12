@@ -1097,6 +1097,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             pending["menu_message_id"] = sent_message.message_id
             pending["menu_chat_id"] = target.chat.id
         if nav_actor is not None and sent_message is not None:
+            # После нового личного экрана кнопки ранее обновлённых через /here карточек устарели.
+            expired_cards = refreshed_card_ids.pop(nav_actor, {})
             state = nav_state.setdefault(
                 nav_actor, {"shown": False, "helpers": []}
             )
@@ -1110,12 +1112,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             state["menu"] = isinstance(markup, InlineKeyboardMarkup)
             # Сразу, до await: параллельный обработчик увидит этот экран.
             state["screen"] = sent_message.message_id
-            if (
+            close_previous = (
                 clean_previous
                 and previous_menu is not None
                 and (command or same_source or (target.chat.id, previous_menu) in screen_parts)
                 and previous_menu != sent_message.message_id
-            ):
+            )
+            if close_previous:
                 # Экран команды заменяет прежнее меню. Удаление — после
                 # отправки: два быстрых /services не оставят оба экрана.
                 await clean_previous_menu_by_id(
@@ -1132,6 +1135,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 sent_message.message_id, nav_actor, nav_back, nav_action,
                 state["shown"],
             )
+            for expired in expired_cards.values():
+                if expired != previous_menu or not close_previous:
+                    await clean_previous_menu_by_id(context.bot, nav_actor, expired, debug)
         return sent_message
 
     @admin_router.callback_query(F.data.startswith("ui_page:"))
@@ -1199,6 +1205,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 pending_notify_task_choices.pop(key, None)
 
     # (админ, служение) -> (чат, ID всех сообщений карточки).
+    refreshed_card_ids: dict[int, dict[str, int]] = {}
+    refresh_tickets: dict[tuple[int, str], object] = {}
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
     async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
@@ -2133,8 +2141,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return sum(len(row) for row in markup.inline_keyboard)
 
     async def send_service_card(
-        message: Message, actor_id: int, service: dict
-    ) -> None:
+        message: Message, actor_id: int, service: dict, *, refresh_valid=None,
+    ) -> bool:
         response = settings_text(
             service_registry(),
             actor_id,
@@ -2143,6 +2151,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         chunks = _telegram_text_chunks(response)
         keyboard = settings_keyboard(service["id"], actor_id)
+        if refresh_valid is not None:
+            # Отдельные префиксы позволяют отвергнуть кнопку даже после перезапуска
+            # процесса или отказа Telegram удалить устаревшее сообщение.
+            prefixes = {"service": "hsvc", "rdy": "hr", "svc_tasks": "ht"}
+            for row in keyboard.inline_keyboard:
+                for button in row:
+                    prefix, rest = button.callback_data.split(":", 1)
+                    button.callback_data = f"{prefixes[prefix]}:{rest}"
         sent_ids: list[int] = []
         key = (actor_id, service["id"])
         chat_id = getattr(message.chat, "id", actor_id)
@@ -2157,6 +2173,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     _dialog_sent_ids=sent_ids,
                 )
         except Exception:
+            if refresh_valid is not None:
+                for part in sent_ids:
+                    await clean_previous_menu_by_id(context.bot, chat_id, part, debug)
+                raise
             # Недосланные куски удалятся вместе со старой карточкой.
             previous = last_service_cards.get(key)
             if sent_ids and previous is not None and previous[0] == chat_id:
@@ -2164,9 +2184,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             elif sent_ids:
                 last_service_cards[key] = (chat_id, sent_ids)
             raise
+        if refresh_valid is not None and not refresh_valid():
+            for part in sent_ids:
+                await clean_previous_menu_by_id(context.bot, chat_id, part, debug)
+            return False
         # Последняя карточка служения: её заменяет обновлённая после /here
         # в группе.
         last_service_cards[key] = (chat_id, sent_ids)
+        if message.chat.type == SERVICE_CARD_CHAT_TYPE and sent_ids:
+            refreshed_card_ids.setdefault(actor_id, {})[service["id"]] = sent_ids[-1]
+        return True
 
     def _task_button(
         actor_id: int,
@@ -9611,7 +9638,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
-    @admin_router.callback_query(F.data.startswith("rdy:"))
+    def current_refreshed_card(callback, service_id):
+        return refreshed_card_ids.get(callback.from_user.id, {}).get(service_id) == callback.message.message_id
+
+    @admin_router.callback_query(F.data.startswith(("rdy:", "hr:")))
     async def on_readiness(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -9625,6 +9655,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Меню устарело.")
             return
         _, action, service_id, *rest = parts
+        if parts[0] == "hr" and (action != "month" or not current_refreshed_card(callback, service_id)):
+            await _answer_callback(callback, "⚠️ Карточка устарела. Откройте /services.")
+            return
         arg = rest[0] if rest else None
         actor_id = callback.from_user.id
         publication_owner = SimpleNamespace(
@@ -11018,7 +11051,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 parse_mode=None,
             )
 
-    @admin_router.callback_query(F.data.startswith("svc_tasks:"))
+    @admin_router.callback_query(F.data.startswith(("svc_tasks:", "ht:")))
     async def on_service_tasks(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -11031,6 +11064,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         parts = callback.data.split(":")
         action, service_id = (parts[1], parts[2]) if len(parts) >= 3 else ("", "")
+        if parts[0] == "ht" and (action != "open" or not current_refreshed_card(callback, service_id)):
+            await _answer_callback(callback, "⚠️ Карточка устарела. Откройте /services.")
+            return
         try:
             if registry is None or not is_service_admin(actor_id, service_id):
                 await _answer_callback(callback, "❌ Недостаточно прав.")
@@ -14339,7 +14375,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message, operation, actor_id=actor_id
             )
 
-    @admin_router.callback_query(F.data.startswith("service:"))
+    @admin_router.callback_query(F.data.startswith(("service:", "hsvc:")))
     async def on_service_selected(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -14353,8 +14389,31 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback,"❌ Некорректный выбор служения.")
             return
         _, operation, service_id = callback_parts
+        current_screen = (nav_state.get(callback.from_user.id) or {}).get("screen")
+        source = getattr(callback.message, "message_id", None)
+        refreshed_cards = refreshed_card_ids.get(callback.from_user.id, {})
+        refreshed_service = None
+        if isinstance(source, int):
+            if operation == "back_to_services" and service_id == "list":
+                refreshed_service = next(
+                    (sid for sid, mid in refreshed_cards.items() if mid == source), None,
+                )
+            elif refreshed_cards.get(service_id) == source:
+                refreshed_service = service_id
+        if refreshed_service is None and (
+            callback_parts[0] == "hsvc" or (
+                isinstance(current_screen, int) and isinstance(source, int)
+                and current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
+            )
+        ):
+            await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
+            return
+        if refreshed_service is not None:
+            refreshed_cards.pop(refreshed_service)
         if callback.from_user.id in pending_inputs:
             await clean_and_clear_pending_actor(callback.from_user.id)
+            if refreshed_service is not None:
+                await clean_previous_menu(callback.message, debug)
         else:
             await clean_previous_menu(callback.message, debug)
         if operation == "back_to_services":
@@ -17421,6 +17480,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ),
         )
         previous = last_service_cards.get((actor_id, service_id))
+        # Привязка живёт только до следующего личного экрана. Отдельный билет
+        # различает два одновременных /here в одном поколении навигации.
+        cards = refreshed_card_ids.setdefault(actor_id, {})
+        key = (actor_id, service_id)
+        ticket = object()
+        refresh_tickets[key] = ticket
+
+        def valid():
+            return refreshed_card_ids.get(actor_id) is cards and refresh_tickets.get(key) is ticket
+
         thread_id = service.get("group_thread_id")
         try:
             await context.bot.send_message(
@@ -17434,7 +17503,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ),
                 parse_mode=None,
             )
-            await send_service_card(private, actor_id, service)
+            if not valid() or not await send_service_card(private, actor_id, service, refresh_valid=valid):
+                return
         except Exception:  # noqa: BLE001
             # Например, личный чат с ботом не начат — хватит ответа в группе.
             debug.warning(
@@ -17442,8 +17512,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 exc_info=True,
             )
             return
+        finally:
+            if refresh_tickets.get(key) is ticket:
+                refresh_tickets.pop(key, None)
         if previous is not None:
             chat_id, message_ids = previous
+            state = nav_state.get(actor_id)
+            fresh = refreshed_card_ids.get(actor_id, {}).get(service_id)
+            if fresh is not None and state and state.get("screen") in message_ids:
+                state["screen"] = fresh
             for message_id in message_ids:
                 await clean_previous_menu_by_id(
                     context.bot, chat_id, message_id, debug

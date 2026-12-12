@@ -101,6 +101,29 @@ class ProdReleaseTest(unittest.TestCase):
             with lock.open("rb") as stream:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_matching_installed_sha_restarts_before_verification_and_keeps_failed_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory)
+            intent = release / "deploy-intent"
+            intent.write_text(self.sha)
+            (release / "installed").write_text(self.sha)
+            running = False
+
+            def start(*args):
+                nonlocal running
+                self.assertEqual(args, ("systemctl", "start", deploy.UNIT))
+                running = True
+
+            def check():
+                self.assertTrue(running)
+                raise RuntimeError("unhealthy")
+
+            with patch.object(deploy, "RELEASE", release), patch.object(deploy, "STAGING", release), \
+                 patch.object(deploy, "run", side_effect=start), patch.object(deploy, "wait_for_bot", side_effect=check):
+                with self.assertRaisesRegex(RuntimeError, "unhealthy"):
+                    deploy.recover(self.sha)
+            self.assertEqual(intent.read_text(), self.sha)
+
     def test_failed_install_keeps_pending_rollback_reference(self):
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory)

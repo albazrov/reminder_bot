@@ -5,7 +5,7 @@ import hashlib
 import sqlite3
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -130,10 +130,15 @@ class TaskDayProcessingTest(unittest.TestCase):
             self.registry.set_group_reminder_task(SUPER, reminder_id, task)
         return reminder_id
 
-    def process(self, reminder_id: int, run_date: date | None, assignments: dict, *, today=WEDNESDAY):
+    def process(self, reminder_id: int, run_date: date | None, assignments: dict, *, today=WEDNESDAY, sends=None):
         from bot import app
 
         bot = SimpleNamespace(send_message=AsyncMock())
+        if sends is not None:
+            async def telegram(chat_id, *args, **kwargs):
+                sends.append(("telegram", chat_id))
+                return SimpleNamespace(message_id=7)
+            bot.send_message.side_effect = telegram
         logger = MagicMock()
 
         async def scheduled(service_id, rule_id, scheduled_date, *, max_retry=None):
@@ -186,6 +191,33 @@ class TaskDayProcessingTest(unittest.TestCase):
             self.assertIn("Мария", text)
             self.assertNotIn("не привязан", text)
 
+    def test_transient_ack_failure_retries_database_without_reposting(self):
+        import sqlite3
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        advance = self.registry.advance_max_group_reminder
+        attempts = []
+        def acknowledge(*args, **kwargs):
+            attempts.append((args, kwargs))
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("locked")
+            return advance(*args, **kwargs)
+
+        with patch.object(self.registry, "advance_max_group_reminder", side_effect=acknowledge):
+            self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        session.request.assert_called_once()
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertTrue(self.registry.is_group_reminder_delivered(
+            reminder_id, WEDNESDAY.isoformat(), "max:-9001",
+        ))
+
     def test_max_range_reminder_uses_service_dates_with_custom_template(self):
         from tests.test_max_api import mock_max
 
@@ -224,6 +256,62 @@ class TaskDayProcessingTest(unittest.TestCase):
             SUPER, "sound", "2026-11", slots, chat_id=None, message_id=None,
             approved_slot_days={sunday: {"звук": {"Алексей": -4}}},
         )
+
+    def test_initial_max_post_checks_deadline_after_rate_limit_wait(self):
+        from bot import app
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        send = client.send_message
+
+        async def after_midnight(*args, **kwargs):
+            app.datetime.now.return_value += timedelta(days=1)
+            return await send(*args, **kwargs)
+
+        with patch.object(client, "send_message", side_effect=after_midnight):
+            telegram, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        telegram.send_message.assert_awaited_once()
+        session.request.assert_not_called()
+
+    def test_week_field_covers_max_range_assignment_only_once(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        self.approve_sound_range(-2)
+        reminder_id = self.reminder("звук")
+        self.registry.update_group_reminder(SUPER, reminder_id, body="{week_task_assignments}")
+        self.process(reminder_id, WEDNESDAY, {"звук": ["Алексей"]})
+        self.assertEqual(session.request.call_args.kwargs["json"]["text"].count("Алексей"), 1)
+
+    def test_changed_excel_notes_defer_max_until_fresh_render(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        self.registry.update_group_reminder(SUPER, reminder_id, body="{informational_notes} {task_assignments}")
+        assignments = {"спевка": ["Елисей"], "вход": {"names": ["со двора"], "is_informational": True}}
+        # Загрузка в фикстуре возвращает пустой снимок, затем в Excel появилась заметка.
+        with patch("bot.app._range_informational_notes", return_value="📌 новая заметка"):
+            telegram, _, _ = self.process(reminder_id, WEDNESDAY, assignments)
+        telegram.send_message.assert_awaited_once()
+        session.request.assert_not_called()
+        retry, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+        retry.send_message.assert_not_awaited()
+        session.request.assert_called_once()
+        self.assertNotIn("со двора", session.request.call_args.kwargs["json"]["text"])
 
     def test_max_range_retry_can_send_after_approval_extends_deadline(self):
         from tests.test_max_api import mock_max
@@ -782,16 +870,19 @@ class TaskDayProcessingTest(unittest.TestCase):
         reminder_id = self.reminder("спевка")
         current = ("старые назначения",)
 
+        sends = []
         async def change_assignments():
+            sends.append(("max", -9001))
             nonlocal current
             current = ("новые назначения",)
             return {"message": {"body": {"mid": "m"}}}
 
         response.json.side_effect = change_assignments
         with patch.object(app, "_approved_assignments_state", side_effect=lambda *args: current):
-            bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+            bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]}, sends=sends)
         session.request.assert_called_once()
         bot.send_message.assert_awaited_once()
+        self.assertEqual(sends, [("telegram", -20002), ("max", -9001)])
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
@@ -812,7 +903,9 @@ class TaskDayProcessingTest(unittest.TestCase):
             SUPER, reminder_id, body="{sunday_date}\n{task_assignments}",
         )
 
+        sends = []
         async def replace_assignee():
+            sends.append(("max", -9001))
             self.registry.set_replacement(
                 "sound", WEDNESDAY.isoformat(), "спевка", "Елисей", "Иван",
                 None, "", "admin", SUPER,
@@ -820,9 +913,10 @@ class TaskDayProcessingTest(unittest.TestCase):
             return {"message": {"body": {"mid": "m"}}}
 
         response.json.side_effect = replace_assignee
-        bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]}, sends=sends)
         session.request.assert_called_once()
         bot.send_message.assert_awaited_once()
+        self.assertEqual(sends, [("telegram", -20002), ("max", -9001)])
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "group:-20002",
         ))
@@ -845,7 +939,9 @@ class TaskDayProcessingTest(unittest.TestCase):
                 self.registry.max_client = client
                 reminder_id = self.reminder("спевка")
 
+                sends = []
                 async def change_rule():
+                    sends.append(("max", -9001))
                     if setting == "enabled":
                         self.registry.update_group_reminder(SUPER, reminder_id, enabled=False)
                     elif setting == "period":
@@ -857,9 +953,10 @@ class TaskDayProcessingTest(unittest.TestCase):
                     return {"message": {"body": {"mid": "m"}}}
 
                 response.json.side_effect = change_rule
-                bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+                bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]}, sends=sends)
                 session.request.assert_called_once()
                 bot.send_message.assert_awaited_once()
+                self.assertEqual(sends, [("telegram", -20002), ("max", -9001)])
                 self.assertTrue(self.registry.is_group_reminder_delivered(
                     reminder_id, WEDNESDAY.isoformat(), "max:-9001",
                 ))

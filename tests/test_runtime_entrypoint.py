@@ -258,17 +258,23 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 self.assertNotIn("Микшер", registry.list_user_tasks(5005, "sound"))
                 registry.save_schedule_notes(
                     key, "version-one",
-                    [["sound", day.isoformat(), "2я часть", "членское"]],
+                    [["sound", day.isoformat(), "2я часть", "членское"],
+                     ["sound", day.isoformat(), "Микшер", "примечание"]],
                 )
                 loader = AsyncMock(side_effect=AssertionError("network"))
                 with patch.object(app, "download_public", loader):
+                    saved_notes = []
                     result, found = await app._load_service_task_assignments(
                         SimpleNamespace(yandex_public_url=url), root, ZoneInfo("UTC"),
                         "sound", MagicMock(), only_date=day, registry=registry,
-                        require_approved_plan=True, return_event_found=True,
+                        require_approved_plan=True, return_event_found=True, saved_notes_out=saved_notes,
                     )
                     self.assertTrue(found)
-                    self.assertEqual(result["Микшер"]["names"], ["Алексей"])
+                    self.assertEqual(result["Микшер"]["names"], ["Алексей", "примечание"])
+                    self.assertFalse(result["Микшер"]["is_informational"])
+                    captured = app.format_informational_notes(app._service_event_assignments(saved_notes), "sound")
+                    self.assertIn("примечание", captured)
+                    self.assertEqual(captured, app._range_informational_notes(registry, url, "sound", day))
                     self.assertIn("Микшер", registry.list_user_tasks(5005, "sound"))
                     self.assertEqual(result["2я часть"]["names"], ["членское"])
                     summary = await app._load_month_summary_events(

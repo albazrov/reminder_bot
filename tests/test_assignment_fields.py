@@ -233,9 +233,11 @@ class AssignmentFieldsTest(unittest.TestCase):
         )
         before_cutoff = resolve_assignment_fields(
             self.registry, "sound", date(2026, 10, 29),
-            "{week_task_assignments}", date(2026, 10, 29),
+            "{week_task_assignments} {service_assignments[sound]}", date(2026, 10, 29),
             source_sunday=sunday,
         )
+        self.assertEqual(plain_text(before_cutoff.services["sound"]).count("звук — B"), 1)
+        self.assertEqual(before_cutoff.dated_services["sound"].count(" — B"), 2)
         self.assertIn("звук — 29.10 — B", plain_text(before_cutoff.week))
         self.assertIn(
             "звук — 29.10 (чт) – 02.11 (пн) — B", plain_text(before_cutoff.week),

@@ -2909,6 +2909,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             other.message.answer.return_value = SimpleNamespace(message_id=88)
             await self.callback_handler("on_service_selected")(other)
             self.assertIn("<code>/here broadcast</code>", other.message.answer.await_args.args[0])
+            notification = self.message(67890, "/service_notify broadcast")
+            notification.answer.return_value = SimpleNamespace(message_id=89)
+            await self.message_handler("on_service_notify")(notification)
             group.text = "/here Звук"
             # Личный чат недоступен: ссылка на старую карточку сохраняется.
             self.context.bot.send_message.side_effect = RuntimeError("blocked")
@@ -2940,6 +2943,64 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(
                 self.registry.get_service("broadcast")["group_thread_id"]
             )
+
+            card.data = "service:service_chat:sound"
+            card.message.message_id = 77
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+            markup = self.context.bot.send_message.await_args.kwargs["reply_markup"]
+            actions = {b.callback_data for row in markup.inline_keyboard for b in row}
+            self.assertIn("hr:month:sound", actions)
+            self.assertIn("ht:open:sound", actions)
+            self.assertIn("hsvc:back_to_services:list", actions)
+            card.data = "hsvc:back_to_services:list"
+            card.message.message_id = 99
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_awaited()
+
+            self.assertIn("Служения", card.message.answer.await_args.args[0])
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=99)
+            # После ещё одного /here админ переходит командой на новое личное меню.
+            self.context.bot.send_message.return_value = SimpleNamespace(message_id=101)
+            await handler(group)
+            services_menu = self.message(67890, "/services")
+            services_menu.answer.return_value = SimpleNamespace(message_id=102)
+            await self.message_handler("on_services")(services_menu)
+            card.message.message_id = 101
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+
+            for payload, name in (("hr:month:sound", "on_readiness"), ("ht:open:sound", "on_service_tasks")):
+                card.data = payload
+                await self.callback_handler(name)(card)
+                card.message.answer.assert_not_awaited()
+                self.assertIn("устарела", str(card.answer.await_args))
+            card.data = "hsvc:back_to_services:list"
+
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=101)
+
+            # Telegram подтвердил отправку карточки уже после открытия /services.
+            started, release = asyncio.Event(), asyncio.Event()
+            async def delay_card(*args, **kwargs):
+                if kwargs.get("reply_markup"):
+                    started.set()
+                    await release.wait()
+                return SimpleNamespace(message_id=103)
+            self.context.bot.send_message.side_effect = delay_card
+            refresh = asyncio.create_task(handler(group))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            services_menu.answer.return_value = SimpleNamespace(message_id=104)
+            await self.message_handler("on_services")(services_menu)
+            release.set()
+            await refresh
+            self.context.bot.send_message.side_effect = None
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=103)
+            card.message.message_id = 103
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
 
             services = self.registry.list_services()
             broadcast = next(service for service in services if service["id"] == "broadcast")
