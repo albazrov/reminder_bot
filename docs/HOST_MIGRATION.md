@@ -199,8 +199,7 @@ python3 ~/export_test_db.py
 Оба сервера самостоятельно забирают один SHA ветки `test` после merge и
 успешной проверки CI этого SHA. Debian не регистрируется как self-hosted
 runner. Для чтения публичного репозитория `albazrov/reminder_bot` достаточно
-HTTPS. Действующий runner Raspberry Pi сохраняется для процесса выпуска
-prod из `main`.
+HTTPS. Выпуск prod из `main` на Debian описан в [руководстве по автодеплою](PROD_DEPLOY_DEBIAN.md).
 
 | Хост | Каталог test | Управление процессом | Данные |
 |---|---|---|---|

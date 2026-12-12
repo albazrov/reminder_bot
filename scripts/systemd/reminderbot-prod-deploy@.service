@@ -1,0 +1,10 @@
+[Unit]
+Description=Install verified Reminder Bot prod commit %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=20min
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/reminderbot/deploy-prod/refresh_prod_debian.py %i

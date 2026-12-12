@@ -5,20 +5,29 @@ umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 host=${1:-}
 mode=${2:-}
+branch=test
+environment=test
 case "$host" in
     raspberry) target=/mnt/external_data/reminder_bot/test; shm=/dev/shm/reminder_bot/test ;;
     debian) target=/srv/reminder_bot/test; shm=/run/reminderbot-test ;;
-    *) echo 'Использование: deploy_test.sh raspberry|debian check|prepare|install|confirm [SHA]' >&2; exit 2 ;;
+    debian-prod)
+        target=/srv/reminderbot-production/prod
+        shm=/srv/reminderbot-production/state
+        branch=main
+        environment=prod
+        ;;
+    *) echo 'Использование: deploy_test.sh raspberry|debian|debian-prod check|prepare|install|confirm [SHA]' >&2; exit 2 ;;
 esac
 export SHM_DIR="$shm"
 state="$(dirname -- "$target")/.test-deploy"
+if [[ $host == debian-prod ]]; then state=/var/lib/reminderbot-prod/.prod-deploy; fi
 python=/usr/bin/python3
 if [[ $EUID -eq 0 ]]; then
     echo 'Запустите скрипт от пользователя бота.' >&2
     exit 2
 fi
 if [[ "$mode" == check ]]; then
-    exec "$python" "$here/test_release.py"
+    exec "$python" "$here/test_release.py" --branch "$branch"
 fi
 mkdir -p -- "$state"
 exec 9>"$state/step.lock"
@@ -32,9 +41,9 @@ require_clear() {
 }
 
 stopped() {
-    if [[ "$host" == debian ]]; then
-        [[ $(systemctl show reminderbot-test.service -p ActiveState --value) == inactive &&
-           $(systemctl show reminderbot-test.service -p MainPID --value) == 0 ]]
+    if [[ "$host" != raspberry ]]; then
+        [[ $(systemctl show "reminderbot-$environment.service" -p ActiveState --value) == inactive &&
+           $(systemctl show "reminderbot-$environment.service" -p MainPID --value) == 0 ]]
     else
         ! (cd "$target" && ./manage.sh status >/dev/null 2>&1) &&
             [[ ! -e "$shm/reminder_bot_bot.pid" ]]
@@ -43,9 +52,9 @@ stopped() {
 
 if [[ "$mode" == prepare ]]; then
     require_clear
-    sha=$("$python" "$here/test_release.py")
+    sha=$("$python" "$here/test_release.py" --branch "$branch")
     [[ -n "$sha" ]] || exit 0
-    if [[ -f "$state/installed" && $(<"$state/installed") == "$sha" ]]; then
+    if [[ $host != debian-prod && -f "$state/installed" && $(<"$state/installed") == "$sha" ]]; then
         exit 0
     fi
     release="$state/$sha"
@@ -77,15 +86,17 @@ release="$state/$sha"
 if [[ "$mode" == confirm ]]; then
     [[ -f "$state/pending" && $(head -n 1 "$state/pending") == "$sha" ]]
     (cd "$target" && ./manage.sh status)
-    printf '%s\n' "$sha" > "$state/installed.tmp"
-    mv -T -- "$state/installed.tmp" "$state/installed"
+    if [[ $host != debian-prod ]]; then
+        printf '%s\n' "$sha" > "$state/installed.tmp"
+        mv -T -- "$state/installed.tmp" "$state/installed"
+    fi
     rm -- "$state/pending"
     exit 0
 fi
 [[ "$mode" == install ]] || exit 2
 require_clear
 [[ -f "$release/prepared" ]]
-"$python" "$here/test_release.py" --expected "$sha" >/dev/null
+"$python" "$here/test_release.py" --branch "$branch" --expected "$sha" >/dev/null
 stopped || { echo 'Сначала штатно остановите test.' >&2; exit 1; }
 
 # Match the interpreter fallbacks of the already deployed manage.sh.
@@ -132,6 +143,9 @@ filters=(
     --exclude='/.runtime' --exclude='/logs_backup' --exclude='/reminder_bot_logs_backup'
     --exclude='/venv' --exclude='/.venv' --exclude='__pycache__' --exclude='*.log'
 )
+if [[ $host == debian-prod ]]; then
+    filters+=(--exclude='/reminder_bot_services.json')
+fi
 # Pin the same database used by the running instance, even for custom paths.
 database=$(
     cd -- "$target"
@@ -185,7 +199,7 @@ from bot import config
 config.PROJECT_DIR = Path(sys.argv[1])
 directory = config.backup_directory()
 if directory is not None:
-    snapshots = directory / "test"
+    snapshots = directory / config.PROJECT_DIR.name
     if snapshots.resolve() == config.PROJECT_DIR.resolve():
         raise SystemExit("Каталог снимков совпадает с каталогом test")
     for path in dict.fromkeys((directory, directory.resolve(), snapshots, snapshots.resolve())):
@@ -221,7 +235,7 @@ with (
 PY
 )
 # The branch can advance while rsync or the SQLite backup is running.
-"$python" "$here/test_release.py" --expected "$sha" >/dev/null
+"$python" "$here/test_release.py" --branch "$branch" --expected "$sha" >/dev/null
 printf '%s\n%s\n' "$sha" "$rollback" > "$state/pending"
 trap - EXIT
 touch "$state/installing"

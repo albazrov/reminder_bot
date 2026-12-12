@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""Install the approved main push on the Debian prod instance."""
+import fcntl
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path("/srv/reminderbot-production")
+RELEASE = ROOT / "release"
+UNIT = "reminderbot-prod.service"
+USER = "reminderbot-prod"
+STAGING = Path("/var/lib/reminderbot-prod/.prod-deploy")
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def as_bot(*args, **kwargs):
+    return run("/usr/sbin/runuser", "-u", USER, "--", *args, **kwargs)
+
+
+def job(mode, *args, **kwargs):
+    return as_bot("/bin/bash", HERE / "deploy_test.sh", "debian-prod", mode, *args, **kwargs)
+
+
+def ensure_ci(sha):
+    as_bot("/usr/bin/python3", "-I", HERE / "test_release.py", "--branch", "main", "--expected", sha)
+
+
+def verified_process():
+    run("systemctl", "is-active", "--quiet", UNIT)
+    pid = run("systemctl", "show", UNIT, "-p", "MainPID", "--value", capture_output=True, text=True).stdout.strip()
+    if not pid.isdecimal() or int(pid) == 0:
+        raise RuntimeError("Нет PID службы prod")
+    as_bot("env", f"SHM_DIR={ROOT / 'state'}", "/bin/bash", ROOT / "prod/manage.sh", "status")
+    return pid
+
+
+def wait_for_bot():
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return verified_process()
+        except (subprocess.CalledProcessError, RuntimeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
+def install(sha):
+    marker = RELEASE / "installed"
+    ensure_ci(sha)
+    previous = RELEASE / "previous-installed"
+    if (STAGING / "pending").exists() or previous.exists():
+        raise RuntimeError("Сначала завершите восстановление предыдущей выкладки prod")
+    if marker.read_text().strip() == sha:
+        verified_process()
+        print(f"Debian prod уже обслуживает {sha}", flush=True)
+        return
+    prepared = job("prepare", capture_output=True, text=True).stdout.strip()
+    if prepared != sha:
+        raise RuntimeError("Подготовлен другой SHA или ветка успела измениться")
+    archive = RELEASE / f"project-{sha}.tar.gz"
+    with (RELEASE / ".archive.tmp").open("wb") as stream:
+        as_bot("git", "-C", STAGING / sha / "repository", "archive", "--format=tar.gz", sha, stdout=stream)
+    candidate = RELEASE / ".archive.tmp"
+    os.chown(candidate, 0, pwd.getpwnam(USER).pw_gid)
+    candidate.chmod(0o640)
+    candidate.replace(archive)
+    ensure_ci(sha)
+    run("systemctl", "stop", UNIT)
+    try:
+        # Capture delivery state after polling stops and before any code changes.
+        as_bot("env", f"SHM_DIR={ROOT / 'state'}", "/bin/bash", ROOT / "prod/manage.sh", "backup-data")
+        marker.replace(previous)
+        job("install", sha)
+    except BaseException:
+        if not (STAGING / "pending").exists():
+            if previous.exists():
+                previous.replace(marker)
+            run("systemctl", "start", UNIT)
+        else:
+            (RELEASE / "blocked").touch()
+        raise
+    try:
+        run("systemctl", "start", UNIT)
+        pid = wait_for_bot()
+        time.sleep(20)
+        if verified_process() != pid:
+            raise RuntimeError("Prod перезапустился во время проверки")
+        # A previous release may have started receiving events. Its recovery data
+        # and the new database must both survive any unsuccessful verification.
+        tmp = RELEASE / ".installed.tmp"
+        tmp.write_text(sha + "\n")
+        os.chown(tmp, 0, pwd.getpwnam(USER).pw_gid)
+        tmp.chmod(0o640)
+        job("confirm", sha)
+        tmp.replace(marker)
+        previous.unlink()
+    except BaseException:
+        (RELEASE / "blocked").touch()
+        run("systemctl", "stop", UNIT)
+        raise
+    print(f"Debian prod установлен и проверен: {sha}", flush=True)
+
+
+def main():
+    if len(sys.argv) != 2 or not re.fullmatch(r"[a-f0-9]{40}", sys.argv[1]):
+        raise SystemExit("Требуется полный SHA main")
+    os.umask(0o077)
+    # Serialize concurrent requests before waiting for a shared export lock.
+    with (RELEASE / ".deploy.lock").open("a") as deploy_lock:
+        fcntl.flock(deploy_lock, fcntl.LOCK_EX)
+        path = ROOT / "state/export.lock"
+        as_bot("/usr/bin/touch", "-a", path)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as export_lock:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam(USER).pw_uid or info.st_nlink != 1:
+                raise RuntimeError("Некорректная блокировка экспорта prod")
+            fcntl.flock(export_lock, fcntl.LOCK_EX)
+            install(sys.argv[1])
+
+
+if __name__ == "__main__":
+    main()
