@@ -2949,7 +2949,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             card.message.answer.reset_mock()
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_not_awaited()
-            card.data = "service:back_to_services:list"
+            markup = self.context.bot.send_message.await_args.kwargs["reply_markup"]
+            actions = {b.callback_data for row in markup.inline_keyboard for b in row}
+            self.assertIn("hr:month:sound", actions)
+            self.assertIn("ht:open:sound", actions)
+            self.assertIn("hsvc:back_to_services:list", actions)
+            card.data = "hsvc:back_to_services:list"
             card.message.message_id = 99
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_awaited()
@@ -2966,6 +2971,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             card.message.answer.reset_mock()
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_not_awaited()
+
+            for payload, name in (("hr:month:sound", "on_readiness"), ("ht:open:sound", "on_service_tasks")):
+                card.data = payload
+                await self.callback_handler(name)(card)
+                card.message.answer.assert_not_awaited()
+                self.assertIn("устарела", str(card.answer.await_args))
+            card.data = "hsvc:back_to_services:list"
 
             self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=101)
 

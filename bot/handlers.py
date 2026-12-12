@@ -2151,6 +2151,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         chunks = _telegram_text_chunks(response)
         keyboard = settings_keyboard(service["id"], actor_id)
+        if refresh_valid is not None:
+            # Отдельные префиксы позволяют отвергнуть кнопку даже после перезапуска
+            # процесса или отказа Telegram удалить устаревшее сообщение.
+            prefixes = {"service": "hsvc", "rdy": "hr", "svc_tasks": "ht"}
+            for row in keyboard.inline_keyboard:
+                for button in row:
+                    prefix, rest = button.callback_data.split(":", 1)
+                    button.callback_data = f"{prefixes[prefix]}:{rest}"
         sent_ids: list[int] = []
         key = (actor_id, service["id"])
         chat_id = getattr(message.chat, "id", actor_id)
@@ -9630,7 +9638,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
-    @admin_router.callback_query(F.data.startswith("rdy:"))
+    def current_refreshed_card(callback, service_id):
+        return refreshed_card_ids.get(callback.from_user.id, {}).get(service_id) == callback.message.message_id
+
+    @admin_router.callback_query(F.data.startswith(("rdy:", "hr:")))
     async def on_readiness(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -9644,6 +9655,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Меню устарело.")
             return
         _, action, service_id, *rest = parts
+        if parts[0] == "hr" and (action != "month" or not current_refreshed_card(callback, service_id)):
+            await _answer_callback(callback, "⚠️ Карточка устарела. Откройте /services.")
+            return
         arg = rest[0] if rest else None
         actor_id = callback.from_user.id
         publication_owner = SimpleNamespace(
@@ -11037,7 +11051,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 parse_mode=None,
             )
 
-    @admin_router.callback_query(F.data.startswith("svc_tasks:"))
+    @admin_router.callback_query(F.data.startswith(("svc_tasks:", "ht:")))
     async def on_service_tasks(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -11050,6 +11064,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         parts = callback.data.split(":")
         action, service_id = (parts[1], parts[2]) if len(parts) >= 3 else ("", "")
+        if parts[0] == "ht" and (action != "open" or not current_refreshed_card(callback, service_id)):
+            await _answer_callback(callback, "⚠️ Карточка устарела. Откройте /services.")
+            return
         try:
             if registry is None or not is_service_admin(actor_id, service_id):
                 await _answer_callback(callback, "❌ Недостаточно прав.")
@@ -14358,7 +14375,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message, operation, actor_id=actor_id
             )
 
-    @admin_router.callback_query(F.data.startswith("service:"))
+    @admin_router.callback_query(F.data.startswith(("service:", "hsvc:")))
     async def on_service_selected(callback: CallbackQuery) -> None:
         if (
             not callback.from_user
@@ -14383,8 +14400,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             elif refreshed_cards.get(service_id) == source:
                 refreshed_service = service_id
-        if refreshed_service is None and isinstance(current_screen, int) and isinstance(source, int) and (
-            current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
+        if refreshed_service is None and (
+            callback_parts[0] == "hsvc" or (
+                isinstance(current_screen, int) and isinstance(source, int)
+                and current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
+            )
         ):
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
