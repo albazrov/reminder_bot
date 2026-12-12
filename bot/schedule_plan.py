@@ -2718,6 +2718,18 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
     return result
 
 
+def max_assignment_body(service_id, assignments, names):
+    return "\n\n".join(
+        f"🗓 {date.fromisoformat(day):%d.%m.%Y}\n"
+        + format_task_assignments(tasks, display_names=names, service_id=service_id)
+        for day, tasks in sorted(assignments.items())
+    )
+
+
+def max_text_signature(version, text):
+    return version + ":text:" + hashlib.sha256(text.strip().encode()).hexdigest()
+
+
 def max_publication_payload(
     registry, service, month, assignments, previous, *,
     settings, text=None, fallback_changes=(), updated=False,
@@ -2730,13 +2742,7 @@ def max_publication_payload(
     title = max_publication_title(service, month, published or updated)
     names = registry.service_display_names(service_id)
     if text is None:
-        text = "\n\n".join(
-            f"🗓 {date.fromisoformat(day):%d.%m.%Y}\n"
-            + format_task_assignments(
-                tasks, display_names=names, service_id=service_id,
-            )
-            for day, tasks in sorted(assignments.items())
-        )
+        text = max_assignment_body(service_id, assignments, names)
     if service.get("schedule_publication_show_changes", True):
         changes = (
             plan_changes(
@@ -2834,7 +2840,7 @@ def _max_publication(
     if "png" in modes:
         signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
     parts = None
-    if signature != previous_signature and "text" in modes:
+    if "text" in modes:
         text = None
         if not use_approved or assignments == _max_schedule_assignments(
             registry, display_plan, people, with_replacements=False,
@@ -2848,10 +2854,15 @@ def _max_publication(
             text = preview.partition("\n")[2]
         elif use_approved:
             text = max_approved_range_text(registry, display_plan, people)
-        parts = max_publication_payload(
-            registry, service, month, assignments, previous,
-            text=text, settings=settings, updated=bool(plan.get("message_ids")),
-        )
+        if text is None:
+            names = registry.service_display_names(service_id)
+            text = max_assignment_body(service_id, assignments, names)
+        signature = max_text_signature(signature, text)
+        if signature != previous_signature:
+            parts = max_publication_payload(
+                registry, service, month, assignments, previous,
+                text=text, settings=settings, updated=bool(plan.get("message_ids")),
+            )
     if signature != previous_signature and "png" in modes:
         from .max_api import message_parts
 
@@ -3040,17 +3051,29 @@ async def publish(
     max_unchanged = bool(
         max_publication and max_publication.signature == max_publication.previous_signature
     )
+    if max_unchanged and registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id):
+        max_unchanged = False
+    telegram_signature = None
+    if signature is not None:
+        # The heading and change notice depend on whether this is a retry.
+        # Compare the schedule body and image actually selected for publication.
+        body = text.partition("\n")[2] if "text" in modes else ""
+        image_digest = hashlib.sha256(png_data).hexdigest() if "png" in modes else ""
+        telegram_signature = hashlib.sha256(json.dumps(
+            [signature, modes, body, image_digest], ensure_ascii=False,
+        ).encode()).hexdigest()
     telegram_already_sent = bool(
         (same_approval or (
             approved_only and update_policy == "new" and old_signature is not None
-            and old_signature == plan.get("telegram_publication_signature")
+            and telegram_signature == plan.get("telegram_publication_signature")
             and mode == plan.get("publication_format")
             and max_chat_id is not None
             and (
                 registry.max_schedule_delivery_failed(service["id"], plan["month"], max_chat_id)
-                or registry.max_schedule_failed_after_telegram(service["id"], plan["month"], old_signature)
+                or registry.max_schedule_failed_after_telegram(service["id"], plan["month"], telegram_signature)
             )
         ))
+        and telegram_signature == plan.get("telegram_publication_signature")
         and not plan.get("publication_stale")
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
@@ -3150,7 +3173,7 @@ async def publish(
                     publication_format=mode, additional_publication=additional,
                     max_publication=max_publication,
                     max_preparation_failed_chat=max_chat_id if max_failed else None,
-                    telegram_signature=signature,
+                    telegram_signature=telegram_signature,
                 )
                 break
             result = registry.approve_schedule_plan(
@@ -3170,7 +3193,7 @@ async def publish(
                 max_publication=max_publication, telegram_pending=telegram_failed,
                 max_preparation_failed_chat=max_chat_id if max_failed else None,
                 # Explicit publication can still recover an edited post that was removed.
-                telegram_signature=signature if telegram_sent and update_policy == "new" else None,
+                telegram_signature=telegram_signature if telegram_sent else None,
             )
             break
         except Exception as exc:  # noqa: BLE001

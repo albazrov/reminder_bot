@@ -121,10 +121,10 @@ def resolve_assignment_fields(
             item["name"]: tuple(item["window"])
             for item in plan.get("approved_tasks") or plan.get("tasks") or []
             if "window" in item
-        } if own else {}
+        }
         fixed_assignments = {}
         flexible_assignments = {}
-        if own:
+        if windows:
             fixed_slots = {
                 task_name: list(keys)
                 for task_name, keys in (
@@ -223,9 +223,9 @@ def resolve_assignment_fields(
                                 if own and day.isoformat() != sunday else ""
                             )
                         lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
-                        dated_label = day_label if own and window and not is_fixed else f" — {day:%d.%m.%Y}"
+                        dated_label = day_label if window and not is_fixed else f" — {day:%d.%m.%Y}"
                         dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
-                        rows.append((day.isoformat(), name, key, label, day_label))
+                        rows.append((day.isoformat(), name, key, label, day_label, dated_label))
         value = "\n".join(lines), "\n".join(dated_lines)
         states.append((cache_key, "approved", tuple(rows)))
         cache[cache_key] = value

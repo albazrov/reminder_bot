@@ -4630,7 +4630,7 @@ class ServiceRegistry:
         return signature, assignments, (plan, people)
 
     def _record_max_replacement(self, connection, service_id, month, event_date, task, old_name, new_name, previous):
-        from .schedule_plan import max_approved_range_text
+        from .schedule_plan import max_approved_range_text, max_assignment_body, max_text_signature
 
         chat = connection.execute(
             "SELECT c.chat_id FROM max_group_chats c JOIN services s ON s.id=c.service_id "
@@ -4642,6 +4642,11 @@ class ServiceRegistry:
         signature, assignments, (plan, people) = self._max_replacement_snapshot(
             connection, service_id, month, previous_signature=previous["signature"],
         )
+        text = max_approved_range_text(self, plan, people, connection=connection)
+        if text is None:
+            names = self.service_display_names(service_id, connection=connection)
+            text = max_assignment_body(service_id, assignments, names)
+        signature = max_text_signature(signature, text)
         return self._record_max_schedule(
             connection, service_id, month,
             MaxSchedulePublication(
@@ -4649,7 +4654,7 @@ class ServiceRegistry:
                 replacement={
                     "month": month, "assignments": assignments, "previous": previous,
                     "event_date": event_date, "task": task, "old_name": old_name, "new_name": new_name,
-                    "text": max_approved_range_text(self, plan, people, connection=connection),
+                    "text": text,
                 },
             ),
         )
@@ -5297,6 +5302,23 @@ class ServiceRegistry:
             connection.execute(
                 "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?",
                 (reminder_id, event_date, chat_id),
+            )
+
+    def defer_max_group_reminder(
+        self, reminder_id: int, event_date: str, chat_id: int, run_date: date,
+        ordinary_only: bool, last_day: date,
+    ) -> None:
+        """Schedule fresh rendering without replacing any acknowledged parts."""
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO max_group_reminder_parts "
+                "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation) "
+                "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,? FROM group_reminders r "
+                "JOIN max_group_chats c ON c.service_id=r.service_id WHERE r.id=? AND c.chat_id=? AND r.enabled=1 "
+                "AND NOT EXISTS (SELECT 1 FROM group_reminder_deliveries d WHERE d.reminder_id=r.id "
+                "AND d.event_date=? AND d.recipient_key=?)",
+                (event_date, run_date.isoformat(), ordinary_only, last_day.isoformat(),
+                 secrets.token_hex(16), reminder_id, chat_id, event_date, f"max:{chat_id}"),
             )
 
     def prepare_max_group_reminder(

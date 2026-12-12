@@ -76,7 +76,6 @@ def install(sha):
     candidate.chmod(0o640)
     candidate.replace(archive)
     ensure_ci(sha)
-    verified_process()
     tmp = RELEASE / ".intent.tmp"
     tmp.write_text(sha + "\n")
     tmp.replace(intent)
@@ -115,15 +114,13 @@ def recover(sha):
         (RELEASE / "blocked").touch()
         run("systemctl", "stop", UNIT)
         return
-    if marker.exists() and marker.read_text().strip() == sha and not previous.exists():
-        verified_process()
-    else:
-        if previous.exists():
-            previous.replace(marker)
-        if not marker.is_file():
-            raise RuntimeError("Не удалось определить прежний рабочий релиз")
-        run("systemctl", "start", UNIT)
-        wait_for_bot()
+    if previous.exists():
+        previous.replace(marker)
+    if not marker.is_file():
+        raise RuntimeError("Не удалось определить рабочий релиз")
+    # systemctl start is idempotent for a running service.
+    run("systemctl", "start", UNIT)
+    wait_for_bot()
     intent.unlink()
 
 
@@ -134,7 +131,10 @@ def main():
     os.umask(0o077)
     # Serialize concurrent requests before waiting for a shared export lock.
     with (RELEASE / ".deploy.lock").open("a") as deploy_lock:
-        fcntl.flock(deploy_lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(deploy_lock, fcntl.LOCK_EX if cleanup else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Контроллер выпуска занят") from None
         sha = sys.argv[-1]
         intent = RELEASE / "deploy-intent"
         if cleanup:

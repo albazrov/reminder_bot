@@ -82,10 +82,14 @@ class MaxClient:
         url = slot.get("url")
         if not isinstance(url, str):
             raise MaxAPIError("MAX не вернул адрес загрузки изображения")
-        target = urlsplit(url)
-        host = target.hostname or ""
+        try:
+            target = urlsplit(url)
+            host = target.hostname or ""
+            port = target.port
+        except ValueError:
+            raise MaxAPIError("Недопустимый адрес загрузки изображения MAX") from None
         if (target.scheme != "https" or target.username is not None or target.password is not None
-                or target.port not in (443, None)
+                or port not in (443, None)
                 or host != "iu.oneme.ru"):
             raise MaxAPIError("Недопустимый адрес загрузки изображения MAX")
         form = FormData()
