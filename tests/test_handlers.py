@@ -2950,6 +2950,17 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_awaited()
 
+            # После ещё одного /here админ переходит командой на новое личное меню.
+            self.context.bot.send_message.return_value = SimpleNamespace(message_id=101)
+            await handler(group)
+            services_menu = self.message(67890, "/services")
+            services_menu.answer.return_value = SimpleNamespace(message_id=102)
+            await self.message_handler("on_services")(services_menu)
+            card.message.message_id = 101
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+
             services = self.registry.list_services()
             broadcast = next(service for service in services if service["id"] == "broadcast")
             broadcast["aliases"].append("sound")

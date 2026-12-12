@@ -1097,6 +1097,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             pending["menu_message_id"] = sent_message.message_id
             pending["menu_chat_id"] = target.chat.id
         if nav_actor is not None and sent_message is not None:
+            # После нового личного экрана кнопки ранее обновлённых через /here карточек устарели.
+            refreshed_card_ids.pop(nav_actor, None)
             state = nav_state.setdefault(
                 nav_actor, {"shown": False, "helpers": []}
             )
@@ -1199,7 +1201,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 pending_notify_task_choices.pop(key, None)
 
     # (админ, служение) -> (чат, ID всех сообщений карточки).
-    refreshed_card_ids: dict[tuple[int, str], int] = {}
+    refreshed_card_ids: dict[int, dict[str, int]] = {}
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
     async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
@@ -2168,9 +2170,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         # Последняя карточка служения: её заменяет обновлённая после /here
         # в группе.
         last_service_cards[key] = (chat_id, sent_ids)
-        refreshed_card_ids.pop(key, None)
         if message.chat.type == SERVICE_CARD_CHAT_TYPE and sent_ids:
-            refreshed_card_ids[key] = sent_ids[-1]
+            refreshed_card_ids.setdefault(actor_id, {})[service["id"]] = sent_ids[-1]
 
     def _task_button(
         actor_id: int,
@@ -14359,15 +14360,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         _, operation, service_id = callback_parts
         current_screen = (nav_state.get(callback.from_user.id) or {}).get("screen")
         source = getattr(callback.message, "message_id", None)
-        key = (callback.from_user.id, service_id)
-        refreshed = isinstance(source, int) and refreshed_card_ids.get(key) == source
+        refreshed_cards = refreshed_card_ids.get(callback.from_user.id, {})
+        refreshed = isinstance(source, int) and refreshed_cards.get(service_id) == source
         if not refreshed and isinstance(current_screen, int) and isinstance(source, int) and (
             current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
         ):
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
         if refreshed:
-            refreshed_card_ids.pop(key, None)
+            refreshed_cards.pop(service_id, None)
         if callback.from_user.id in pending_inputs:
             await clean_and_clear_pending_actor(callback.from_user.id)
         else:
@@ -17460,7 +17461,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if previous is not None:
             chat_id, message_ids = previous
             state = nav_state.get(actor_id)
-            fresh = refreshed_card_ids.get((actor_id, service_id))
+            fresh = refreshed_card_ids.get(actor_id, {}).get(service_id)
             if fresh is not None and state and state.get("screen") in message_ids:
                 state["screen"] = fresh
             for message_id in message_ids:
