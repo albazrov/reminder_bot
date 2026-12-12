@@ -14375,16 +14375,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         current_screen = (nav_state.get(callback.from_user.id) or {}).get("screen")
         source = getattr(callback.message, "message_id", None)
         refreshed_cards = refreshed_card_ids.get(callback.from_user.id, {})
-        refreshed = isinstance(source, int) and refreshed_cards.get(service_id) == source
-        if not refreshed and isinstance(current_screen, int) and isinstance(source, int) and (
+        refreshed_service = None
+        if isinstance(source, int):
+            if operation == "back_to_services" and service_id == "list":
+                refreshed_service = next(
+                    (sid for sid, mid in refreshed_cards.items() if mid == source), None,
+                )
+            elif refreshed_cards.get(service_id) == source:
+                refreshed_service = service_id
+        if refreshed_service is None and isinstance(current_screen, int) and isinstance(source, int) and (
             current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
         ):
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
-        if refreshed:
-            refreshed_cards.pop(service_id, None)
+        if refreshed_service is not None:
+            refreshed_cards.pop(refreshed_service)
         if callback.from_user.id in pending_inputs:
             await clean_and_clear_pending_actor(callback.from_user.id)
+            if refreshed_service is not None:
+                await clean_previous_menu(callback.message, debug)
         else:
             await clean_previous_menu(callback.message, debug)
         if operation == "back_to_services":

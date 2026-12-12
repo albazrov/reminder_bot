@@ -2909,6 +2909,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             other.message.answer.return_value = SimpleNamespace(message_id=88)
             await self.callback_handler("on_service_selected")(other)
             self.assertIn("<code>/here broadcast</code>", other.message.answer.await_args.args[0])
+            notification = self.message(67890, "/service_notify broadcast")
+            notification.answer.return_value = SimpleNamespace(message_id=89)
+            await self.message_handler("on_service_notify")(notification)
             group.text = "/here Звук"
             # Личный чат недоступен: ссылка на старую карточку сохраняется.
             self.context.bot.send_message.side_effect = RuntimeError("blocked")
@@ -2946,10 +2949,13 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             card.message.answer.reset_mock()
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_not_awaited()
+            card.data = "service:back_to_services:list"
             card.message.message_id = 99
             await self.callback_handler("on_service_selected")(card)
             card.message.answer.assert_awaited()
 
+            self.assertIn("Служения", card.message.answer.await_args.args[0])
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=99)
             # После ещё одного /here админ переходит командой на новое личное меню.
             self.context.bot.send_message.return_value = SimpleNamespace(message_id=101)
             await handler(group)
