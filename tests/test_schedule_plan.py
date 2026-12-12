@@ -193,6 +193,7 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot.send_message.reset_mock()
             await schedule_plan.publish(self.bot, self.registry, service, result, 1001, LOG, 4096, approved_only=True)
             self.bot.send_message.assert_awaited_once()
+            self.assertIn("Лёша", self.bot.send_message.await_args.args[1])
             self.assertIn("Лёша", session.request.call_args.kwargs["json"]["text"])
 
         asyncio.run(run())

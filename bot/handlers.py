@@ -14353,6 +14353,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback,"❌ Некорректный выбор служения.")
             return
         _, operation, service_id = callback_parts
+        current_screen = (nav_state.get(callback.from_user.id) or {}).get("screen")
+        source = getattr(callback.message, "message_id", None)
+        if isinstance(current_screen, int) and isinstance(source, int) and (
+            current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
+        ):
+            await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
+            return
         if callback.from_user.id in pending_inputs:
             await clean_and_clear_pending_actor(callback.from_user.id)
         else:
