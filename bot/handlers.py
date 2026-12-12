@@ -9321,12 +9321,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "publication": preview,
             }
             pending_inputs[actor_id] = pending
-            owner = SimpleNamespace(
-                pending=pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
-            )
+            publication_owner.pending = pending
             year, month = map(int, key.split("-"))
             title = await group_chat_title(service.get("group_chat_id"))
-            if not owns_plan_screen(actor_id, owner):
+            if not initial_guard():
                 return
             header = (
                 f"📤 {service_label(service)} › График › {month_title(year, month)}"
@@ -9341,7 +9339,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 png = await render_publication_png(registry, plan, working=True)
                 preview["png_digest"] = hashlib.sha256(png).digest()
                 document = publication_document(service_id, key, png)
-                if not owns_plan_screen(actor_id, owner):
+                if not initial_guard():
                     return
             if "text" in modes:
                 warnings = registry.task_assignment_warnings(
@@ -9377,10 +9375,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )],
                 [readiness_button("⬅️ К графику", "plan", service_id, key.replace("-", ""))],
             ]
-            if owns_plan_screen(actor_id, owner):
+            if initial_guard():
                 await _send_dialog(
                     callback.message, f"{header}\n\n{body}",
-                    _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
+                    _dialog_guard=initial_guard,
                     _dialog_document=document, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                     _dialog_text_limit=4000,
                 )

@@ -8085,10 +8085,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         async def press(data):
             message = self.message(67890, "")
-            message.callback_answer = AsyncMock()
             await self.callback_handler("on_readiness")(SimpleNamespace(
                 data=data, from_user=SimpleNamespace(id=67890),
-                message=message, answer=message.callback_answer,
+                message=message, answer=AsyncMock(),
             ))
             return message
 
@@ -8101,7 +8100,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             png = next(data for data in self.callback_data_list(choices) if data.endswith(".png"))
             with patch("bot.handlers.schedule_plan.plan_png", side_effect=OSError("test")):
                 preview = await press(png)
-            self.assertIn("Не удалось подготовить PNG", preview.callback_answer.await_args.args[0])
+            self.assertIn("Не удалось подготовить PNG", preview.answer.await_args.args[0])
+            self.assertTrue(self.callback_data_list(preview))
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
             session.request.assert_not_called()
 

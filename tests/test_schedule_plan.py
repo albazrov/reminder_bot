@@ -711,6 +711,43 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_rejected_max_png_is_retained_only_for_latest_publication(self):
+        from bot.service_registry import MaxSchedulePublication
+
+        chat = -9001
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(1001, "sound"), chat, "Команда",
+        )
+
+        def enqueue(signature, month="2026-11"):
+            with self.registry._connection() as db:
+                return self.registry._record_max_schedule(
+                    db, "sound", month,
+                    MaxSchedulePublication(chat, signature, None, {}, ["График"], image=b"png"),
+                )
+
+        other = enqueue("other", month="2026-12")
+        self.registry.reject_max_message(other)
+        first = enqueue("first")
+        self.registry.reject_max_message(first)
+        self.assertEqual(self.registry.max_image_data(first), b"png")
+        second = enqueue("second")
+        self.assertIsNone(self.registry.max_image_data(first))
+        third = enqueue("third")
+        self.assertEqual(self.registry.max_image_data(second), b"png")
+        self.registry.reject_max_message(second)
+        self.assertIsNone(self.registry.max_image_data(second))
+        self.assertEqual(self.registry.max_image_data(third), b"png")
+        self.assertEqual(self.registry.max_image_data(other), b"png")
+        fourth = enqueue("fourth")
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(1001, "sound"), -9002, "Другой чат",
+        )
+        pending = self.registry.pending_max_link(1001, "sound")
+        self.registry.confirm_max_link(1001, "sound", pending["digest"][:12])
+        self.assertIsNone(self.registry.max_image_data(third))
+        self.assertEqual(self.registry.max_image_data(fourth), b"png")
+
     def test_new_approval_rechecks_enabled_tasks_before_queuing_max(self):
         from tests.test_max_api import mock_max
 

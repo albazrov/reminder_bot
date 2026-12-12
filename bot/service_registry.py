@@ -3019,6 +3019,7 @@ class ServiceRegistry:
             "AND event_key LIKE 'schedule:%' AND (parts_json IS NOT NULL OR replacement_json IS NOT NULL)",
             (service_id, chat_id),
         )
+        self._discard_superseded_max_images(connection, service_id)
         connection.execute(
             "UPDATE max_messages SET parts_json=NULL, replacement_json=NULL WHERE service_id=? AND chat_id<>? "
             "AND event_key NOT LIKE 'schedule:%' AND (parts_json IS NOT NULL OR replacement_json IS NOT NULL)",
@@ -3143,6 +3144,7 @@ class ServiceRegistry:
             )
             if message_id is None:
                 raise RuntimeError("Не удалось поставить график в очередь MAX.")
+            self._discard_superseded_max_images(connection, service_id)
             if publication.image is not None:
                 connection.execute(
                     "INSERT INTO max_publication_images(message_id, part, png) VALUES (?, ?, ?)",
@@ -3288,6 +3290,25 @@ class ServiceRegistry:
                 "UPDATE max_messages SET rejected=1 "
                 "WHERE id=? AND parts_json IS NOT NULL", (message_id,),
             )
+            service = connection.execute(
+                "SELECT service_id FROM max_messages WHERE id=?", (message_id,),
+            ).fetchone()
+            if service:
+                self._discard_superseded_max_images(connection, service["service_id"])
+
+    @staticmethod
+    def _discard_superseded_max_images(connection, service_id):
+        # Only the newest publication of each month can resume after rejection.
+        connection.execute(
+            "DELETE FROM max_publication_images WHERE message_id IN ("
+            "SELECT m.id FROM max_publication_images i JOIN max_messages m ON m.id=i.message_id "
+            "WHERE m.service_id=? AND m.rejected=1 AND EXISTS ("
+            "SELECT 1 FROM max_messages newer WHERE newer.service_id=m.service_id "
+            "AND newer.chat_id=m.chat_id AND newer.id>m.id "
+            "AND substr(newer.event_key,1,length('schedule:YYYY-MM:'))="
+            "substr(m.event_key,1,length('schedule:YYYY-MM:'))))",
+            (service_id,),
+        )
 
     def max_schedule_failed_after_telegram(self, service_id: str, month: str, signature: str) -> bool:
         with self._connection(notify=False) as connection:
