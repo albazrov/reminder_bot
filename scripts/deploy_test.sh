@@ -89,7 +89,13 @@ if [[ "$mode" == confirm ]]; then
     if [[ $host != debian-prod ]]; then
         printf '%s\n' "$sha" > "$state/installed.tmp"
         mv -T -- "$state/installed.tmp" "$state/installed"
+        rm -- "$state/pending"
     fi
+    exit 0
+fi
+if [[ "$mode" == finish && "$host" == debian-prod ]]; then
+    [[ $(head -n 1 "$state/pending") == "$sha" ]]
+    [[ $(< /srv/reminderbot-production/release/installed) == "$sha" ]]
     rm -- "$state/pending"
     exit 0
 fi
