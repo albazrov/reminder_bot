@@ -764,6 +764,7 @@ async def _load_service_task_assignments(
     services=None,
     issues: list[str] | None = None,
     registry: ServiceRegistry | None = None,
+    saved_notes_out: list | None = None,
     raw_out: dict | None = None,
     own_roster_only: bool = False,
     backup_manager: BackupManager | None = None,
@@ -802,7 +803,10 @@ async def _load_service_task_assignments(
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
-        events += [event for event in notes if event.service_id == service_id]
+        service_notes = [event for event in notes if event.service_id == service_id]
+        if saved_notes_out is not None:
+            saved_notes_out.extend(service_notes)
+        events += service_notes
         result = _service_event_assignments(events)
         registry.ensure_member_contacts(service_id, result)
         if raw_out is not None:
@@ -2073,6 +2077,7 @@ async def _process_service_reminder(
         except Exception:
             debug_logger.exception("Не удалось проверить замены для напоминания MAX")
             max_preparation_failed = True
+    saved_notes = []
     schedule_issues: list[str] = []
     report_assignments: dict = {}
     try:
@@ -2091,6 +2096,7 @@ async def _process_service_reminder(
                 services=registry.service_catalog(),
                 issues=schedule_issues,
                 registry=registry,
+                saved_notes_out=saved_notes,
                 raw_out=report_assignments,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
@@ -2306,7 +2312,7 @@ async def _process_service_reminder(
                     registry, credentials.yandex_public_url, service_id, anchor if range_week else event_date,
                 ) == (
                     render_options["informational_notes"] if range_week else
-                    format_informational_notes(assignments, service_id)
+                    format_informational_notes(_service_event_assignments(saved_notes), service_id)
                 )
             )
         )

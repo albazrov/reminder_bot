@@ -1199,6 +1199,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 pending_notify_task_choices.pop(key, None)
 
     # (админ, служение) -> (чат, ID всех сообщений карточки).
+    refreshed_card_ids: dict[tuple[int, str], int] = {}
     last_service_cards: dict[tuple[int, str], tuple[int, list[int]]] = {}
 
     async def clean_and_clear_pending_actor(actor_id: int, *, owns_screen=None) -> bool:
@@ -2167,6 +2168,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         # Последняя карточка служения: её заменяет обновлённая после /here
         # в группе.
         last_service_cards[key] = (chat_id, sent_ids)
+        refreshed_card_ids.pop(key, None)
+        if message.chat.type == SERVICE_CARD_CHAT_TYPE and sent_ids:
+            refreshed_card_ids[key] = sent_ids[-1]
 
     def _task_button(
         actor_id: int,
@@ -14355,11 +14359,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         _, operation, service_id = callback_parts
         current_screen = (nav_state.get(callback.from_user.id) or {}).get("screen")
         source = getattr(callback.message, "message_id", None)
-        if isinstance(current_screen, int) and isinstance(source, int) and (
+        key = (callback.from_user.id, service_id)
+        refreshed = isinstance(source, int) and refreshed_card_ids.get(key) == source
+        if not refreshed and isinstance(current_screen, int) and isinstance(source, int) and (
             current_screen not in screen_parts.get((callback.message.chat.id, source), (source,))
         ):
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
+        if refreshed:
+            refreshed_card_ids.pop(key, None)
         if callback.from_user.id in pending_inputs:
             await clean_and_clear_pending_actor(callback.from_user.id)
         else:
@@ -17451,6 +17459,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         if previous is not None:
             chat_id, message_ids = previous
+            state = nav_state.get(actor_id)
+            fresh = refreshed_card_ids.get((actor_id, service_id))
+            if fresh is not None and state and state.get("screen") in message_ids:
+                state["screen"] = fresh
             for message_id in message_ids:
                 await clean_previous_menu_by_id(
                     context.bot, chat_id, message_id, debug

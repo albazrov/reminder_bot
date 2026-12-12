@@ -2941,6 +2941,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.registry.get_service("broadcast")["group_thread_id"]
             )
 
+            card.data = "service:service_chat:sound"
+            card.message.message_id = 77
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+            card.message.message_id = 99
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_awaited()
+
             services = self.registry.list_services()
             broadcast = next(service for service in services if service["id"] == "broadcast")
             broadcast["aliases"].append("sound")

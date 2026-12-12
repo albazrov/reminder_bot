@@ -5,7 +5,7 @@ import hashlib
 import sqlite3
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -303,7 +303,9 @@ class TaskDayProcessingTest(unittest.TestCase):
         reminder_id = self.reminder("спевка")
         self.registry.update_group_reminder(SUPER, reminder_id, body="{informational_notes} {task_assignments}")
         assignments = {"спевка": ["Елисей"], "вход": {"names": ["со двора"], "is_informational": True}}
-        telegram, _, _ = self.process(reminder_id, WEDNESDAY, assignments)
+        # Загрузка в фикстуре возвращает пустой снимок, затем в Excel появилась заметка.
+        with patch("bot.app._range_informational_notes", return_value="📌 новая заметка"):
+            telegram, _, _ = self.process(reminder_id, WEDNESDAY, assignments)
         telegram.send_message.assert_awaited_once()
         session.request.assert_not_called()
         retry, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
