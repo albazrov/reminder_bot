@@ -4,7 +4,19 @@
 
 **Доступ.** GitHub Environment `production-debian` разрешает только ветку main. В нём заданы секрет DEBIAN_PROD_DEPLOY_KEY и переменные DEBIAN_PROD_SSH_HOST и DEBIAN_PROD_KNOWN_HOSTS. Публичный ключ на сервере ограничен принудительной командой, без shell и forwarding. Она принимает полный SHA по stdin и запускает одноразовую службу `reminderbot-prod-deploy@<SHA>.service`. Разрыв SSH не прерывает установку systemd. Сервер самостоятельно сверяет main, правила защиты, SHA, событие push и успешное выполнение тестов в этой попытке workflow. Развёртывание использует отдельного системного пользователя reminderbot-prod. Код релиза, pip и manage.sh выполняются от него.
 
-**Установка.** Установить файлы `request_prod_deploy.sh`, `refresh_prod_debian.py`, `deploy_test.sh` и `test_release.py` из проверенной ревизии в root-owned `/usr/local/libexec/reminderbot/deploy-prod/`. Установить оба шаблона systemd из `scripts/systemd/` (deploy и recover) и `reminderbot-prod-deploy-guard.conf` как drop-in службы бота. Для SSH создать пользователя reminderbot-release с принудительной командой `/usr/bin/sudo -n /usr/local/libexec/reminderbot/deploy-prod/request_prod_deploy.sh` и правилом sudoers только для этого скрипта без аргументов. Обновлять установленные управляющие скрипты отдельно от прикладного кода. Для проверки подключения передавать полный SHA уже установленного main: операция проверяет службу без её рестарта.
+## Первичная установка контроллера
+
+1. Определите полный SHA фактически работающей сборки по проверенному архиву или журналу её установки. При миграции сверьте SHA с манифестом финального снимка. Задайте его в переменной `installed_sha`.
+2. При первой установке создайте каталог и маркер из терминала администратора. Если маркер уже есть, сначала сверьте его с работающей версией.
+
+   ```bash
+   [[ $installed_sha =~ ^[0-9a-f]{40}$ ]] &&
+     sudo install -d -o root -g reminderbot-prod -m 0750 /srv/reminderbot-production/release &&
+     sudo bash -ec 'set -C; umask 027; printf "%s\n" "$1" > /srv/reminderbot-production/release/installed; chgrp reminderbot-prod /srv/reminderbot-production/release/installed' -- "$installed_sha"
+   ```
+
+3. Из проверенной ревизии запустите `sudo bash scripts/install_prod_deploy_debian.sh main-key.pub`. Установщик проверяет маркер и ключ, устанавливает контроллер и его службы и создаёт `/var/lib/reminderbot-prod/.prod-deploy` с владельцем `reminderbot-prod` и режимом `0700`.
+4. Проверьте релизное SSH-подключение, передав уже установленный SHA. Эта операция проверяет состояние работающей службы.
 
 **Ход выпуска.** Скрипт получает точный коммит, разворачивает его во временное дерево и готовит venv. Блокировка `/srv/reminderbot-production/state/export.lock` согласует установку с экспортом на USB. После остановки службы создаётся штатный снимок, сохраняются предыдущие код и SQLite, устанавливается новая ревизия. Локальные credentials, конфигурации, каталог служений и данные сохраняются. После проверки процесса и PID по истечении интервала стабилизации обновляется `/srv/reminderbot-production/release/installed`. Архив `project-<SHA>.tar.gz` используется при следующем резервировании с Raspberry Pi.
 

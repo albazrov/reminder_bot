@@ -2,6 +2,7 @@
 напоминание задачи — от дня своей задачи (спевка — вс −4, среда)."""
 import asyncio
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -137,7 +138,7 @@ class TaskDayProcessingTest(unittest.TestCase):
 
         async def scheduled(service_id, rule_id, scheduled_date, *, max_retry=None):
             await app._process_service_reminder(
-                bot, SimpleNamespace(admin_tg_id=SUPER), self.tmp, TZ,
+                bot, SimpleNamespace(admin_tg_id=SUPER, yandex_public_url=""), self.tmp, TZ,
                 self.registry, service_id, rule_id, logger, logger,
                 run_date=scheduled_date,
                 state_cache=SimpleNamespace(state={}, save=MagicMock()),
@@ -340,6 +341,73 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.process(reminder_id, None, {"спевка": ["Елисей"]}, today=SUNDAY)
 
         session.request.assert_not_called()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
+    def test_revoked_note_does_not_leave_with_next_max_part(self):
+        from tests.test_max_api import mock_max
+
+        client, session, response = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        self.registry.update_group_reminder(SUPER, reminder_id, body="{task_assignments}\n{event_notes}")
+        note = "Заметка к служению"
+        async def revoke():
+            nonlocal note
+            note = ""
+            return {"message": {"body": {"mid": "m"}}}
+
+        response.json.side_effect = revoke
+        names = [f"Участник {index:02} " + "А" * 230 for index in range(20)]
+        with patch("bot.app.resolve_event_note", side_effect=lambda *a, **kw: note):
+            self.process(reminder_id, WEDNESDAY, {"спевка": names})
+            session.request.assert_called_once()
+            self.assertTrue(self.registry.pending_max_group_reminders())
+            self.process(reminder_id, None, {"спевка": names})
+        self.assertGreater(session.request.call_count, 1)
+        texts = [call.kwargs["json"]["text"] for call in session.request.call_args_list]
+        self.assertTrue(all("Заметка к служению" not in text for text in texts))
+        self.assertEqual(sum("Участник 00" in text for text in texts), 1)
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
+    def test_telegram_delivery_write_failure_leaves_max_recoverable(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        with patch.object(self.registry, "mark_group_reminder_delivered",
+                          side_effect=sqlite3.OperationalError("busy")), self.assertRaises(sqlite3.OperationalError):
+            self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        session.request.assert_not_called()
+        self.assertEqual(len(self.registry.pending_max_group_reminders()), 1)
+        retry_bot, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+        retry_bot.send_message.assert_not_awaited()
+        session.request.assert_called_once()
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
+    def test_temporary_replacement_read_failure_preserves_max_retry(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        with patch.object(self.registry, "list_replacements", side_effect=sqlite3.OperationalError("busy")):
+            bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
+        bot.send_message.assert_awaited_once()
+        session.request.assert_not_called()
+        self.assertEqual(len(self.registry.pending_max_group_reminders()), 1)
+        retry_bot, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+        retry_bot.send_message.assert_not_awaited()
+        session.request.assert_called_once()
         self.assertEqual(self.registry.pending_max_group_reminders(), [])
 
     def test_group_reminder_max_retry_refreshes_parts_after_assignment_changes(self):
@@ -702,7 +770,7 @@ class TaskDayProcessingTest(unittest.TestCase):
                 ))
                 self.registry.update_group_reminder(SUPER, reminder_id, enabled=False)
 
-    def test_telegram_rechecks_assignments_after_max_request(self):
+    def test_telegram_sends_before_assignments_change_during_max_request(self):
         from bot import app
         from tests.test_max_api import mock_max
 
@@ -723,15 +791,15 @@ class TaskDayProcessingTest(unittest.TestCase):
         with patch.object(app, "_approved_assignments_state", side_effect=lambda *args: current):
             bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
         session.request.assert_called_once()
-        bot.send_message.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
-        self.assertFalse(self.registry.is_group_reminder_delivered(
+        self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "group:-20002",
         ))
 
-    def test_telegram_rechecks_active_replacements_after_max_request(self):
+    def test_telegram_sends_before_replacement_during_max_request(self):
         from tests.test_max_api import mock_max
 
         client, session, response = mock_max()
@@ -754,8 +822,8 @@ class TaskDayProcessingTest(unittest.TestCase):
         response.json.side_effect = replace_assignee
         bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
         session.request.assert_called_once()
-        bot.send_message.assert_not_awaited()
-        self.assertFalse(self.registry.is_group_reminder_delivered(
+        bot.send_message.assert_awaited_once()
+        self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "group:-20002",
         ))
 
@@ -765,7 +833,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         bot.send_message.assert_awaited_once()
         self.assertEqual(bot.send_message.await_args.args[0], 20002)
 
-    def test_telegram_rechecks_rule_after_max_request(self):
+    def test_telegram_sends_before_rule_changes_during_max_request(self):
         from tests.test_max_api import mock_max
 
         self.registry.redeem_max_link_code(
@@ -791,11 +859,11 @@ class TaskDayProcessingTest(unittest.TestCase):
                 response.json.side_effect = change_rule
                 bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Елисей"]})
                 session.request.assert_called_once()
-                bot.send_message.assert_not_awaited()
+                bot.send_message.assert_awaited_once()
                 self.assertTrue(self.registry.is_group_reminder_delivered(
                     reminder_id, WEDNESDAY.isoformat(), "max:-9001",
                 ))
-                self.assertFalse(self.registry.is_group_reminder_delivered(
+                self.assertTrue(self.registry.is_group_reminder_delivered(
                     reminder_id, WEDNESDAY.isoformat(), "group:-20002",
                 ))
                 self.registry.update_group_reminder(SUPER, reminder_id, enabled=False)

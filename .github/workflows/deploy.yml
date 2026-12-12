@@ -64,7 +64,8 @@ jobs:
           umask 077
           dir=$(mktemp -d)
           trap 'rm -rf -- "$dir"' EXIT
-          test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS"
+          test -n "$SSH_KEY"
+          test -n "$KNOWN_HOSTS"
           [[ "$SSH_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           printf '%s\n' "$SSH_KEY" > "$dir/key"
           printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"

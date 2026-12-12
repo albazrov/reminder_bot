@@ -145,6 +145,25 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_disabled_max_service_can_be_enabled_only_by_its_admin(self):
+        async def run():
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(2001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_group_chat(1001, "sound", None, enabled=False)
+            menu = await self.press("service:service_chat:sound", actor=2001)
+            button = next(b for b in self.buttons(menu) if b.text == "Включить служение")
+            await self.press(button.callback_data, actor=3001)
+            self.assertFalse(self.registry.get_service("sound")["enabled"])
+            menu = await self.press(button.callback_data, actor=2001)
+            service = self.registry.get_service("sound")
+            self.assertTrue(service["enabled"])
+            self.assertIsNone(service["group_chat_id"])
+            self.assertEqual(service["max_chat_id"], -9001)
+            self.assertNotIn("Включить служение", [b.text for b in self.buttons(menu)])
+
+        asyncio.run(run())
+
     def test_poll_card_keeps_current_range_after_settings_change(self):
         from bot import readiness
         from bot.excel_parser import RosterMember

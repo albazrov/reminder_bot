@@ -172,6 +172,31 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_rename_between_failed_max_post_and_retry_updates_both_chats(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            response.status = 503
+            service = {**self.service(), "schedule_publication_update": "new"}
+            result = await schedule_plan.publish(
+                self.bot, self.registry, service, self.max_schedule_draft(), 1001, LOG, 4096,
+            )
+            self.assertTrue(result["max_failed"])
+            self.registry.set_service_member_short_name(1001, "sound", "Алексей", "Лёша")
+            response.status = 200
+            self.bot.send_message.reset_mock()
+            await schedule_plan.publish(self.bot, self.registry, service, result, 1001, LOG, 4096, approved_only=True)
+            self.bot.send_message.assert_awaited_once()
+            self.assertIn("Лёша", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
     def test_max_signature_keeps_legacy_hash_for_empty_warnings_and_normalizes_fixed_days(self):
         import hashlib
 
@@ -281,6 +306,10 @@ class SchedulePlanTest(unittest.TestCase):
                 self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
             )
             await client.deliver(self.registry, LOG)
+            session.request.assert_called_once()
+            self.assertEqual(session.request.call_args.kwargs["json"]["text"],
+                             "Чат назначен для служения «ЗВУК». Сюда будут приходить "
+                             "уведомления о графике и напоминания о служении.")
             session.request.reset_mock()
             published = await schedule_plan.publish(
                 self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,

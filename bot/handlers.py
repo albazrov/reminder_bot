@@ -13268,6 +13268,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             InlineKeyboardButton(text="⬅️ К настройкам", callback_data=f"service:service_setup:{service_id}"),
             InlineKeyboardButton(text="? справка", callback_data=f"service:service_chat_help:{service_id}"),
         ]]
+        if not service["enabled"] and (telegram_id is not None or service.get("max_chat_id") is not None):
+            rows.insert(1, [InlineKeyboardButton(
+                text="Включить служение", callback_data=f"service:service_enable:{service_id}",
+            )])
         pending = registry.pending_max_link(actor_id, service_id)
         if pending:
             notice += f"\nНовый чат MAX · «{pending['candidate_title']}». Подтвердите замену."
@@ -14407,6 +14411,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "service_chat",
             "service_chat_set",
             "service_chat_disable",
+            "service_enable",
             "service_contact",
             "service_sync",
             "service_notify",
@@ -14570,6 +14575,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service_id,
                     service_label(service),
                 )
+            elif operation == "service_enable":
+                if not is_service_admin(callback.from_user.id, service_id):
+                    raise PermissionError("Недостаточно прав.")
+                if service.get("max_chat_id") is None and service.get("group_chat_id") is None:
+                    raise ValueError("Сначала назначьте групповой чат.")
+                registry.set_service_enabled(callback.from_user.id, service_id, True)
+                await show_group_chat_settings(callback.message, callback.from_user.id, service, "✅ Служение включено.")
             elif operation == "service_chat_disable":
                 await ask_service_disable(
                     callback.message, callback.from_user.id, service_id,
