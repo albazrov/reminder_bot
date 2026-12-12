@@ -166,6 +166,25 @@ class TaskDayProcessingTest(unittest.TestCase):
         load, notify = asyncio.run(run())
         return bot, load, notify
 
+    def test_unlinked_assignment_is_a_plain_name_in_both_group_chats(self):
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        self.registry.update_group_reminder(
+            SUPER, reminder_id, body="{task_responsibles}\n{task_assignments}",
+        )
+        bot, _, _ = self.process(reminder_id, WEDNESDAY, {"спевка": ["Мария"]})
+        telegram = bot.send_message.call_args.args[1]
+        max_text = session.request.call_args.kwargs["json"]["text"]
+        for text in (telegram, max_text):
+            self.assertIn("Мария", text)
+            self.assertNotIn("не привязан", text)
+
     def test_max_range_reminder_uses_service_dates_with_custom_template(self):
         from tests.test_max_api import mock_max
 

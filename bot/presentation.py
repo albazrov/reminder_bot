@@ -103,7 +103,7 @@ def format_task_responsibles(
     """Поле {task_responsibles}: ответственные одной задачи через запятую."""
     return ", ".join(
         person_label(
-            task, name, contacts, mark_unlinked=True, display_names=display_names,
+            task, name, contacts, display_names=display_names,
         ) for name in names
     )
 
