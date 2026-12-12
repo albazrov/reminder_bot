@@ -8067,7 +8067,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_new_approval_can_publish_to_max_after_png_preview_fails(self):
+    def test_png_preview_failure_keeps_draft_for_both_chats(self):
         from bot.excel_parser import RosterMember
         from tests.test_max_api import mock_max
 
@@ -8100,20 +8100,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             png = next(data for data in self.callback_data_list(choices) if data.endswith(".png"))
             with patch("bot.handlers.schedule_plan.plan_png", side_effect=OSError("test")):
                 preview = await press(png)
-            self.assertIn("Доступна отправка в MAX", preview.answer.await_args.args[0])
-            confirm = next(
-                data for data in self.callback_data_list(preview) if data.startswith("rdy:pokok:")
-            )
-            published = await press(confirm)
-            notice = published.answer.await_args.args[0]
-            self.assertIn("Telegram: график не доставлен", notice)
-            self.assertIn("MAX: график опубликован", notice)
-
-            self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
-            session.request.assert_called_once()
-            self.assertIn("График на ноябрь", session.request.call_args.kwargs["json"]["text"])
-            self.assertTrue(all(call.args[0] == 67890
-                                for call in self.context.bot.send_document.await_args_list))
+            self.assertIn("Не удалось подготовить PNG", preview.answer.await_args.args[0])
+            self.assertTrue(self.callback_data_list(preview))
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            session.request.assert_not_called()
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
@@ -8223,7 +8213,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             with patch("bot.handlers.asyncio.to_thread", side_effect=fail_after_navigation):
                 failed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
             failed.answer.assert_awaited_once_with(
-                "❌ Не удалось опубликовать график в чате", parse_mode=None,
+                "⚠️ Не удалось подготовить PNG. Повторите попытку или выберите текст.", parse_mode=None,
             )
             preview = self.callback_data_list(
                 await press(next(data for data in choices if data.endswith(".png")))

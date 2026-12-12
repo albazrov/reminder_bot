@@ -41,6 +41,8 @@ class MaxSchedulePublication:
     assignments: dict
     parts: list[str] | None = None
     replacement: dict | None = None
+    image: bytes | None = None
+    image_part: int = 0
 
 
 GROUP_TEMPLATE_FIELDS = frozenset(
@@ -334,6 +336,12 @@ class ServiceRegistry:
                     replacement_json TEXT,
                     next_part INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(service_id, chat_id, event_key)
+                );
+                CREATE TABLE IF NOT EXISTS max_publication_images (
+                    message_id INTEGER PRIMARY KEY REFERENCES max_messages(id) ON DELETE CASCADE,
+                    part INTEGER NOT NULL,
+                    png BLOB NOT NULL,
+                    token TEXT
                 );
                 CREATE TABLE IF NOT EXISTS max_schedule_publications (
                     service_id TEXT NOT NULL REFERENCES services(id),
@@ -3011,6 +3019,7 @@ class ServiceRegistry:
             "AND event_key LIKE 'schedule:%' AND (parts_json IS NOT NULL OR replacement_json IS NOT NULL)",
             (service_id, chat_id),
         )
+        self._discard_superseded_max_images(connection, service_id)
         connection.execute(
             "UPDATE max_messages SET parts_json=NULL, replacement_json=NULL WHERE service_id=? AND chat_id<>? "
             "AND event_key NOT LIKE 'schedule:%' AND (parts_json IS NOT NULL OR replacement_json IS NOT NULL)",
@@ -3135,6 +3144,12 @@ class ServiceRegistry:
             )
             if message_id is None:
                 raise RuntimeError("Не удалось поставить график в очередь MAX.")
+            self._discard_superseded_max_images(connection, service_id)
+            if publication.image is not None:
+                connection.execute(
+                    "INSERT INTO max_publication_images(message_id, part, png) VALUES (?, ?, ?)",
+                    (message_id, publication.image_part, publication.image),
+                )
             return message_id
         return None
 
@@ -3155,7 +3170,7 @@ class ServiceRegistry:
                 binding = connection.execute(
                     "SELECT chat_id FROM max_group_chats WHERE service_id=?", (service_id,),
                 ).fetchone()
-                if signature == publication.signature and binding and binding["chat_id"] == chat_id:
+                if signature == publication.signature.partition(":")[0] and binding and binding["chat_id"] == chat_id:
                     self._record_max_schedule(connection, service_id, month, publication)
                     if telegram_signature:
                         connection.execute(
@@ -3199,7 +3214,9 @@ class ServiceRegistry:
     def pending_max_messages(self, service_id=None, *, chat_id=None) -> list[dict]:
         with self._connection(notify=False) as connection:
             rows = connection.execute(
-                "SELECT m.* FROM max_messages m JOIN max_group_chats c USING(service_id, chat_id) "
+                "SELECT m.*, i.part AS image_part, i.token AS image_token FROM max_messages m "
+                "LEFT JOIN max_publication_images i ON i.message_id=m.id "
+                "JOIN max_group_chats c USING(service_id, chat_id) "
                 "JOIN services s ON s.id=m.service_id "
                 "WHERE m.rejected=0 AND (m.parts_json IS NOT NULL OR m.replacement_json IS NOT NULL) "
                 "AND s.archived=0 AND (s.enabled=1 OR m.event_key LIKE 'link:%' OR m.event_key LIKE 'manual:%') "
@@ -3208,6 +3225,19 @@ class ServiceRegistry:
                 (service_id, service_id, chat_id, chat_id),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def max_image_data(self, message_id: int) -> bytes | None:
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT png FROM max_publication_images WHERE message_id=?", (message_id,),
+            ).fetchone()
+            return row[0] if row else None
+
+    def save_max_image_token(self, message_id: int, token: str | None) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute(
+                "UPDATE max_publication_images SET token=? WHERE message_id=?", (token, message_id),
+            )
 
     def max_message_delivered(self, message_id: int) -> bool:
         with self._connection(notify=False) as connection:
@@ -3243,6 +3273,10 @@ class ServiceRegistry:
             if row and row["parts_json"] is not None:
                 next_part = row["next_part"] + 1
                 connection.execute(
+                    "DELETE FROM max_publication_images WHERE message_id=? AND part=?",
+                    (message_id, row["next_part"]),
+                )
+                connection.execute(
                     "UPDATE max_messages SET next_part=?, parts_json=? WHERE id=?",
                     (next_part, row["parts_json"] if next_part < len(json.loads(row["parts_json"]))
                      else None, message_id),
@@ -3251,10 +3285,30 @@ class ServiceRegistry:
     def reject_max_message(self, message_id: int) -> None:
         """Pause delivery while keeping the acknowledged parts for an explicit retry."""
         with self._connection() as connection:
+            connection.execute("UPDATE max_publication_images SET token=NULL WHERE message_id=?", (message_id,))
             connection.execute(
                 "UPDATE max_messages SET rejected=1 "
                 "WHERE id=? AND parts_json IS NOT NULL", (message_id,),
             )
+            service = connection.execute(
+                "SELECT service_id FROM max_messages WHERE id=?", (message_id,),
+            ).fetchone()
+            if service:
+                self._discard_superseded_max_images(connection, service["service_id"])
+
+    @staticmethod
+    def _discard_superseded_max_images(connection, service_id):
+        # Only the newest publication of each month can resume after rejection.
+        connection.execute(
+            "DELETE FROM max_publication_images WHERE message_id IN ("
+            "SELECT m.id FROM max_publication_images i JOIN max_messages m ON m.id=i.message_id "
+            "WHERE m.service_id=? AND m.rejected=1 AND EXISTS ("
+            "SELECT 1 FROM max_messages newer WHERE newer.service_id=m.service_id "
+            "AND newer.chat_id=m.chat_id AND newer.id>m.id "
+            "AND substr(newer.event_key,1,length('schedule:YYYY-MM:'))="
+            "substr(m.event_key,1,length('schedule:YYYY-MM:'))))",
+            (service_id,),
+        )
 
     def max_schedule_failed_after_telegram(self, service_id: str, month: str, signature: str) -> bool:
         with self._connection(notify=False) as connection:
@@ -4482,7 +4536,7 @@ class ServiceRegistry:
                         signature, _, _ = self._max_replacement_snapshot(
                             connection, service_id, month, previous_signature=previous["signature"],
                         )
-                        if signature == previous["signature"]:
+                        if signature == previous["signature"].partition(":")[0]:
                             max_source = previous
                         else:
                             on_max_error(MaxScheduleNeedsRepublish(

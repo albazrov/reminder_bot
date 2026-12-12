@@ -617,7 +617,7 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_max_publication_continues_when_telegram_png_preparation_fails(self):
+    def test_both_chats_receive_the_approved_png(self):
         from tests.test_max_api import mock_max
 
         async def run():
@@ -630,19 +630,123 @@ class SchedulePlanTest(unittest.TestCase):
             session.request.reset_mock()
             plan = self.import_max_excel_schedule("Алексей")
             self.bot.send_message.reset_mock()
+            with self.assertRaisesRegex(ValueError, "предпросмотр"):
+                await schedule_plan.publish(
+                    self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                    approved_only=True, mode="png",
+                )
+            session.request.assert_not_called()
+            image = BytesIO()
+            Image.new("RGB", (50, 50)).save(image, format="PNG")
+            png = image.getvalue()
+            self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
+            client.upload_image = AsyncMock(return_value="image-token")
             result = await schedule_plan.publish(
                 self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
-                approved_only=True, mode="png", telegram_png_failed=True,
+                approved_only=True, mode="png", png_data=png,
             )
-
-            self.assertTrue(result["telegram_failed"])
             self.assertFalse(result["max_failed"])
-            self.assertFalse(any(call.args[0] == -1005555
-                                 for call in self.bot.send_message.await_args_list))
+            self.assertEqual(self.bot.send_photo.await_args.args[1].data, png)
+            client.upload_image.assert_awaited_once_with(png)
             session.request.assert_called_once()
-            self.assertIn("Алексей", session.request.call_args.kwargs["json"]["text"])
+            body = session.request.call_args.kwargs["json"]
+            self.assertEqual(body["attachments"], [{"type": "image", "payload": {"token": "image-token"}}])
+            self.assertEqual(body["text"], self.bot.send_photo.await_args.kwargs["caption"])
+
+            from bot.replacement import assign_replacement
+            self.assertTrue(await assign_replacement(
+                self.bot, self.registry, self.service(), date(2026, 11, 1),
+                "звук", "Алексей", {"name": "Новый участник"}, source="admin", actor_id=1001,
+                admin_actor_id=1001, logger=LOG, report_limit=4096,
+            ))
+            notice = session.request.call_args.kwargs["json"]
+            self.assertNotIn("attachments", notice)
+            self.assertIn("→ Новый участник", notice["text"])
 
         asyncio.run(run())
+
+    def test_max_image_retry_reuses_uploaded_token_after_restart(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            with self.registry._connection() as db:
+                db.execute("UPDATE services SET group_chat_id=NULL WHERE id='sound'")
+            plan = self.import_max_excel_schedule("Алексей")
+            png = BytesIO()
+            Image.new("RGB", (8000, 10)).save(png, format="PNG")
+            response.json.side_effect = [
+                {"url": "https://iu.oneme.ru/uploadImage?example=1"},
+                {"code": "attachment.not.ready"},
+            ]
+            upload = session.post.return_value.__aenter__.return_value
+            upload.status = 200
+            async def accept_upload(**kwargs):
+                response.status = 400
+                return {"photos": {"photo": {"token": "persisted-token"}}}
+            upload.json = AsyncMock(side_effect=accept_upload)
+            self.assertIn("png", schedule_plan.PUBLICATION_FORMATS)
+            result = await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True, mode="png", png_data=png.getvalue(),
+            )
+            self.assertTrue(result["max_failed"])
+            form = session.post.call_args.kwargs["data"]
+            with Image.open(BytesIO(form._fields[0][2])) as image:
+                self.assertEqual(image.width, 7680)
+            item, = self.registry.pending_max_messages()
+            self.assertEqual(item["image_token"], "persisted-token")
+            fresh, second_session, _ = mock_max()
+            self.assertTrue(await fresh.deliver(self.registry, LOG))
+            second_session.post.assert_not_called()
+            self.assertEqual(second_session.request.call_args.kwargs["json"]["attachments"],
+                             [{"type": "image", "payload": {"token": "persisted-token"}}])
+            self.assertIsNone(self.registry.max_image_data(item["id"]))
+            self.assertFalse(self.registry.pending_max_messages())
+
+        asyncio.run(run())
+
+    def test_rejected_max_png_is_retained_only_for_latest_publication(self):
+        from bot.service_registry import MaxSchedulePublication
+
+        chat = -9001
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(1001, "sound"), chat, "Команда",
+        )
+
+        def enqueue(signature, month="2026-11"):
+            with self.registry._connection() as db:
+                return self.registry._record_max_schedule(
+                    db, "sound", month,
+                    MaxSchedulePublication(chat, signature, None, {}, ["График"], image=b"png"),
+                )
+
+        other = enqueue("other", month="2026-12")
+        self.registry.reject_max_message(other)
+        first = enqueue("first")
+        self.registry.reject_max_message(first)
+        self.assertEqual(self.registry.max_image_data(first), b"png")
+        second = enqueue("second")
+        self.assertIsNone(self.registry.max_image_data(first))
+        third = enqueue("third")
+        self.assertEqual(self.registry.max_image_data(second), b"png")
+        self.registry.reject_max_message(second)
+        self.assertIsNone(self.registry.max_image_data(second))
+        self.assertEqual(self.registry.max_image_data(third), b"png")
+        self.assertEqual(self.registry.max_image_data(other), b"png")
+        fourth = enqueue("fourth")
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(1001, "sound"), -9002, "Другой чат",
+        )
+        pending = self.registry.pending_max_link(1001, "sound")
+        self.registry.confirm_max_link(1001, "sound", pending["digest"][:12])
+        self.assertIsNone(self.registry.max_image_data(third))
+        self.assertEqual(self.registry.max_image_data(fourth), b"png")
 
     def test_new_approval_rechecks_enabled_tasks_before_queuing_max(self):
         from tests.test_max_api import mock_max
