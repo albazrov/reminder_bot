@@ -6,10 +6,11 @@ import hmac
 import json
 import re
 import ssl
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, TCPConnector, web
 
 from .ui import plain_text, screen_text_chunks
 
@@ -58,6 +59,13 @@ class MaxClient:
                 timeout=ClientTimeout(total=timeout_seconds), allow_redirects=False, **kwargs,
             ) as response:
                 if not 200 <= response.status < 300:
+                    if path == "/messages" and kwargs.get("json", {}).get("attachments"):
+                        try:
+                            error = await response.json(content_type=None)
+                        except (ClientError, ValueError):
+                            error = None
+                        if isinstance(error, dict) and error.get("code") == "attachment.not.ready":
+                            raise MaxAPIError("MAX обрабатывает вложение")
                     raise MaxHTTPError(response.status)
                 result = await response.json()
                 if not isinstance(result, dict):
@@ -66,8 +74,42 @@ class MaxClient:
         except (ClientError, TimeoutError, ValueError):
             raise MaxAPIError("Ошибка запроса к MAX") from None
 
+    async def upload_image(self, png: bytes) -> str:
+        from .schedule_png import max_image_png
+
+        png = await asyncio.to_thread(max_image_png, png)
+        slot = await self.request("POST", "/uploads", params={"type": "image"})
+        url = slot.get("url")
+        if not isinstance(url, str):
+            raise MaxAPIError("MAX не вернул адрес загрузки изображения")
+        target = urlsplit(url)
+        host = target.hostname or ""
+        if (target.scheme != "https" or target.username is not None or target.password is not None
+                or target.port not in (443, None)
+                or host != "iu.oneme.ru"):
+            raise MaxAPIError("Недопустимый адрес загрузки изображения MAX")
+        form = FormData()
+        form.add_field("data", png, filename="schedule.png", content_type="image/png")
+        try:
+            async with self._session.post(
+                url, data=form, headers={"Authorization": self._token},
+                timeout=ClientTimeout(total=120), allow_redirects=False,
+            ) as response:
+                if not 200 <= response.status < 300:
+                    raise MaxHTTPError(response.status)
+                result = await response.json(content_type=None)
+        except (ClientError, TimeoutError, ValueError):
+            raise MaxAPIError("Не удалось загрузить изображение в MAX") from None
+        photos = result.get("photos") if isinstance(result, dict) else None
+        if isinstance(photos, dict):
+            for photo in photos.values():
+                token = photo.get("token") if isinstance(photo, dict) else None
+                if isinstance(token, str) and token:
+                    return token
+        raise MaxAPIError("MAX не подтвердил загрузку изображения")
+
     async def send_message(
-        self, chat_id: int, text: str, *, is_current: Callable[[], bool],
+        self, chat_id: int, text: str, *, is_current: Callable[[], bool], image_token: str | None = None,
     ) -> bool:
         loop = asyncio.get_running_loop()
         while (delay := self._next_send.get(chat_id, 0) - loop.time()) > 0:
@@ -76,8 +118,11 @@ class MaxClient:
             return False
         # MAX принимает до двух сообщений в секунду в один чат.
         self._next_send[chat_id] = loop.time() + 0.51
+        body = {"text": text}
+        if image_token:
+            body["attachments"] = [{"type": "image", "payload": {"token": image_token}}]
         result = await self.request(
-            "POST", "/messages", params={"chat_id": str(chat_id)}, json={"text": text},
+            "POST", "/messages", params={"chat_id": str(chat_id)}, json=body,
         )
         if not isinstance(result.get("message"), dict):
             raise MaxAPIError("MAX не подтвердил отправку сообщения")
@@ -125,9 +170,19 @@ class MaxClient:
                         registry.set_max_message_parts(item["id"], parts)
                     else:
                         parts = json.loads(item["parts_json"])
-                    for part in parts[item["next_part"]:]:
+                    for index in range(item["next_part"], len(parts)):
+                        options = {}
+                        if item["image_part"] == index:
+                            token = item["image_token"]
+                            if not token:
+                                png = registry.max_image_data(item["id"])
+                                if png is None:
+                                    return False
+                                token = await self.upload_image(png)
+                                registry.save_max_image_token(item["id"], token)
+                            options["image_token"] = token
                         if not await self.send_message(
-                            chat_id, part,
+                            chat_id, parts[index], **options,
                             is_current=lambda: registry.max_message_pending(item["id"], chat_id),
                         ):
                             delivered = False
@@ -251,7 +306,8 @@ async def max_runtime(registry, credentials, logger):
         raise MaxAPIError("MAX_UPDATE_MODE: укажите webhook или polling")
     connector = None
     if credentials.max_ca_file:
-        context = ssl.create_default_context(cafile=credentials.max_ca_file)
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=credentials.max_ca_file)
         connector = TCPConnector(ssl=context)
     async with ClientSession(connector=connector) as session:
         client = MaxClient(credentials.max_bot_token, session)

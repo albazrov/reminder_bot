@@ -2604,15 +2604,10 @@ def current_publication_mode(service: dict, plan: dict) -> str | None:
     return None
 
 
-def publication_formats(service: dict) -> tuple[str, ...]:
-    if service.get("max_chat_id") and not service.get("group_chat_id"):
-        return ("text",)
-    return ("text", "png")
+PUBLICATION_FORMATS = ("text", "png")
 
 
 def publication_modes(service: dict, plan: dict, mode: str, *, approved_only: bool) -> tuple[str, ...]:
-    if publication_formats(service) == ("text",):
-        return ("text",)
     other = "png" if mode == "text" else "text"
     previous = schedule_publications(plan).get(other)
     if (
@@ -2812,6 +2807,8 @@ def max_schedule_version(
             values.append(warnings)
         return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
+    if previous_signature:
+        previous_signature = previous_signature.partition(":")[0]
     if (
         not draft and previous_signature is not None
         and plan.get("max_legacy_warnings") == warnings
@@ -2821,7 +2818,9 @@ def max_schedule_version(
     return digest(normalized_days, warnings), assignments
 
 
-def _max_publication(registry, service, plan, *, approved_only, same_approval, people, settings):
+def _max_publication(
+    registry, service, plan, *, approved_only, same_approval, people, settings, modes, png_data, title,
+):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
     previous_signature = previous["signature"] if previous and previous["queued"] else None
@@ -2831,8 +2830,11 @@ def _max_publication(registry, service, plan, *, approved_only, same_approval, p
         registry, display_plan, people, draft=not use_approved,
         previous_signature=previous_signature,
     )
+    image_part = 0
+    if "png" in modes:
+        signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
     parts = None
-    if signature != previous_signature:
+    if signature != previous_signature and "text" in modes:
         text = None
         if not use_approved or assignments == _max_schedule_assignments(
             registry, display_plan, people, with_replacements=False,
@@ -2850,8 +2852,23 @@ def _max_publication(registry, service, plan, *, approved_only, same_approval, p
             registry, service, month, assignments, previous,
             text=text, settings=settings, updated=bool(plan.get("message_ids")),
         )
+    if signature != previous_signature and "png" in modes:
+        from .max_api import message_parts
+
+        captions = message_parts(title)
+        if "text" not in modes and previous and service.get("schedule_publication_show_changes", True):
+            changes = plan_changes(
+                previous["assignments"], assignments, registry.service_display_names(service_id),
+                phrase(settings, "nobody"), service_id=service_id,
+            )
+            if changes:
+                captions.extend(message_parts(phrase(settings, "changes") + "\n" + "\n".join(changes)))
+        parts = parts or []
+        image_part = len(parts) if modes[0] == "text" else 0
+        parts[image_part:image_part] = captions
     return MaxSchedulePublication(
         service["max_chat_id"], signature, previous_signature, assignments, parts,
+        image=png_data if "png" in modes else None, image_part=image_part,
     )
 
 
@@ -2901,7 +2918,6 @@ async def publish(
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
     mode: str | None = None,
-    telegram_png_failed: bool = False,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -2914,13 +2930,13 @@ async def publish(
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
     modes = publication_modes(service, plan, mode, approved_only=approved_only)
-    telegram_png_failed = bool(max_chat_id and telegram_png_failed and "png" in modes)
-    if "png" in modes and png_data is None and not telegram_png_failed:
+    if "png" in modes and png_data is None:
         raise ValueError("Картинка графика изменилась. Откройте предпросмотр заново.")
     media = None
     continuation = ""
     settings = registry.get_readiness_settings(service["id"])
     update_policy, switch, show_changes = publication_policy(service)
+    title = ""
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
@@ -2981,7 +2997,7 @@ async def publish(
             max_publication = _max_publication(
                 registry, service, plan, approved_only=approved_only, same_approval=same_approval,
                 people=people if people is not None else registry.readiness_people(service["id"]),
-                settings=settings,
+                settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
             )
         except Exception:
             logger.exception("Не удалось подготовить график для MAX")
@@ -3020,9 +3036,7 @@ async def publish(
         sent.append(message)
         return message
 
-    telegram_failed = telegram_png_failed
-    if telegram_failed:
-        publications = old_publications
+    telegram_failed = False
     max_unchanged = bool(
         max_publication and max_publication.signature == max_publication.previous_signature
     )
@@ -3040,7 +3054,7 @@ async def publish(
         and not plan.get("publication_stale")
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
-    send_telegram = chat_id is not None and not telegram_already_sent and not telegram_failed
+    send_telegram = chat_id is not None and not telegram_already_sent
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():

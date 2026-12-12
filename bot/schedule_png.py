@@ -15,6 +15,16 @@ _MARGIN = 20
 _MAX_COLUMN_WIDTH = 340
 
 
+def max_image_png(png: bytes) -> bytes:
+    with Image.open(BytesIO(png)) as image:
+        if max(image.size) <= 7680:
+            return png
+        image.thumbnail((7680, 7680), Image.Resampling.LANCZOS)
+        with BytesIO() as output:
+            image.save(output, format="PNG")
+            return output.getvalue()
+
+
 def fits_telegram_photo(png: bytes) -> bool:
     if len(png) > 10_000_000:
         return False
