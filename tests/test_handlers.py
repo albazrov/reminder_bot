@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import inspect
 import sqlite3
 import tempfile
@@ -2563,6 +2564,52 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 confirm.message, lambda button: button.text == "✅ Отправить"
             )
             self.context.bot.send_message.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_manual_reminder_delivers_to_max_with_or_without_telegram(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9001, "Команда",
+            )
+            client, session, _ = mock_max()
+            self.context.get_group_reminder_preview = AsyncMock(return_value={
+                "has_data": True, "text": "Ручное напоминание", "date": "25.10.2026",
+                "event_date": "2026-10-25",
+            })
+            for telegram in (False, True):
+                if telegram:
+                    self.registry.set_group_chat(67890, "sound", -100555, enabled=True)
+                menu = await self._open_sound_reminders()
+                card = await self._click(menu.message, lambda button: button.text == "1")
+                confirm = await self._click(card.message, lambda b: b.text == "📤 Отправить сейчас")
+                self.context.bot.send_message.reset_mock()
+                sent = await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+                self.assertIn("MAX: в очереди", sent.answer.await_args.args[0])
+                self.assertEqual(self.context.bot.send_message.await_count, int(telegram))
+                await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+                batch = self.registry.pending_max_messages("sound")
+                self.assertEqual(sum(m["event_key"].startswith("manual:") for m in batch), 1)
+                await client.deliver(self.registry, logging.getLogger(__name__))
+                call = session.request.call_args
+                self.assertEqual(call.kwargs["params"], {"chat_id": "-9001"})
+                self.assertEqual(call.kwargs["json"]["text"], "Ручное напоминание")
+                self.assertEqual(self.registry.pending_max_messages("sound"), [])
+
+            confirm = await self._click(card.message, lambda b: b.text == "📤 Отправить сейчас")
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9002, "Новый чат",
+            )
+            link = self.registry.pending_max_link(67890, "sound")
+            self.registry.confirm_max_link(67890, "sound", link["digest"][:12])
+            self.context.bot.send_message.reset_mock()
+            rejected = await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+            self.assertFalse(any(m["event_key"].startswith("manual:")
+                                 for m in self.registry.pending_max_messages("sound")))
 
         asyncio.run(run())
 

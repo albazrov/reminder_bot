@@ -4326,7 +4326,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             reminder.get("active_from"), reminder.get("active_until"),
             reminder.get("ttl_hours"),
             service.get("group_reminder_ttl_hours"),
-            service.get("group_chat_id"), service.get("group_thread_id"),
+            service.get("group_chat_id"), service.get("group_thread_id"), service.get("max_chat_id"),
             service_registry().resolve_group_text(reminder, service),
         )
 
@@ -4365,7 +4365,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         if reminder is None or reminder["service_id"] != service_id:
             text, rows = "⚠️ Напоминание больше не существует.", [[back]]
-        elif service is None or not service.get("group_chat_id"):
+        elif service is None or not (service.get("group_chat_id") or service.get("max_chat_id")):
             text, rows = (
                 "⚠️ У служения не привязан групповой чат — отправлять некуда.",
                 [[back]],
@@ -4384,7 +4384,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif not result or not result.get("has_data"):
             reason = (result or {}).get("error") or "Не удалось загрузить график."
             text, rows = f"⚠️ Сейчас отправить нельзя: {reason}", [[back]]
-        elif visible_units(result["text"]) > TELEGRAM_TEXT_LIMIT:
+        elif service.get("group_chat_id") and visible_units(result["text"]) > TELEGRAM_TEXT_LIMIT:
             text, rows = (
                 "⚠️ Сообщение длиннее лимита Telegram и не будет отправлено.",
                 [[back]],
@@ -4394,6 +4394,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if ttl_hours is None:
                 ttl_hours = service.get("group_reminder_ttl_hours")
             pending["send_now"] = {
+                "request_id": secrets.token_hex(16),
                 "reminder_id": reminder_id, "text": result["text"],
                 "snapshot": snapshot,
                 "event_date": result.get("event_date"),
@@ -4408,16 +4409,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "template": registry.resolve_group_text(reminder, service),
                 "task": reminder.get("task"),
             }
+            destinations = " и ".join(label for key, label in (
+                ("group_chat_id", "Telegram"), ("max_chat_id", "MAX"),
+            ) if service.get(key))
+            deletion = (
+                f"🗑 Удаление в Telegram: {group_reminder_ttl_text(reminder, service)}.\n\n"
+                if service.get("group_chat_id") else ""
+            )
             text = (
-                f"📤 Отправить сейчас в чат служения?\n\n"
+                f"📤 Отправить сейчас в {destinations}?\n\n"
                 + (
                     f"📆 Период: {result['period']}\n\n"
                     if result.get("period")
                     else f"📅 Собрание: {result['date']}\n\n"
                 )
-                + f"🗑 Удаление в чате: "
-                f"{group_reminder_ttl_text(reminder, service)}.\n\n"
-                "──────────────────\n\n"
+                + deletion
+                + "──────────────────\n\n"
                 f"{result['text']}\n\n"
                 + "".join(f"⚠️ {warning}\n" for warning in result.get("warnings", []))
                 + "ℹ️ Запланированная отправка останется в силе."
@@ -12145,19 +12152,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     or reminder["service_id"] != service_id
                     or prepared["snapshot"] != send_now_snapshot(reminder)
                     or service is None
-                    or not service.get("group_chat_id")
+                    or not (service.get("group_chat_id") or service.get("max_chat_id"))
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
                 ttl_hours = reminder.get("ttl_hours")
                 if ttl_hours is None:
                     ttl_hours = service.get("group_reminder_ttl_hours")
-                if ttl_hours is not None and not prepared.get("event_date"):
+                if service.get("group_chat_id") and ttl_hours is not None and not prepared.get("event_date"):
                     await _answer_callback(
                         callback,
                         "⚠️ Не удалось определить дату для срока жизни сообщения.",
                     )
                     return
+                max_status = ""
                 message_refs: list[tuple[int, int]] = []
                 try:
                     check_state = getattr(context, "group_preview_state", None)
@@ -12186,24 +12194,34 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 "Откройте предпросмотр заново.",
                             )
                             return
-                    await send_to_service_group(
-                        lambda chat_id, text, **kwargs: send_telegram_screen(
-                            context.bot.send_message, chat_id, text,
-                            limit=TELEGRAM_TEXT_LIMIT,
-                            on_message=(
-                                lambda message: (
-                                    message_refs.append(reference)
-                                    if (reference := group_message_reference(
-                                        message, chat_id
-                                    )) is not None
-                                    else None
-                                )
-                            ) if ttl_hours is not None else None,
-                            **kwargs,
-                        ),
-                        service["group_chat_id"], prepared["text"], service,
-                        registry=registry, logger=debug,
-                    )
+                    if service.get("max_chat_id"):
+                        max_queued = False
+                        try:
+                            max_queued = registry.queue_manual_max_reminder(
+                                service_id, service["max_chat_id"], prepared["request_id"], prepared["text"],
+                            )
+                        except Exception:
+                            debug.exception("Не удалось поставить ручное напоминание MAX в очередь")
+                        max_status = "MAX: в очереди." if max_queued else "⚠️ MAX: не добавлено в очередь."
+                    if service.get("group_chat_id"):
+                        await send_to_service_group(
+                            lambda chat_id, text, **kwargs: send_telegram_screen(
+                                context.bot.send_message, chat_id, text,
+                                limit=TELEGRAM_TEXT_LIMIT,
+                                on_message=(
+                                    lambda message: (
+                                        message_refs.append(reference)
+                                        if (reference := group_message_reference(
+                                            message, chat_id
+                                        )) is not None
+                                        else None
+                                    )
+                                ) if ttl_hours is not None else None,
+                                **kwargs,
+                            ),
+                            service["group_chat_id"], prepared["text"], service,
+                            registry=registry, logger=debug,
+                        )
                 except Exception:  # noqa: BLE001
                     if ttl_hours is not None and message_refs:
                         try:
@@ -12230,10 +12248,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             )
                     debug.exception("Не удалось отправить напоминание сейчас")
                     await _answer_callback(
-                        callback, "❌ Не удалось отправить в чат служения."
+                        callback, f"⚠️ Telegram: ошибка. {max_status}" if max_status
+                        else "❌ Не удалось отправить в чат служения."
                     )
                     return
-                if ttl_hours is not None:
+                if service.get("group_chat_id") and ttl_hours is not None:
                     try:
                         try:
                             registry.capture_group_reminder_messages(
@@ -12266,17 +12285,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         await _answer_callback(
                             callback,
-                            "⚠️ Отправлено, но автоудаление не запланировано.",
+                            f"⚠️ Отправлено, но автоудаление не запланировано. {max_status}".rstrip(),
                         )
                         return
                 interaction.info(
-                    "Групповое напоминание отправлено вручную: service=%s "
-                    "reminder=%s actor=%s", service_id, reminder_id, actor_id,
+                    "Ручная отправка напоминания: service=%s reminder=%s actor=%s telegram=%s %s",
+                    service_id, reminder_id, actor_id, bool(service.get("group_chat_id")), max_status,
                 )
                 await enter_group_reminder_card(
                     callback.message, actor_id, service_id, reminder_id
                 )
-                await _answer_callback(callback, "✅ Отправлено в чат служения")
+                result_text = "✅ Отправлено в чат служения"
+                if max_status:
+                    result_text = ("Telegram: отправлено. " if service.get("group_chat_id") else "") + max_status
+                await _answer_callback(callback, result_text)
                 callback_answered = True
             elif action == "preview":
                 preview_session_id = session_id
