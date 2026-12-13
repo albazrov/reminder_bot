@@ -6865,7 +6865,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         next_format = (
             "диапазоны" if range_options else
-            "только даты" if settings["dates_only"] else "даты и задачи"
+            readiness.POLL_FORMAT_LABELS[readiness.poll_format(settings)].lower()
         )
         lines.append("📆 Дни служения: " + DAY_WINDOWS.get(window, "свои"))
         lines.append(
@@ -6881,8 +6881,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if run is not None and run["status"] == "open":
             current_options = run.get("options") or []
             current_range = any("window" in option for option in current_options)
-            current_dates_only = any(
-                option.get("date_only") for option in current_options
+            current_format = (
+                "plain" if any(option.get("hide_task_names") for option in current_options) else
+                "dates" if any(option.get("date_only") for option in current_options) else "tasks"
             )
             lines.append(
                 "🗳 Наоборот в текущем опросе: " + (
@@ -6894,7 +6895,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines.append(
                 "📋 Варианты текущего опроса: "
                 + ("диапазоны" if current_range else
-                   "только даты" if current_dates_only else "даты и задачи")
+                   readiness.POLL_FORMAT_LABELS[current_format].lower())
             )
             lines.append(
                 "⚙️ Следующий опрос: «Наоборот» "
@@ -7539,23 +7540,37 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
-    async def show_plan_dates(
-        message: Message, service_id: str, plan: dict,
-    ) -> None:
+    def period_buttons(buttons, kinds):
+        if all(kind == "date" for kind in kinds):
+            return [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+        return [[button] for button in buttons]
+
+    def period_prompt(kinds):
+        kinds = set(kinds)
+        if kinds == {"date"}:
+            return "дату"
+        if kinds == {"week"}:
+            return "неделю"
+        return "дату или период" if "date" in kinds else "период"
+
+    async def show_plan_dates(message: Message, service: dict, plan: dict) -> None:
+        service_id = service["id"]
         month_arg = plan["month"].replace("-", "")
-        buttons = []
+        people = {p["key"]: p for p in service_registry().readiness_people(service_id)}
+        gaps = schedule_plan.gaps(plan)
+        buttons, kinds = [], []
         for index, day in enumerate(plan["dates"]):
+            kind, label = schedule_plan.plan_period(plan, day, people)
+            kinds.append(kind)
             short = date.fromisoformat(day).strftime("%d.%m")
-            mark = "⚠️ " if any(
-                gap.startswith(f"⚠️ {short} ") for gap in schedule_plan.gaps(plan)
-            ) else ""
+            mark = "⚠️ " if any(gap.startswith(f"⚠️ {short} ") for gap in gaps) else ""
             buttons.append(readiness_button(
-                f"{mark}🗓 {short}", "pdate", service_id, plan_arg(plan, index)
+                f"{mark}🗓 {label}", "pdate", service_id, plan_arg(plan, index)
             ))
-        rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+        rows = period_buttons(buttons, kinds)
         rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
         await _send_dialog(
-            message, "✏️ Изменить график — выберите дату.",
+            message, f"✏️ {service_label(service)} › График › Изменить\nВыберите {period_prompt(kinds)}.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -7566,6 +7581,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         message: Message, actor_id: int, service_id: str, plan: dict, day_index: int,
         names: dict[str, str],
     ) -> None:
+        service = service_by_id(service_registry(), service_id)
         month_arg = plan["month"].replace("-", "")
         day = plan["dates"][day_index]
         buttons = []
@@ -7623,6 +7639,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 plan, summary, by_key, person, day, task,
             ),
         )
+        period = schedule_plan.plan_period(plan, day, by_key)[1]
+        lines.insert(0, f"✏️ {service_label(service)} › График › Изменить › {period}")
         if any("*" in line or "°" in line for line in lines):
             lines += ["", "* — не ответил; ° — дата не отмечена в опросе."]
         await _send_dialog(
@@ -7895,6 +7913,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         if notice:
             lines = [notice, ""] + lines
+        people = {person["key"]: person for person in summary.people}
+        period = schedule_plan.plan_period(plan, day, people)[1]
+        lines.insert(0, f"✏️ {service_label(service)} › График › Изменить › {period}")
         if back_text is not None:
             rows.append([readiness_button(
                 back_text, back_action, service["id"], back_arg,
@@ -7960,7 +7981,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             task_day = task.get("default_day")
         if task_day is None:
             task_day = 0
-        title = f"✏️ {service_label(service)} › График › {date.fromisoformat(day):%d.%m}"
+        period = schedule_plan.plan_period(plan, day, by_key)[1]
+        title = f"✏️ {service_label(service)} › График › Изменить › {period}"
         if not implicit:
             title += f" › {task['name']}"
         lines = [
@@ -8821,15 +8843,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_plan(callback.message, service, run, plan, notice)
             return
         elif action == "pedit":
-            await show_plan_dates(callback.message, service_id, plan)
+            await show_plan_dates(callback.message, service, plan)
         elif action == "pdayhelp" and len(parts) == 2 and parts[1].isdigit() and (
             int(parts[1]) < len(plan["dates"])
         ):
             day_index = int(parts[1])
-            day = date.fromisoformat(plan["dates"][day_index])
+            people = {p["key"]: p for p in registry.readiness_people(service_id)}
+            period = schedule_plan.plan_period(plan, plan["dates"][day_index], people)[1]
             await _send_dialog(
                 callback.message,
-                f"❓ {service_label(service)} › График › {day:%d.%m} › Справка\n\n"
+                f"❓ {service_label(service)} › График › Изменить › {period} › Справка\n\n"
                 "Нажмите название задачи, чтобы изменить её участников отдельно.\n\n"
                 "🗑 Удалить — выберите номера участников: они будут сняты "
                 "со всех задач этого дня.\n\n"
@@ -9923,24 +9946,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _send_dialog(
                     callback.message,
                     f"📋 {service_label(service)} › График › Опрос › Варианты\n\n"
-                    "«Даты и задачи» — отдельный ответ для каждой даты и задачи.\n\n"
-                    "«Только даты» — один ответ на фактическую дату с "
-                    "перечнем задач. Выбор "
-                    "означает готовность ко всем доступным вам задачам в этот "
-                    "день. Задачи в разные дни остаются разными датами.\n\n"
+                    "«Только даты» — один ответ на дату, без названий задач.\n"
+                    "«Даты + задачи» — один ответ на дату с перечнем задач.\n"
+                    "«Даты и задачи отдельно» — отдельный ответ на каждую пару "
+                    "даты и задачи.\n\n"
+                    "В первых двух вариантах выбор даты означает готовность "
+                    "ко всем доступным вам задачам в этот день.\n\n"
                     "Настройка действует на следующий запуск. Уже отправленный "
                     "опрос и его ответы не меняются.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [readiness_button(
-                            ("✅ " if not settings["dates_only"] else "")
-                            + "Даты и задачи", "fmt", service_id, "tasks",
-                        )],
-                        [readiness_button(
-                            ("✅ " if settings["dates_only"] else "")
-                            + "Только даты", "fmt", service_id, "dates",
-                        )],
-                        [readiness_button("⬅️ К опросу", "open", service_id)],
-                    ]),
+                            ("✅ " if mode == readiness.poll_format(settings) else "")
+                            + label, "fmt", service_id, mode,
+                        )] for mode, label in readiness.POLL_FORMAT_LABELS.items()
+                    ] + [[readiness_button("⬅️ К опросу", "open", service_id)]]),
                     _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                 )
                 await _answer_callback(callback)
@@ -9951,16 +9970,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ):
                     await _answer_callback(callback, "⚠️ Формат изменился — откройте варианты заново")
                     return
-                if arg not in {"dates", "tasks"}:
+                if arg not in readiness.POLL_FORMAT_LABELS:
                     await _answer_callback(callback, "⚠️ Неизвестный формат")
                     return
                 registry.set_readiness_settings(
-                    actor_id, service_id, dates_only=arg == "dates",
+                    actor_id, service_id, dates_only=arg != "tasks",
+                    hide_poll_task_names=arg == "plain",
                 )
-                notice = (
-                    "✅ Варианты: только даты" if arg == "dates"
-                    else "✅ Варианты: даты и задачи"
-                )
+                notice = "✅ Варианты: " + readiness.POLL_FORMAT_LABELS[arg].lower()
             elif action == "help":
                 await _send_dialog(
                     callback.message,
@@ -16648,40 +16665,71 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         ]
 
-    def replace_weeks(events: list, service_id: str) -> list[dict]:
-        """События окна замен по неделям (воскресенье — правая граница;
-        задача со своим днём — в неделе своего воскресенья), только недели
-        с назначениями."""
+    def replace_weeks(events: list, service_id: str, range_cache: dict) -> list[dict]:
         registry = service_registry()
-        own = {
-            task["name"]: task["day"]
-            for task in registry.plan_tasks(service_id)
-            if task.get("day") is not None
-        }
-        # Событие не в воскресенье (доп. суббота) — в неделю своего
-        # воскресенья, вместе с ним.
-        weeks: dict = {}
-        for block in schedule_plan.week_events(events, own):
-            day = block["date"]
-            sunday = day + timedelta(days=(6 - day.weekday()) % 7)
-            week = weeks.setdefault(sunday, {
-                "date": sunday, "assignments": [], "days": {}, "moments": [],
-            })
-            week["assignments"] += block["assignments"]
-            week["moments"] += block["moments"]
-        return [
-            weeks[sunday] for sunday in sorted(weeks)
-            if week_items(weeks[sunday], service_id)
-        ]
+        own = {task["name"]: task["day"] for task in registry.plan_tasks(service_id)
+               if task.get("day") is not None}
 
-    def week_title(block: dict) -> str:
-        """«44 нед. 26.10–01.11» — номер недели по ISO (как в календарях
-        телефонов)."""
-        monday = block["date"] - timedelta(days=6)
-        end = max([block["date"], *block["moments"]])
+        def range_roles(sunday):
+            if sunday not in range_cache:
+                snapshot = schedule_plan.approved_range_week(registry, service_id, sunday)
+                mapped = {}
+                if snapshot:
+                    window, task, _ = snapshot
+                    interval = tuple(sunday + timedelta(days=n) for n in window)
+                    roles = schedule_plan.range_assignment_roles(registry, service_id, sunday, snapshot)
+                    for (moment, name), flags in roles.items():
+                        mapped[moment, task, name] = {
+                            (moment, moment) if fixed else interval for fixed in flags
+                        }
+                range_cache[sunday] = mapped
+            return range_cache[sunday]
+
+        weeks = {}
+        for group in schedule_plan.week_events(events, own):
+            day = group["date"]
+            anchor = day + timedelta(days=(6 - day.weekday()) % 7)
+            for item, moment in zip(group["assignments"], group["moments"]):
+                if item.is_informational or not item.name:
+                    continue
+                key = (moment, item.task, item.name)
+                sunday = anchor
+                spans = range_roles(sunday).get(key)
+                if spans is None and moment.weekday() != 6:
+                    # Окно после воскресенья попадает в следующую календарную неделю.
+                    previous = moment - timedelta(days=moment.weekday() + 1)
+                    spans = range_roles(previous).get(key)
+                    if spans:
+                        sunday = previous
+                block = weeks.setdefault(sunday, {
+                    "date": sunday, "assignments": [], "moments": [], "spans": {},
+                })
+                block["assignments"].append(item)
+                block["moments"].append(moment)
+                block["spans"][key] = spans or {(moment, moment)}
+        for sunday, block in weeks.items():
+            spans = set().union(*block["spans"].values())
+            block["kind"], block["title"] = schedule_plan.period_label(sunday, spans)
+        return [weeks[sunday] for sunday in sorted(weeks)]
+
+    def replace_period(block, day, task, names):
+        spans = set().union(*(block["spans"][day, task, name] for name in names))
+        labels = [
+            f"{_WEEKDAYS[start.weekday()]} {start:%d.%m}" if start == end
+            else f"{start:%d.%m}–{end:%d.%m}"
+            for start, end in sorted(spans)
+        ]
+        return " / ".join(labels)
+
+    def replace_path(pending):
         return (
-            f"{monday.isocalendar().week} нед. {monday:%d.%m}–{end:%d.%m}"
+            f"🔁 {pending['label']} › График › Замены › {pending['week']['title']}"
+            f" › {pending['task']}"
         )
+
+    def selected_replace_period(pending):
+        names = [pending["old_name"]] if pending.get("old_name") else pending["task_people"]
+        return replace_period(pending["week"], pending["event"].event_date, pending["task"], names)
 
     def week_items(block: dict, service_id: str) -> list[tuple]:
         """Задачи недели по порядку дней: (день, задача, люди)."""
@@ -16703,12 +16751,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ]
 
     def replace_day_groups(
-        items: list[tuple],
-    ) -> list[tuple[date, list[tuple]]]:
-        days: list[tuple[date, list[tuple]]] = []
+        block: dict, items: list[tuple],
+    ) -> list[tuple[str, list[tuple]]]:
+        days = []
         for day, task, names in items:
-            if not days or days[-1][0] != day:
-                days.append((day, []))
+            label = replace_period(block, day, task, names)
+            if not days or days[-1][0] != label:
+                days.append((label, []))
             days[-1][1].append((task, names))
         return days
 
@@ -16738,13 +16787,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 lines.append("")
             first_week = False
             mark = "▶️" if block["date"] == sunday else "🗓"
-            lines.append(f"{mark} {week_title(block)}")
+            lines.append(f"{mark} {block['title']}")
             for day_index, (day, tasks) in enumerate(
-                replace_day_groups(week_items(block, pending["service_id"]))
+                replace_day_groups(block, week_items(block, pending["service_id"]))
             ):
                 if day_index:
                     lines.append("")
-                lines.append(f"   {_WEEKDAYS[day.weekday()]} {day:%d.%m}:")
+                lines.append(f"   {day}:")
                 lines.extend(
                     f"      {task_emoji(task)} {task}: {', '.join(names)}"
                     for task, names in tasks
@@ -16753,9 +16802,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     def replace_bottom(pending: dict, back: str = "week") -> list:
         """Нижний ряд экранов замены: к неделе (к неделям) и к графику."""
+        kind = pending["week"]["kind"]
+        label = {"date": "К дате", "range": "К периоду", "week": "К неделе"}[kind]
+        if back != "week":
+            kinds = {block["kind"] for block in pending["weeks"]}
+            label = "К датам" if kinds == {"date"} else "К неделям" if kinds == {"week"} else "К периодам"
         return [
             replace_button(
-                "⬅️ К неделе" if back == "week" else "⬅️ К неделям",
+                f"⬅️ {label}",
                 pending, "weekback" if back == "week" else "dates",
             ),
             replace_button("📅 К графику", pending, "graph"),
@@ -16805,18 +16859,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if event.service_id == service_id
                 and month_start <= event.event_date <= replace_window_end()
             ]
+            range_cache = {}
+            weeks = replace_weeks(events, service_id, range_cache)
+            month_weeks = replace_weeks(month_events, service_id, range_cache)
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             debug.exception("Не удалось загрузить график для замены")
             events = None
-            month_events = []
+            weeks, month_weeks = [], []
         pending = {
             "operation": "service_replace",
             "service_id": service_id,
             "session_id": secrets.token_urlsafe(9),
             "step": "replace_date",
             "events": events or [],
-            "weeks": replace_weeks(events or [], service_id),
-            "month_weeks": replace_weeks(month_events, service_id),
+            "weeks": weeks,
+            "month_weeks": month_weeks,
             "label": service_label(service),
         }
         pending_inputs[actor_id] = pending
@@ -16836,22 +16893,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 f"{title}\n⚪ В этом и следующем месяце назначений в графике "
                 "нет."
             )
-        elif notice:
-            text = (
-                f"{title}\n\n{notice}\n\n"
-                "ℹ️ Выберите неделю, затем задачу — замена действует только "
-                "на её дату."
-            )
         else:
-            text = (
-                f"{title}\n"
-                "ℹ️ Выберите неделю, затем задачу — замена действует только "
-                "на её дату."
-            )
-        rows = [
-            [replace_button(f"🗓 {week_title(block)}", pending, "week", index)]
+            prompt = period_prompt(block["kind"] for block in pending["weeks"])
+            text = "\n".join(filter(None, [title, notice, f"Выберите {prompt}, затем задачу."]))
+        buttons = [
+            replace_button(f"🗓 {block['title']}", pending, "week", index)
             for index, block in enumerate(pending["weeks"])
         ]
+        rows = period_buttons(buttons, [block["kind"] for block in pending["weeks"]])
         rows.append([replace_button("📅 К графику", pending, "graph")])
         await send_replace_screen(message, text, rows)
 
@@ -16863,19 +16912,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         pending["step"] = "replace_week"
         for key in ("event", "task", "old_name", "task_people", "substitute"):
             pending.pop(key, None)
-        lines = [f"🔁 {pending['label']} › График › Замены"]
+        lines = [f"🔁 {pending['label']} › График › Замены › {pending['week']['title']}"]
         if notice:
             lines.extend(["", notice])
         lines.extend([
             "",
             replace_month_text(pending),
             "",
-            f"Неделя {week_title(pending['week'])}:",
+            f"{pending['week']['title']}:",
         ])
-        for day_index, (day, tasks) in enumerate(replace_day_groups(items)):
+        for day_index, (day, tasks) in enumerate(replace_day_groups(pending["week"], items)):
             if day_index:
                 lines.append("")
-            lines.append(f"   {_WEEKDAYS[day.weekday()]} {day:%d.%m}:")
+            lines.append(f"   {day}:")
             lines.extend(
                 f"      {task_emoji(task)} {task} — {', '.join(names)}"
                 for task, names in tasks
@@ -16883,17 +16932,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         lines.extend(["", "ℹ️ Выберите задачу."])
         rows = [
             [replace_button(
-                f"{task_emoji(task)} {task} · {_WEEKDAYS[day.weekday()]} "
-                f"{day:%d.%m}"[:60],
+                f"{task_emoji(task)} {task} · {replace_period(pending['week'], day, task, names)}"[:60],
                 pending, "item", index,
             )]
-            for index, (day, task, _names) in enumerate(items)
+            for index, (day, task, names) in enumerate(items)
         ]
         rows.append(replace_bottom(pending, back="weeks"))
         await send_replace_screen(message, "\n".join(lines), rows)
 
     async def show_replace_task_people(message: Message, pending: dict) -> None:
         """В задаче несколько человек — кого заменить."""
+        pending.pop("old_name", None)
         pending["step"] = "replace_person"
         rows = [
             [replace_button(f"👤 {name}", pending, "person", index)]
@@ -16902,9 +16951,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         rows.append(replace_bottom(pending))
         await send_replace_screen(
             message,
-            f"🔁 Замены · {pending['label']}\n\n"
+            f"{replace_path(pending)}\n\n"
             f"{replace_month_text(pending)}\n\n"
-            f"«{pending['task']}» · {pending['event'].event_date:%d.%m.%Y}"
+            f"«{pending['task']}» · {selected_replace_period(pending)}"
             "\n\nℹ️ Кого нужно заменить?",
             rows,
         )
@@ -16954,10 +17003,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             rows.append([replace_button("⬅️ К людям", pending, "people")])
         rows.append(replace_bottom(pending))
         text = (
-            f"🔁 Замены · {pending['label']}\n\n"
+            f"{replace_path(pending)}\n\n"
             f"{replace_month_text(pending)}\n\n"
             f"«{pending['task']}» · "
-            f"{pending['event'].event_date:%d.%m.%Y}\n"
+            f"{selected_replace_period(pending)}\n"
             f"Вместо: {pending['old_name']}\n\n"
             + (
                 "ℹ️ Выберите, кто заменит (люди служения с этой задачей; ⚪ — "
@@ -16979,10 +17028,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         rows.append(replace_bottom(pending))
         await send_replace_screen(
             message,
-            f"🔁 Замены · {pending['label']}\n\n"
+            f"{replace_path(pending)}\n\n"
             f"{replace_month_text(pending)}\n\n"
             f"Подтвердите замену\n"
-            f"🗓 {pending['event'].event_date:%d.%m.%Y} · "
+            f"🗓 {selected_replace_period(pending)} · "
             f"«{pending['task']}»\n"
             f"{pending['old_name']} → "
             f"{person_label(substitute['name'], substitute.get('username'))}"
@@ -17014,7 +17063,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )],
                 [KeyboardButton(text=CONTACT_BACK_TEXT)],
                 [
-                    KeyboardButton(text="⬅️ К неделе"),
+                    KeyboardButton(text=replace_bottom(pending)[0].text),
                     KeyboardButton(text="📅 К графику"),
                 ],
             ],
@@ -17023,7 +17072,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         await _send_dialog(
             message,
-            f"🔁 Замены · {pending['label']}\n\n"
+            f"{replace_path(pending)}\n\n"
             f"{replace_month_text(pending)}\n\n"
             f"Нажмите кнопку и выберите, кто заменит {pending['old_name']} "
             f"(«{pending['task']}»). «{CONTACT_BACK_TEXT}» — вернуться к "
@@ -17111,6 +17160,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             except (ValueError, IndexError):
                 return None
 
+        step = pending.get("step")
+        selected = bool(pending.get("old_name"))
         message = callback.message
         if action in {"graph", "card"}:
             # «📅 К графику» — раздел «📅 График» (замены теперь там).
@@ -17147,27 +17198,27 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_replace_candidates(message, actor_id, pending)
             else:
                 await show_replace_task_people(message, pending)
-        elif action == "people" and "task" in pending:
+        elif action == "people" and step == "replace_candidate":
             await show_replace_task_people(message, pending)
-        elif action == "person" and "task" in pending:
+        elif action == "person" and step == "replace_person":
             name = pick(pending.get("task_people", []), arg)
             if name is None:
                 await _answer_callback(callback, "⚠️ Выбор устарел.")
                 return
             pending["old_name"] = name
             await show_replace_candidates(message, actor_id, pending)
-        elif action == "candidates" and "task" in pending:
+        elif action == "candidates" and step == "replace_confirm" and selected:
             await show_replace_candidates(message, actor_id, pending)
-        elif action == "pick" and "task" in pending:
+        elif action == "pick" and step == "replace_candidate" and selected:
             candidate = pick(pending.get("candidates", []), arg)
             if candidate is None:
                 await _answer_callback(callback, "⚠️ Выбор устарел.")
                 return
             pending["substitute"] = dict(candidate)
             await show_replace_confirm(message, pending)
-        elif action == "tg" and "task" in pending:
+        elif action == "tg" and step == "replace_candidate" and selected:
             await ask_replace_telegram_user(message, actor_id, pending)
-        elif action == "confirm" and pending.get("step") == "replace_confirm":
+        elif action == "confirm" and step == "replace_confirm" and selected:
             substitute = pending["substitute"]
             event = pending["event"]
             # Повторное нажатие во время назначения не дублирует замену.
@@ -18025,7 +18076,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         if pending.get("operation") == "service_replace":
             if pending.get("step") == "await_user":
-                if message.text == "⬅️ К неделе":
+                if message.text in {"⬅️ К дате", "⬅️ К неделе", "⬅️ К периоду"}:
                     await message.answer(
                         "Выбор отменён.", reply_markup=ReplyKeyboardRemove()
                     )

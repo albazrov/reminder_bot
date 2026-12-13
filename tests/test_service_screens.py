@@ -497,7 +497,7 @@ class ServiceScreensTest(unittest.TestCase):
                 if b.callback_data.startswith("rdy:ptask:") and "Микшер" in b.text
             ))
             text = self.text(slot)
-            self.assertIn("ЗВУК › График › 15.11 › Микшер", text)
+            self.assertIn("ЗВУК › График › Изменить › 46 нед. 09.11–15.11 › Микшер", text)
             self.assertIn('<a href="tg://user?id=3001">Анна</a> (сб 14.11)', text)
             labels = [b.text for b in self.buttons(slot)]
             self.assertTrue(any("Дмитрий" in label for label in labels))
@@ -617,7 +617,7 @@ class ServiceScreensTest(unittest.TestCase):
                 newer = await self.press("rdy:pedit:sound:202611")
                 release.set()
                 stale = await old
-            self.assertIn("выберите дату", self.text(newer))
+            self.assertIn("Выберите дату", self.text(newer))
             stale.message.answer.assert_not_awaited()
 
         asyncio.run(run())
@@ -1356,7 +1356,7 @@ class ServiceScreensTest(unittest.TestCase):
                 newer = await self.press("rdy:pedit:sound:202611")
                 release.set()
                 old = await old_task
-            self.assertIn("выберите дату", self.text(newer))
+            self.assertIn("Выберите дату", self.text(newer))
             old.message.answer.assert_not_awaited()
 
         asyncio.run(run())
@@ -1711,7 +1711,10 @@ class ServiceScreensTest(unittest.TestCase):
             day_button = next(
                 b for b in self.buttons(dates) if b.callback_data.startswith("rdy:pdate:")
             )
+            self.assertIn("КУХНЯ › График › Изменить", self.text(dates))
+            self.assertEqual(day_button.text, "🗓 22.11")
             day = await self.press(day_button.callback_data)
+            self.assertIn("КУХНЯ › График › Изменить › 22.11", self.text(day))
             choices = [
                 b for b in self.buttons(day) if b.callback_data.startswith("rdy:ptask:")
             ]

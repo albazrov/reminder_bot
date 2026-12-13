@@ -710,8 +710,8 @@ class DirectChangeTest(HandlersTest):
             ))
             await self._handler("on_service_selected")(card)
             weeks = card.message
-            self.assertIn("Выберите неделю", weeks.answer.await_args.args[0])
-            week = await self._press(weeks, "нед.")
+            self.assertIn("Выберите дату", weeks.answer.await_args.args[0])
+            week = await self._press(weeks, f"🗓 {self.day:%d.%m}")
             text = week.answer.await_args.args[0]
             self.assertIn("📋 График на", text)
             self.assertIn(f"{self.day:%d.%m}:", text)
@@ -722,11 +722,21 @@ class DirectChangeTest(HandlersTest):
                 week.answer.await_args.kwargs["reply_markup"].inline_keyboard
                 for item in row
             ]
-            self.assertEqual(labels[-2:], ["⬅️ К неделям", "📅 К графику"])
+            self.assertEqual(labels[-2:], ["⬅️ К датам", "📅 К графику"])
             # В задаче двое — выбор, кого заменить.
             people = await self._press(week, "спевка ·")
             self.assertIn("Кого нужно заменить", people.answer.await_args.args[0])
-            back = await self._press(people, "К неделе")
+            previous = await self._press(people, "Вера")
+            people = await self._press(previous, "К людям")
+            markup = previous.answer.await_args.kwargs["reply_markup"]
+            button = next(b for row in markup.inline_keyboard for b in row if ":tg:" in b.callback_data)
+            for action in ("tg", "pick", "candidates", "confirm"):
+                callback = self._callback(button)
+                callback.data = button.callback_data.replace(":tg:", f":{action}:")
+                await self._handler("on_replace_action")(callback)
+                self.assertIn("устарел", callback.answer.await_args.args[0])
+                callback.message.answer.assert_not_awaited()
+            back = await self._press(people, "К дате")
             candidates = await self._press(back, "сборка ·")
             labels = [
                 item.text for row in
@@ -735,7 +745,7 @@ class DirectChangeTest(HandlersTest):
             ]
             self.assertIn("✅ Борис", labels)
             self.assertIn("👤 Выбрать пользователя Telegram", labels)
-            self.assertEqual(labels[-2:], ["⬅️ К неделе", "📅 К графику"])
+            self.assertEqual(labels[-2:], ["⬅️ К дате", "📅 К графику"])
             self.assertIn("📋 График на", candidates.answer.await_args.args[0])
             self.assertIn(
                 "Вместо: Алексей\n\nℹ️",
@@ -753,7 +763,7 @@ class DirectChangeTest(HandlersTest):
             ].inline_keyboard
             self.assertEqual(
                 [button.text for button in confirm_rows[-1]],
-                ["⬅️ К неделе", "📅 К графику"],
+                ["⬅️ К дате", "📅 К графику"],
             )
             result = await self._press(confirm, "Назначить")
             # После замены — снова неделя, с отметкой.
@@ -761,11 +771,34 @@ class DirectChangeTest(HandlersTest):
             self.assertIn("✅ Замена назначена", text)
             self.assertIn("\n\n✅ Замена назначена", text)
             self.assertIn("\n\n📋 График на", text)
-            self.assertIn("Неделя", text)
+            self.assertIn(f"› Замены › {self.day:%d.%m}", text)
             row = self.registry.list_replacements("sound", self.day.isoformat())[0]
             self.assertEqual((row["task"], row["new_name"]), ("сборка", "Борис"))
 
         asyncio.run(run())
+
+    def test_flexible_assignment_shows_approved_window_after_sunday(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+        today = datetime.now(TZ).date()
+        sunday = today + timedelta(days=(6 - today.weekday()) % 7)
+        start, end = sunday + timedelta(days=1), sunday + timedelta(days=3)
+        self.events[:] = [ServiceEvent("sound", start, (ServiceAssignment("сборка", "Алексей"),))]
+        label = f"{start:%d.%m}–{end:%d.%m}"
+
+        async def run():
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            detail = await self._press(card.message, f"🗓 {label}")
+            self.assertIn(f"› Замены › {label}", detail.answer.await_args.args[0])
+            selected = await self._press(detail, f"сборка · {label}")
+            self.assertIn(f"«сборка» · {label}", selected.answer.await_args.args[0])
+
+        with patch("bot.schedule_plan.approved_range_week",
+                   side_effect=lambda registry, service, anchor: (
+                       ((1, 3), "сборка", {}) if anchor == sunday else None
+                   )), patch("bot.schedule_plan.range_assignment_roles",
+                             return_value={(start, "Алексей"): (False,)}):
+            asyncio.run(run())
 
     def test_saturday_event_joins_its_week(self):
         """Доп. событие в субботу — в одной неделе со своим воскресеньем."""
@@ -815,7 +848,7 @@ class DirectChangeTest(HandlersTest):
                 callback_data="service:service_replace:sound"
             ))
             await self._handler("on_service_selected")(card)
-            week = await self._press(card.message, "нед.")
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
             candidates = await self._press(week, "сборка ·")
             rows = candidates.answer.await_args.kwargs[
                 "reply_markup"
@@ -823,14 +856,14 @@ class DirectChangeTest(HandlersTest):
             labels = [item.text for row in rows for item in row]
             self.assertLessEqual(len(labels), 100)
             self.assertTrue(any("Далее" in label for label in labels))
-            self.assertIn("⬅️ К неделе", labels)
+            self.assertIn("⬅️ К дате", labels)
             self.assertIn("📅 К графику", labels)
             self.assertIn("👤 Выбрать пользователя Telegram", labels)
             # Листание выше выхода с экрана.
             nav = next(i for i, row in enumerate(rows)
                        if any("Далее" in item.text for item in row))
             back = next(i for i, row in enumerate(rows)
-                        if any(item.text == "⬅️ К неделе" for item in row))
+                        if any(item.text == "⬅️ К дате" for item in row))
             self.assertLess(nav, back)
             first_page_candidates = {
                 item.text for row in rows for item in row
@@ -863,7 +896,7 @@ class DirectChangeTest(HandlersTest):
                 callback_data="service:service_replace:sound"
             ))
             await self._handler("on_service_selected")(card)
-            week = await self._press(card.message, "нед.")
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
             candidates = await self._press(week, "сборка ·")
             picker = await self._press(candidates, "Выбрать пользователя Telegram")
 
@@ -871,7 +904,7 @@ class DirectChangeTest(HandlersTest):
             keyboard = picker.answer.await_args.kwargs["reply_markup"].keyboard
             self.assertEqual(
                 [button.text for button in keyboard[-1]],
-                ["⬅️ К неделе", "📅 К графику"],
+                ["⬅️ К дате", "📅 К графику"],
             )
 
         asyncio.run(run())
@@ -902,7 +935,7 @@ class DirectChangeTest(HandlersTest):
                 for item in row
             ]
             self.assertFalse(any(f"–{past:%d.%m}" in l for l in labels))
-            week = await self._press(card.message, "нед.")
+            week = await self._press(card.message, f"🗓 {sunday:%d.%m}")
             self.assertIn("Прошлый", week.answer.await_args.args[0])
             self.assertNotIn(
                 "Прошлый",
@@ -949,7 +982,7 @@ class DirectChangeTest(HandlersTest):
                 callback_data="service:service_replace:sound"
             ))
             await self._handler("on_service_selected")(card)
-            week = await self._press(card.message, "нед.")
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
             candidates = await self._press(week, "сборка ·")
             confirm = await self._press(candidates, "Борис")
             # Пока экран открыт, замену назначили иначе.

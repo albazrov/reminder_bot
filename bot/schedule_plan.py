@@ -502,6 +502,34 @@ def slot_offset(plan: dict, person: dict | None, day: str,
     )
 
 
+def period_label(sunday: date, spans: set[tuple[date, date]]) -> tuple[str, str]:
+    """Тип и подпись периода выбора по фактическим срокам задач."""
+    if len(spans) == 1:
+        start, end = next(iter(spans))
+        if start == end:
+            return "date", f"{start:%d.%m}"
+        return "range", f"{start:%d.%m}–{end:%d.%m}"
+    monday = sunday - timedelta(days=sunday.weekday())
+    end = max([sunday, *(end for _, end in spans)])
+    return "week", f"{sunday.isocalendar().week} нед. {monday:%d.%m}–{end:%d.%m}"
+
+
+def plan_period(plan: dict, day: str, people: dict) -> tuple[str, str]:
+    sunday = date.fromisoformat(day)
+    spans = set()
+    for task in plan["tasks"]:
+        name = task["name"]
+        for key in slot_people(plan, day, name) or [None]:
+            offset = specified_slot_offset(plan, people.get(key) or {"key": key}, day, name)
+            if offset is None:
+                default = task.get("default_day") or 0
+                start, end = task.get("window") or (default, default)
+            else:
+                start = end = offset
+            spans.add((sunday + timedelta(days=start), sunday + timedelta(days=end)))
+    return period_label(sunday, spans or {(sunday, sunday)})
+
+
 def _selected_slot(summary: Summary, key: str, day: str, task: str,
                    service_day: date) -> bool:
     available = summary.available.get(key, ())
