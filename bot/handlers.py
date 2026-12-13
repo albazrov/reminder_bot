@@ -14408,14 +14408,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ):
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
+        actor_id = callback.from_user.id
+        original_pending = pending_inputs.get(actor_id)
+
+        def owns_screen():
+            return (nav_state.get(actor_id) or {}).get("screen") == current_screen
+
         if refreshed_service is not None:
             refreshed_cards.pop(refreshed_service)
-        if callback.from_user.id in pending_inputs:
-            await clean_and_clear_pending_actor(callback.from_user.id)
-            if refreshed_service is not None:
-                await clean_previous_menu(callback.message, debug)
-        else:
+        if original_pending is not None:
+            cleared = await clean_and_clear_pending_actor(
+                actor_id, owns_screen=lambda: owns_screen() and pending_inputs.get(actor_id) is original_pending,
+            )
+            if not cleared:
+                await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
+                return
+        if original_pending is None or refreshed_service is not None:
             await clean_previous_menu(callback.message, debug)
+        if not owns_screen() or actor_id in pending_inputs:
+            await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
+            return
         if operation == "back_to_services":
             registry = service_registry()
             if registry is None:
@@ -14618,6 +14630,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                 else:
                     async with readiness.service_lock(service_id):
+                        if not owns_screen() or actor_id in pending_inputs:
+                            await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
+                            return
                         registry.confirm_max_link(actor_id, service_id, max_confirm_token)
                     await show_group_chat_settings(
                         callback.message, actor_id, service, "Чат MAX заменён.",
