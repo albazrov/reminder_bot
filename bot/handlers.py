@@ -17165,6 +17165,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             except (ValueError, IndexError):
                 return None
 
+        step = pending.get("step")
+        selected = bool(pending.get("old_name"))
         message = callback.message
         if action in {"graph", "card"}:
             # «📅 К графику» — раздел «📅 График» (замены теперь там).
@@ -17201,27 +17203,27 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_replace_candidates(message, actor_id, pending)
             else:
                 await show_replace_task_people(message, pending)
-        elif action == "people" and "task" in pending:
+        elif action == "people" and step == "replace_candidate":
             await show_replace_task_people(message, pending)
-        elif action == "person" and "task" in pending:
+        elif action == "person" and step == "replace_person":
             name = pick(pending.get("task_people", []), arg)
             if name is None:
                 await _answer_callback(callback, "⚠️ Выбор устарел.")
                 return
             pending["old_name"] = name
             await show_replace_candidates(message, actor_id, pending)
-        elif action == "candidates" and "task" in pending:
+        elif action == "candidates" and step == "replace_confirm" and selected:
             await show_replace_candidates(message, actor_id, pending)
-        elif action == "pick" and "task" in pending:
+        elif action == "pick" and step == "replace_candidate" and selected:
             candidate = pick(pending.get("candidates", []), arg)
             if candidate is None:
                 await _answer_callback(callback, "⚠️ Выбор устарел.")
                 return
             pending["substitute"] = dict(candidate)
             await show_replace_confirm(message, pending)
-        elif action == "tg" and "task" in pending:
+        elif action == "tg" and step == "replace_candidate" and selected:
             await ask_replace_telegram_user(message, actor_id, pending)
-        elif action == "confirm" and pending.get("step") == "replace_confirm":
+        elif action == "confirm" and step == "replace_confirm" and selected:
             substitute = pending["substitute"]
             event = pending["event"]
             # Повторное нажатие во время назначения не дублирует замену.

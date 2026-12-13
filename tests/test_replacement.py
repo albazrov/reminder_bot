@@ -726,6 +726,16 @@ class DirectChangeTest(HandlersTest):
             # В задаче двое — выбор, кого заменить.
             people = await self._press(week, "спевка ·")
             self.assertIn("Кого нужно заменить", people.answer.await_args.args[0])
+            previous = await self._press(people, "Вера")
+            people = await self._press(previous, "К людям")
+            markup = previous.answer.await_args.kwargs["reply_markup"]
+            button = next(b for row in markup.inline_keyboard for b in row if ":tg:" in b.callback_data)
+            for action in ("tg", "pick", "candidates", "confirm"):
+                callback = self._callback(button)
+                callback.data = button.callback_data.replace(":tg:", f":{action}:")
+                await self._handler("on_replace_action")(callback)
+                self.assertIn("устарел", callback.answer.await_args.args[0])
+                callback.message.answer.assert_not_awaited()
             back = await self._press(people, "К дате")
             candidates = await self._press(back, "сборка ·")
             labels = [
