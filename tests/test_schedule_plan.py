@@ -56,6 +56,16 @@ def event(day: date, *pairs: tuple[str, str]) -> ServiceEvent:
 
 
 class SchedulePlanTest(unittest.TestCase):
+    def test_edit_period_uses_assignment_day_and_flexible_window(self):
+        day = "2026-12-13"
+        task = {"name": "уборка", "window": [-2, 1]}
+        plan = {"tasks": [task], "slots": {day: {"уборка": ["a"]}}}
+        self.assertEqual(schedule_plan.plan_period(plan, day, {}), ("range", "11.12–14.12"))
+        people = {"a": {"key": "a", "day_offset": -1}}
+        self.assertEqual(schedule_plan.plan_period(plan, day, people), ("date", "12.12"))
+        plan["slots"][day]["уборка"].append("b")
+        self.assertEqual(schedule_plan.plan_period(plan, day, people), ("week", "50 нед. 07.12–14.12"))
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
