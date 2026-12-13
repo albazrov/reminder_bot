@@ -6865,7 +6865,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         next_format = (
             "диапазоны" if range_options else
-            "только даты" if settings["dates_only"] else "даты и задачи"
+            readiness.POLL_FORMAT_LABELS[readiness.poll_format(settings)].lower()
         )
         lines.append("📆 Дни служения: " + DAY_WINDOWS.get(window, "свои"))
         lines.append(
@@ -6881,8 +6881,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if run is not None and run["status"] == "open":
             current_options = run.get("options") or []
             current_range = any("window" in option for option in current_options)
-            current_dates_only = any(
-                option.get("date_only") for option in current_options
+            current_format = (
+                "plain" if any(option.get("hide_task_names") for option in current_options) else
+                "dates" if any(option.get("date_only") for option in current_options) else "tasks"
             )
             lines.append(
                 "🗳 Наоборот в текущем опросе: " + (
@@ -6894,7 +6895,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines.append(
                 "📋 Варианты текущего опроса: "
                 + ("диапазоны" if current_range else
-                   "только даты" if current_dates_only else "даты и задачи")
+                   readiness.POLL_FORMAT_LABELS[current_format].lower())
             )
             lines.append(
                 "⚙️ Следующий опрос: «Наоборот» "
@@ -9945,24 +9946,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _send_dialog(
                     callback.message,
                     f"📋 {service_label(service)} › График › Опрос › Варианты\n\n"
-                    "«Даты и задачи» — отдельный ответ для каждой даты и задачи.\n\n"
-                    "«Только даты» — один ответ на фактическую дату с "
-                    "перечнем задач. Выбор "
-                    "означает готовность ко всем доступным вам задачам в этот "
-                    "день. Задачи в разные дни остаются разными датами.\n\n"
+                    "«Только даты» — один ответ на дату, без названий задач.\n"
+                    "«Даты + задачи» — один ответ на дату с перечнем задач.\n"
+                    "«Даты и задачи отдельно» — отдельный ответ на каждую пару "
+                    "даты и задачи.\n\n"
+                    "В первых двух вариантах выбор даты означает готовность "
+                    "ко всем доступным вам задачам в этот день.\n\n"
                     "Настройка действует на следующий запуск. Уже отправленный "
                     "опрос и его ответы не меняются.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [readiness_button(
-                            ("✅ " if not settings["dates_only"] else "")
-                            + "Даты и задачи", "fmt", service_id, "tasks",
-                        )],
-                        [readiness_button(
-                            ("✅ " if settings["dates_only"] else "")
-                            + "Только даты", "fmt", service_id, "dates",
-                        )],
-                        [readiness_button("⬅️ К опросу", "open", service_id)],
-                    ]),
+                            ("✅ " if mode == readiness.poll_format(settings) else "")
+                            + label, "fmt", service_id, mode,
+                        )] for mode, label in readiness.POLL_FORMAT_LABELS.items()
+                    ] + [[readiness_button("⬅️ К опросу", "open", service_id)]]),
                     _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                 )
                 await _answer_callback(callback)
@@ -9973,16 +9970,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ):
                     await _answer_callback(callback, "⚠️ Формат изменился — откройте варианты заново")
                     return
-                if arg not in {"dates", "tasks"}:
+                if arg not in readiness.POLL_FORMAT_LABELS:
                     await _answer_callback(callback, "⚠️ Неизвестный формат")
                     return
                 registry.set_readiness_settings(
-                    actor_id, service_id, dates_only=arg == "dates",
+                    actor_id, service_id, dates_only=arg != "tasks",
+                    hide_poll_task_names=arg == "plain",
                 )
-                notice = (
-                    "✅ Варианты: только даты" if arg == "dates"
-                    else "✅ Варианты: даты и задачи"
-                )
+                notice = "✅ Варианты: " + readiness.POLL_FORMAT_LABELS[arg].lower()
             elif action == "help":
                 await _send_dialog(
                     callback.message,
