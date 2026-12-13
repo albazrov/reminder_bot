@@ -103,6 +103,88 @@ class ServiceScreensTest(unittest.TestCase):
             self.registry, 1001, "sound", self.now.date(),
         ))
 
+    def test_max_settings_issue_code_and_confirm_replacement(self):
+        import re
+
+        from bot.max_api import LINK_COMMAND
+        from tests.test_max_api import mock_max
+
+        self.registry.max_client, _, _ = mock_max()
+
+        async def run():
+            menu = await self.press("service:service_chat:sound", actor=2001)
+            self.assertEqual(
+                [button.text for button in self.buttons(menu)],
+                ["Telegram", "MAX", "⬅️ К настройкам", "? справка"],
+            )
+            self.assertIn("MAX · чат ещё не назначен", self.text(menu))
+
+            async def get_code():
+                page = await self.press("service:service_max:sound", actor=2001)
+                self.assertEqual(
+                    [button.text for button in self.buttons(page)], ["⬅️ К групповому чату"],
+                )
+                match = re.search(LINK_COMMAND.pattern, plain_text(self.text(page)))
+                self.assertIsNotNone(match)
+                return match[1]
+
+            self.registry.redeem_max_link_code(await get_code(), -9001, "Прежний чат")
+            self.registry.redeem_max_link_code(await get_code(), -9002, "Новый чат")
+            pending = self.registry.pending_max_link(2001, "sound")
+            menu = await self.press("service:service_max:sound", actor=2001, response_id=501)
+            self.assertEqual(self.registry.pending_max_link(2001, "sound"), pending)
+            self.assertIn("MAX · «Прежний чат»", self.text(menu))
+            self.assertIn("«Новый чат»", self.text(menu))
+            confirm = next(
+                button for button in self.buttons(menu) if button.text == "✅ Подтвердить замену"
+            )
+            await self.press(confirm.callback_data, actor=3001)
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+            from contextlib import asynccontextmanager
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            @asynccontextmanager
+            async def waiting_lock(_service_id):
+                entered.set()
+                await release.wait()
+                yield
+
+            with patch("bot.readiness.service_lock", waiting_lock):
+                attempt = asyncio.create_task(self.press(confirm.callback_data, actor=2001, source_id=501))
+                await asyncio.wait_for(entered.wait(), 3)
+                await self.press("service:service_chat:sound", actor=2001, response_id=502)
+                release.set()
+                stale = await attempt
+            self.assertIn("устарел", str(stale.answer.await_args))
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+            await self.press(confirm.callback_data, actor=2001, source_id=502)
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9002)
+
+        asyncio.run(run())
+
+    def test_disabled_max_service_can_be_enabled_only_by_its_admin(self):
+        async def run():
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(2001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_group_chat(1001, "sound", None, enabled=False)
+            menu = await self.press("service:service_chat:sound", actor=2001, response_id=501)
+            button = next(b for b in self.buttons(menu) if b.text == "Включить служение")
+            await self.press(button.callback_data, actor=3001)
+            self.assertFalse(self.registry.get_service("sound")["enabled"])
+            await self.press("service:service_chat:sound", actor=2001, source_id=501, response_id=502)
+            stale = await self.press(button.callback_data, actor=2001, source_id=501)
+            self.assertFalse(self.registry.get_service("sound")["enabled"])
+            stale.message.answer.assert_not_awaited()
+            menu = await self.press(button.callback_data, actor=2001, source_id=502)
+            service = self.registry.get_service("sound")
+            self.assertTrue(service["enabled"])
+            self.assertIsNone(service["group_chat_id"])
+            self.assertEqual(service["max_chat_id"], -9001)
+            self.assertNotIn("Включить служение", [b.text for b in self.buttons(menu)])
+
+        asyncio.run(run())
+
     def test_poll_card_keeps_current_range_after_settings_change(self):
         from bot import readiness
         from bot.excel_parser import RosterMember

@@ -258,17 +258,23 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 self.assertNotIn("Микшер", registry.list_user_tasks(5005, "sound"))
                 registry.save_schedule_notes(
                     key, "version-one",
-                    [["sound", day.isoformat(), "2я часть", "членское"]],
+                    [["sound", day.isoformat(), "2я часть", "членское"],
+                     ["sound", day.isoformat(), "Микшер", "примечание"]],
                 )
                 loader = AsyncMock(side_effect=AssertionError("network"))
                 with patch.object(app, "download_public", loader):
+                    saved_notes = []
                     result, found = await app._load_service_task_assignments(
                         SimpleNamespace(yandex_public_url=url), root, ZoneInfo("UTC"),
                         "sound", MagicMock(), only_date=day, registry=registry,
-                        require_approved_plan=True, return_event_found=True,
+                        require_approved_plan=True, return_event_found=True, saved_notes_out=saved_notes,
                     )
                     self.assertTrue(found)
-                    self.assertEqual(result["Микшер"]["names"], ["Алексей"])
+                    self.assertEqual(result["Микшер"]["names"], ["Алексей", "примечание"])
+                    self.assertFalse(result["Микшер"]["is_informational"])
+                    captured = app.format_informational_notes(app._service_event_assignments(saved_notes), "sound")
+                    self.assertIn("примечание", captured)
+                    self.assertEqual(captured, app._range_informational_notes(registry, url, "sound", day))
                     self.assertIn("Микшер", registry.list_user_tasks(5005, "sound"))
                     self.assertEqual(result["2я часть"]["names"], ["членское"])
                     summary = await app._load_month_summary_events(
@@ -2571,6 +2577,54 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 self.assertFalse((shm_dir / "reminder_bot_bot.pid").exists())
 
         asyncio.run(run_bot())
+
+    @NEEDS_PROC
+    def test_invalid_max_configuration_allows_telegram_startup(self):
+        from bot import app, config
+
+        async def run_bot(max_env, setting):
+            with tempfile.TemporaryDirectory() as tmp_dir, ExitStack() as stack:
+                root = Path(tmp_dir)
+                bot = SimpleNamespace(session=SimpleNamespace(close=AsyncMock()))
+                dispatcher = SimpleNamespace(start_polling=AsyncMock())
+                scheduler = MagicMock(running=True)
+                scheduler.get_jobs.return_value = []
+                logger = MagicMock()
+                stack.enter_context(patch.dict(os.environ, {
+                    "BOT_TOKEN": "test-token", "ADMIN_TG_ID": "2",
+                    "GROUP_CHAT_ID": "-1001", "TIMEZONE": "UTC",
+                    "YANDEX_PUBLIC_URL": "https://example.invalid/schedule",
+                    "MAX_BOT_TOKEN": "max-test-token", **max_env,
+                }, clear=True))
+                stack.enter_context(patch.object(config, "PROJECT_DIR", root))
+                for name, value in {
+                    "setup_loggers": (MagicMock(), logger),
+                    "service_registry_path": root / "registry.sqlite3",
+                    "load_templates": {},
+                    "Bot": bot,
+                    "Dispatcher": dispatcher,
+                    "build_scheduler": scheduler,
+                }.items():
+                    stack.enter_context(patch.object(app, name, return_value=value))
+                stack.enter_context(patch.object(app, "BackupManager", side_effect=RuntimeError))
+                stack.enter_context(patch.object(app, "register"))
+                stack.enter_context(patch.object(app, "sync_admin_commands", AsyncMock()))
+                stack.enter_context(patch.object(app, "_wait_for_telegram", AsyncMock(return_value=True)))
+                stack.enter_context(patch.object(app, "_configure_webapp_menu", AsyncMock()))
+                await app.run(SimpleNamespace(shm_dir=str(root / "shm"), log_dir=str(root / "logs")))
+
+                scheduler.start.assert_called_once()
+                dispatcher.start_polling.assert_awaited_once_with(bot, close_bot_session=False)
+                logger.error.assert_called_once()
+                self.assertIn(setting, str(logger.error.call_args.args[1]))
+
+        for max_env, setting in (
+            ({}, "MAX_WEBHOOK_SECRET"),
+            ({"MAX_WEBHOOK_SECRET": "valid-secret", "MAX_WEBHOOK_PORT": "incorrect"}, "MAX_WEBHOOK_PORT"),
+            ({"MAX_WEBHOOK_SECRET": "valid-secret", "MAX_WEBHOOK_PORT": "65536"}, "MAX_WEBHOOK_PORT"),
+        ):
+            with self.subTest(setting=setting, port=max_env.get("MAX_WEBHOOK_PORT")):
+                asyncio.run(run_bot(max_env, setting))
 
     def test_wait_for_telegram_retries_until_get_me_succeeds(self):
         from aiogram.exceptions import TelegramNetworkError, TelegramServerError

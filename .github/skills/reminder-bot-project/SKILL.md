@@ -20,21 +20,21 @@ This file is the single source for Claude Code and Codex/Copilot:
 `.agents/skills` are symlinks to it. Edit only `.github/skills/...`.
 Reply to the user in Russian; identifiers, paths and commands stay as is.
 
-## Environments: Mac (dev) vs Raspberry Pi (test, prod)
+## Environments: Mac, Raspberry Pi and Debian
 
 Detect where you are first: `uname -s` → `Darwin` = Mac dev checkout,
-`Linux` + `/home/pi` = Raspberry Pi. Below, `$PY` is the interpreter of the
+`Linux` + `/home/pi` = Raspberry Pi. The Debian host runs the bot with systemd. Below, `$PY` is the interpreter of the
 current environment.
 
-| | Mac (development) | Raspberry Pi (test / prod) |
-|---|---|---|
-| Checkout | `/Users/alex/projects/app/reminder_bot_fork`, branch `dev` | `/mnt/external_data/reminder_bot/test`; prod: `/home/pi/app/reminder_bot/prod` |
-| `$PY` | `/Users/alex/projects/.venv/bin/python` (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/home/pi/.venv/bin/python` |
-| Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | `/dev/shm/app/reminder_bot/src/.tmp` (RAM, not the SD card) |
-| Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | `/dev/shm/reminder_bot/debug/` (dir 700, files 600) |
-| Role | write code, run tests, open PRs | run the bot (test/prod); code arrives only through GitHub |
-| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `manage.sh` / cron watchdog; manual stops, restarts and deployments require an explicit request |
-| Tests | `TMPDIR=… $PY -m unittest discover -s tests -q > <tmp>/full.log 2>&1` in the background; some tests are skipped on macOS (POSIX-only) | run in the background too: a heavy foreground run can be killed (exit 137) |
+| | Mac (development) | Raspberry Pi (test and USB backup) | Debian (test, prod) |
+|---|---|---|---|
+| Checkout | `/Users/alex/projects/app/reminder_bot_fork`, branch `dev` | `/mnt/external_data/reminder_bot/test` | `/srv/reminder_bot/test`; `/srv/reminderbot-production/prod` |
+| `$PY` | `/Users/alex/projects/.venv/bin/python` (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/home/pi/.venv/bin/python` | Release-specific venv |
+| Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | `/dev/shm/app/reminder_bot/src/.tmp` (RAM, not the SD card) | Private state directories per service |
+| Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | `/dev/shm/reminder_bot/debug/` (dir 700, files 600) | Private diagnostic files only |
+| Role | write code, run tests, open PRs | run the test bot and pull prod backups; code arrives only through GitHub | Test timer and main release controller |
+| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `manage.sh` / cron watchdog; manual stops, restarts and deployments require an explicit request | `reminderbot-test.service` and `reminderbot-prod.service` |
+| Tests | `TMPDIR=… $PY -m unittest discover -s tests -q > <tmp>/full.log 2>&1` in the background; some tests are skipped on macOS (POSIX-only) | run in the background too: a heavy foreground run can be killed (exit 137) | GitHub Actions runs release tests before deployment |
 
 Mac specifics:
 
@@ -45,11 +45,11 @@ Mac specifics:
   messages.
 - Delete only temp files you created yourself.
 
-Raspberry Pi specifics:
+Deployed environments:
 
 - Test and prod have separate directories, configs, databases and tokens.
-- `.github/workflows/deploy.yml` uses the self-hosted runner
-  `[self-hosted, raspberry]` for **prod** on a push to `main`. Test hosts pull
+- On push to `main`, the GitHub-hosted prod job requests deployment on Debian
+  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Test hosts pull
   the protected `test` SHA after an authorized merge and successful push CI.
   See `docs/HOST_MIGRATION.md` for the Raspberry Pi cron and Debian timer.
 - Never edit files on the Pi by hand; fix in `dev` and ship through a PR.
@@ -66,6 +66,13 @@ Raspberry Pi specifics:
   production deployment. A successful Greptile check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
+- Before opening a `dev → test` PR, review the complete proposed diff locally.
+  Fix every confirmed finding, run the affected tests, then review the resulting
+  diff again. Repeat until a full local review has no outstanding findings.
+- Apply the same gate before every push of fixes to `dev`, including fixes
+  prompted by CodeRabbit. Push the locally reviewed revision, then obtain
+  CodeRabbit's result for that exact head SHA. If it raises new findings,
+  verify them and repeat the local fix, test, and review cycle before pushing.
 - After opening or updating a PR, check whether CodeRabbit started a review
   for the latest commit. If it did not start automatically, post
   `@coderabbitai review` as a PR comment. Verify the review ran for that commit

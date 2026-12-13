@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import replace as dataclass_replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -764,6 +764,7 @@ async def _load_service_task_assignments(
     services=None,
     issues: list[str] | None = None,
     registry: ServiceRegistry | None = None,
+    saved_notes_out: list | None = None,
     raw_out: dict | None = None,
     own_roster_only: bool = False,
     backup_manager: BackupManager | None = None,
@@ -802,7 +803,10 @@ async def _load_service_task_assignments(
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
-        events += [event for event in notes if event.service_id == service_id]
+        service_notes = [event for event in notes if event.service_id == service_id]
+        if saved_notes_out is not None:
+            saved_notes_out.extend(service_notes)
+        events += service_notes
         result = _service_event_assignments(events)
         registry.ensure_member_contacts(service_id, result)
         if raw_out is not None:
@@ -1342,6 +1346,7 @@ def _range_group_assignments(snapshot: tuple) -> dict:
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
+    *, covered=frozenset(),
 ) -> str:
     task = snapshot[1]
     roles = range_assignment_roles(registry, service_id, sunday, snapshot)
@@ -1358,16 +1363,19 @@ def _range_group_assignment_text(
             continue
         for name in names:
             for day_kind in roles[event_date, name]:
+                first, last = (event_date, event_date) if day_kind else (start, end)
+                if (service_id, task, name, first, last) in covered:
+                    continue
                 day_label = (
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
                     if day_kind else range_label
                 )
                 label = person_label(
-                    task, name, contacts_by_name, mark_unlinked=True,
+                    task, name, contacts_by_name,
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
-    return "\n".join(lines) or "⚪ Ответственные не указаны"
+    return "\n".join(lines) or ("" if covered else "⚪ Ответственные не указаны")
 
 
 def _range_report_assignments(registry, service_id: str, sunday: date) -> dict:
@@ -1762,7 +1770,7 @@ def _render_group_reminder(
                 task_assignments_text
                 if task_assignments_text is not None
                 else format_task_assignments(
-                    scoped, contacts_by_name, mark_unlinked=True,
+                    scoped, contacts_by_name,
                     display_names=display_names,
                     service_id=service["id"],
                 )
@@ -1778,9 +1786,7 @@ def _render_group_reminder(
             task_responsibles=(
                 format_task_responsibles(
                     task, task_names, contacts_by_name, display_names=display_names,
-                )
-                if task_names
-                else ""
+                ) if task_names else ""
             ),
         )
     )
@@ -1894,6 +1900,7 @@ async def _process_service_reminder(
     state_cache: StateCache | None = None,
     backup_manager: BackupManager | None = None,
     _ordinary_only: bool = False,
+    _max_retry: dict | None = None,
 ) -> None:
     service = registry.get_service(service_id)
     if service is None or not service["enabled"]:
@@ -1905,9 +1912,32 @@ async def _process_service_reminder(
         or not reminder["enabled"]
     ):
         return
-    event_date = (run_date or datetime.now(tz).date()) + timedelta(
-        days=reminder["reminder_days"]
-    )
+
+    async def notify_admin(message: str) -> bool:
+        if _max_retry is not None:
+            return False
+        return await _notify_admin(bot, credentials.admin_tg_id, message, debug_logger)
+
+    run_date = run_date or datetime.now(tz).date()
+    max_chat_id = service.get("max_chat_id")
+    if _max_retry is not None and (
+        max_chat_id != _max_retry["chat_id"]
+        or not registry.max_group_reminder_pending(reminder_id, _max_retry["event_date"], max_chat_id)
+    ):
+        return
+    def discard_retry() -> None:
+        if _max_retry is not None:
+            registry.discard_max_group_reminder(reminder_id, _max_retry["event_date"], max_chat_id)
+
+    if _max_retry is not None:
+        stored_date = date.fromisoformat(_max_retry["event_date"])
+        # Утверждённое окно могло измениться, пока бот был выключен.
+        retry_deadline = stored_date + timedelta(days=0 if _ordinary_only else 6)
+        if retry_deadline < datetime.now(tz).date():
+            discard_retry()
+            return
+
+    event_date = run_date + timedelta(days=reminder["reminder_days"])
     anchor = event_date
     selected_sources = None
     report_source = None
@@ -1923,12 +1953,13 @@ async def _process_service_reminder(
             if (
                 snapshot is not None and snapshot[0][0] != 0
             ):
+                discard_retry()
                 return
         if reminder.get("task"):
             sources, ordinary_sources = _ordinary_task_sources(
                 registry, service_id, reminder, event_date,
             )
-            if range_week and ordinary_sources:
+            if range_week and ordinary_sources and _max_retry is None:
                 await _process_service_reminder(
                     bot, credentials, shm_dir, tz, registry, service_id,
                     reminder_id, interaction_logger, debug_logger,
@@ -1937,6 +1968,7 @@ async def _process_service_reminder(
                     _ordinary_only=True,
                 )
             if range_week is None and sources and not ordinary_sources:
+                discard_retry()
                 return
             if ordinary_sources and range_week is None:
                 date_report_sources, selected_sources = _ordinary_reminder_sources(
@@ -1947,15 +1979,23 @@ async def _process_service_reminder(
                     report_source = next(iter(date_report_sources))
     except (ValueError, sqlite3.Error, ReplacementResolutionError, EventNoteResolutionError) as exc:
         debug_logger.exception("Не удалось определить неделю диапазона для напоминания")
-        await _notify_admin(
-            bot, credentials.admin_tg_id,
-            f"Напоминание «{service['name']}» не отправлено: {exc}",
-            debug_logger,
-        )
+        await notify_admin(f"Напоминание «{service['name']}» не отправлено: {exc}")
         return
     range_snapshot = range_week[1] if range_week is not None else None
     if range_week is not None:
         event_date = range_week[0]
+    last_max_day = event_date
+    if range_snapshot is not None:
+        last_max_day = max(
+            event_date + timedelta(days=range_snapshot[0][1]),
+            max(range_snapshot[2], default=event_date),
+        )
+    if _max_retry is not None and (
+        event_date.isoformat() != _max_retry["event_date"]
+        or last_max_day < datetime.now(tz).date()
+    ):
+        discard_retry()
+        return
     source_sunday = (
         event_date.isoformat() if range_week else
         next(iter(ordinary_sources)) if len(ordinary_sources) == 1 else None
@@ -1967,6 +2007,7 @@ async def _process_service_reminder(
     # воскресенье) — тоже, если в графике она на эту дату есть.
     on_day = range_week is not None or is_reminder_event_date(event_date, reminder)
     if not on_day and not reminder.get("task"):
+        discard_retry()
         return
     # Период — по воскресенью недели. Разовый день: понедельник — после
     # своего воскресенья (окно «вс +1»), вт–сб — до него (спевка «вс −4»).
@@ -1984,6 +2025,7 @@ async def _process_service_reminder(
             "Уведомление %s служения %s пропущено: %s вне периода",
             reminder_id, service_id, event_date,
         )
+        discard_retry()
         return
     try:
         approved_plan = _has_approved_schedule_for_event(
@@ -1998,13 +2040,10 @@ async def _process_service_reminder(
             "Не удалось проверить утверждённый график служения %s",
             service_id,
         )
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Напоминание для служения «{service['name']}» на "
             f"{event_date:%d.%m.%Y} не отправлено: не удалось проверить, "
             "утверждён ли график в БД бота.",
-            debug_logger,
         )
         return
     if not approved_plan:
@@ -2012,13 +2051,33 @@ async def _process_service_reminder(
             "Напоминание служения %s пропущено: график на %s не утверждён",
             service_id, event_date.strftime("%Y-%m"),
         )
-        await _notify_unapproved_schedule(
-            bot, credentials, registry, service_id, event_date, debug_logger
-        )
+        if _max_retry is None:
+            await _notify_unapproved_schedule(
+                bot, credentials, registry, service_id, event_date, debug_logger
+            )
         return
     if range_week is not None and approved_state != range_snapshot:
         debug_logger.info("Диапазон графика изменился во время подготовки напоминания")
         return
+
+    def current_replacements():
+        replacement_sunday = (
+            next(iter(selected_sources))
+            if selected_sources is not None and len(selected_sources) == 1 else None
+        )
+        return registry.list_replacements(
+            service_id, event_date.isoformat(), source_sunday=replacement_sunday,
+        )
+
+    max_replacements = None
+    max_preparation_failed = False
+    if max_chat_id is not None and not range_week:
+        try:
+            max_replacements = current_replacements()
+        except Exception:
+            debug_logger.exception("Не удалось проверить замены для напоминания MAX")
+            max_preparation_failed = True
+    saved_notes = []
     schedule_issues: list[str] = []
     report_assignments: dict = {}
     try:
@@ -2037,6 +2096,7 @@ async def _process_service_reminder(
                 services=registry.service_catalog(),
                 issues=schedule_issues,
                 registry=registry,
+                saved_notes_out=saved_notes,
                 raw_out=report_assignments,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
@@ -2052,25 +2112,22 @@ async def _process_service_reminder(
             # Проверка разового дня идёт ежедневно — сбой только в лог,
             # админ узнает о нём в день задачи.
             return
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось подготовить уведомление «{service['name']}» "
             f"на {event_date:%d.%m.%Y}: {type(exc).__name__}: {exc}",
-            debug_logger,
         )
         return
-    if not on_day and (
-        not event_found or not _reminder_task_names(reminder, assignments)
-    ):
-        # Не день задачи, и разового дня этой задачи на дату нет.
-        return
-    if not event_found:
-        interaction_logger.info(
-            "Уведомление служения %s пропущено: событие на %s не найдено",
-            service_id,
-            event_date,
-        )
+    no_task_assignments = _reminder_task_names(reminder, assignments) == []
+    no_assignments = not any(
+        not task_is_informational(info) and (not range_week or task_assignment_names(info))
+        for info in assignments.values()
+    )
+    cancel_pending = (
+        (not event_found or no_task_assignments or no_assignments)
+        and max_chat_id is not None
+        and registry.max_group_reminder_pending(reminder_id, event_date.isoformat(), max_chat_id)
+    )
+    if not cancel_pending and (not event_found or (not on_day and no_task_assignments)):
         return
     issues_recipient = "admin:schedule-issues"
     today = datetime.now(tz).date()
@@ -2088,13 +2145,10 @@ async def _process_service_reminder(
         reminder["id"], event_date.isoformat(), issues_recipient
     ):
         unique_issues = list(dict.fromkeys(schedule_issues))
-        notified = await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        notified = await notify_admin(
             f"Проверьте график «{service['name']}» на "
             f"{event_date:%d.%m.%Y}:\n"
             + "\n".join(f"• {issue}" for issue in unique_issues),
-            debug_logger,
         )
         if notified:
             registry.mark_group_reminder_delivered(
@@ -2112,12 +2166,9 @@ async def _process_service_reminder(
         debug_logger.exception(
             "Не удалось загрузить контакты служения %s", service_id
         )
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось загрузить контакты служения «{service['name']}»: "
             f"{type(exc).__name__}: {exc}",
-            debug_logger,
         )
         return
     contacts_by_name = {
@@ -2140,108 +2191,202 @@ async def _process_service_reminder(
                 len(stale_contacts),
             )
     date_text = event_date.strftime("%d.%m.%Y")
-    group_template = registry.resolve_group_text(reminder, service)
+    rule_template = registry.resolve_group_text(reminder, service)
+    group_template = rule_template
     if range_week and group_template == DEFAULT_GROUP_TEMPLATE:
         group_template = (
             "Напоминание о служении «{service_name}»:\n{task_assignments}"
         )
     try:
-        field_values = resolve_assignment_fields(
-            registry, service_id, event_date, group_template,
-            datetime.now(tz).date(), reminder.get("task"),
-            **source_context,
-        )
-        for warning in field_values.warnings:
-            debug_logger.warning("Поле группового напоминания: %s", warning)
-        group_text = _render_group_reminder(
-            group_template, reminder, service, assignments, contacts_by_name,
-            date_text, registry.service_display_names(service_id),
-            assignment_fields=field_values,
-            informational_notes=(
-                _range_informational_notes(
-                    registry, credentials.yandex_public_url, service_id, anchor,
-                )
-                if range_week and "{informational_notes" in group_template else None
-            ),
-            task_assignments_text=(
-                _range_group_assignment_text(
-                    registry, service_id, event_date, range_snapshot,
-                    contacts_by_name, registry.service_display_names(service_id),
-                )
-                if range_week else None
-            ),
-            event_notes=resolve_event_note(
-                registry, service_id, event_date, reminder.get("task"),
-                template=group_template,
-                include_scheduled=False,
-                public_url=credentials.yandex_public_url if "{event_notes" in group_template else None,
+        field_values = AssignmentFields()
+        group_text = ""
+        if not cancel_pending:
+            field_values = resolve_assignment_fields(
+                registry, service_id, event_date, group_template,
+                datetime.now(tz).date(), reminder.get("task"),
                 **source_context,
-            ),
-        )
+            )
+            for warning in field_values.warnings:
+                debug_logger.warning("Поле группового напоминания: %s", warning)
+            display_names = registry.service_display_names(service_id)
+            range_text = (
+                _range_group_assignment_text(
+                    registry, service_id, event_date, range_snapshot, contacts_by_name, display_names,
+                ) if range_week else None
+            )
+            def current_event_note():
+                return resolve_event_note(
+                    registry, service_id, event_date, reminder.get("task"),
+                    template=group_template, include_scheduled=False,
+                    public_url=credentials.yandex_public_url if "{event_notes" in group_template else None,
+                    **source_context,
+                )
+
+            render_options = dict(
+                assignment_fields=field_values,
+                informational_notes=(
+                    _range_informational_notes(
+                        registry, credentials.yandex_public_url, service_id, anchor,
+                    )
+                    if range_week and "{informational_notes" in group_template else None
+                ),
+                task_assignments_text=range_text,
+                event_notes=current_event_note(),
+            )
+            group_text = _render_group_reminder(
+                group_template, reminder, service, assignments, contacts_by_name,
+                date_text, display_names, **render_options,
+            )
     except (AttributeError, IndexError, KeyError, ValueError, sqlite3.Error) as exc:
         debug_logger.exception("Не удалось подготовить групповое напоминание")
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        await notify_admin(
             f"Не удалось подготовить текст напоминания служения «{service['name']}»: "
             f"{type(exc).__name__}",
-            debug_logger,
         )
         return
 
-    if _reminder_task_names(reminder, assignments) == []:
+    if no_task_assignments and not cancel_pending:
         # Напоминание задачи без ответственных на дату не отправляется.
         missing_recipient = "admin:no-task-responsibles"
         if not registry.is_group_reminder_delivered(
             reminder["id"], event_date.isoformat(), missing_recipient
-        ) and await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+        ) and await notify_admin(
             f"⚠️ Напоминание «{service['name']}» для задачи "
             f"«{reminder['task']}» на {date_text} не отправлено: "
             "в графике никто не назначен.",
-            debug_logger,
         ):
             registry.mark_group_reminder_delivered(
                 reminder["id"], event_date.isoformat(), missing_recipient
             )
         return
 
-    if not any(
-        not task_is_informational(task_info)
-        and (not range_week or task_assignment_names(task_info))
-        for task_info in assignments.values()
-    ):
-        await _notify_admin(
-            bot,
-            credentials.admin_tg_id,
+    if no_assignments and not cancel_pending:
+        await notify_admin(
             f"В графике найдено служение «{service['name']}» на "
             f"{date_text}, но задачи не назначены.",
-            debug_logger,
         )
         return
 
     group_chat_id = service["group_chat_id"]
     group_recipient = f"group:{group_chat_id}"
-    if group_chat_id is None:
+    event_iso = event_date.isoformat()
+    max_recipient = f"max:{max_chat_id}"
+    if (group_chat_id is not None or max_chat_id is not None) and not _same_reminder_slot(
+        registry, reminder,
+    ):
+        debug_logger.info(
+            "Напоминание %s перенесено во время подготовки — отправка отменена",
+            reminder_id,
+        )
+        return
+    telegram_due = not cancel_pending and _max_retry is None and group_chat_id is not None and not registry.is_group_reminder_delivered(
+        reminder["id"], event_iso, group_recipient,
+    )
+    max_due = max_chat_id is not None and not registry.is_group_reminder_delivered(
+        reminder["id"], event_iso, max_recipient,
+    )
+    telegram_fits = not telegram_due or visible_units(group_text) <= TELEGRAM_TEXT_LIMIT
+
+    def current_group(key: str, chat_id: int) -> bool:
+        current_service = registry.get_service(service_id) or {}
+        current = registry.get_group_reminder(reminder_id)
+        rule_fields = (
+            "reminder_days", "reminder_time", "active_from", "active_until", "task", "task_day", "body",
+        )
+        return bool(
+            current_service.get("enabled") and current_service.get(key) == chat_id
+            and (key != "group_chat_id" or current_service.get("group_thread_id") == service.get("group_thread_id"))
+            and current and current["enabled"]
+            and all(current.get(field) == reminder.get(field) for field in rule_fields)
+            and registry.resolve_group_text(current, current_service) == rule_template
+        )
+
+    def current_max_reminder() -> bool:
+        return (
+            current_group("max_chat_id", max_chat_id)
+            and datetime.now(tz).date() <= last_max_day
+            and all(current_approval())
+            and (
+                cancel_pending or "{informational_notes" not in group_template
+                or _range_informational_notes(
+                    registry, credentials.yandex_public_url, service_id, anchor if range_week else event_date,
+                ) == (
+                    render_options["informational_notes"] if range_week else
+                    format_informational_notes(_service_event_assignments(saved_notes), service_id)
+                )
+            )
+        )
+
+    def current_approval() -> tuple[bool, bool]:
+        if not _has_approved_schedule_for_event(registry, service_id, event_date):
+            return False, False
+        same_assignments = approved_state == (
+            approved_range_week(registry, service_id, event_date)
+            if range_week else _approved_assignments_state(registry, service_id, event_date)
+        )
+        if same_assignments and not cancel_pending:
+            if "{event_notes" in group_template:
+                same_assignments = current_event_note() == render_options["event_notes"]
+            if same_assignments and range_week:
+                same_assignments = range_text == _range_group_assignment_text(
+                    registry, service_id, event_date, range_snapshot, contacts_by_name, display_names,
+                )
+        if same_assignments and max_replacements is not None:
+            same_assignments = max_replacements == current_replacements()
+        if same_assignments and field_values.state:
+            same_assignments = field_values.state == resolve_assignment_fields(
+                registry, service_id, event_date, group_template,
+                datetime.now(tz).date(), reminder.get("task"),
+                **source_context,
+            ).state
+        return True, same_assignments
+
+    async def verify_approval() -> bool:
+        try:
+            still_approved, same_assignments = current_approval()
+        except Exception:
+            debug_logger.exception(
+                "Не удалось повторно проверить утверждённый график "
+                "служения %s",
+                service_id,
+            )
+            await notify_admin(
+                f"Групповое уведомление «{service['name']}» на "
+                f"{date_text} не отправлено: не удалось повторно "
+                "проверить утверждённый график в БД бота.",
+            )
+            return False
+        if not still_approved:
+            if _max_retry is None:
+                await _notify_unapproved_schedule(
+                    bot, credentials, registry, service_id, event_date, debug_logger,
+                )
+            return False
+        if not same_assignments:
+            debug_logger.info(
+                "Утверждённые назначения %s на %s изменились "
+                "во время подготовки — отправка отменена",
+                service_id, event_date,
+            )
+        return same_assignments
+
+    if max_due:
+        try:
+            registry.defer_max_group_reminder(
+                reminder_id, event_iso, max_chat_id, run_date, _ordinary_only, last_max_day,
+            )
+        except sqlite3.Error:
+            debug_logger.exception("Не удалось сохранить задание повтора MAX для напоминания %s", reminder_id)
+
+    if group_chat_id is None and max_chat_id is None:
         await _notify_admin(
             bot,
             credentials.admin_tg_id,
             f"Для служения «{service['name']}» не задан групповой чат.",
             debug_logger,
         )
-    elif not _same_reminder_slot(registry, reminder):
-        # Пока скачивался график, срок или время напоминания изменили:
-        # отправит задача нового расписания, эта не ставит отметку.
-        debug_logger.info(
-            "Напоминание %s перенесено во время подготовки — отправка "
-            "отменена", reminder["id"],
-        )
-        return
-    elif not registry.is_group_reminder_delivered(
-        reminder["id"], event_date.isoformat(), group_recipient
-    ):
-        if visible_units(group_text) > TELEGRAM_TEXT_LIMIT:
+    elif telegram_due and current_group("group_chat_id", group_chat_id):
+        if not telegram_fits:
             await _notify_admin(
                 bot,
                 credentials.admin_tg_id,
@@ -2249,51 +2394,7 @@ async def _process_service_reminder(
                 "превышает ограничение Telegram и не отправлено.",
                 debug_logger,
             )
-        else:
-            try:
-                still_approved = _has_approved_schedule_for_event(
-                    registry, service_id, event_date
-                )
-                same_assignments = approved_state == (
-                    approved_range_week(registry, service_id, event_date)
-                    if range_week else _approved_assignments_state(registry, service_id, event_date)
-                )
-                if field_values.state:
-                    same_assignments = same_assignments and (
-                        field_values.state == resolve_assignment_fields(
-                            registry, service_id, event_date, group_template,
-                            datetime.now(tz).date(), reminder.get("task"),
-                            **source_context,
-                        ).state
-                    )
-            except Exception:
-                debug_logger.exception(
-                    "Не удалось повторно проверить утверждённый график "
-                    "служения %s",
-                    service_id,
-                )
-                await _notify_admin(
-                    bot,
-                    credentials.admin_tg_id,
-                    f"Групповое уведомление «{service['name']}» на "
-                    f"{date_text} не отправлено: не удалось повторно "
-                    "проверить утверждённый график в БД бота.",
-                    debug_logger,
-                )
-                return
-            if not still_approved:
-                await _notify_unapproved_schedule(
-                    bot, credentials, registry, service_id, event_date,
-                    debug_logger,
-                )
-                return
-            if not same_assignments:
-                debug_logger.info(
-                    "Утверждённые назначения %s на %s изменились "
-                    "во время подготовки — отправка отменена",
-                    service_id, event_date,
-                )
-                return
+        elif await verify_approval():
             ttl_hours = reminder.get("ttl_hours")
             if ttl_hours is None:
                 ttl_hours = service.get("group_reminder_ttl_hours")
@@ -2346,7 +2447,7 @@ async def _process_service_reminder(
                 await _notify_admin(
                     bot,
                     credentials.admin_tg_id,
-                    f"Не удалось отправить групповое уведомление "
+                    f"Не удалось отправить групповое уведомление в Telegram "
                     f"«{service['name']}» на {date_text}: "
                     f"{type(exc).__name__}.",
                     debug_logger,
@@ -2434,6 +2535,124 @@ async def _process_service_reminder(
                     service_id,
                     event_date,
                 )
+    if max_due and current_group("max_chat_id", max_chat_id):
+        try:
+            from .max_api import MaxAPIError, message_parts, reminder_message_parts
+
+            client = registry.max_client
+            if max_preparation_failed:
+                raise MaxAPIError("Не удалось проверить замены для MAX")
+            if cancel_pending:
+                desired_parts = []
+            elif registry.max_reminder_uses_legacy_text(reminder_id, event_iso, max_chat_id):
+                max_text = group_text
+                max_date = date_text
+                if range_text:
+                    start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
+                    max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
+                    max_text = _render_group_reminder(
+                        group_template, reminder, service, assignments, contacts_by_name,
+                        max_date, display_names, **render_options,
+                    )
+                    if range_text not in max_text:
+                        max_text += "\n\n" + range_text
+                elif "{task_assignments" not in group_template and not (
+                    reminder.get("task") and "{task_responsibles" in group_template
+                ):
+                    max_text += "\n\n" + _render_group_reminder(
+                        "{task_assignments}", reminder, service, assignments, contacts_by_name,
+                        date_text, display_names,
+                    )
+                if max_date not in max_text:
+                    max_text = f"🗓 {max_date}\n\n{max_text}"
+                desired_parts = message_parts(max_text)
+            else:
+                max_date = date_text
+                task = reminder.get("task")
+                if range_text:
+                    start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
+                    max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
+                    range_task = range_snapshot[1]
+                    max_assignments = "\n".join(
+                        f"• {range_task}: {line.removeprefix('• ')}"
+                        for line in range_text.splitlines()
+                    )
+                else:
+                    scoped = {task: assignments[task]} if _reminder_task_names(reminder, assignments) else assignments
+                    max_assignments = format_task_assignments(
+                        scoped, contacts_by_name,
+                        display_names=display_names, service_id=service["id"],
+                        assignment_date=max_date,
+                    )
+                max_text = _render_group_reminder(
+                    group_template, reminder, service, assignments, contacts_by_name,
+                    max_date, display_names,
+                    **{**render_options, "task_assignments_text": max_assignments,
+                       "assignment_fields": AssignmentFields(week=field_values.dated_week, services=field_values.dated_services)},
+                )
+                if max_assignments not in max_text:
+                    if field_values.coverage and range_text:
+                        missing = _range_group_assignment_text(
+                            registry, service_id, event_date, range_snapshot, contacts_by_name,
+                            display_names, covered=field_values.coverage,
+                        )
+                        max_assignments = "\n".join(
+                            f"• {range_task}: {line.removeprefix('• ')}" for line in missing.splitlines()
+                        )
+                    elif field_values.coverage:
+                        missing = {}
+                        for name, info in scoped.items():
+                            if task_is_informational(info):
+                                continue
+                            people = task_assignment_names(info)
+                            absent = [person for person in people if
+                                      (service_id, name, person, event_date, event_date) not in field_values.coverage]
+                            if absent or not people:
+                                missing[name] = absent
+                        max_assignments = format_task_assignments(
+                            missing, contacts_by_name, display_names=display_names,
+                            service_id=service_id, assignment_date=max_date,
+                        ) if missing else ""
+                    if max_assignments:
+                        max_text += "\n\n" + max_assignments
+                if max_date not in max_text:
+                    max_text = f"🗓 {max_date}\n\n{max_text}"
+                desired_parts = reminder_message_parts(max_text)
+            if current_max_reminder():
+                parts, next_part, generation = registry.prepare_max_group_reminder(
+                    reminder_id, event_iso, max_chat_id, desired_parts,
+                    run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
+                )
+                if client is None:
+                    raise MaxAPIError("Доставка в MAX не настроена")
+                if generation is not None:
+                    for index in range(next_part, len(parts)):
+                        if not await client.send_message(
+                            max_chat_id, parts[index],
+                            is_current=lambda index=index: current_max_reminder() and registry.max_group_reminder_pending(
+                                reminder_id, event_iso, max_chat_id, generation=generation, index=index,
+                            ),
+                        ):
+                            break
+                        # MAX мог принять сообщение, пока правило редактировали.
+                        for attempt in range(3):
+                            try:
+                                advanced = registry.advance_max_group_reminder(
+                                    reminder_id, event_iso, max_chat_id, index,
+                                    generation=generation, complete=index == len(parts) - 1,
+                                )
+                                break
+                            except sqlite3.OperationalError:
+                                if attempt == 2:
+                                    raise
+                                await asyncio.sleep(0.1 * (attempt + 1))
+                        if not advanced:
+                            break
+        except Exception:
+            debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
+            await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
+    if _max_retry is not None or cancel_pending:
+        return
     if group_chat_id is not None and registry.is_group_reminder_delivered(
         reminder["id"], event_date.isoformat(), group_recipient
     ):
@@ -2456,6 +2675,38 @@ async def _process_service_reminder(
             debug_logger.exception(
                 "Не удалось подготовить отчёт админам служения %s", service_id,
             )
+
+
+async def _retry_max_group_reminders(
+    registry, scheduled_service_reminder, *, active=None, slots=None,
+) -> None:
+    by_chat: dict[int, list[dict]] = {}
+    for pending in registry.pending_max_group_reminders():
+        by_chat.setdefault(pending["chat_id"], []).append(pending)
+    slots = slots if slots is not None else asyncio.Semaphore(4)
+
+    async def retry_chat(reminders):
+        async with slots:
+            for pending in reminders:
+                try:
+                    await scheduled_service_reminder(
+                        pending["service_id"], pending["reminder_id"],
+                        date.fromisoformat(pending["run_date"]), max_retry=pending,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Не удалось повторить групповое напоминание MAX %s", pending["reminder_id"],
+                    )
+
+    if active is None:
+        await asyncio.gather(*(retry_chat(reminders) for reminders in by_chat.values()))
+        return
+    for chat_id, task in tuple(active.items()):
+        if task.done():
+            active.pop(chat_id)
+    for chat_id, reminders in by_chat.items():
+        if chat_id not in active:
+            active[chat_id] = asyncio.create_task(retry_chat(reminders))
 
 
 _ACTIVE_RANGE_REPORTS: set[tuple[str, str]] = set()
@@ -3033,7 +3284,6 @@ async def _prepare_service_test_previews(
     assignment_text = format_task_assignments(
         rendered_assignment_names,
         contacts_by_name,
-        mark_unlinked=True,
         display_names=registry.service_display_names(service["id"]),
         service_id=service["id"],
     )
@@ -3310,6 +3560,9 @@ async def _run_locked(args: CliArgs) -> None:
     pid_file = _pid_path(shm_dir)
     bot = None
     scheduler = None
+    max_resources = AsyncExitStack()
+    max_delivery_task: asyncio.Task | None = None
+    max_reminder_retry_task: asyncio.Task | None = None
     nightly_backup_task: asyncio.Task | None = None
     schedule_refresh_task: asyncio.Task | None = None
     storage_check_task: asyncio.Task | None = None
@@ -3633,6 +3886,8 @@ async def _run_locked(args: CliArgs) -> None:
                 service_id: str,
                 reminder_id: int,
                 scheduled_run_date: date | None = None,
+                *,
+                max_retry: dict | None = None,
             ) -> None:
                 reminder = service_registry.get_group_reminder(reminder_id)
                 if reminder is None:
@@ -3668,19 +3923,24 @@ async def _run_locked(args: CliArgs) -> None:
                             run_date=run_date,
                             state_cache=state_cache,
                             backup_manager=backup_manager,
+                            **({
+                                "_max_retry": max_retry,
+                                "_ordinary_only": bool(max_retry["ordinary_only"]),
+                            } if max_retry is not None else {}),
                         )
                 except Exception:
                     debug_logger.exception(
                         "Ошибка обработки напоминания служения %s",
                         service_id,
                     )
-                    await _notify_admin(
-                        bot,
-                        credentials.admin_tg_id,
-                        f"Ошибка обработки напоминания служения "
-                        f"«{service_id}». Подробности записаны в журнал.",
-                        debug_logger,
-                    )
+                    if max_retry is None:
+                        await _notify_admin(
+                            bot,
+                            credentials.admin_tg_id,
+                            f"Ошибка обработки напоминания служения "
+                            f"«{service_id}». Подробности записаны в журнал.",
+                            debug_logger,
+                        )
                 finally:
                     if task is not None:
                         active_jobs.discard(task)
@@ -4066,6 +4326,50 @@ async def _run_locked(args: CliArgs) -> None:
             _reschedule_open_polls(
                 service_registry, schedule_replacement_close, debug_logger
             )
+        if service_registry is not None and getattr(credentials, "max_bot_token", None):
+            from .max_api import MaxAPIError, max_runtime
+
+            try:
+                max_client = await max_resources.enter_async_context(
+                    max_runtime(service_registry, credentials, debug_logger),
+                )
+            except (MaxAPIError, OSError) as exc:
+                debug_logger.error("Не удалось запустить интеграцию MAX: %s", exc)
+            else:
+                service_registry.max_client = max_client
+
+                async def retry_max_messages() -> None:
+                    while True:
+                        try:
+                            await max_client.deliver(service_registry, debug_logger)
+                        except Exception:
+                            debug_logger.exception("Не удалось обработать очередь MAX")
+                        await asyncio.sleep(10)
+
+                async def retry_max_reminders() -> None:
+                    active: dict[int, asyncio.Task] = {}
+                    slots = asyncio.Semaphore(4)
+                    try:
+                        while True:
+                            try:
+                                await _retry_max_group_reminders(
+                                    service_registry, scheduled_service_reminder,
+                                    active=active, slots=slots,
+                                )
+                            except Exception:
+                                debug_logger.exception("Не удалось повторить групповые напоминания MAX")
+                            await asyncio.sleep(10)
+                    finally:
+                        for task in active.values():
+                            task.cancel()
+                        await asyncio.gather(*active.values(), return_exceptions=True)
+
+                max_delivery_task = asyncio.create_task(
+                    retry_max_messages(), name="reminder-bot-max-delivery",
+                )
+                max_reminder_retry_task = asyncio.create_task(
+                    retry_max_reminders(), name="reminder-bot-max-reminder-retry",
+                )
         scheduler.start()
         if backup_manager is not None:
             schedule_refresh_task = asyncio.create_task(
@@ -4087,7 +4391,8 @@ async def _run_locked(args: CliArgs) -> None:
         await dp.start_polling(bot, close_bot_session=False)
     finally:
         for background_task in (
-            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task
+            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
+            max_delivery_task, max_reminder_retry_task,
         ):
             if background_task is not None:
                 background_task.cancel()
@@ -4107,6 +4412,7 @@ async def _run_locked(args: CliArgs) -> None:
                 scheduler.shutdown(wait=False)
         finally:
             try:
+                await max_resources.aclose()
                 if backup_manager is not None:
                     await backup_manager.close()
             finally:

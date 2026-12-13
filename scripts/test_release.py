@@ -22,42 +22,50 @@ def request(path):
         return json.load(response)
 
 
-def approved_sha():
-    branch = request("branches/test")
+def approved_sha(branch_name="test"):
+    if branch_name not in {"test", "main"}:
+        raise ValueError("Недопустимая ветка релиза")
+    branch = request(f"branches/{branch_name}")
     if not branch["protected"]:
-        raise RuntimeError("Ветка test не защищена")
+        raise RuntimeError(f"Ветка {branch_name} не защищена")
     sha = branch["commit"]["sha"]
     if re.fullmatch(r"[a-f0-9]{40}", sha) is None:
         raise RuntimeError("GitHub вернул некорректный SHA")
     runs = request(
-        f"actions/workflows/deploy.yml/runs?branch=test&event=push&head_sha={sha}&per_page=1"
+        f"actions/workflows/deploy.yml/runs?branch={branch_name}&event=push&head_sha={sha}&per_page=1"
     )["workflow_runs"]
     if not runs:
         return None
     run = runs[0]
     if (
         run["head_sha"] != sha
-        or run["head_branch"] != "test"
+        or run["head_branch"] != branch_name
         or run["event"] != "push"
         or run["path"] != WORKFLOW
         or run["head_repository"]["full_name"] != REPOSITORY
     ):
-        raise RuntimeError("GitHub вернул запуск, не соответствующий релизу test")
-    if run["status"] != "completed" or run["conclusion"] != "success":
+        raise RuntimeError(f"GitHub вернул запуск, не соответствующий релизу {branch_name}")
+    # For main the deploy job itself is waiting for the host to finish.
+    running_prod = branch_name == "main" and run["status"] == "in_progress"
+    if not running_prod and (run["status"] != "completed" or run["conclusion"] != "success"):
         return None
     # Workflow может завершиться успехом и при пропущенных job.
     jobs = request(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs")["jobs"]
     if not any(job["name"] == TEST_CHECK and job["conclusion"] == "success" for job in jobs):
         return None
-    rules = request("rules/branches/test")
+    if running_prod and not any(
+        job["name"] == "Развертывание prod" and job["status"] == "in_progress" for job in jobs
+    ):
+        return None
+    rules = request(f"rules/branches/{branch_name}")
     if not any(rule["type"] == "pull_request" for rule in rules) or not any(
         rule["type"] == "required_status_checks"
         and any(check["context"] == TEST_CHECK
                 for check in rule["parameters"]["required_status_checks"])
         for rule in rules
     ):
-        raise RuntimeError("Для test обязательны pull request и модульные тесты")
-    if request("branches/test")["commit"]["sha"] != sha:
+        raise RuntimeError(f"Для {branch_name} обязательны pull request и модульные тесты")
+    if request(f"branches/{branch_name}")["commit"]["sha"] != sha:
         return None
     return sha
 
@@ -65,18 +73,19 @@ def approved_sha():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected", help="потребовать совпадение с этим SHA")
+    parser.add_argument("--branch", choices=("test", "main"), default="test")
     args = parser.parse_args()
     try:
-        sha = approved_sha()
+        sha = approved_sha(args.branch)
         if args.expected and sha != args.expected:
-            raise RuntimeError("Релиз test изменился или его CI ещё не прошёл")
+            raise RuntimeError(f"Релиз {args.branch} изменился или его CI ещё не прошёл")
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
-        print(f"Проверка релиза test: {error}", file=sys.stderr)
+        print(f"Проверка релиза {args.branch}: {error}", file=sys.stderr)
         return 1
     if sha:
         print(sha)
     else:
-        print("Для текущего SHA test пока нет успешной проверки релиза.", file=sys.stderr)
+        print(f"Для текущего SHA {args.branch} пока нет успешной проверки релиза.", file=sys.stderr)
     return 0
 
 

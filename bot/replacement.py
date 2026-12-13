@@ -15,7 +15,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
 from .presentation import apply_replacements, is_replaced  # noqa: F401
-from .service_registry import StaleReplacementRequest
+from .service_registry import MaxScheduleNeedsRepublish, StaleReplacementRequest
 from .ui import send_telegram_screen, user_link
 
 POLL_COLLECT = timedelta(hours=12)
@@ -406,10 +406,13 @@ async def assign_replacement(
     уведомлений после сохранения записываются в журнал. False — с
     expect_current человека уже заменили (экран устарел)."""
     event_iso = event_date.isoformat()
+    max_errors: list[Exception] = []
+    max_messages: list[int] = []
     if not registry.set_replacement(
         service["id"], event_iso, task, old_name, substitute["name"],
         substitute.get("telegram_id"), substitute.get("username") or "",
         source, actor_id, expect_current=expect_current, request_id=request_id,
+        on_max_error=max_errors.append, on_max_queued=max_messages.append,
     ):
         return False
     try:
@@ -421,6 +424,22 @@ async def assign_replacement(
     except Exception:  # noqa: BLE001
         logger.exception("Замена сохранена, но оповещение о ней не завершено")
         failed = ["оповещение прервано"]
+    if service.get("max_chat_id"):
+        try:
+            if any(isinstance(exc, MaxScheduleNeedsRepublish) for exc in max_errors):
+                failed.append("MAX — опубликуйте актуальный график вручную")
+            elif max_errors:
+                logger.error("Не удалось подготовить график с заменой для MAX", exc_info=max_errors[0])
+                failed.append("MAX")
+            elif max_messages:
+                client = registry.max_client
+                if client is not None:
+                    await client.deliver(registry, logger, service_id=service["id"])
+                if not all(registry.max_message_delivered(message_id) for message_id in max_messages):
+                    failed.append("MAX")
+        except Exception:
+            logger.exception("Не удалось обработать доставку замены в MAX")
+            failed.append("MAX")
     if failed:
         try:
             # Предупреждение — и админам служения, и тому, кто назначил.
@@ -482,13 +501,14 @@ async def _announce_replacement(
     )
     how = "по опросу" if source == "poll" else "назначил админ"
     failed: list[str] = []
-    if service.get("group_chat_id") and service.get("enabled", True):
+    chat_id = service.get("group_chat_id")
+    if chat_id and service.get("enabled", True):
         try:
             await send_to_service_group(
                 lambda target, text, **kwargs: send_telegram_screen(
                     bot.send_message, target, text, limit=4096, **kwargs,
                 ),
-                service["group_chat_id"], group_text, service,
+                chat_id, group_text, service,
                 registry=registry, logger=logger,
             )
         except Exception:  # noqa: BLE001

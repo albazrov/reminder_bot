@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import inspect
 import sqlite3
 import tempfile
@@ -2566,6 +2567,52 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_manual_reminder_delivers_to_max_with_or_without_telegram(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9001, "Команда",
+            )
+            client, session, _ = mock_max()
+            self.context.get_group_reminder_preview = AsyncMock(return_value={
+                "has_data": True, "text": "Ручное напоминание", "date": "25.10.2026",
+                "event_date": "2026-10-25",
+            })
+            for telegram in (False, True):
+                if telegram:
+                    self.registry.set_group_chat(67890, "sound", -100555, enabled=True)
+                menu = await self._open_sound_reminders()
+                card = await self._click(menu.message, lambda button: button.text == "1")
+                confirm = await self._click(card.message, lambda b: b.text == "📤 Отправить сейчас")
+                self.context.bot.send_message.reset_mock()
+                sent = await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+                self.assertIn("MAX: в очереди", sent.answer.await_args.args[0])
+                self.assertEqual(self.context.bot.send_message.await_count, int(telegram))
+                await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+                batch = self.registry.pending_max_messages("sound")
+                self.assertEqual(sum(m["event_key"].startswith("manual:") for m in batch), 1)
+                await client.deliver(self.registry, logging.getLogger(__name__))
+                call = session.request.call_args
+                self.assertEqual(call.kwargs["params"], {"chat_id": "-9001"})
+                self.assertEqual(call.kwargs["json"]["text"], "Ручное напоминание")
+                self.assertEqual(self.registry.pending_max_messages("sound"), [])
+
+            confirm = await self._click(card.message, lambda b: b.text == "📤 Отправить сейчас")
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9002, "Новый чат",
+            )
+            link = self.registry.pending_max_link(67890, "sound")
+            self.registry.confirm_max_link(67890, "sound", link["digest"][:12])
+            self.context.bot.send_message.reset_mock()
+            rejected = await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+            self.assertFalse(any(m["event_key"].startswith("manual:")
+                                 for m in self.registry.pending_max_messages("sound")))
+
+        asyncio.run(run())
+
     def test_assignment_field_picker_preserves_text_and_rejects_stale_choices(self):
         from bot.assignment_fields import assignment_field
 
@@ -2811,7 +2858,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 ].inline_keyboard
                 for button in row
             ]
-            self.assertIn("⬅️ К карточке служения", labels)
+            self.assertEqual(labels, ["Telegram", "MAX", "⬅️ К настройкам", "? справка"])
 
             picker = SimpleNamespace(
                 data="service:service_chat_set:sound",
@@ -2824,7 +2871,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(keyboard.keyboard[1][0].text, "⬅️ Назад")
             back = self.message(67890, "⬅️ Назад")
             await self.message_handler("on_service_parameter")(back)
-            self.assertIn("выберите действие", back.answer.await_args.args[0])
+            self.assertIn("› Групповой чат", back.answer.await_args.args[0])
 
         asyncio.run(run())
 
@@ -2862,6 +2909,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             other.message.answer.return_value = SimpleNamespace(message_id=88)
             await self.callback_handler("on_service_selected")(other)
             self.assertIn("<code>/here broadcast</code>", other.message.answer.await_args.args[0])
+            notification = self.message(67890, "/service_notify broadcast")
+            notification.answer.return_value = SimpleNamespace(message_id=89)
+            await self.message_handler("on_service_notify")(notification)
             group.text = "/here Звук"
             # Личный чат недоступен: ссылка на старую карточку сохраняется.
             self.context.bot.send_message.side_effect = RuntimeError("blocked")
@@ -2893,6 +2943,64 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(
                 self.registry.get_service("broadcast")["group_thread_id"]
             )
+
+            card.data = "service:service_chat:sound"
+            card.message.message_id = 77
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+            markup = self.context.bot.send_message.await_args.kwargs["reply_markup"]
+            actions = {b.callback_data for row in markup.inline_keyboard for b in row}
+            self.assertIn("hr:month:sound", actions)
+            self.assertIn("ht:open:sound", actions)
+            self.assertIn("hsvc:back_to_services:list", actions)
+            card.data = "hsvc:back_to_services:list"
+            card.message.message_id = 99
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_awaited()
+
+            self.assertIn("Служения", card.message.answer.await_args.args[0])
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=99)
+            # После ещё одного /here админ переходит командой на новое личное меню.
+            self.context.bot.send_message.return_value = SimpleNamespace(message_id=101)
+            await handler(group)
+            services_menu = self.message(67890, "/services")
+            services_menu.answer.return_value = SimpleNamespace(message_id=102)
+            await self.message_handler("on_services")(services_menu)
+            card.message.message_id = 101
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
+
+            for payload, name in (("hr:month:sound", "on_readiness"), ("ht:open:sound", "on_service_tasks")):
+                card.data = payload
+                await self.callback_handler(name)(card)
+                card.message.answer.assert_not_awaited()
+                self.assertIn("устарела", str(card.answer.await_args))
+            card.data = "hsvc:back_to_services:list"
+
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=101)
+
+            # Telegram подтвердил отправку карточки уже после открытия /services.
+            started, release = asyncio.Event(), asyncio.Event()
+            async def delay_card(*args, **kwargs):
+                if kwargs.get("reply_markup"):
+                    started.set()
+                    await release.wait()
+                return SimpleNamespace(message_id=103)
+            self.context.bot.send_message.side_effect = delay_card
+            refresh = asyncio.create_task(handler(group))
+            await asyncio.wait_for(started.wait(), timeout=3)
+            services_menu.answer.return_value = SimpleNamespace(message_id=104)
+            await self.message_handler("on_services")(services_menu)
+            release.set()
+            await refresh
+            self.context.bot.send_message.side_effect = None
+            self.context.bot.delete_message.assert_any_await(chat_id=67890, message_id=103)
+            card.message.message_id = 103
+            card.message.answer.reset_mock()
+            await self.callback_handler("on_service_selected")(card)
+            card.message.answer.assert_not_awaited()
 
             services = self.registry.list_services()
             broadcast = next(service for service in services if service["id"] == "broadcast")
@@ -5919,6 +6027,15 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertNotIn("Ближайшая отправка", text)
             self.assertIn("не задан групповой чат", text)
 
+            code = self.registry.issue_max_link_code(67890, "sound")
+            self.registry.redeem_max_link_code(code, -100778, "Команда MAX")
+            message = self.message(67890, "/service_settings sound")
+            await self.message_handler("on_service_settings")(message)
+            text = message.answer.await_args.args[0]
+            self.assertIn("MAX · «Команда MAX»", text)
+            self.assertIn("✉️ Ближайшая отправка", text)
+            self.assertNotIn("не задан групповой чат", text)
+
         asyncio.run(run())
 
     def test_settings_card_falls_back_to_chat_id(self):
@@ -6664,14 +6781,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_admin_name")(forbidden)
             forbidden.answer.assert_awaited_once_with("Недостаточно прав.")
             forbidden.message.answer.assert_not_awaited()
-            # Проверка доставки — в «📡 Групповой чат», когда чат назначен.
-            chat = callback("service:service_chat:sound")
+            # Проверка доставки — в «📡 Групповой чат» → «Telegram», когда чат назначен.
+            chat = callback("service:service_tg:sound")
             await self.callback_handler("on_service_selected")(chat)
             self.assertNotIn(
                 "service:test_notify:sound", self.callback_data_list(chat.message)
             )
             self.registry.set_group_chat(67890, "sound", -200, enabled=True)
-            chat = callback("service:service_chat:sound")
+            chat = callback("service:service_tg:sound")
             await self.callback_handler("on_service_selected")(chat)
             buttons = self.callback_data_list(chat.message)
             self.assertEqual(
@@ -8011,6 +8128,48 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_png_preview_failure_keeps_draft_for_both_chats(self):
+        from bot.excel_parser import RosterMember
+        from tests.test_max_api import mock_max
+
+        self.registry.set_group_chat(67890, "sound", -20002, enabled=True)
+        self.registry.set_service_task_enabled(67890, "sound", "сборка", False)
+        self.registry.sync_service_rosters({"sound": [
+            RosterMember("Алексей", ("звук",)),
+            RosterMember("Борис", ("звук",)),
+        ]})
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(67890, "sound"), -9001, "Команда",
+        )
+
+        async def press(data):
+            message = self.message(67890, "")
+            await self.callback_handler("on_readiness")(SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=67890),
+                message=message, answer=AsyncMock(),
+            ))
+            return message
+
+        async def run():
+            await client.deliver(self.registry, MagicMock())
+            session.request.reset_mock()
+            built = await press("rdy:pfree:sound:202611")
+            approval = next(data for data in self.callback_data_list(built) if data.startswith("rdy:pok:"))
+            choices = await press(approval)
+            png = next(data for data in self.callback_data_list(choices) if data.endswith(".png"))
+            with patch("bot.handlers.schedule_plan.plan_png", side_effect=OSError("test")):
+                preview = await press(png)
+            self.assertIn("Не удалось подготовить PNG", preview.answer.await_args.args[0])
+            self.assertTrue(self.callback_data_list(preview))
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            session.request.assert_not_called()
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 12, 9, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+
     def test_auto_plan_previews_formats_and_publishes_selected_png(self):
         from bot.excel_parser import RosterMember
 
@@ -8115,7 +8274,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             with patch("bot.handlers.asyncio.to_thread", side_effect=fail_after_navigation):
                 failed = await press(next(data for data in preview if data.startswith("rdy:pokok:")))
             failed.answer.assert_awaited_once_with(
-                "❌ Не удалось опубликовать график в чате", parse_mode=None,
+                "⚠️ Не удалось подготовить PNG. Повторите попытку или выберите текст.", parse_mode=None,
             )
             preview = self.callback_data_list(
                 await press(next(data for data in choices if data.endswith(".png")))
@@ -9615,7 +9774,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
             chat = await press("service:service_chat:sound")
             self.assertIn(
-                "выберите действие", chat.message.answer.await_args.args[0]
+                "› Групповой чат", chat.message.answer.await_args.args[0]
             )
             contact = await press("service:service_contact:sound")
             self.assertTrue(contact.message.answer.await_args_list)
@@ -10023,7 +10182,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
     def test_service_card_hub_buttons_open_sections(self):
         async def run():
             for operation, expected in (
-                ("service_chat", "выберите действие"),
+                ("service_chat", "› Групповой чат"),
                 ("service_admin_remove", "введите Telegram ID"),
             ):
                 callback = SimpleNamespace(

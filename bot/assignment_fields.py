@@ -41,6 +41,10 @@ class AssignmentFields:
     services: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     state: tuple = ()
+    dated_week: str = ""
+    dated_services: dict[str, str] = field(default_factory=dict)
+    # Service, task, full name and effective date interval rendered by dated fields.
+    coverage: set[tuple[str, str, str, date, date]] = field(default_factory=set)
 
 
 def resolve_assignment_fields(
@@ -73,9 +77,9 @@ def resolve_assignment_fields(
             "Не найдено воскресное событие утверждённого графика."
         )
     states = []
-    cache: dict[tuple[str, str | None, bool], str] = {}
+    cache: dict[tuple[str, str | None, bool], tuple[str, str]] = {}
 
-    def render(source_id: str, token: str | None, *, own: bool) -> str:
+    def render(source_id: str, token: str | None, *, own: bool) -> tuple[str, str]:
         cache_key = source_id, token, own
         if cache_key in cache:
             return cache[cache_key]
@@ -90,8 +94,8 @@ def resolve_assignment_fields(
                 f"«{service['name']}»: нет утверждённого графика; поле пустое."
             )
             states.append((cache_key, "unapproved"))
-            cache[cache_key] = ""
-            return ""
+            cache[cache_key] = ("", "")
+            return cache[cache_key]
         names = {
             entry["name"] for entry in plan.get("approved_tasks") or []
         } | {
@@ -111,7 +115,7 @@ def resolve_assignment_fields(
         replacement_people: dict[str, dict] = {}
         assignments = _effective_plan_assignments(
             registry, plan, people, keyed=True, source_sunday=sunday,
-            replacement_people=replacement_people if own else None,
+            replacement_people=replacement_people,
         )
         by_key.update(replacement_people)
         source_day = date.fromisoformat(sunday)
@@ -119,10 +123,10 @@ def resolve_assignment_fields(
             item["name"]: tuple(item["window"])
             for item in plan.get("approved_tasks") or plan.get("tasks") or []
             if "window" in item
-        } if own else {}
+        }
         fixed_assignments = {}
         flexible_assignments = {}
-        if own:
+        if windows:
             fixed_slots = {
                 task_name: list(keys)
                 for task_name, keys in (
@@ -180,6 +184,7 @@ def resolve_assignment_fields(
             for task_name, keys in tasks.items()
             for key in keys
         }
+        dated_lines = []
         lines = []
         rows = []
         for day, tasks in sorted(assignments.items()):
@@ -195,10 +200,11 @@ def resolve_assignment_fields(
                     kinds = [record in fixed_records]
                     if kinds[0] and record in flexible_records:
                         kinds.append(False)
+                    undated_added = False
                     for is_fixed in kinds:
                         window = windows.get(name)
                         if day < cutoff and not (
-                            own and window and not is_fixed
+                            window and not is_fixed
                             and source_day + timedelta(days=window[1]) >= cutoff
                         ):
                             continue
@@ -207,29 +213,36 @@ def resolve_assignment_fields(
                             person_label(name, key, {(name, key): person})
                             if own and person else display_name(person, key)
                         )
-                        if own and window and not is_fixed:
+                        if window and not is_fixed:
                             start = source_day + timedelta(days=window[0])
                             end = source_day + timedelta(days=window[1])
-                            day_label = (
+                            dated_label = (
                                 f" — {start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
                                 f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
                             )
+                            day_label = dated_label if own else ""
                         else:
+                            dated_label = f" — {day:%d.%m.%Y}"
                             day_label = (
                                 f" — {day:%d.%m}"
                                 if own and day.isoformat() != sunday else ""
                             )
-                        lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
-                        rows.append((day.isoformat(), name, key, label, day_label))
-        value = "\n".join(lines)
+                        if own or (day >= cutoff and not undated_added):
+                            undated_added = True
+                            lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
+                        first, last = (start, end) if window and not is_fixed else (day, day)
+                        result.coverage.add((source_id, name, (person or {}).get("name") or key, first, last))
+                        dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
+                        rows.append((day.isoformat(), name, key, label, day_label, dated_label))
+        value = "\n".join(lines), "\n".join(dated_lines)
         states.append((cache_key, "approved", tuple(rows)))
         cache[cache_key] = value
         return value
 
     if "week_task_assignments" in fields:
-        result.week = render(service_id, None, own=True)
+        result.week, result.dated_week = render(service_id, None, own=True)
     for reference, (source_id, token) in references.items():
         key = reference[len("service_assignments["):-1]
-        result.services[key] = render(source_id, token, own=False)
+        result.services[key], result.dated_services[key] = render(source_id, token, own=False)
     result.state = (sunday, cutoff.isoformat(), tuple(states))
     return result

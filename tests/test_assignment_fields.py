@@ -90,6 +90,12 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertEqual(self.resolve(cutoff=date(2027, 1, 4)).week, "")
         self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01"), before)
 
+    def test_max_dates_weekly_and_referenced_assignments(self):
+        fields = self.resolve("{week_task_assignments} {service_assignments[sound]}")
+        for text in (fields.dated_week, fields.dated_services["sound"]):
+            self.assertIn("звук — 03.01.2027 — A", plain_text(text))
+            self.assertIn("спевка — 31.12.2026 — C", plain_text(text))
+
     def test_week_in_task_reminder_includes_all_local_tasks(self):
         text = self.resolve(event=date(2026, 12, 31), task="спевка").week
         for name in ("звук", "сборка", "спевка"):
@@ -126,7 +132,7 @@ class AssignmentFieldsTest(unittest.TestCase):
 
         result = resolve_assignment_fields(
             self.registry, "sound", date(2026, 10, 30),
-            "{week_task_assignments}", date(2026, 10, 30),
+            "{week_task_assignments} {service_assignments[sound]}", date(2026, 10, 30),
             source_sunday=sunday,
         )
         text = plain_text(result.week)
@@ -134,6 +140,8 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertIn("29.10 (чт) – 02.11 (пн)", text)
         self.assertIn("A", text)
         self.assertNotIn("B", text)
+        self.assertIn("29.10 (чт) – 02.11 (пн) — A", plain_text(result.dated_services["sound"]))
+        self.assertEqual(result.services["sound"], "")
 
     def test_flexible_replacement_does_not_become_a_fixed_assignment(self):
         self.registry.set_responsible_contact(
@@ -164,13 +172,44 @@ class AssignmentFieldsTest(unittest.TestCase):
 
         result = resolve_assignment_fields(
             self.registry, "sound", date(2026, 10, 29),
-            "{week_task_assignments}", date(2026, 10, 29),
+            "{week_task_assignments} {service_assignments[sound]}", date(2026, 10, 29),
             source_sunday=sunday,
         )
         text = plain_text(result.week)
 
         self.assertIn("звук — 29.10 — A", text)
         self.assertIn("звук — 29.10 (чт) – 02.11 (пн) — C", text)
+        self.assertIn("звук — 29.10 (чт) – 02.11 (пн) — C", plain_text(result.dated_services["sound"]))
+        self.assertIn("звук — 29.10.2026 — A", plain_text(result.dated_services["sound"]))
+        self.assertNotIn("29.10", plain_text(result.services["sound"]))
+
+    def test_referenced_external_substitute_keeps_only_the_fixed_date(self):
+        sunday = "2026-11-01"
+        slots = {sunday: {"звук": ["A"]}}
+        self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=None, dates=[sunday],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-3, 1], "default_day": -3}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, "sound", "2026-11", slots, chat_id=None, message_id=None,
+            approved_slot_days={sunday: {"звук": {"A": -3}}},
+            approved_fixed_days={sunday: {"звук": {"A": -3}}},
+        )
+        self.registry.set_replacement(
+            "sound", "2026-10-29", "звук", "A", "Гость", 699, "", "admin", 1001,
+        )
+        for cutoff_day in (29, 30):
+            with self.subTest(cutoff_day=cutoff_day):
+                fields = resolve_assignment_fields(
+                    self.registry, "order", date(2026, 10, 29), "{service_assignments[sound]}",
+                    date(2026, 10, cutoff_day), source_sunday=sunday,
+                )
+                if cutoff_day == 29:
+                    self.assertIn("звук — 29.10.2026 — Гость", plain_text(fields.dated_services["sound"]))
+                    self.assertIn("звук — Гость", plain_text(fields.services["sound"]))
+                else:
+                    self.assertEqual(fields.dated_services["sound"], "")
 
     def test_fixed_replacement_into_flexible_assignee_preserves_both_dates(self):
         self.registry.set_responsible_contact(1001, "sound", "звук", "B", 506)
@@ -194,9 +233,11 @@ class AssignmentFieldsTest(unittest.TestCase):
         )
         before_cutoff = resolve_assignment_fields(
             self.registry, "sound", date(2026, 10, 29),
-            "{week_task_assignments}", date(2026, 10, 29),
+            "{week_task_assignments} {service_assignments[sound]}", date(2026, 10, 29),
             source_sunday=sunday,
         )
+        self.assertEqual(plain_text(before_cutoff.services["sound"]).count("звук — B"), 1)
+        self.assertEqual(before_cutoff.dated_services["sound"].count(" — B"), 2)
         self.assertIn("звук — 29.10 — B", plain_text(before_cutoff.week))
         self.assertIn(
             "звук — 29.10 (чт) – 02.11 (пн) — B", plain_text(before_cutoff.week),
