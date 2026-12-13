@@ -23,6 +23,19 @@
    sudo install -o root -g root -m 0755 prepare-prod-export.sh /usr/local/libexec/reminderbot/
    ```
 
+   В активном файле credentials рабочего бота задайте `REMINDER_BOT_BACKUP_DIR=/srv/reminderbot-production/backup/snapshots`. Бот добавляет подкаталог `prod` сам. Перед включением cron выполните пробное создание снимка от имени службы. Команда должна вывести путь к готовому снимку в `backup/snapshots/prod`.
+
+   ```bash
+   sudo -u reminderbot-prod bash -ec '
+     cd /srv/reminderbot-production/prod
+     snapshot=$(SHM_DIR=/srv/reminderbot-production/state bash manage.sh backup-data)
+     snapshot=$(realpath -e -- "$snapshot")
+     test "$(dirname -- "$snapshot")" = /srv/reminderbot-production/backup/snapshots/prod
+     test -s "$snapshot/manifest.json"
+     printf "%s\n" "$snapshot"
+   '
+   ```
+
 3. Через `visudo -f /etc/sudoers.d/reminderbot-export` разрешить одну команду без аргументов:
 
    ```sudoers
