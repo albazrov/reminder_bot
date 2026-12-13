@@ -131,7 +131,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.registry.redeem_max_link_code(await get_code(), -9001, "Прежний чат")
             self.registry.redeem_max_link_code(await get_code(), -9002, "Новый чат")
             pending = self.registry.pending_max_link(2001, "sound")
-            menu = await self.press("service:service_max:sound", actor=2001)
+            menu = await self.press("service:service_max:sound", actor=2001, response_id=501)
             self.assertEqual(self.registry.pending_max_link(2001, "sound"), pending)
             self.assertIn("MAX · «Прежний чат»", self.text(menu))
             self.assertIn("«Новый чат»", self.text(menu))
@@ -140,7 +140,24 @@ class ServiceScreensTest(unittest.TestCase):
             )
             await self.press(confirm.callback_data, actor=3001)
             self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
-            await self.press(confirm.callback_data, actor=2001)
+            from contextlib import asynccontextmanager
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            @asynccontextmanager
+            async def waiting_lock(_service_id):
+                entered.set()
+                await release.wait()
+                yield
+
+            with patch("bot.readiness.service_lock", waiting_lock):
+                attempt = asyncio.create_task(self.press(confirm.callback_data, actor=2001, source_id=501))
+                await asyncio.wait_for(entered.wait(), 3)
+                await self.press("service:service_chat:sound", actor=2001, response_id=502)
+                release.set()
+                stale = await attempt
+            self.assertIn("устарел", str(stale.answer.await_args))
+            self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9001)
+            await self.press(confirm.callback_data, actor=2001, source_id=502)
             self.assertEqual(self.registry.get_service("sound")["max_chat_id"], -9002)
 
         asyncio.run(run())
