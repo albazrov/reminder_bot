@@ -288,6 +288,29 @@ class ReadinessFlowTest(unittest.TestCase):
         self.assertFalse(self.registry.get_readiness_settings("sound")["dates_only"])
         self.assertTrue(self.registry.get_readiness_settings("sound")["enabled"])
 
+    def test_poll_format_migration_preserves_existing_run(self):
+        self.registry.set_readiness_settings(1001, "sound", dates_only=True)
+        run = self.launch(fake_bot())
+        with self.registry._connection() as connection:
+            connection.execute("ALTER TABLE readiness_settings DROP COLUMN hide_poll_task_names")
+        self.registry.initialize(1001, -10001)
+        settings = self.registry.get_readiness_settings("sound")
+        self.assertEqual(readiness.poll_format(settings), "dates")
+        self.registry.set_readiness_settings(1001, "sound", hide_poll_task_names=True)
+        saved = self.registry.get_readiness_run_by_id(run["id"])
+        self.assertEqual(saved["options"], run["options"])
+
+    def test_plain_dates_keep_the_same_answer_keys_as_grouped_tasks(self):
+        self.registry.set_readiness_settings(1001, "sound", dates_only=True)
+        grouped = readiness.poll_options(self.registry, "sound", 2026, 11)
+        self.registry.set_readiness_settings(1001, "sound", hide_poll_task_names=True)
+        plain = readiness.poll_options(self.registry, "sound", 2026, 11)
+        self.assertEqual(plain[0]["label"], "01.11")
+        self.assertEqual(grouped[0]["label"], "01.11 — звук, сборка")
+        self.assertEqual(plain[0]["task_weeks"], grouped[0]["task_weeks"])
+        self.assertEqual(readiness.answer_dates([0], plain), readiness.answer_dates([0], grouped))
+        self.assertNotIn("звук", readiness.grouped_options_note(plain))
+
     def test_dates_only_launch_and_snapshot(self):
         self.registry.set_readiness_settings(1001, "sound", dates_only=True)
         bot = fake_bot()
@@ -357,7 +380,7 @@ class ReadinessFlowTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     readiness.poll_options(self.registry, service_id, 2026, 11)[0]["label"],
-                    f"01.11 — {task}",
+                    "01.11",
                 )
                 self.assertEqual(readiness.run_option_label(run, "2026-11-01"), "01.11")
 

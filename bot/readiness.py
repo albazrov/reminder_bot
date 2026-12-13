@@ -732,6 +732,19 @@ def uses_window_options(tasks: list[dict], settings: dict) -> bool:
     )
 
 
+POLL_FORMAT_LABELS = {
+    "plain": "Только даты",
+    "dates": "Даты + задачи",
+    "tasks": "Даты и задачи отдельно",
+}
+
+
+def poll_format(settings: dict) -> str:
+    if not settings.get("dates_only"):
+        return "tasks"
+    return "plain" if settings.get("hide_poll_task_names") else "dates"
+
+
 def poll_options(registry, service_id: str, year: int, month: int,
                  *, validate_limit: bool = True) -> list[dict]:
     """Доступность по фактическим датам, с задачами или без них."""
@@ -786,7 +799,8 @@ def poll_options(registry, service_id: str, year: int, month: int,
                 if sunday.isoformat() not in item["weeks"]:
                     item["weeks"].append(sunday.isoformat())
     items = list(by_day_task.values())
-    if settings.get("dates_only"):
+    mode = poll_format(settings)
+    if mode != "tasks":
         by_day: dict[str, dict] = {}
         for item in items:
             grouped = by_day.setdefault(item["date"], {
@@ -799,12 +813,15 @@ def poll_options(registry, service_id: str, year: int, month: int,
                     if value not in grouped[field]:
                         grouped[field].append(value)
         items = list(by_day.values())
+        if mode == "plain":
+            for item in items:
+                item["hide_task_names"] = True
     result = []
     for item in sorted(items, key=lambda item: (item["date"], item.get("task", ""))):
         actual_day = date.fromisoformat(item["date"])
         label = (
             f"{actual_day:%d.%m}"
-            if item.get("date_only") and len(tasks) == 1
+            if len(tasks) == 1 or item.get("hide_task_names")
             else f"{actual_day:%d.%m} — {', '.join(item['tasks'])}"
         )
         if item.get("date_only") and visible_units(label) > 100:
@@ -836,6 +853,9 @@ def grouped_options_note(options: list[dict]) -> str:
     ]
     if not grouped:
         return ""
+    if all(item.get("hide_task_names") for item in grouped):
+        tasks = {task for item in grouped for task in item["tasks"]}
+        return "Одна дата относится ко всем вашим задачам в этот день." if len(tasks) > 1 else ""
     if all(
         item["label"] == f"{date.fromisoformat(item['date']):%d.%m}"
         for item in grouped

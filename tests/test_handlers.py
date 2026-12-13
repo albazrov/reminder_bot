@@ -7207,7 +7207,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "недоступны",
                 active_text,
             )
-            self.assertIn("Варианты текущего опроса: только даты", active_text)
+            self.assertIn("Варианты текущего опроса: даты + задачи", active_text)
             self.assertIn(
                 "Следующий опрос: «Наоборот» выключен, варианты — даты и задачи",
                 active_text,
@@ -7542,12 +7542,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             formats = await press("rdy:format:sound")
             self.assertIn("Только даты", formats.message.answer.await_args.args[0])
             changed = await press("rdy:fmt:sound:dates")
-            self.assertIn("только даты", changed.message.answer.await_args.args[0])
+            self.assertIn("даты + задачи", changed.message.answer.await_args.args[0])
             self.assertTrue(self.registry.get_readiness_settings("sound")["dates_only"])
             preview = await press("rdy:overview:sound")
             text = preview.message.answer.await_args.args[0]
             self.assertIn(f"• {first_sunday:%d.%m} — звук\n", text)
             self.assertIn("всем вашим задачам", text)
+            await press("rdy:fmt:sound:plain")
+            hidden = await press("rdy:overview:sound")
+            text = hidden.message.answer.await_args.args[0]
+            self.assertIn(f"• {first_sunday:%d.%m}\n", text)
+            self.assertNotIn(f"• {first_sunday:%d.%m} — звук", text)
+            await press("rdy:fmt:sound:dates")
             self.registry.set_service_task_enabled(67890, "sound", "сборка", False)
             preview = await press("rdy:overview:sound")
             text = preview.message.answer.await_args.args[0]
