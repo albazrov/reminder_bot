@@ -8,16 +8,21 @@ ssh_options=(-o BatchMode=yes)
 if [[ -n ${BACKUP_SSH_CONFIG:-} ]]; then ssh_options+=(-F "$BACKUP_SSH_CONFIG"); fi
 exec 9>"$HOME/.ssh/reminderbot-backup.lock"
 flock -n -E 75 9 || exit $?
-mountpoint -q "$USB_MOUNT"
-[[ -n $USB_UUID && $(findmnt -rn -M "$USB_MOUNT" -o UUID) == "$USB_UUID" ]]
-# Pin cwd to the mounted filesystem. All destination operations use relative paths.
-cd "$USB_MOUNT"
-[[ $(stat -c %d .) == "$(stat -c %d "$USB_MOUNT")" ]]
-[[ $(findmnt -rn -M "$USB_MOUNT" -o UUID) == "$USB_UUID" ]]
+read -r mounted_uuid usb_device < <(findmnt -rn -M "$USB_MOUNT" -o UUID,MAJ:MIN)
+[[ -n $USB_UUID && $mounted_uuid == "$USB_UUID" && -n $usb_device ]]
+# stat reads the pinned directory even if the mount path is replaced.
+cd -P -- "$USB_MOUNT"
+[[ $(stat -c '%Hd:%Ld' .) == "$usb_device" ]]
 dest=${USB_SUBDIR:-reminderbot-prod}
-[[ $dest != /* && /$dest/ != */../* ]]
-mkdir -p -- "$dest"
-cd -- "$dest"
+[[ $dest != /* && /$dest/ != */../* && $dest != *$'\n'* ]]
+IFS=/ read -ra directories <<< "$dest"
+for directory in "${directories[@]}"; do
+    [[ -n $directory && $directory != . ]] || continue
+    [[ ! -L $directory ]]
+    mkdir -p -- "$directory"
+    cd -P -- "./$directory"
+    [[ $(stat -c '%Hd:%Ld' .) == "$usb_device" ]]
+done
 available=$(df -B1 --output=avail . | tail -1)
 (( available >= MIN_FREE_BYTES ))
 id=$(ssh -T "${ssh_options[@]}" prod-backup-prepare)

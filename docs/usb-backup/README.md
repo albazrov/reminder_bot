@@ -89,8 +89,8 @@
    ```bash
    #!/bin/bash
    set -eu
-   case $(TZ=Europe/Berlin date +%H) in
-       03|15) ;;
+   case $(TZ=Europe/Berlin date +%H:%M) in
+       03:17|15:17) ;;
        *) exit 0 ;;
    esac
    /usr/bin/timeout 45m /usr/local/sbin/reminderbot-pull-prod || {
@@ -102,7 +102,7 @@
    В crontab пользователя pi добавьте одну строку.
 
    ```cron
-   17 * * * * /usr/local/sbin/reminderbot-pull-scheduled
+   * * * * * /usr/local/sbin/reminderbot-pull-scheduled
    ```
 
    Проверить `systemctl is-active cron` и результат **первого запуска по расписанию** через `journalctl -t reminderbot-pull`. Настроить доставку ошибок cron/мониторинга ответственному и сигнал, если последняя успешная копия старше 26 часов. Когда Pi выключен, пропущенный обычным cron запуск можно выполнить вручную после включения.

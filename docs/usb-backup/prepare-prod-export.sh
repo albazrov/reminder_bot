@@ -26,7 +26,11 @@ printf '%s\n' "$sha" > "$stage/commit"
 # The private decryption key belongs off Debian. Refresh recipient on rotation.
 configs=()
 for f in reminder_bot_credentials.env credentials.env reminder_bot_services.json reminder_bot_templates.json templates.json reminder_bot_schedule_config.json schedule_config.json reminder_bot_webapp_config.json webapp_config.json; do
-    if [[ -f $f && ! -L $f ]]; then configs+=("$f"); fi
+    if [[ -L $f || ( -e $f && ! -f $f ) ]]; then
+        printf 'Ожидается обычный файл конфигурации: %s\n' "$f" >&2
+        exit 1
+    fi
+    if [[ -f $f ]]; then configs+=("$f"); fi
 done
 [[ -f reminder_bot_credentials.env || -f credentials.env ]]
 tar -czf - -- "${configs[@]}" | age -R /etc/reminderbot-backup-recipients -o "$stage/config.tar.gz.age"
