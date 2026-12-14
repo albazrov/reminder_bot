@@ -121,25 +121,24 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
         return snapshot[0]
 
     def week_end_offset(sunday, window):
-        if window is not None:
-            return window[1]
+        end_offset = window[1] if window is not None else default_offset
         task = reminder.get("task")
-        if not task:
-            return default_offset
+        if not task and window is None:
+            return end_offset
         plan = registry.get_schedule_plan(reminder["service_id"], sunday.strftime("%Y-%m"))
         day = sunday.isoformat()
         if plan is None or day not in (plan.get("approved") or {}):
-            return default_offset
+            return end_offset
         week = {**plan, "approved": {day: plan["approved"][day]}}
         people = registry.readiness_people(reminder["service_id"])
         return max(
-            default_offset,
+            end_offset,
             max(
                 (
                     (event.event_date - sunday).days for event in plan_events(week, people)
-                    if any(item.task == task for item in event.assignments)
+                    if not task or any(item.task == task for item in event.assignments)
                 ),
-                default=default_offset,
+                default=end_offset,
             ),
         )
 

@@ -1767,8 +1767,12 @@ def _approved_range_window(plan: dict | None, sunday: date) -> tuple | None:
         return None
     window = tasks[0].get("window")
     if window is None:
+        if plan.get("service_id") != "office_cleaning":
+            return None
         day = tasks[0].get("day")
-        if plan["service_id"] != "office_cleaning" or type(day) is not int:
+        if day is None and tasks[0].get("default_day") in (None, 0):
+            day = 0
+        if type(day) is not int:
             return None
         window = [day, day]
     if (

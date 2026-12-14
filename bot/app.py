@@ -1375,7 +1375,7 @@ def _range_group_assignment_text(
                     continue
                 day_label = (
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
-                    if day_kind else range_label
+                    if day_kind or start == end else range_label
                 )
                 label = person_label(
                     task, name, contacts_by_name,
