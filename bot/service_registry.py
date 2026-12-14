@@ -2299,7 +2299,8 @@ class ServiceRegistry:
                 actor_id, service_id, connection=connection, day_from=start, day_to=end,
             )
             self.set_service_task_day(
-                actor_id, service_id, task, None, connection=connection, restore_window=False,
+                actor_id, service_id, task, None, connection=connection,
+                restore_window=False, update_approved=False,
             )
             for row in connection.execute(
                 "SELECT month, tasks_json FROM schedule_plans WHERE service_id=? AND month>=?",
@@ -2327,7 +2328,7 @@ class ServiceRegistry:
 
     def set_service_task_day(
         self, actor_id: int, service_id: str, task: str, offset: int | None,
-        *, connection=None, restore_window: bool = True,
+        *, connection=None, restore_window: bool = True, update_approved: bool = True,
     ) -> None:
         """Свой день задачи (решение 12): сдвиг от воскресенья графика
         (спевка — вс −4, ср); None — дни служения раздела «📅 График».
@@ -2386,7 +2387,7 @@ class ServiceRegistry:
                 # день — и в утверждённых задачах (напоминания как в
                 # публикации), даже если в черновике её уже нет; графики
                 # без неё не меняются.
-                approved = moved(plan["approved_tasks_json"])
+                approved = moved(plan["approved_tasks_json"]) if update_approved else None
                 if tasks is None and approved is None:
                     continue
                 connection.execute(
@@ -2778,7 +2779,10 @@ class ServiceRegistry:
             plan = self._schedule_plan(row)
             values = {}
             for field in ("tasks", "approved_tasks"):
-                if field == "approved_tasks" and plan["approved"] is None:
+                # Older approvals without frozen offsets require manual review.
+                if field == "approved_tasks" and (
+                    plan["approved"] is None or row["approved_slot_days_json"] is None
+                ):
                     continue
                 tasks = plan.get(field)
                 if (
@@ -2811,8 +2815,9 @@ class ServiceRegistry:
                                 fixed.setdefault(day, {}).setdefault(task, {}).setdefault(key, offset)
                 values["approved_slot_days_json"] = json.dumps(offsets)
                 values["approved_fixed_days_json"] = json.dumps(fixed)
-                values["republish"] = 1
             if values:
+                if plan["approved"] is not None:
+                    values["republish"] = 1
                 values["updated_at"] = _utc_now()
                 columns = ", ".join(field + "=?" for field in values)
                 connection.execute(

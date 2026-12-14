@@ -157,6 +157,8 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
             latest_end = max(latest_end, previous + timedelta(days=week_end))
         end_offset = (latest_end - active_until).days
 
+    if reminder.get("service_id") == "office_cleaning":
+        end_offset = max(end_offset, -reminder.get("reminder_days", 0))
     start_offset = default_offset
     if (
         active_from is not None and active_until is not None

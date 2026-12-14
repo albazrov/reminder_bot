@@ -122,12 +122,19 @@ class ServiceRegistryTest(unittest.TestCase):
             self.assertEqual(saved["tasks"][0]["window"], [-1, 1])
             self.assertIsNone(saved["tasks"][0]["day"])
             registry.set_service_task_day(1001, "office_cleaning", task, -3)
+            registry.approve_schedule_plan(
+                1001, "office_cleaning", "2026-12", saved["slots"],
+                chat_id=None, message_id=None,
+            )
+            previous_approval = registry.get_schedule_plan("office_cleaning", "2026-12")
             registry.set_service_task_window(1001, "office_cleaning", task, 0, 0)
         saved = registry.get_schedule_plan("office_cleaning", "2026-12")
         self.assertNotIn("window", saved["tasks"][0])
         self.assertNotIn("window_backup", saved["tasks"][0])
         self.assertNotIn("default_day", saved["tasks"][0])
         self.assertIsNone(saved["tasks"][0]["day"])
+        self.assertEqual(saved["approved_tasks"], previous_approval["approved_tasks"])
+        self.assertEqual(saved["approved"], previous_approval["approved"])
 
     def test_office_fixed_task_day_reminder_is_still_anchored_to_sunday(self):
         from datetime import date
@@ -163,6 +170,68 @@ class ServiceRegistryTest(unittest.TestCase):
         )
         self.assertEqual(snapshot[0], (-3, -3))
         self.assertEqual(snapshot[2][date(2026, 12, 17)][task], ["Участник"])
+
+        from bot.scheduler import group_reminder_period_offsets
+        final_id = registry.add_group_reminder(
+            1001, "office_cleaning", 1, "10:00", task=task,
+        )
+        final = registry.get_group_reminder(final_id)
+        final["active_until"] = "2026-12-20"
+        end_offset = group_reminder_period_offsets(registry, final)[1]
+        self.assertEqual(end_offset, -1)
+        registry.set_group_reminder_period(
+            1001, final_id, None, date(2026, 12, 20),
+            today=date(2026, 12, 1), period_end_offset=end_offset,
+        )
+        self.assertNotIn(final_id, registry.disable_expired_group_reminders(
+            date(2026, 12, 18), {final_id: end_offset},
+        ))
+        self.assertTrue(registry.get_group_reminder(final_id)["enabled"])
+        self.assertEqual(
+            group_reminder_occurrence(
+                datetime(2026, 12, 19, 9, tzinfo=ZoneInfo("Europe/Berlin")),
+                registry.get_group_reminder(final_id), registry, "office_cleaning",
+            ),
+            (date(2026, 12, 20), date(2026, 12, 19), date(2026, 12, 20)),
+        )
+
+    def test_office_approval_without_frozen_dates_requires_manual_review(self):
+        from unittest.mock import patch
+        from bot.excel_parser import RosterMember
+        registry = self.registry
+        task = "Уборка в офисе"
+        with registry._connection() as db:
+            db.execute("DELETE FROM service_tasks WHERE service_id='office_cleaning'")
+            db.execute("DELETE FROM catalog_migrations WHERE name='office-cleaning-explicit-task-v1'")
+        registry.sync_service_rosters({"office_cleaning": [RosterMember("Участник", ())]})
+        registry.set_service_member_day(1001, "office_cleaning", "Участник", -3)
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=-1, day_to=1)
+        slots = {"2026-12-20": {task: ["Участник"]}}
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "implicit": True, "needed": 1, "max": 1,
+                    "day": None, "default_day": -1}],
+            slots=slots, last_served={},
+        )
+        registry.approve_schedule_plan(
+            1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+        )
+        with registry._connection() as db:
+            db.execute(
+                "UPDATE schedule_plans SET approved_slot_days_json=NULL, "
+                "approved_fixed_days_json=NULL WHERE service_id='office_cleaning' "
+                "AND month='2026-12'"
+            )
+        previous = registry.get_schedule_plan("office_cleaning", "2026-12")
+        with patch("bot.service_registry._current_month", return_value="2026-12"):
+            registry.initialize(1001, -10001)
+        saved = registry.get_schedule_plan("office_cleaning", "2026-12")
+        self.assertEqual(saved["tasks"][0]["window"], [-1, 1])
+        for field in ("approved", "approved_tasks", "approved_days",
+                      "approved_slot_days", "approved_fixed_days"):
+            self.assertEqual(saved[field], previous[field], field)
+        self.assertEqual(saved["republish"], 1)
+        self.assertEqual(registry.readiness_people("office_cleaning")[0]["day_offset"], -3)
 
     def test_add_group_reminder_with_task_is_atomic_and_task_unique(self):
         baseline = self.registry.list_group_reminders("sound")
