@@ -6983,6 +6983,48 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_office_task_day_menu_saves_window_and_specific_day(self):
+        async def run():
+            opened = SimpleNamespace(
+                data="svc_tasks:open:office_cleaning",
+                from_user=SimpleNamespace(id=67890),
+                message=self.message(67890, ""),
+                answer=AsyncMock(),
+            )
+            await self.callback_handler("on_service_tasks")(opened)
+            task = await self._click(
+                opened.message, lambda button: "уборка в офисе" in button.text,
+                actor_id=67890,
+            )
+            day = await self._click(
+                task.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            self.assertIn("› Задачи ›", day.message.answer.await_args.args[0])
+            period = await self._click(
+                day.message, lambda button: button.text.endswith("Период"), actor_id=67890,
+            )
+            second_page = await self._click(
+                period.message, lambda button: button.text == "➡️", actor_id=67890,
+            )
+            card = await self._click(
+                second_page.message, lambda button: button.text.endswith("сб–пн"), actor_id=67890,
+            )
+            settings = self.registry.get_readiness_settings("office_cleaning")
+            self.assertEqual((settings["day_from"], settings["day_to"]), (-1, 1))
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            day = await self._click(
+                card.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            specific = await self._click(
+                day.message, lambda button: button.text.endswith("Конкретный день"), actor_id=67890,
+            )
+            await self._click(
+                specific.message, lambda button: ":-3:" in (button.callback_data or ""),
+                actor_id=67890,
+            )
+            self.assertEqual(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"], -3)
+        asyncio.run(run())
+
     def test_service_task_difficulty_can_be_set_from_task_card(self):
         async def run():
             opened = SimpleNamespace(

@@ -243,7 +243,7 @@ def reminder_occurrence(now: datetime, reminder: dict) -> tuple[date, date] | No
 def group_reminder_occurrence(
     now: datetime, reminder: dict, registry, service_id: str,
 ) -> tuple[date, date, date | None] | None:
-    """Ближайшее напоминание: начало утверждённого окна или обычный день."""
+    """Общее напоминание — от воскресенья, напоминание задачи — от её дня."""
     from .schedule_plan import approved_range_week
 
     days = reminder["reminder_days"]
@@ -306,7 +306,10 @@ def group_reminder_occurrence(
         use_range = snapshot is not None and (
             not reminder.get("task") or reminder["task"] == snapshot[1]
         )
-        offset = snapshot[0][0] if use_range else reminder_day_offset(reminder)
+        offset = (
+            snapshot[0][0] if use_range and reminder.get("task")
+            else reminder_day_offset(reminder)
+        )
         event_date = sunday + timedelta(days=offset)
         sent_at = reminder_send_datetime(
             event_date, days, reminder["reminder_time"], now.tzinfo,

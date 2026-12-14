@@ -1278,7 +1278,9 @@ def _range_reminder_week(registry, service_id: str, reminder: dict,
             if (
                 window is not None
                 and (not reminder.get("task") or reminder["task"] == window[1])
-                and sunday + timedelta(days=window[0][0]) == anchor
+                and sunday + timedelta(
+                    days=window[0][0] if reminder.get("task") else 0
+                ) == anchor
             ):
                 matches.append(sunday)
         sunday += timedelta(days=7)
@@ -1325,6 +1327,10 @@ def _ordinary_task_sources(
 
 
 def _range_informational_notes(registry, public_url, service_id, anchor):
+    if anchor.weekday() == 6:
+        window = approved_range_window(registry, service_id, anchor)
+        if window is not None:
+            anchor += timedelta(days=window[0][0])
     events = _saved_note_events(registry, public_url, anchor, anchor)
     return format_informational_notes(
         _service_event_assignments([event for event in events if event.service_id == service_id]),
