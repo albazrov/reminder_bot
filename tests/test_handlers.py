@@ -6125,8 +6125,44 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertNotIn("⏰ Изменить время", labels)
             self.assertNotIn("🗑 Удалить", labels)
             self.assertIn("настроил админ", rule.answer.await_args.args[0])
+            self.assertIn(
+                "Заголовок: 🔔 Звук · Микшер · дата служения",
+                rule.answer.await_args.args[0],
+            )
             await press(rule, lambda b: b.text == "🔕 Выключить")
             self.assertEqual(self.rules(actor_id), [(1, "18:00", False)])
+
+        asyncio.run(run())
+
+    def test_personal_rule_card_matches_single_task_label_setting(self):
+        async def run():
+            actor_id = 4611
+            task = self.registry.list_service_tasks("office_cleaning")[0]
+            self.registry.set_responsible_contact(
+                67890, "office_cleaning", task["name"], "Имя из расписания", actor_id
+            )
+            self.context.load_service_task_assignments.return_value = {
+                task["name"]: ["Имя из расписания"]
+            }
+            message, press = self.personal_flow(actor_id)
+            for show in (False, True):
+                with self.subTest(show_schedule_label=show):
+                    self.registry.set_service_task_schedule_label(
+                        67890, "office_cleaning", task["name"], show
+                    )
+                    command = message("/my_notifications")
+                    await self.message_handler("on_my_notifications")(command)
+                    screen = await press(command, lambda b: "УБОРКА В ОФИСЕ" in b.text)
+                    if not show:
+                        screen = await press(screen, lambda b: b.text == "🔔 Включить")
+                    rule = await press(screen, lambda b: "👤" in b.text)
+                    text = rule.answer.await_args.args[0]
+                    title = "Заголовок: 🔔 Уборка в офисе · "
+                    if show:
+                        title += task["name"] + " · "
+                    self.assertIn(title + "дата служения\n", text)
+                    # The task stays visible as the rule's editable subject.
+                    self.assertIn("напоминание · " + task["name"], text)
 
         asyncio.run(run())
 

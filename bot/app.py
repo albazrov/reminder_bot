@@ -84,6 +84,7 @@ if __package__:
         format_task_assignments,
         format_task_responsibles,
         person_label,
+        personal_reminder_header,
         replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
@@ -165,6 +166,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         format_task_assignments,
         format_task_responsibles,
         person_label,
+        personal_reminder_header,
         replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
@@ -3098,14 +3100,10 @@ async def _process_user_reminder_schedule(
         return
     # Заголовок всегда: к чему относятся «Принял» / «Не смогу», даже если
     # текст напоминания свой.
-    service_tasks = registry.list_service_tasks(schedule["service_id"])
-    header_parts = [schedule["service_name"]]
-    if len(service_tasks) > 1 or (
-        service_tasks and service_tasks[0]["show_schedule_label"]
-    ):
-        header_parts.append(schedule["task"])
-    header_parts.append(visible_date)
-    header = "🔔 " + " · ".join(header_parts)
+    header = personal_reminder_header(
+        schedule["service_name"], schedule["task"], visible_date,
+        registry.list_service_tasks(schedule["service_id"]),
+    )
     body_text = text.removeprefix("🔔").strip()
     text = f"{header}\n{body_text}"
     if _utf16_length(text) > TELEGRAM_TEXT_LIMIT:

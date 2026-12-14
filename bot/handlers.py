@@ -86,6 +86,7 @@ from .presentation import (
     format_task_assignments,
     informational_label,
     personal_schedule_lines,
+    personal_reminder_header,
     task_assignment_names,
     task_emoji,
     task_is_informational,
@@ -16269,13 +16270,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     # Карточка — одно сообщение; полный текст придёт в
                     # самом напоминании.
                     body = body[:300].rstrip() + "…"
+                header = personal_reminder_header(
+                    (service or {}).get("name", service_id), rule["task"],
+                    "дата служения", registry.list_service_tasks(service_id),
+                )
                 text = (
                     f"{'✏️ Своё' if own else '👤 От админа'} напоминание · "
                     f"{rule['task']}\n"
                     f"⏰ {_rule_label(rule['reminder_days'], rule['reminder_time'])}"
                     f" · {'🟢 включено' if rule['enabled'] else '⚪ выключено'}\n\n"
-                    f"Заголовок: 🔔 {(service or {}).get('name', service_id)} · "
-                    f"{rule['task']} · дата служения\n"
+                    f"Заголовок: {header}\n"
                     f"Текст: {body}"
                 )
                 if not registry.get_user_notifications_enabled(
@@ -17938,8 +17942,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 state["input"] = {"type": action_name, **payload}
                 await clean_previous_personal_menu(state)
                 prompt = (
-                    "Отправьте текст напоминания. Заголовок «🔔 служение · "
-                    "задача · дата» бот добавит сам. Можно использовать поля "
+                    "Отправьте текст напоминания. Заголовок бот добавит сам "
+                    "по настройкам служения. Можно использовать поля "
                     "{name}, {task}, {service_name}, {sunday_date}, "
                     "{telegram_id}, {username}, {event_notes}."
                     if action_name == "rule_text"
