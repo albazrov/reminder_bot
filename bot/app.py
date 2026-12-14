@@ -84,6 +84,7 @@ if __package__:
         format_task_assignments,
         format_task_responsibles,
         person_label,
+        personal_reminder_header,
         replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
@@ -165,6 +166,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         format_task_assignments,
         format_task_responsibles,
         person_label,
+        personal_reminder_header,
         replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
@@ -1278,7 +1280,10 @@ def _range_reminder_week(registry, service_id: str, reminder: dict,
             if (
                 window is not None
                 and (not reminder.get("task") or reminder["task"] == window[1])
-                and sunday + timedelta(days=window[0][0]) == anchor
+                and sunday + timedelta(
+                    days=(window[0][0] if reminder.get("task")
+                          and service_id != "office_cleaning" else 0)
+                ) == anchor
             ):
                 matches.append(sunday)
         sunday += timedelta(days=7)
@@ -1325,6 +1330,10 @@ def _ordinary_task_sources(
 
 
 def _range_informational_notes(registry, public_url, service_id, anchor):
+    if anchor.weekday() == 6:
+        window = approved_range_window(registry, service_id, anchor)
+        if window is not None:
+            anchor += timedelta(days=window[0][0])
     events = _saved_note_events(registry, public_url, anchor, anchor)
     return format_informational_notes(
         _service_event_assignments([event for event in events if event.service_id == service_id]),
@@ -1357,18 +1366,22 @@ def _range_group_assignment_text(
         f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
     )
     lines = []
+    seen = set(covered)
     for event_date, tasks in sorted(snapshot[2].items()):
         names = tasks.get(task, ())
         if not names:
             continue
         for name in names:
             for day_kind in roles[event_date, name]:
-                first, last = (event_date, event_date) if day_kind else (start, end)
-                if (service_id, task, name, first, last) in covered:
+                is_period = not day_kind and start != end
+                first, last = (start, end) if is_period else (event_date, event_date)
+                entry = (service_id, task, name, first, last)
+                if entry in seen:
                     continue
+                seen.add(entry)
                 day_label = (
+                    range_label if is_period else
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
-                    if day_kind else range_label
                 )
                 label = person_label(
                     task, name, contacts_by_name,
@@ -2991,7 +3004,10 @@ async def _process_user_reminder_schedule(
             if range_source else None
         )
         range_label = None
-        if range_snapshot is not None:
+        if (
+            range_snapshot is not None
+            and range_snapshot[0][0] != range_snapshot[0][1]
+        ):
             plan = registry.get_schedule_plan(
                 schedule["service_id"], range_source[:7],
             )
@@ -3084,9 +3100,9 @@ async def _process_user_reminder_schedule(
         return
     # Заголовок всегда: к чему относятся «Принял» / «Не смогу», даже если
     # текст напоминания свой.
-    header = (
-        f"🔔 {schedule['service_name']} · {schedule['task']} · "
-        f"{visible_date}"
+    header = personal_reminder_header(
+        schedule["service_name"], schedule["task"], visible_date,
+        registry.list_service_tasks(schedule["service_id"]),
     )
     body_text = text.removeprefix("🔔").strip()
     text = f"{header}\n{body_text}"

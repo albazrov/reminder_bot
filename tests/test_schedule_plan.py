@@ -2995,37 +2995,37 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertTrue(boris["in_list"])
 
     def test_service_without_tasks_is_one_task(self):
-        self.registry.sync_service_rosters({"office_cleaning": [
+        self.registry.sync_service_rosters({"books": [
             RosterMember("Анна", ()), RosterMember("Вера", ()),
             RosterMember("Галя", ()),
         ]})
-        name = self.registry.get_service("office_cleaning")["name"]
-        people = self.registry.readiness_people("office_cleaning")
+        name = self.registry.get_service("books")["name"]
+        people = self.registry.readiness_people("books")
         self.assertEqual({tuple(item["tasks"]) for item in people}, {(name,)})
         # Пропавший из «Списков» в служение без задач не попадает.
-        self.registry.sync_service_rosters({"office_cleaning": [
+        self.registry.sync_service_rosters({"books": [
             RosterMember("Анна", ()), RosterMember("Вера", ()),
         ]})
         gone = next(
-            item for item in self.registry.readiness_people("office_cleaning")
+            item for item in self.registry.readiness_people("books")
             if item["name"] == "Галя"
         )
         self.assertEqual(gone["tasks"], [])
-        self.registry.sync_service_rosters({"office_cleaning": [
+        self.registry.sync_service_rosters({"books": [
             RosterMember("Анна", ()), RosterMember("Вера", ()),
             RosterMember("Галя", ()),
         ]})
         self.registry.set_readiness_settings(
-            1001, "office_cleaning", people_needed=1, people_max=2
+            1001, "books", people_needed=1, people_max=2
         )
-        tasks = self.registry.plan_tasks("office_cleaning")
+        tasks = self.registry.plan_tasks("books")
         self.assertEqual(
             [(task["name"], task["needed"], task["max"], task["position"])
              for task in tasks],
             [(name, 1, 2, "s")],
         )
         plan = asyncio.run(schedule_plan.build_draft(
-            self.registry, schedule_plan.free_run("office_cleaning", 2026, 11),
+            self.registry, schedule_plan.free_run("books", 2026, 11),
             None, LOG,
         ))
         # Служение без задач: люди сразу под датой, без названия служения.
@@ -3033,19 +3033,19 @@ class SchedulePlanTest(unittest.TestCase):
         text = schedule_plan.plan_text("УБОРКА", plan, summary, TZ)
         self.assertIn("📋 УБОРКА › График › Авто › ноябрь 2026", text)
         self.assertNotIn(f"   {task_emoji(name)} {name}", text)
-        self.assertIn("🗓 01.11\n   • ", text)
+        self.assertIn("🗓 вс 01.11\n   • ", text)
         published = schedule_plan.publication_text(
-            self.registry.get_service("office_cleaning"), plan,
-            self.registry.readiness_people("office_cleaning"),
+            self.registry.get_service("books"), plan,
+            self.registry.readiness_people("books"),
         )
         self.assertNotIn(f"{name}:", published)
         overview = schedule_plan.month_overview(
-            self.registry, 1001, "office_cleaning", date(2026, 11, 1),
+            self.registry, 1001, "books", date(2026, 11, 1),
         )
         self.assertIn("🗓 01.11.2026\n• ", overview)
         self.assertNotIn(name, overview)
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
-            schedule_plan.month_png(self.registry, "office_cleaning", date(2026, 11, 1))
+            schedule_plan.month_png(self.registry, "books", date(2026, 11, 1))
         _, columns, blocks = render.call_args.args
         self.assertEqual(columns, [(name.upper(), 1)])
         self.assertTrue(all(name not in row for _, rows in blocks for row in rows))
@@ -3063,17 +3063,17 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertLessEqual(max(load) - min(load), 1)
         with self.assertRaises(ValueError):
             self.registry.set_readiness_settings(
-                1001, "office_cleaning", people_needed=3, people_max=2
+                1001, "books", people_needed=3, people_max=2
             )
         # Выпавший из «Списков» и возвращённый «➕ В состав» — снова в нём.
-        self.registry.sync_service_rosters({"office_cleaning": [
+        self.registry.sync_service_rosters({"books": [
             RosterMember("Анна", ()), RosterMember("Вера", ()),
         ]})
         self.registry.bind_service_member(
-            1001, "office_cleaning", "Галя", 909, from_readiness=True
+            1001, "books", "Галя", 909, from_readiness=True
         )
         galya = next(
-            item for item in self.registry.readiness_people("office_cleaning")
+            item for item in self.registry.readiness_people("books")
             if item["name"] == "Галя"
         )
         self.assertEqual(galya["tasks"], [name])
@@ -3082,23 +3082,23 @@ class SchedulePlanTest(unittest.TestCase):
         first_person = plan["slots"][first_day][name][0]
         second_person = plan["slots"][second_day][name][0]
         self.registry.set_schedule_day(
-            1001, "office_cleaning", plan["month"], first_day, first_person,
+            1001, "books", plan["month"], first_day, first_person,
             -2, task=name,
         )
         self.registry.set_schedule_day(
-            1001, "office_cleaning", plan["month"], second_day, second_person, -1,
+            1001, "books", plan["month"], second_day, second_person, -1,
         )
         plan = self.registry.set_schedule_day(
-            1001, "office_cleaning", plan["month"], second_day, second_person,
+            1001, "books", plan["month"], second_day, second_person,
             None, task=name,
         )
         with closing(sqlite3.connect(self.registry.path)) as connection:
             connection.execute(
-                "UPDATE services SET name = 'Уборка' WHERE id = 'office_cleaning'"
+                "UPDATE services SET name = 'Уборка' WHERE id = 'books'"
             )
             connection.commit()
         self.registry.approve_schedule_plan(
-            1001, "office_cleaning", plan["month"], plan["slots"],
+            1001, "books", plan["month"], plan["slots"],
             chat_id=None, message_id=None, days=plan["days"],
         )
         renamed = schedule_plan.sync_implicit_task(self.registry, plan)
@@ -3629,7 +3629,7 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(assignments[date(2026, 10, 29)]["звук"], ["Борис"])
         self.assertNotIn(date(2026, 10, 30), assignments)
         resolved = _range_reminder_week(
-            self.registry, "sound", {"task": None}, date(2026, 10, 29),
+            self.registry, "sound", {"task": None}, date(2026, 11, 1),
         )
         self.assertEqual(resolved[0], date(2026, 11, 1))
         self.assertEqual(resolved[1], (window, task, assignments))
@@ -3637,7 +3637,7 @@ class SchedulePlanTest(unittest.TestCase):
             self.registry, "sound", {"task": "сборка"}, date(2026, 10, 29),
         ))
         self.assertIsNone(_range_reminder_week(
-            self.registry, "sound", {"task": None}, date(2026, 11, 1),
+            self.registry, "sound", {"task": None}, date(2026, 10, 29),
         ))
         self.assertIsNone(schedule_plan.approved_range_week(
             self.registry, "sound", date(2026, 12, 6),
@@ -3671,12 +3671,12 @@ class SchedulePlanTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReplacementResolutionError, "двух недель"):
             _range_reminder_week(
-                self.registry, "sound", {"task": None}, date(2026, 11, 30),
+                self.registry, "sound", {"task": "звук"}, date(2026, 11, 30),
             )
         with self.assertRaisesRegex(ValueError, "разных недель") as raised:
             group_reminder_occurrence(
                 datetime(2026, 11, 29, 12, 0, tzinfo=TZ),
-                {"task": None, "reminder_days": 0, "reminder_time": "18:00"},
+                {"task": "звук", "reminder_days": 0, "reminder_time": "18:00"},
                 self.registry, "sound",
             )
         self.assertIn("29.11", str(raised.exception))
@@ -3707,7 +3707,7 @@ class SchedulePlanTest(unittest.TestCase):
             1001, "sound", "2026-11", earlier, chat_id=None, message_id=None,
         )
         reminder = {
-            "task": None, "active_from": None, "active_until": "2026-11-29",
+            "task": "звук", "active_from": None, "active_until": "2026-11-29",
         }
         # December's week is outside the period; only November remains, so
         # delivery must not abort with a spurious ambiguity error.
@@ -3738,17 +3738,17 @@ class SchedulePlanTest(unittest.TestCase):
                 datetime(2026, 10, 28, 12, 0, tzinfo=TZ), reminder,
                 self.registry, "sound",
             ),
-            (date(2026, 10, 29), date(2026, 10, 28), date(2026, 11, 1)),
+            (date(2026, 11, 1), date(2026, 10, 31), date(2026, 11, 1)),
         )
         self.assertEqual(
             group_reminder_occurrence(
                 datetime(2026, 10, 28, 19, 0, tzinfo=TZ), reminder,
                 self.registry, "sound",
             ),
-            (date(2026, 11, 5), date(2026, 11, 4), date(2026, 11, 8)),
+            (date(2026, 11, 1), date(2026, 10, 31), date(2026, 11, 1)),
         )
         self.assertIsNone(group_reminder_occurrence(
-            datetime(2026, 11, 4, 19, 0, tzinfo=TZ), reminder,
+            datetime(2026, 11, 7, 19, 0, tzinfo=TZ), reminder,
             self.registry, "sound",
         ))
 

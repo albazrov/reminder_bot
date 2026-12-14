@@ -73,6 +73,26 @@ class ExcelParserTest(unittest.TestCase):
         self.path = Path(self.temp_dir.name) / "schedule.xlsx"
         self.debug_logger = logging.getLogger("test.excel_parser")
 
+    def test_roster_single_task_matching_service_needs_no_task_subheader(self):
+        catalog = parse_catalog({"services": [{
+            "id": "office_cleaning", "name": "Уборка в офисе", "aliases": [],
+            "columns": [], "tasks": ["Уборка в офисе"],
+        }]})
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Списки"
+        sheet.append(["Уборка в офисе"])
+        sheet.append(["Анна"])
+        sheet.append(["Борис"])
+        workbook.save(self.path)
+        issues = []
+        rosters = parse_service_rosters(self.path, self.debug_logger, catalog, issues)
+        self.assertEqual(
+            [(member.name, member.tasks) for member in rosters["office_cleaning"]],
+            [("Анна", ("Уборка в офисе",)), ("Борис", ("Уборка в офисе",))],
+        )
+        self.assertFalse(issues)
+
     def test_candidate_validation_reads_all_months_and_rejects_bad_workbook(self):
         workbook = Workbook()
         workbook.remove(workbook.active)

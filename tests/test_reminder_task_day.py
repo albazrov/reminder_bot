@@ -1061,11 +1061,11 @@ class TaskDayProcessingTest(unittest.TestCase):
         )
         self.assertEqual(
             group_reminder_occurrence(
-                datetime(2026, 11, 2, 9, 0, tzinfo=TZ),
+                datetime(2026, 10, 31, 9, 0, tzinfo=TZ),
                 self.registry.get_group_reminder(reminder_id),
                 self.registry, "sound",
             ),
-            (date(2026, 11, 2), date(2026, 11, 2), date(2026, 11, 1)),
+            (date(2026, 11, 1), date(2026, 11, 1), date(2026, 11, 1)),
         )
         self.assertEqual(
             self.registry.disable_expired_group_reminders(
@@ -1192,7 +1192,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             ), patch.object(
                 app, "_notify_admin", new=AsyncMock(),
             ) as notify:
-                first_day = date(2026, 10, 28)
+                first_day = date(2026, 10, 31)
                 with patch.object(
                     app, "_range_report_assignments", side_effect=OSError("test"),
                 ):
@@ -1207,7 +1207,7 @@ class TaskDayProcessingTest(unittest.TestCase):
                     bot, self.registry, "sound", "2026-11-01", SUPER, logger,
                 )
                 self.assertEqual(self.registry.list_pending_range_reports(), [])
-                for day in (date(2026, 10, 28), date(2026, 10, 28), date(2026, 10, 31)):
+                for day in (date(2026, 10, 31), date(2026, 10, 31), date(2026, 11, 1)):
                     await app._process_service_reminder(
                         bot, credentials, self.tmp, TZ,
                         self.registry, "sound", reminder_id, logger, logger,

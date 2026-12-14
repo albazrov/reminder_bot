@@ -86,6 +86,7 @@ from .presentation import (
     format_task_assignments,
     informational_label,
     personal_schedule_lines,
+    personal_reminder_header,
     task_assignment_names,
     task_emoji,
     task_is_informational,
@@ -11139,7 +11140,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if len(parts) != (6 if action == "label" else 5):
                     raise ValueError("Некорректная кнопка — откройте задачу заново.")
                 position = int(parts[3])
-                if pending.get("step") != "task_card" or pending.get("task_position") != position:
+                allowed_steps = {"task_card", "task_day"} if action == "cardhelp" else {"task_card"}
+                if pending.get("step") not in allowed_steps or pending.get("task_position") != position:
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
                 if action == "cardhelp":
@@ -11147,7 +11149,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         callback.message,
                         "❓ Настройки задачи\n\n"
-                        "«Обозначать» показывает название задачи в тексте и PNG графика. "
+                        "«Обозначать» показывает название задачи в тексте и PNG графика, "
+                        "а для единственной задачи — также в заголовке личного напоминания. "
                         "Назначенные люди и даты видны при любом значении. "
                         "«Связь» задаёт обязанности внутри смены, "
                         "«Тексты» открывает напоминания и шаблоны.",
@@ -11337,7 +11340,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if task is None:
                         raise ValueError("Задача больше не существует.")
                 if action == "card":
-                    card_steps = {"task_difficulty", "task_team", "task_day", "task_card_help"}
+                    card_steps = {
+                        "task_difficulty", "task_team", "task_day",
+                        "task_day_single", "task_day_period", "task_card_help",
+                    }
                     if (
                         pending.get("step") not in card_steps | {"tasks"}
                         or pending.get("step") in card_steps
@@ -11419,7 +11425,75 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     f"✅ «{task['name']}» "
                     + ("не в связке" if task["same_week"] else "в связке 🔗"),
                 )
-            elif action in {"dpick", "dset"} and len(parts) in {5, 6}:
+            elif action in {"drange", "dwindow"} and len(parts) in {5, 6, 7}:
+                position = int(parts[3])
+                task = next(
+                    (item for item in registry.list_service_tasks(service_id)
+                     if item["position"] == position), None,
+                )
+                expected_step = (
+                    "task_day" if action == "drange" and len(parts) == 5
+                    else "task_day_period"
+                )
+                if (
+                    task is None or pending.get("step") != expected_step
+                    or pending.get("task_position") != position
+                ):
+                    await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                if action == "dwindow" and len(parts) == 7:
+                    window = (int(parts[4]), int(parts[5]))
+                    if window not in DAY_WINDOWS:
+                        raise ValueError("Неизвестный период.")
+                    registry.set_service_task_window(
+                        actor_id, service_id, task["name"], *window,
+                    )
+                    task = next(
+                        item for item in registry.list_service_tasks(service_id)
+                        if item["position"] == position
+                    )
+                    await show_service_task_card(callback.message, actor_id, service_id, task)
+                elif action == "drange" and len(parts) in {5, 6}:
+                    if len(registry.list_service_tasks(service_id)) != 1:
+                        raise ValueError("Период доступен для единственной задачи служения.")
+                    page = int(parts[4]) if len(parts) == 6 else 0
+                    windows = list(DAY_WINDOWS.items())
+                    if not 0 <= page <= (len(windows) - 1) // 3:
+                        raise ValueError("Неизвестная страница.")
+                    rows = [[InlineKeyboardButton(
+                        text=label,
+                        callback_data=f"svc_tasks:dwindow:{service_id}:{position}:{low}:{high}:{session_id}",
+                    )] for (low, high), label in windows[page * 3:page * 3 + 3]]
+                    navigation = []
+                    if page:
+                        navigation.append(InlineKeyboardButton(
+                            text="⬅️", callback_data=f"svc_tasks:drange:{service_id}:{position}:{page - 1}:{session_id}",
+                        ))
+                    if (page + 1) * 3 < len(windows):
+                        navigation.append(InlineKeyboardButton(
+                            text="➡️", callback_data=f"svc_tasks:drange:{service_id}:{position}:{page + 1}:{session_id}",
+                        ))
+                    if navigation:
+                        rows.append(navigation)
+                    rows.append([InlineKeyboardButton(
+                        text="⬅️ К задаче",
+                        callback_data=f"svc_tasks:card:{service_id}:{position}:{session_id}",
+                    )])
+                    pending["step"] = "task_day_period"
+                    await _send_dialog(
+                        callback.message,
+                        f"📅 {registry.get_service(service_id)['name'].upper()} › Задачи › {task['name']} › Период\n"
+                        "Выберите период выполнения. Индивидуальный день участника заменяет период, но не конкретный день задачи.",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                        _dialog_keep_rows=True,
+                        _dialog_keyboard_limit=sum(len(row) for row in rows),
+                        parse_mode=None,
+                    )
+                else:
+                    raise ValueError("Некорректная команда.")
+                await _answer_callback(callback)
+                return
+            elif action in {"dpick", "dsingle", "dset"} and len(parts) in {5, 6}:
                 position = int(parts[3])
                 task = next(
                     (
@@ -11430,14 +11504,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 if task is None:
                     raise ValueError("Задача больше не существует.")
+                allowed_steps = {
+                    "dpick": {"tasks", "task_card"},
+                    "dsingle": {"task_day"},
+                    "dset": {"tasks", "task_day_single"},
+                }[action]
                 if (
-                    pending.get("step") not in {"tasks", "task_card", "task_day"}
+                    pending.get("step") not in allowed_steps
                     or (
-                        pending.get("step") in {"task_card", "task_day"}
+                        pending.get("step") != "tasks"
                         and pending.get("task_position") != position
                     )
-                    or (action == "dset" and pending.get("step") == "task_card")
-                    or (action == "dpick" and pending.get("step") == "task_day")
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
@@ -11446,7 +11523,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     registry.set_service_task_day(
                         actor_id, service_id, task["name"], offset
                     )
-                    if pending.get("step") == "task_day":
+                    if pending.get("step") == "task_day_single":
                         task = next(
                             item for item in registry.list_service_tasks(service_id)
                             if item["position"] == position
@@ -11462,13 +11539,54 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 else "дни служения"
                             ),
                         )
-                elif action == "dpick" and len(parts) == 5:
+                elif action in {"dpick", "dsingle"} and len(parts) == 5:
                     from_card = (
                         pending.get("step") == "task_card"
                         and pending.get("task_position") == position
                     )
                     if from_card:
                         pending["step"] = "task_day"
+                    if (
+                        from_card and action == "dpick"
+                        and len(registry.list_service_tasks(service_id)) == 1
+                    ):
+                        settings = registry.get_readiness_settings(service_id)
+                        window = (settings["day_from"], settings["day_to"])
+                        execution = (
+                            member_day_label(task["day_offset"])
+                            if task["day_offset"] is not None
+                            else DAY_WINDOWS.get(window, str(window))
+                        )
+                        await _send_dialog(
+                            callback.message,
+                            f"📅 {registry.get_service(service_id)['name'].upper()} › Задачи › "
+                            f"{task['name']} › День\n\n"
+                            f"Выполнение: {execution}.\n"
+                            "Индивидуальный день участника заменяет период, но не конкретный день задачи.",
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                [InlineKeyboardButton(
+                                    text="Конкретный день",
+                                    callback_data=f"svc_tasks:dsingle:{service_id}:{position}:{session_id}",
+                                ), InlineKeyboardButton(
+                                    text="Период",
+                                    callback_data=f"svc_tasks:drange:{service_id}:{position}:{session_id}",
+                                )],
+                                [InlineKeyboardButton(
+                                    text="⬅️ К задаче",
+                                    callback_data=f"svc_tasks:card:{service_id}:{position}:{session_id}",
+                                ), InlineKeyboardButton(
+                                    text="❓ Справка",
+                                    callback_data=f"svc_tasks:cardhelp:{service_id}:{position}:{session_id}",
+                                )],
+                            ]),
+                            _dialog_keep_rows=True, _dialog_keyboard_limit=4,
+                            parse_mode=None,
+                        )
+                        await _answer_callback(callback)
+                        return
+                    from_card = from_card or action == "dsingle"
+                    if from_card:
+                        pending["step"] = "task_day_single"
                     current = task["day_offset"]
                     buttons = [
                         InlineKeyboardButton(
@@ -16164,13 +16282,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     # Карточка — одно сообщение; полный текст придёт в
                     # самом напоминании.
                     body = body[:300].rstrip() + "…"
+                header = personal_reminder_header(
+                    (service or {}).get("name", service_id), rule["task"],
+                    "дата служения", registry.list_service_tasks(service_id),
+                )
                 text = (
                     f"{'✏️ Своё' if own else '👤 От админа'} напоминание · "
                     f"{rule['task']}\n"
                     f"⏰ {_rule_label(rule['reminder_days'], rule['reminder_time'])}"
                     f" · {'🟢 включено' if rule['enabled'] else '⚪ выключено'}\n\n"
-                    f"Заголовок: 🔔 {(service or {}).get('name', service_id)} · "
-                    f"{rule['task']} · дата служения\n"
+                    f"Заголовок: {header}\n"
                     f"Текст: {body}"
                 )
                 if not registry.get_user_notifications_enabled(
@@ -17833,8 +17954,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 state["input"] = {"type": action_name, **payload}
                 await clean_previous_personal_menu(state)
                 prompt = (
-                    "Отправьте текст напоминания. Заголовок «🔔 служение · "
-                    "задача · дата» бот добавит сам. Можно использовать поля "
+                    "Отправьте текст напоминания. Заголовок бот добавит сам "
+                    "по настройкам служения. Можно использовать поля "
                     "{name}, {task}, {service_name}, {sunday_date}, "
                     "{telegram_id}, {username}, {event_notes}."
                     if action_name == "rule_text"

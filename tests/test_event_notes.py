@@ -193,6 +193,117 @@ class EventNotesTest(unittest.TestCase):
                 telegram_id=502,
             ))
 
+    def test_single_day_office_reminders_and_report_keep_actual_personal_date(self):
+        from bot.excel_parser import RosterMember
+        from bot.admin_report import report_text
+        service_id = "office_cleaning"
+        task = "Уборка в офисе"
+        self.registry.set_group_chat(1001, service_id, -10003, enabled=True)
+        self.registry.sync_service_rosters({service_id: [RosterMember("A", (task,))]})
+        self.registry.set_responsible_contact(1001, service_id, task, "A", 501)
+        self.registry.set_service_member_day(1001, service_id, "A", -3)
+        sunday = "2026-12-20"
+        slots = {sunday: {task: ["A"]}}
+        self.registry.save_schedule_draft(
+            service_id, "2026-12", run_id=None, dates=[sunday],
+            tasks=[{"name": task, "needed": 1, "max": 1, "day": None}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, service_id, "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={sunday: {task: {"A": -3}}},
+            approved_fixed_days={},
+        )
+        self.registry.set_user_notifications_enabled(501, service_id, True)
+        text_id = self.registry.ensure_user_text(501, service_id, task)
+        rule = self.registry.add_schedule(
+            text_id, 0, "10:00", origin="user", body="{sunday_date}",
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused")
+
+        async def run():
+            with patch(
+                "bot.app._load_service_task_assignments",
+                new=AsyncMock(return_value=({task: ["A"]}, True)),
+            ):
+                await app._process_user_reminder_schedule(
+                    bot, credentials, self.path, ZoneInfo("UTC"), self.registry,
+                    rule["id"], LOG, LOG, run_date=date(2026, 12, 17),
+                )
+        asyncio.run(run())
+        message = next(call.args[1] for call in bot.send_message.await_args_list if call.args[0] == 501)
+        self.assertIn("17.12.2026", message)
+        self.assertNotIn("20.12", message)
+        self.assertEqual(message.splitlines()[0],
+                         "<b>🔔 Уборка в офисе · 17.12.2026</b>")
+        self.registry.set_service_task_schedule_label(1001, service_id, task, True)
+        rule = self.registry.add_schedule(
+            text_id, 0, "11:00", origin="user", body="{sunday_date}",
+        )
+        asyncio.run(run())
+        shown_message = bot.send_message.await_args_list[-1].args[1]
+        self.assertIn("Уборка в офисе · Уборка в офисе · 17.12.2026", shown_message)
+        report = report_text(
+            self.registry, self.registry.get_service(service_id), date(2026, 12, 20),
+            {"2026-12-17": {task: {"names": ["A"], "is_informational": False}}},
+            1001, 4000, source_sunday=sunday,
+        )
+        self.assertIn("17.12 (чт)", plain_text(report))
+        self.assertNotIn("20.12 (вс) – 20.12 (вс)", report)
+
+    def test_single_day_replacement_deduplicates_group_lines_but_keeps_period_roles(self):
+        from bot.excel_parser import RosterMember
+        service_id = "office_cleaning"
+        task = "Уборка в офисе"
+        self.registry.set_group_chat(1001, service_id, -10003, enabled=True)
+        self.registry.sync_service_rosters({service_id: [
+            RosterMember("A", (task,)), RosterMember("B", (task,)),
+        ]})
+        self.registry.set_responsible_contact(1001, service_id, task, "A", 501)
+        self.registry.set_responsible_contact(1001, service_id, task, "B", 502)
+        sunday = "2026-12-20"
+        slots = {sunday: {task: ["A", "B"]}}
+        for window in (None, [-1, 1]):
+            with self.subTest(window=window):
+                with self.registry._connection() as db:
+                    db.execute("DELETE FROM service_replacements WHERE service_id=?", (service_id,))
+                task_info = {"name": task, "needed": 1, "max": 2, "day": None}
+                offset = 0
+                if window:
+                    task_info.update(window=window, default_day=window[0])
+                    offset = window[0]
+                self.registry.save_schedule_draft(
+                    service_id, "2026-12", run_id=None, dates=[sunday],
+                    tasks=[task_info], slots=slots, last_served={},
+                )
+                self.registry.approve_schedule_plan(
+                    1001, service_id, "2026-12", slots, chat_id=None, message_id=None,
+                    approved_slot_days={sunday: {task: {"A": offset, "B": offset}}},
+                    approved_fixed_days={sunday: {task: {"A": offset}}},
+                )
+                actual_day = date(2026, 12, 20) + timedelta(days=offset)
+                self.registry.set_replacement(
+                    service_id, actual_day.isoformat(), task, "A", "B",
+                    502, "", "admin", 1001,
+                )
+                snapshot = schedule_plan.approved_range_week(
+                    self.registry, service_id, date(2026, 12, 20),
+                )
+                text = app._range_group_assignment_text(
+                    self.registry, service_id, date(2026, 12, 20), snapshot, {},
+                )
+                if window is None:
+                    self.assertEqual(text.splitlines(), ["• B — 20.12 (вс)"])
+                    self.assertEqual(app._range_group_assignment_text(
+                        self.registry, service_id, date(2026, 12, 20), snapshot, {},
+                        covered={(service_id, task, "B", actual_day, actual_day)},
+                    ), "")
+                else:
+                    self.assertEqual(len(text.splitlines()), 2)
+                    self.assertIn("• B — 19.12 (сб)", text)
+                    self.assertIn("• B — 19.12 (сб) – 21.12 (пн)", text)
+
     def test_personal_reminders_resolve_overlapping_ranges_per_participant(self):
         self.registry.set_responsible_contact(
             1001, "sound", "звук", "B", 502,
