@@ -2299,12 +2299,35 @@ class ServiceRegistry:
                 actor_id, service_id, connection=connection, day_from=start, day_to=end,
             )
             self.set_service_task_day(
-                actor_id, service_id, task, None, connection=connection,
+                actor_id, service_id, task, None, connection=connection, restore_window=False,
             )
+            for row in connection.execute(
+                "SELECT month, tasks_json FROM schedule_plans WHERE service_id=? AND month>=?",
+                (service_id, _current_month()),
+            ).fetchall():
+                saved_tasks = json.loads(row["tasks_json"])
+                if len(saved_tasks) != 1 or saved_tasks[0]["name"] != task:
+                    continue
+                saved = saved_tasks[0]
+                saved["day"] = None
+                saved.pop("window_backup", None)
+                if (start, end) == (0, 0):
+                    saved.pop("window", None)
+                else:
+                    saved["window"] = [start, end]
+                if start:
+                    saved["default_day"] = start
+                else:
+                    saved.pop("default_day", None)
+                connection.execute(
+                    "UPDATE schedule_plans SET tasks_json=?, updated_at=? WHERE service_id=? AND month=?",
+                    (json.dumps(saved_tasks, ensure_ascii=False), _utc_now(), service_id, row["month"]),
+                )
+            self._mark_days_changed(connection, service_id)
 
     def set_service_task_day(
         self, actor_id: int, service_id: str, task: str, offset: int | None,
-        *, connection=None,
+        *, connection=None, restore_window: bool = True,
     ) -> None:
         """Свой день задачи (решение 12): сдвиг от воскресенья графика
         (спевка — вс −4, ср); None — дни служения раздела «📅 График».
@@ -2352,7 +2375,9 @@ class ServiceRegistry:
                         if offset is not None and "window" in item:
                             item["window_backup"] = item.pop("window")
                         elif offset is None and "window_backup" in item:
-                            item["window"] = item.pop("window_backup")
+                            previous_window = item.pop("window_backup")
+                            if restore_window:
+                                item["window"] = previous_window
                 return json.dumps(items, ensure_ascii=False)
 
             for plan in plans:
@@ -2745,7 +2770,6 @@ class ServiceRegistry:
         window = [settings["day_from"], settings["day_to"]]
         if window == [0, 0]:
             return
-        people = self.readiness_people(service_id, connection=connection)
         plans = connection.execute(
             "SELECT * FROM schedule_plans WHERE service_id=? AND month>=?",
             (service_id, _current_month()),
@@ -2772,15 +2796,19 @@ class ServiceRegistry:
                     **plan, "tasks": plan["approved_tasks"], "slots": plan["approved"],
                     "days": plan["approved_days"],
                 }
-                offsets = approved_slot_days(published, people)
-                fixed = approved_fixed_days(published, people)
-                # Retain saved exceptional days even for former members.
+                offsets = approved_slot_days(published, [])
+                fixed = (
+                    plan["approved_fixed_days"]
+                    if row["approved_fixed_days_json"] is not None
+                    else approved_fixed_days(published, [])
+                )
+                # Frozen dates take precedence over later membership changes.
                 for day, tasks in plan["approved_slot_days"].items():
                     for task, assignments in tasks.items():
                         for key, offset in assignments.items():
+                            offsets.setdefault(day, {}).setdefault(task, {})[key] = offset
                             if offset != window[0]:
-                                offsets.setdefault(day, {}).setdefault(task, {})[key] = offset
-                                fixed.setdefault(day, {}).setdefault(task, {})[key] = offset
+                                fixed.setdefault(day, {}).setdefault(task, {}).setdefault(key, offset)
                 values["approved_slot_days_json"] = json.dumps(offsets)
                 values["approved_fixed_days_json"] = json.dumps(fixed)
                 values["republish"] = 1

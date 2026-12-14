@@ -306,10 +306,12 @@ def group_reminder_occurrence(
         use_range = snapshot is not None and (
             not reminder.get("task") or reminder["task"] == snapshot[1]
         )
-        offset = (
-            snapshot[0][0] if use_range and reminder.get("task")
-            else reminder_day_offset(reminder)
-        )
+        offset = reminder_day_offset(reminder)
+        if use_range:
+            offset = (
+                snapshot[0][0]
+                if reminder.get("task") and service_id != "office_cleaning" else 0
+            )
         event_date = sunday + timedelta(days=offset)
         sent_at = reminder_send_datetime(
             event_date, days, reminder["reminder_time"], now.tzinfo,

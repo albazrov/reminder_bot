@@ -11473,7 +11473,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         callback.message,
                         f"📅 {registry.get_service(service_id)['name'].upper()} › Задачи › {task['name']} › Период\n"
-                        "Выберите период выполнения. Индивидуальный день участника имеет приоритет.",
+                        "Выберите период выполнения. Индивидуальный день участника заменяет период, но не конкретный день задачи.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=True,
                         _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -11550,7 +11550,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             f"📅 {registry.get_service(service_id)['name'].upper()} › Задачи › "
                             f"{task['name']} › День\n\n"
                             f"Выполнение: {execution}.\n"
-                            "Индивидуальный день участника имеет приоритет.",
+                            "Индивидуальный день участника заменяет период, но не конкретный день задачи.",
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                                 [InlineKeyboardButton(
                                     text="Конкретный день",

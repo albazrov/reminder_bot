@@ -1279,7 +1279,8 @@ def _range_reminder_week(registry, service_id: str, reminder: dict,
                 window is not None
                 and (not reminder.get("task") or reminder["task"] == window[1])
                 and sunday + timedelta(
-                    days=window[0][0] if reminder.get("task") else 0
+                    days=(window[0][0] if reminder.get("task")
+                          and service_id != "office_cleaning" else 0)
                 ) == anchor
             ):
                 matches.append(sunday)

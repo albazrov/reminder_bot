@@ -1761,11 +1761,16 @@ def _approved_range_window(plan: dict | None, sunday: date) -> tuple | None:
     if plan is None or plan.get("approved") is None:
         return None
     tasks = plan.get("approved_tasks") or []
-    if len(tasks) != 1 or "window" not in tasks[0]:
+    if len(tasks) != 1:
         return None
     if sunday.isoformat() not in plan["approved"]:
         return None
-    window = tasks[0]["window"]
+    window = tasks[0].get("window")
+    if window is None:
+        day = tasks[0].get("day")
+        if plan["service_id"] != "office_cleaning" or type(day) is not int:
+            return None
+        window = [day, day]
     if (
         not isinstance(window, (list, tuple)) or len(window) != 2
         or any(type(day) is not int or not -6 <= day <= 6 for day in window)
