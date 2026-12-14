@@ -1999,7 +1999,9 @@ async def _process_service_reminder(
         event_date = range_week[0]
     last_max_day = event_date
     if range_snapshot is not None:
+        # Retries retain the original scheduled run_date, not today's date.
         last_max_day = max(
+            run_date,
             event_date + timedelta(days=range_snapshot[0][1]),
             max(range_snapshot[2], default=event_date),
         )

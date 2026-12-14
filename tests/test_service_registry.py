@@ -91,6 +91,38 @@ class ServiceRegistryTest(unittest.TestCase):
         registry.initialize(1001, -10001)
         self.assertEqual(registry.get_schedule_plan("office_cleaning", "2026-12"), plan)
 
+    def test_sunday_window_recovery_backfills_applied_task_migration(self):
+        from unittest.mock import patch
+        task = "Уборка в офисе"
+        registry = self.registry
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=0, day_to=1)
+        for legacy_default in ({}, {"default_day": None}, {"default_day": -1}):
+            with self.subTest(default=legacy_default):
+                slots = {"2026-12-20": {task: ["Участник"]}}
+                registry.save_schedule_draft(
+                    "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+                    tasks=[{"name": task, "needed": 1, "max": 1, "implicit": True,
+                            "day": None, **legacy_default}],
+                    slots=slots, last_served={},
+                )
+                registry.approve_schedule_plan(
+                    1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+                    approved_slot_days={"2026-12-20": {task: {"Участник": legacy_default.get("default_day") or 0}}},
+                    approved_fixed_days={},
+                )
+                with registry._connection() as db:
+                    db.execute("DELETE FROM catalog_migrations WHERE name='office-cleaning-sunday-window-v1'")
+                with patch("bot.service_registry._current_month", return_value="2026-12"):
+                    registry.initialize(1001, -10001)
+                plan = registry.get_schedule_plan("office_cleaning", "2026-12")
+                expected = None if legacy_default.get("default_day") == -1 else [0, 1]
+                self.assertEqual(plan["tasks"][0].get("window"), expected)
+                self.assertEqual(plan["approved_tasks"][0].get("window"), expected)
+                self.assertEqual(plan["approved"], slots)
+                self.assertEqual(plan["slots"], slots)
+                registry.initialize(1001, -10001)
+                self.assertEqual(registry.get_schedule_plan("office_cleaning", "2026-12"), plan)
+
     def test_task_window_update_is_atomic_and_keeps_individual_days(self):
         from bot.excel_parser import RosterMember
         registry = self.registry
