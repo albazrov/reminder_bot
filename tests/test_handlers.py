@@ -7054,6 +7054,43 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             specific = await self._click(
                 day.message, lambda button: button.text.endswith("Конкретный день"), actor_id=67890,
             )
+            # A failed Telegram deletion can leave either picker clickable.
+            stale_period = second_page.message
+            rejected = await self._click(
+                stale_period, lambda button: button.text.endswith("сб–пн"),
+                actor_id=67890,
+            )
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            back = await self._click(
+                specific.message, lambda button: button.text == "⬅️ К задаче",
+                actor_id=67890,
+            )
+            chooser = await self._click(
+                back.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            period = await self._click(
+                chooser.message, lambda button: button.text.endswith("Период"), actor_id=67890,
+            )
+            rejected = await self._click(
+                specific.message, lambda button: ":-3:" in (button.callback_data or ""),
+                actor_id=67890,
+            )
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            # Current period buttons and back navigation still work.
+            await self._click(
+                period.message, lambda button: button.text == "➡️", actor_id=67890,
+            )
+            back = await self._click(
+                period.message, lambda button: button.text == "⬅️ К задаче", actor_id=67890,
+            )
+            chooser = await self._click(
+                back.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            specific = await self._click(
+                chooser.message, lambda button: button.text.endswith("Конкретный день"), actor_id=67890,
+            )
             await self._click(
                 specific.message, lambda button: ":-3:" in (button.callback_data or ""),
                 actor_id=67890,

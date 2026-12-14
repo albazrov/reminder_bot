@@ -11340,7 +11340,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if task is None:
                         raise ValueError("Задача больше не существует.")
                 if action == "card":
-                    card_steps = {"task_difficulty", "task_team", "task_day", "task_card_help"}
+                    card_steps = {
+                        "task_difficulty", "task_team", "task_day",
+                        "task_day_single", "task_day_period", "task_card_help",
+                    }
                     if (
                         pending.get("step") not in card_steps | {"tasks"}
                         or pending.get("step") in card_steps
@@ -11428,8 +11431,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     (item for item in registry.list_service_tasks(service_id)
                      if item["position"] == position), None,
                 )
+                expected_step = (
+                    "task_day" if action == "drange" and len(parts) == 5
+                    else "task_day_period"
+                )
                 if (
-                    task is None or pending.get("step") != "task_day"
+                    task is None or pending.get("step") != expected_step
                     or pending.get("task_position") != position
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
@@ -11472,6 +11479,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         text="⬅️ К задаче",
                         callback_data=f"svc_tasks:card:{service_id}:{position}:{session_id}",
                     )])
+                    pending["step"] = "task_day_period"
                     await _send_dialog(
                         callback.message,
                         f"📅 {registry.get_service(service_id)['name'].upper()} › Задачи › {task['name']} › Период\n"
@@ -11496,15 +11504,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 if task is None:
                     raise ValueError("Задача больше не существует.")
+                allowed_steps = {
+                    "dpick": {"tasks", "task_card"},
+                    "dsingle": {"task_day"},
+                    "dset": {"tasks", "task_day_single"},
+                }[action]
                 if (
-                    pending.get("step") not in {"tasks", "task_card", "task_day"}
+                    pending.get("step") not in allowed_steps
                     or (
-                        pending.get("step") in {"task_card", "task_day"}
+                        pending.get("step") != "tasks"
                         and pending.get("task_position") != position
                     )
-                    or (action == "dset" and pending.get("step") == "task_card")
-                    or (action == "dpick" and pending.get("step") == "task_day")
-                    or (action == "dsingle" and pending.get("step") != "task_day")
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
@@ -11513,7 +11523,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     registry.set_service_task_day(
                         actor_id, service_id, task["name"], offset
                     )
-                    if pending.get("step") == "task_day":
+                    if pending.get("step") == "task_day_single":
                         task = next(
                             item for item in registry.list_service_tasks(service_id)
                             if item["position"] == position
@@ -11575,6 +11585,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         await _answer_callback(callback)
                         return
                     from_card = from_card or action == "dsingle"
+                    if from_card:
+                        pending["step"] = "task_day_single"
                     current = task["day_offset"]
                     buttons = [
                         InlineKeyboardButton(
