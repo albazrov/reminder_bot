@@ -1364,18 +1364,22 @@ def _range_group_assignment_text(
         f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
     )
     lines = []
+    seen = set(covered)
     for event_date, tasks in sorted(snapshot[2].items()):
         names = tasks.get(task, ())
         if not names:
             continue
         for name in names:
             for day_kind in roles[event_date, name]:
-                first, last = (event_date, event_date) if day_kind else (start, end)
-                if (service_id, task, name, first, last) in covered:
+                is_period = not day_kind and start != end
+                first, last = (start, end) if is_period else (event_date, event_date)
+                entry = (service_id, task, name, first, last)
+                if entry in seen:
                     continue
+                seen.add(entry)
                 day_label = (
+                    range_label if is_period else
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
-                    if day_kind or start == end else range_label
                 )
                 label = person_label(
                     task, name, contacts_by_name,
