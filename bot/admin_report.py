@@ -271,12 +271,12 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
                         if task_name == task else (False,)
                     )
                     for is_fixed in person_roles:
+                        is_period = not is_fixed and range_start != range_end
                         label = (
-                            f"{actual_day:%d.%m} "
-                            f"({weekdays[actual_day.weekday()]})"
-                            if is_fixed else range_label
+                            range_label if is_period else
+                            f"{actual_day:%d.%m} ({weekdays[actual_day.weekday()]})"
                         )
-                        key = (actual_day, label, not is_fixed)
+                        key = (actual_day, label, is_period)
                         entry = grouped.setdefault(
                             key, {"assignments": {}, "confirmations": {}},
                         )

@@ -17,6 +17,313 @@ class ServiceRegistryTest(unittest.TestCase):
         self.registry = ServiceRegistry(self.path)
         self.registry.initialize(1001, -10001)
 
+    def test_office_legacy_task_and_window_recovery_keeps_assignments(self):
+        from unittest.mock import patch
+        from bot.excel_parser import RosterMember
+        from bot import schedule_plan
+
+        registry = self.registry
+        with registry._connection() as db:
+            db.execute("DELETE FROM service_tasks WHERE service_id='office_cleaning'")
+            db.execute("DELETE FROM catalog_migrations WHERE name='office-cleaning-explicit-task-v1'")
+        registry.sync_service_rosters({"office_cleaning": [
+            RosterMember("Обычный участник", ()),
+            RosterMember("Субботний участник", ()),
+            RosterMember("Индивидуальный участник", ()),
+        ]})
+        registry.set_service_member_day(1001, "office_cleaning", "Индивидуальный участник", -3)
+        registry.set_service_member_day(1001, "office_cleaning", "Субботний участник", -1)
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=-1, day_to=1)
+        task = "Уборка в офисе"
+        slots = {"2026-12-20": {task: ["Обычный участник", "Индивидуальный участник", "Субботний участник"]}}
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "needed": 1, "max": 2, "implicit": True,
+                    "day": None, "default_day": -1}],
+            slots=slots, last_served={},
+        )
+        registry.approve_schedule_plan(
+            1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={"2026-12-20": {task: {
+                "Обычный участник": -1, "Индивидуальный участник": -3, "Субботний участник": -1,
+            }}},
+            approved_fixed_days={"2026-12-20": {task: {
+                "Индивидуальный участник": -3, "Субботний участник": -1,
+            }}},
+        )
+        registry.set_service_member_day(1001, "office_cleaning", "Субботний участник", -2)
+        with patch("bot.service_registry._current_month", return_value="2026-12"):
+            registry.initialize(1001, -10001)
+        self.assertEqual(len(registry.list_service_tasks("office_cleaning")), 1)
+        people = registry.readiness_people("office_cleaning")
+        self.assertEqual(len(people), 3)
+        plan = registry.get_schedule_plan("office_cleaning", "2026-12")
+        self.assertEqual(plan["slots"], slots)
+        self.assertEqual(plan["approved"], slots)
+        self.assertEqual(plan["approved_tasks"][0]["window"], [-1, 1])
+        self.assertFalse(plan["approved_tasks"][0]["implicit"])
+        self.assertEqual(plan["approved_fixed_days"]["2026-12-20"][task],
+                         {"Индивидуальный участник": -3, "Субботний участник": -1})
+        self.assertFalse(schedule_plan.visible_schedule(registry, plan)["schedule_labels"])
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        from bot.scheduler import group_reminder_occurrence
+        from bot.app import _range_reminder_week, _range_group_assignment_text
+        reminder_id = registry.add_group_reminder(
+            1001, "office_cleaning", 6, "10:00",
+        )
+        reminder = registry.get_group_reminder(reminder_id)
+        self.assertEqual(
+            group_reminder_occurrence(
+                datetime(2026, 12, 14, 9, tzinfo=ZoneInfo("Europe/Berlin")),
+                reminder, registry, "office_cleaning",
+            ),
+            (date(2026, 12, 20), date(2026, 12, 14), date(2026, 12, 20)),
+        )
+        sunday, snapshot = _range_reminder_week(
+            registry, "office_cleaning", reminder, date(2026, 12, 20),
+        )
+        text = _range_group_assignment_text(
+            registry, "office_cleaning", sunday, snapshot, {},
+        )
+        self.assertIn("19.12 (сб) – 21.12 (пн)", text)
+        self.assertIn("17.12 (чт)", text)
+        registry.initialize(1001, -10001)
+        self.assertEqual(registry.get_schedule_plan("office_cleaning", "2026-12"), plan)
+
+    def test_sunday_window_recovery_backfills_applied_task_migration(self):
+        from unittest.mock import patch
+        task = "Уборка в офисе"
+        registry = self.registry
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=0, day_to=1)
+        for legacy_default in ({}, {"default_day": None}, {"default_day": -1}):
+            with self.subTest(default=legacy_default):
+                slots = {"2026-12-20": {task: ["Участник"]}}
+                registry.save_schedule_draft(
+                    "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+                    tasks=[{"name": task, "needed": 1, "max": 1, "implicit": True,
+                            "day": None, **legacy_default}],
+                    slots=slots, last_served={},
+                )
+                registry.approve_schedule_plan(
+                    1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+                    approved_slot_days={"2026-12-20": {task: {"Участник": legacy_default.get("default_day") or 0}}},
+                    approved_fixed_days={},
+                )
+                with registry._connection() as db:
+                    db.execute("DELETE FROM catalog_migrations WHERE name='office-cleaning-sunday-window-v1'")
+                with patch("bot.service_registry._current_month", return_value="2026-12"):
+                    registry.initialize(1001, -10001)
+                plan = registry.get_schedule_plan("office_cleaning", "2026-12")
+                expected = None if legacy_default.get("default_day") == -1 else [0, 1]
+                self.assertEqual(plan["tasks"][0].get("window"), expected)
+                self.assertEqual(plan["approved_tasks"][0].get("window"), expected)
+                self.assertEqual(plan["approved"], slots)
+                self.assertEqual(plan["slots"], slots)
+                registry.initialize(1001, -10001)
+                self.assertEqual(registry.get_schedule_plan("office_cleaning", "2026-12"), plan)
+
+    def test_task_window_update_is_atomic_and_keeps_individual_days(self):
+        from bot.excel_parser import RosterMember
+        registry = self.registry
+        registry.sync_service_rosters({"office_cleaning": [RosterMember("Участник", ("Уборка в офисе",))]})
+        registry.set_service_member_day(1001, "office_cleaning", "Участник", -3)
+        registry.set_service_task_day(1001, "office_cleaning", "Уборка в офисе", -2)
+        with self.assertRaises(ValueError):
+            registry.set_service_task_window(1001, "office_cleaning", "Уборка в офисе", -7, 1)
+        self.assertEqual(registry.list_service_tasks("office_cleaning")[0]["day_offset"], -2)
+        registry.set_service_task_window(1001, "office_cleaning", "Уборка в офисе", -1, 1)
+        self.assertIsNone(registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+        self.assertEqual(registry.get_readiness_settings("office_cleaning")["day_from"], -1)
+        self.assertEqual(registry.readiness_people("office_cleaning")[0]["day_offset"], -3)
+
+    def test_task_window_applies_to_existing_draft_when_settings_are_unchanged(self):
+        from unittest.mock import patch
+        registry = self.registry
+        task = "Уборка в офисе"
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=-1, day_to=1)
+        registry.set_service_task_day(1001, "office_cleaning", task, -3)
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=["2026-12-20"],
+            tasks=[{"name": task, "needed": 1, "max": 1, "day": -3}],
+            slots={"2026-12-20": {task: []}}, last_served={},
+        )
+        with patch("bot.service_registry._current_month", return_value="2026-12"):
+            registry.set_service_task_window(1001, "office_cleaning", task, -1, 1)
+            saved = registry.get_schedule_plan("office_cleaning", "2026-12")
+            self.assertEqual(saved["tasks"][0]["window"], [-1, 1])
+            self.assertIsNone(saved["tasks"][0]["day"])
+            registry.set_service_task_day(1001, "office_cleaning", task, -3)
+            registry.approve_schedule_plan(
+                1001, "office_cleaning", "2026-12", saved["slots"],
+                chat_id=None, message_id=None,
+            )
+            previous_approval = registry.get_schedule_plan("office_cleaning", "2026-12")
+            registry.set_service_task_window(1001, "office_cleaning", task, 0, 0)
+        saved = registry.get_schedule_plan("office_cleaning", "2026-12")
+        self.assertNotIn("window", saved["tasks"][0])
+        self.assertNotIn("window_backup", saved["tasks"][0])
+        self.assertNotIn("default_day", saved["tasks"][0])
+        self.assertIsNone(saved["tasks"][0]["day"])
+        self.assertEqual(saved["approved_tasks"], previous_approval["approved_tasks"])
+        self.assertEqual(saved["approved"], previous_approval["approved"])
+
+    def test_office_fixed_task_day_reminder_is_still_anchored_to_sunday(self):
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        from bot.scheduler import group_reminder_occurrence
+        from bot.app import _range_reminder_week
+        registry = self.registry
+        task = "Уборка в офисе"
+        slots = {"2026-12-20": {task: ["Участник"]}}
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "needed": 1, "max": 1, "day": -3}],
+            slots=slots, last_served={},
+        )
+        registry.approve_schedule_plan(
+            1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={"2026-12-20": {task: {"Участник": -3}}},
+            approved_fixed_days={"2026-12-20": {task: {"Участник": -3}}},
+        )
+        reminder_id = registry.add_group_reminder(
+            1001, "office_cleaning", 6, "10:00", task=task,
+        )
+        reminder = registry.get_group_reminder(reminder_id)
+        self.assertEqual(
+            group_reminder_occurrence(
+                datetime(2026, 12, 14, 9, tzinfo=ZoneInfo("Europe/Berlin")),
+                reminder, registry, "office_cleaning",
+            ),
+            (date(2026, 12, 20), date(2026, 12, 14), date(2026, 12, 20)),
+        )
+        sunday, snapshot = _range_reminder_week(
+            registry, "office_cleaning", reminder, date(2026, 12, 20),
+        )
+        self.assertEqual(snapshot[0], (-3, -3))
+        self.assertEqual(snapshot[2][date(2026, 12, 17)][task], ["Участник"])
+
+        from bot.scheduler import group_reminder_period_offsets
+        final_id = registry.add_group_reminder(
+            1001, "office_cleaning", 1, "10:00", task=task,
+        )
+        final = registry.get_group_reminder(final_id)
+        final["active_until"] = "2026-12-20"
+        end_offset = group_reminder_period_offsets(registry, final)[1]
+        self.assertEqual(end_offset, -1)
+        registry.set_group_reminder_period(
+            1001, final_id, None, date(2026, 12, 20),
+            today=date(2026, 12, 1), period_end_offset=end_offset,
+        )
+        self.assertNotIn(final_id, registry.disable_expired_group_reminders(
+            date(2026, 12, 18), {final_id: end_offset},
+        ))
+        self.assertTrue(registry.get_group_reminder(final_id)["enabled"])
+        self.assertEqual(
+            group_reminder_occurrence(
+                datetime(2026, 12, 19, 9, tzinfo=ZoneInfo("Europe/Berlin")),
+                registry.get_group_reminder(final_id), registry, "office_cleaning",
+            ),
+            (date(2026, 12, 20), date(2026, 12, 19), date(2026, 12, 20)),
+        )
+
+    def test_office_approval_without_frozen_dates_requires_manual_review(self):
+        from unittest.mock import patch
+        from bot.excel_parser import RosterMember
+        registry = self.registry
+        task = "Уборка в офисе"
+        with registry._connection() as db:
+            db.execute("DELETE FROM service_tasks WHERE service_id='office_cleaning'")
+            db.execute("DELETE FROM catalog_migrations WHERE name='office-cleaning-explicit-task-v1'")
+        registry.sync_service_rosters({"office_cleaning": [RosterMember("Участник", ())]})
+        registry.set_service_member_day(1001, "office_cleaning", "Участник", -3)
+        registry.set_readiness_settings(1001, "office_cleaning", day_from=-1, day_to=1)
+        slots = {"2026-12-20": {task: ["Участник"]}}
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "implicit": True, "needed": 1, "max": 1,
+                    "day": None, "default_day": -1}],
+            slots=slots, last_served={},
+        )
+        registry.approve_schedule_plan(
+            1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+        )
+        with registry._connection() as db:
+            db.execute(
+                "UPDATE schedule_plans SET approved_slot_days_json=NULL, "
+                "approved_fixed_days_json=NULL WHERE service_id='office_cleaning' "
+                "AND month='2026-12'"
+            )
+        previous = registry.get_schedule_plan("office_cleaning", "2026-12")
+        with patch("bot.service_registry._current_month", return_value="2026-12"):
+            registry.initialize(1001, -10001)
+        saved = registry.get_schedule_plan("office_cleaning", "2026-12")
+        self.assertEqual(saved["tasks"][0]["window"], [-1, 1])
+        for field in ("approved", "approved_tasks", "approved_days",
+                      "approved_slot_days", "approved_fixed_days"):
+            self.assertEqual(saved[field], previous[field], field)
+        self.assertEqual(saved["republish"], 1)
+        self.assertEqual(registry.readiness_people("office_cleaning")[0]["day_offset"], -3)
+
+    def test_office_sunday_only_keeps_personal_day_and_sunday_reminder_anchor(self):
+        import json
+        from datetime import date
+        from zoneinfo import ZoneInfo
+        from bot.scheduler import group_reminder_occurrence, group_reminder_period_offsets
+        from bot.app import _range_reminder_week, _range_group_assignment_text, _ordinary_task_sources
+        from bot.schedule_plan import approved_range_window
+        registry = self.registry
+        task = "Уборка в офисе"
+        slots = {"2026-12-20": {task: ["Участник", "Индивидуальный участник", "Поздний участник"]}}
+        registry.save_schedule_draft(
+            "office_cleaning", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "needed": 1, "max": 2, "day": None}],
+            slots=slots, last_served={},
+        )
+        registry.approve_schedule_plan(
+            1001, "office_cleaning", "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={"2026-12-20": {task: {
+                "Участник": 0, "Индивидуальный участник": -3, "Поздний участник": 2,
+            }}},
+            approved_fixed_days={"2026-12-20": {task: {"Индивидуальный участник": -3, "Поздний участник": 2}}},
+        )
+        reminder_id = registry.add_group_reminder(
+            1001, "office_cleaning", 6, "10:00", task=task,
+        )
+        reminder = registry.get_group_reminder(reminder_id)
+        self.assertEqual(
+            group_reminder_occurrence(
+                datetime(2026, 12, 14, 9, tzinfo=ZoneInfo("Europe/Berlin")),
+                reminder, registry, "office_cleaning",
+            ),
+            (date(2026, 12, 20), date(2026, 12, 14), date(2026, 12, 20)),
+        )
+        self.assertIsNone(_range_reminder_week(
+            registry, "office_cleaning", reminder, date(2026, 12, 17),
+        ))
+        sources, ordinary = _ordinary_task_sources(
+            registry, "office_cleaning", reminder, date(2026, 12, 17),
+        )
+        self.assertTrue(sources)
+        self.assertFalse(ordinary)
+        sunday, snapshot = _range_reminder_week(
+            registry, "office_cleaning", reminder, date(2026, 12, 20),
+        )
+        self.assertEqual(snapshot[2][date(2026, 12, 17)][task], ["Индивидуальный участник"])
+        text = _range_group_assignment_text(registry, "office_cleaning", sunday, snapshot, {})
+        self.assertIn("20.12 (вс)", text)
+        self.assertIn("17.12 (чт)", text)
+        self.assertIn("22.12 (вт)", text)
+        final = {**reminder, "active_until": "2026-12-20"}
+        self.assertEqual(group_reminder_period_offsets(registry, final)[1], 2)
+        self.assertNotIn("20.12 (вс) – 20.12 (вс)", text)
+        with registry._connection() as db:
+            db.execute(
+                "UPDATE schedule_plans SET approved_tasks_json=? WHERE service_id='office_cleaning'",
+                (json.dumps([{"name": task, "day": None, "default_day": -1}]),),
+            )
+        self.assertIsNone(approved_range_window(registry, "office_cleaning", date(2026, 12, 20)))
+
     def test_add_group_reminder_with_task_is_atomic_and_task_unique(self):
         baseline = self.registry.list_group_reminders("sound")
         for task in ("спевка", "несуществующая"):

@@ -1055,7 +1055,12 @@ def parse_service_rosters(
             consumed: set[tuple[int, int]] = set()
             seen: dict[str | None, set[str]] = {}
             for column in range(start, end):
-                current_task = None
+                current_task = (
+                    service.tasks[0]
+                    if len(service.tasks) == 1
+                    and normalized_name(service.tasks[0].name) == normalized_name(service.name)
+                    else None
+                )
                 for row_index in range(1, len(rows)):
                     row = rows[row_index]
                     if (row_index, column) in consumed or column >= len(row):

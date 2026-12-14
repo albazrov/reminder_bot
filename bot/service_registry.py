@@ -1331,6 +1331,8 @@ class ServiceRegistry:
                 "WHERE approved_json IS NOT NULL AND approved_tasks_json IS NULL"
             )
             self._sync_service_catalog(connection, assembly_group_chat_id)
+            self._restore_office_task(connection)
+            self._restore_office_sunday_windows(connection)
             if connection.execute(
                 "SELECT 1 FROM catalog_migrations "
                 "WHERE name = 'task-difficulty-defaults-v1'"
@@ -2267,7 +2269,7 @@ class ServiceRegistry:
     def set_service_task_schedule_label(
         self, actor_id: int, service_id: str, task: str, show: bool,
     ) -> None:
-        """Настраивает подпись задачи в графике независимо от назначений."""
+        """Настраивает подпись задачи в графике и заголовке личного напоминания."""
         _validate_positive_id(actor_id, "actor_id")
         if not isinstance(show, bool):
             raise ValueError("Для подписи задачи выберите «да» или «нет».")
@@ -2286,8 +2288,48 @@ class ServiceRegistry:
                 {"task": task, "show_schedule_label": show},
             )
 
+    def set_service_task_window(
+        self, actor_id: int, service_id: str, task: str, start: int, end: int,
+    ) -> None:
+        """A single task shares its execution window with the service."""
+        with self._connection() as connection:
+            tasks = self.list_service_tasks(service_id, connection=connection)
+            if len(tasks) != 1 or tasks[0]["name"] != task:
+                raise ValueError("Период доступен для единственной задачи служения.")
+            self.set_readiness_settings(
+                actor_id, service_id, connection=connection, day_from=start, day_to=end,
+            )
+            self.set_service_task_day(
+                actor_id, service_id, task, None, connection=connection,
+                restore_window=False, update_approved=False,
+            )
+            for row in connection.execute(
+                "SELECT month, tasks_json FROM schedule_plans WHERE service_id=? AND month>=?",
+                (service_id, _current_month()),
+            ).fetchall():
+                saved_tasks = json.loads(row["tasks_json"])
+                if len(saved_tasks) != 1 or saved_tasks[0]["name"] != task:
+                    continue
+                saved = saved_tasks[0]
+                saved["day"] = None
+                saved.pop("window_backup", None)
+                if (start, end) == (0, 0):
+                    saved.pop("window", None)
+                else:
+                    saved["window"] = [start, end]
+                if start:
+                    saved["default_day"] = start
+                else:
+                    saved.pop("default_day", None)
+                connection.execute(
+                    "UPDATE schedule_plans SET tasks_json=?, updated_at=? WHERE service_id=? AND month=?",
+                    (json.dumps(saved_tasks, ensure_ascii=False), _utc_now(), service_id, row["month"]),
+                )
+            self._mark_days_changed(connection, service_id)
+
     def set_service_task_day(
         self, actor_id: int, service_id: str, task: str, offset: int | None,
+        *, connection=None, restore_window: bool = True, update_approved: bool = True,
     ) -> None:
         """Свой день задачи (решение 12): сдвиг от воскресенья графика
         (спевка — вс −4, ср); None — дни служения раздела «📅 График».
@@ -2299,7 +2341,7 @@ class ServiceRegistry:
             or not -6 <= offset <= 6
         ):
             raise ValueError("День задачи: от вс −6 до вс +6.")
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             if offset != 0:
@@ -2332,6 +2374,12 @@ class ServiceRegistry:
                 for item in items:
                     if item["name"] == task:
                         item["day"] = offset
+                        if offset is not None and "window" in item:
+                            item["window_backup"] = item.pop("window")
+                        elif offset is None and "window_backup" in item:
+                            previous_window = item.pop("window_backup")
+                            if restore_window:
+                                item["window"] = previous_window
                 return json.dumps(items, ensure_ascii=False)
 
             for plan in plans:
@@ -2340,7 +2388,7 @@ class ServiceRegistry:
                 # день — и в утверждённых задачах (напоминания как в
                 # публикации), даже если в черновике её уже нет; графики
                 # без неё не меняются.
-                approved = moved(plan["approved_tasks_json"])
+                approved = moved(plan["approved_tasks_json"]) if update_approved else None
                 if tasks is None and approved is None:
                     continue
                 connection.execute(
@@ -2669,6 +2717,131 @@ class ServiceRegistry:
                     answer_name, status,
                 )) for other in tasks[1:]
             ]
+
+    def _restore_office_task(self, connection) -> None:
+        """Restore the editable task without losing implicit-task membership."""
+        migration = "office-cleaning-explicit-task-v1"
+        if connection.execute(
+            "SELECT 1 FROM catalog_migrations WHERE name=?", (migration,),
+        ).fetchone():
+            return
+        service_id = "office_cleaning"
+        service = connection.execute(
+            "SELECT name FROM services WHERE id=?", (service_id,),
+        ).fetchone()
+        if service is None:
+            return
+        tasks = connection.execute(
+            "SELECT 1 FROM service_tasks WHERE service_id=?", (service_id,),
+        ).fetchone()
+        if tasks is None:
+            name = service["name"]
+            settings = connection.execute(
+                "SELECT people_needed, people_max FROM readiness_settings WHERE service_id=?",
+                (service_id,),
+            ).fetchone() or {"people_needed": 1, "people_max": None}
+            connection.execute(
+                "INSERT INTO service_tasks "
+                "(service_id, name, position, enabled, source, people_needed, people_max) "
+                "VALUES (?, ?, 0, 1, 'admin', ?, ?)",
+                (service_id, name, settings["people_needed"],
+                 settings["people_max"] or settings["people_needed"]),
+            )
+            for member in connection.execute(
+                "SELECT rowid, tasks_json FROM service_members WHERE service_id=?",
+                (service_id,),
+            ).fetchall():
+                member_tasks = json.loads(member["tasks_json"])
+                if name not in member_tasks:
+                    member_tasks.append(name)
+                    connection.execute(
+                        "UPDATE service_members SET tasks_json=? WHERE rowid=?",
+                        (json.dumps(member_tasks), member["rowid"]),
+                    )
+        self._restore_office_windows(connection)
+        connection.execute(
+            "INSERT INTO catalog_migrations (name) VALUES (?)", (migration,),
+        )
+
+    def _restore_office_sunday_windows(self, connection) -> None:
+        """Repair Sunday windows skipped by the first explicit-task migration."""
+        migration = "office-cleaning-sunday-window-v1"
+        if connection.execute(
+            "SELECT 1 FROM catalog_migrations WHERE name=?", (migration,),
+        ).fetchone():
+            return
+        settings = connection.execute(
+            "SELECT day_from FROM readiness_settings WHERE service_id=?",
+            ("office_cleaning",),
+        ).fetchone()
+        if settings is not None and settings["day_from"] == 0:
+            self._restore_office_windows(connection)
+        connection.execute(
+            "INSERT INTO catalog_migrations (name) VALUES (?)", (migration,),
+        )
+
+    def _restore_office_windows(self, connection) -> None:
+        """Recover legacy implicit plans that froze only the window start."""
+        from .schedule_plan import approved_fixed_days, approved_slot_days
+
+        service_id = "office_cleaning"
+        settings = self.get_readiness_settings(service_id, connection=connection)
+        window = [settings["day_from"], settings["day_to"]]
+        if window == [0, 0]:
+            return
+        plans = connection.execute(
+            "SELECT * FROM schedule_plans WHERE service_id=? AND month>=?",
+            (service_id, _current_month()),
+        ).fetchall()
+        for row in plans:
+            plan = self._schedule_plan(row)
+            values = {}
+            for field in ("tasks", "approved_tasks"):
+                # Older approvals without frozen offsets require manual review.
+                if field == "approved_tasks" and (
+                    plan["approved"] is None or row["approved_slot_days_json"] is None
+                ):
+                    continue
+                tasks = plan.get(field)
+                if (
+                    not tasks or len(tasks) != 1 or not tasks[0].get("implicit")
+                    or tasks[0].get("window") is not None
+                    or tasks[0].get("day") is not None
+                    or (tasks[0].get("default_day") or 0) != window[0]
+                ):
+                    continue
+                updated = [{**tasks[0], "window": window, "implicit": False}]
+                values[field + "_json"] = json.dumps(updated, ensure_ascii=False)
+                plan[field] = updated
+            if "approved_tasks_json" in values:
+                published = {
+                    **plan, "tasks": plan["approved_tasks"], "slots": plan["approved"],
+                    "days": plan["approved_days"],
+                }
+                offsets = approved_slot_days(published, [])
+                fixed = (
+                    plan["approved_fixed_days"]
+                    if row["approved_fixed_days_json"] is not None
+                    else approved_fixed_days(published, [])
+                )
+                # Frozen dates take precedence over later membership changes.
+                for day, tasks in plan["approved_slot_days"].items():
+                    for task, assignments in tasks.items():
+                        for key, offset in assignments.items():
+                            offsets.setdefault(day, {}).setdefault(task, {})[key] = offset
+                            if offset != window[0]:
+                                fixed.setdefault(day, {}).setdefault(task, {}).setdefault(key, offset)
+                values["approved_slot_days_json"] = json.dumps(offsets)
+                values["approved_fixed_days_json"] = json.dumps(fixed)
+            if values:
+                if plan["approved"] is not None:
+                    values["republish"] = 1
+                values["updated_at"] = _utc_now()
+                columns = ", ".join(field + "=?" for field in values)
+                connection.execute(
+                    f"UPDATE schedule_plans SET {columns} WHERE service_id=? AND month=?",
+                    (*values.values(), service_id, plan["month"]),
+                )
 
     def add_service_task(
         self, actor_id: int, service_id: str, name: str
@@ -6265,6 +6438,15 @@ class ServiceRegistry:
             for service_id, members in rosters.items():
                 if service_id not in active:
                     continue
+                if service_id == "office_cleaning":
+                    office_tasks = connection.execute(
+                        "SELECT name FROM service_tasks WHERE service_id=?", (service_id,),
+                    ).fetchall()
+                    if len(office_tasks) == 1:
+                        members = [
+                            replace(member, tasks=(office_tasks[0]["name"],))
+                            if not member.tasks else member for member in members
+                        ]
                 excluded = {
                     row["name"]
                     for row in connection.execute(
@@ -7970,8 +8152,8 @@ class ServiceRegistry:
         "allocation_priority": 1,
     }
 
-    def get_readiness_settings(self, service_id: str) -> dict:
-        with self._connection() as connection:
+    def get_readiness_settings(self, service_id: str, *, connection=None) -> dict:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             row = connection.execute(
                 "SELECT enabled, start_time, duration_days, deadline_time, "
                 "remind_days, enabled_at, intro_template, reminder_template, "
@@ -8009,13 +8191,13 @@ class ServiceRegistry:
         )
 
     def set_readiness_settings(
-        self, actor_id: int, service_id: str, **changes
+        self, actor_id: int, service_id: str, *, connection=None, **changes
     ) -> dict:
         _validate_positive_id(actor_id, "actor_id")
         unknown = set(changes) - set(self.READINESS_DEFAULTS)
         if unknown:
             raise ValueError(f"Неизвестные настройки: {', '.join(sorted(unknown))}")
-        current = self.get_readiness_settings(service_id)
+        current = self.get_readiness_settings(service_id, connection=connection)
         new = {**current, **changes}
         if not isinstance(new["enabled"], bool):
             raise ValueError("enabled должен быть логическим значением")
@@ -8106,7 +8288,7 @@ class ServiceRegistry:
             if len(value) > limit:
                 raise ValueError(f"{label}: не больше {limit} символов.")
             validate_notification_template(value, fields, label)
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             now = _utc_now()
@@ -8179,6 +8361,10 @@ class ServiceRegistry:
                         saved_window = task.get("window") or task.get(
                             "window_backup"
                         )
+                        if len(tasks) == 1 and task.get("day") is None:
+                            saved_window = saved_window or [
+                                new["day_from"], new["day_to"],
+                            ]
                         if saved_window is not None:
                             if (new["day_from"], new["day_to"]) == (0, 0):
                                 task.pop("window", None)

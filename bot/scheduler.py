@@ -101,11 +101,11 @@ def reminder_period_status(
 def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
     """Return effective start and end offsets for a group-reminder period.
 
-    A range may override only the end offset: the effective end is the
-    latest eligible actual end (the approved window, or the reminder's
-    default offset for an ordinary week). The start stays on the first
-    week's own day. A single-week range uses its own start when the
-    default start would invert the interval."""
+    The effective end includes the latest eligible actual end (the approved
+    window, or the default offset for an ordinary week). Office-cleaning
+    ranges start on their source Sunday, matching reminder occurrence;
+    other task reminders keep the first week's own day. A single-week
+    range uses its own start if the default would invert the interval."""
     from .schedule_plan import approved_range_window, plan_events
 
     default_offset = reminder_day_offset(reminder)
@@ -121,25 +121,24 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
         return snapshot[0]
 
     def week_end_offset(sunday, window):
-        if window is not None:
-            return window[1]
+        end_offset = window[1] if window is not None else default_offset
         task = reminder.get("task")
-        if not task:
-            return default_offset
+        if not task and window is None:
+            return end_offset
         plan = registry.get_schedule_plan(reminder["service_id"], sunday.strftime("%Y-%m"))
         day = sunday.isoformat()
         if plan is None or day not in (plan.get("approved") or {}):
-            return default_offset
+            return end_offset
         week = {**plan, "approved": {day: plan["approved"][day]}}
         people = registry.readiness_people(reminder["service_id"])
         return max(
-            default_offset,
+            end_offset,
             max(
                 (
                     (event.event_date - sunday).days for event in plan_events(week, people)
-                    if any(item.task == task for item in event.assignments)
+                    if not task or any(item.task == task for item in event.assignments)
                 ),
-                default=default_offset,
+                default=end_offset,
             ),
         )
 
@@ -157,7 +156,14 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
             latest_end = max(latest_end, previous + timedelta(days=week_end))
         end_offset = (latest_end - active_until).days
 
+    if reminder.get("service_id") == "office_cleaning":
+        end_offset = max(end_offset, -reminder.get("reminder_days", 0))
     start_offset = default_offset
+    if (
+        reminder.get("service_id") == "office_cleaning"
+        and active_from is not None and week_window(active_from) is not None
+    ):
+        start_offset = 0
     if (
         active_from is not None and active_until is not None
         and active_from == active_until and start_offset > end_offset
@@ -243,7 +249,7 @@ def reminder_occurrence(now: datetime, reminder: dict) -> tuple[date, date] | No
 def group_reminder_occurrence(
     now: datetime, reminder: dict, registry, service_id: str,
 ) -> tuple[date, date, date | None] | None:
-    """Ближайшее напоминание: начало утверждённого окна или обычный день."""
+    """Общее напоминание — от воскресенья, напоминание задачи — от её дня."""
     from .schedule_plan import approved_range_week
 
     days = reminder["reminder_days"]
@@ -306,7 +312,12 @@ def group_reminder_occurrence(
         use_range = snapshot is not None and (
             not reminder.get("task") or reminder["task"] == snapshot[1]
         )
-        offset = snapshot[0][0] if use_range else reminder_day_offset(reminder)
+        offset = reminder_day_offset(reminder)
+        if use_range:
+            offset = (
+                snapshot[0][0]
+                if reminder.get("task") and service_id != "office_cleaning" else 0
+            )
         event_date = sunday + timedelta(days=offset)
         sent_at = reminder_send_datetime(
             event_date, days, reminder["reminder_time"], now.tzinfo,

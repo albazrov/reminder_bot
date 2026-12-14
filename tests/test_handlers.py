@@ -6125,8 +6125,44 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertNotIn("⏰ Изменить время", labels)
             self.assertNotIn("🗑 Удалить", labels)
             self.assertIn("настроил админ", rule.answer.await_args.args[0])
+            self.assertIn(
+                "Заголовок: 🔔 Звук · Микшер · дата служения",
+                rule.answer.await_args.args[0],
+            )
             await press(rule, lambda b: b.text == "🔕 Выключить")
             self.assertEqual(self.rules(actor_id), [(1, "18:00", False)])
+
+        asyncio.run(run())
+
+    def test_personal_rule_card_matches_single_task_label_setting(self):
+        async def run():
+            actor_id = 4611
+            task = self.registry.list_service_tasks("office_cleaning")[0]
+            self.registry.set_responsible_contact(
+                67890, "office_cleaning", task["name"], "Имя из расписания", actor_id
+            )
+            self.context.load_service_task_assignments.return_value = {
+                task["name"]: ["Имя из расписания"]
+            }
+            message, press = self.personal_flow(actor_id)
+            for show in (False, True):
+                with self.subTest(show_schedule_label=show):
+                    self.registry.set_service_task_schedule_label(
+                        67890, "office_cleaning", task["name"], show
+                    )
+                    command = message("/my_notifications")
+                    await self.message_handler("on_my_notifications")(command)
+                    screen = await press(command, lambda b: "УБОРКА В ОФИСЕ" in b.text)
+                    if not show:
+                        screen = await press(screen, lambda b: b.text == "🔔 Включить")
+                    rule = await press(screen, lambda b: "👤" in b.text)
+                    text = rule.answer.await_args.args[0]
+                    title = "Заголовок: 🔔 Уборка в офисе · "
+                    if show:
+                        title += task["name"] + " · "
+                    self.assertIn(title + "дата служения\n", text)
+                    # The task stays visible as the rule's editable subject.
+                    self.assertIn("напоминание · " + task["name"], text)
 
         asyncio.run(run())
 
@@ -6981,6 +7017,85 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             self.assertIn("👥 3–4", back.message.answer.await_args.args[0])
 
+        asyncio.run(run())
+
+    def test_office_task_day_menu_saves_window_and_specific_day(self):
+        async def run():
+            opened = SimpleNamespace(
+                data="svc_tasks:open:office_cleaning",
+                from_user=SimpleNamespace(id=67890),
+                message=self.message(67890, ""),
+                answer=AsyncMock(),
+            )
+            await self.callback_handler("on_service_tasks")(opened)
+            task = await self._click(
+                opened.message, lambda button: "уборка в офисе" in button.text,
+                actor_id=67890,
+            )
+            day = await self._click(
+                task.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            self.assertIn("› Задачи ›", day.message.answer.await_args.args[0])
+            period = await self._click(
+                day.message, lambda button: button.text.endswith("Период"), actor_id=67890,
+            )
+            second_page = await self._click(
+                period.message, lambda button: button.text == "➡️", actor_id=67890,
+            )
+            card = await self._click(
+                second_page.message, lambda button: button.text.endswith("сб–пн"), actor_id=67890,
+            )
+            settings = self.registry.get_readiness_settings("office_cleaning")
+            self.assertEqual((settings["day_from"], settings["day_to"]), (-1, 1))
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            day = await self._click(
+                card.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            specific = await self._click(
+                day.message, lambda button: button.text.endswith("Конкретный день"), actor_id=67890,
+            )
+            # A failed Telegram deletion can leave either picker clickable.
+            stale_period = second_page.message
+            rejected = await self._click(
+                stale_period, lambda button: button.text.endswith("сб–пн"),
+                actor_id=67890,
+            )
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            back = await self._click(
+                specific.message, lambda button: button.text == "⬅️ К задаче",
+                actor_id=67890,
+            )
+            chooser = await self._click(
+                back.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            period = await self._click(
+                chooser.message, lambda button: button.text.endswith("Период"), actor_id=67890,
+            )
+            rejected = await self._click(
+                specific.message, lambda button: ":-3:" in (button.callback_data or ""),
+                actor_id=67890,
+            )
+            self.assertIn("устарел", rejected.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"])
+            # Current period buttons and back navigation still work.
+            await self._click(
+                period.message, lambda button: button.text == "➡️", actor_id=67890,
+            )
+            back = await self._click(
+                period.message, lambda button: button.text == "⬅️ К задаче", actor_id=67890,
+            )
+            chooser = await self._click(
+                back.message, lambda button: button.text == "📅 День", actor_id=67890,
+            )
+            specific = await self._click(
+                chooser.message, lambda button: button.text.endswith("Конкретный день"), actor_id=67890,
+            )
+            await self._click(
+                specific.message, lambda button: ":-3:" in (button.callback_data or ""),
+                actor_id=67890,
+            )
+            self.assertEqual(self.registry.list_service_tasks("office_cleaning")[0]["day_offset"], -3)
         asyncio.run(run())
 
     def test_service_task_difficulty_can_be_set_from_task_card(self):

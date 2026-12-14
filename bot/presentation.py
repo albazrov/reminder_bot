@@ -50,6 +50,22 @@ def display_name(person: Mapping | None, fallback: str = "") -> str:
     return (person or {}).get("short_name") or (person or {}).get("name") or fallback
 
 
+def personal_reminder_header(
+    service_name: str,
+    task: str,
+    visible_date: str,
+    service_tasks: list[Mapping],
+) -> str:
+    """Use the same task visibility in delivery and its settings preview."""
+    parts = [service_name]
+    if len(service_tasks) > 1 or (
+        service_tasks and service_tasks[0]["show_schedule_label"]
+    ):
+        parts.append(task)
+    parts.append(visible_date)
+    return "🔔 " + " · ".join(parts)
+
+
 def task_assignment_names(task_info: Mapping | list[str]) -> list[str]:
     if isinstance(task_info, Mapping):
         names = task_info.get("names", [])
