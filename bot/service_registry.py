@@ -2268,7 +2268,7 @@ class ServiceRegistry:
     def set_service_task_schedule_label(
         self, actor_id: int, service_id: str, task: str, show: bool,
     ) -> None:
-        """Настраивает подпись задачи в графике независимо от назначений."""
+        """Настраивает подпись задачи в графике и заголовке личного напоминания."""
         _validate_positive_id(actor_id, "actor_id")
         if not isinstance(show, bool):
             raise ValueError("Для подписи задачи выберите «да» или «нет».")

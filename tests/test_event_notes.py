@@ -235,6 +235,15 @@ class EventNotesTest(unittest.TestCase):
         message = next(call.args[1] for call in bot.send_message.await_args_list if call.args[0] == 501)
         self.assertIn("17.12.2026", message)
         self.assertNotIn("20.12", message)
+        self.assertEqual(message.splitlines()[0],
+                         "<b>🔔 Уборка в офисе · 17.12.2026</b>")
+        self.registry.set_service_task_schedule_label(1001, service_id, task, True)
+        rule = self.registry.add_schedule(
+            text_id, 0, "11:00", origin="user", body="{sunday_date}",
+        )
+        asyncio.run(run())
+        shown_message = bot.send_message.await_args_list[-1].args[1]
+        self.assertIn("Уборка в офисе · Уборка в офисе · 17.12.2026", shown_message)
         report = report_text(
             self.registry, self.registry.get_service(service_id), date(2026, 12, 20),
             {"2026-12-17": {task: {"names": ["A"], "is_informational": False}}},

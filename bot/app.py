@@ -3094,10 +3094,14 @@ async def _process_user_reminder_schedule(
         return
     # Заголовок всегда: к чему относятся «Принял» / «Не смогу», даже если
     # текст напоминания свой.
-    header = (
-        f"🔔 {schedule['service_name']} · {schedule['task']} · "
-        f"{visible_date}"
-    )
+    service_tasks = registry.list_service_tasks(schedule["service_id"])
+    header_parts = [schedule["service_name"]]
+    if len(service_tasks) > 1 or (
+        service_tasks and service_tasks[0]["show_schedule_label"]
+    ):
+        header_parts.append(schedule["task"])
+    header_parts.append(visible_date)
+    header = "🔔 " + " · ".join(header_parts)
     body_text = text.removeprefix("🔔").strip()
     text = f"{header}\n{body_text}"
     if _utf16_length(text) > TELEGRAM_TEXT_LIMIT:
