@@ -193,6 +193,56 @@ class EventNotesTest(unittest.TestCase):
                 telegram_id=502,
             ))
 
+    def test_single_day_office_reminders_and_report_keep_actual_personal_date(self):
+        from bot.excel_parser import RosterMember
+        from bot.admin_report import report_text
+        service_id = "office_cleaning"
+        task = "Уборка в офисе"
+        self.registry.set_group_chat(1001, service_id, -10003, enabled=True)
+        self.registry.sync_service_rosters({service_id: [RosterMember("A", (task,))]})
+        self.registry.set_responsible_contact(1001, service_id, task, "A", 501)
+        self.registry.set_service_member_day(1001, service_id, "A", -3)
+        sunday = "2026-12-20"
+        slots = {sunday: {task: ["A"]}}
+        self.registry.save_schedule_draft(
+            service_id, "2026-12", run_id=None, dates=[sunday],
+            tasks=[{"name": task, "needed": 1, "max": 1, "day": None}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            1001, service_id, "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={sunday: {task: {"A": -3}}},
+            approved_fixed_days={},
+        )
+        self.registry.set_user_notifications_enabled(501, service_id, True)
+        text_id = self.registry.ensure_user_text(501, service_id, task)
+        rule = self.registry.add_schedule(
+            text_id, 0, "10:00", origin="user", body="{sunday_date}",
+        )
+        bot = SimpleNamespace(send_message=AsyncMock())
+        credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused")
+
+        async def run():
+            with patch(
+                "bot.app._load_service_task_assignments",
+                new=AsyncMock(return_value=({task: ["A"]}, True)),
+            ):
+                await app._process_user_reminder_schedule(
+                    bot, credentials, self.path, ZoneInfo("UTC"), self.registry,
+                    rule["id"], LOG, LOG, run_date=date(2026, 12, 17),
+                )
+        asyncio.run(run())
+        message = next(call.args[1] for call in bot.send_message.await_args_list if call.args[0] == 501)
+        self.assertIn("17.12.2026", message)
+        self.assertNotIn("20.12", message)
+        report = report_text(
+            self.registry, self.registry.get_service(service_id), date(2026, 12, 20),
+            {"2026-12-17": {task: {"names": ["A"], "is_informational": False}}},
+            1001, 4000, source_sunday=sunday,
+        )
+        self.assertIn("17.12 (чт)", plain_text(report))
+        self.assertNotIn("20.12 (вс) – 20.12 (вс)", report)
+
     def test_personal_reminders_resolve_overlapping_ranges_per_participant(self):
         self.registry.set_responsible_contact(
             1001, "sound", "звук", "B", 502,

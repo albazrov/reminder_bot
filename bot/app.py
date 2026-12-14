@@ -2998,7 +2998,10 @@ async def _process_user_reminder_schedule(
             if range_source else None
         )
         range_label = None
-        if range_snapshot is not None:
+        if (
+            range_snapshot is not None
+            and range_snapshot[0][0] != range_snapshot[0][1]
+        ):
             plan = registry.get_schedule_plan(
                 schedule["service_id"], range_source[:7],
             )
