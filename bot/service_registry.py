@@ -1332,6 +1332,7 @@ class ServiceRegistry:
             )
             self._sync_service_catalog(connection, assembly_group_chat_id)
             self._restore_office_task(connection)
+            self._restore_office_sunday_windows(connection)
             if connection.execute(
                 "SELECT 1 FROM catalog_migrations "
                 "WHERE name = 'task-difficulty-defaults-v1'"
@@ -2762,6 +2763,23 @@ class ServiceRegistry:
             "INSERT INTO catalog_migrations (name) VALUES (?)", (migration,),
         )
 
+    def _restore_office_sunday_windows(self, connection) -> None:
+        """Repair Sunday windows skipped by the first explicit-task migration."""
+        migration = "office-cleaning-sunday-window-v1"
+        if connection.execute(
+            "SELECT 1 FROM catalog_migrations WHERE name=?", (migration,),
+        ).fetchone():
+            return
+        settings = connection.execute(
+            "SELECT day_from FROM readiness_settings WHERE service_id=?",
+            ("office_cleaning",),
+        ).fetchone()
+        if settings is not None and settings["day_from"] == 0:
+            self._restore_office_windows(connection)
+        connection.execute(
+            "INSERT INTO catalog_migrations (name) VALUES (?)", (migration,),
+        )
+
     def _restore_office_windows(self, connection) -> None:
         """Recover legacy implicit plans that froze only the window start."""
         from .schedule_plan import approved_fixed_days, approved_slot_days
@@ -2789,7 +2807,7 @@ class ServiceRegistry:
                     not tasks or len(tasks) != 1 or not tasks[0].get("implicit")
                     or tasks[0].get("window") is not None
                     or tasks[0].get("day") is not None
-                    or tasks[0].get("default_day") != window[0]
+                    or (tasks[0].get("default_day") or 0) != window[0]
                 ):
                     continue
                 updated = [{**tasks[0], "window": window, "implicit": False}]

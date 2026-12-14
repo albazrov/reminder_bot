@@ -130,7 +130,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             self.registry.set_group_reminder_task(SUPER, reminder_id, task)
         return reminder_id
 
-    def process(self, reminder_id: int, run_date: date | None, assignments: dict, *, today=WEDNESDAY, sends=None):
+    def process(self, reminder_id: int, run_date: date | None, assignments: dict, *, today=WEDNESDAY, sends=None, service_id="sound"):
         from bot import app
 
         bot = SimpleNamespace(send_message=AsyncMock())
@@ -166,7 +166,7 @@ class TaskDayProcessingTest(unittest.TestCase):
                 if run_date is None:
                     await app._retry_max_group_reminders(self.registry, scheduled)
                 else:
-                    await scheduled("sound", reminder_id, run_date)
+                    await scheduled(service_id, reminder_id, run_date)
             return load, notify
 
         load, notify = asyncio.run(run())
@@ -256,6 +256,89 @@ class TaskDayProcessingTest(unittest.TestCase):
             SUPER, "sound", "2026-11", slots, chat_id=None, message_id=None,
             approved_slot_days={sunday: {"звук": {"Алексей": -4}}},
         )
+
+    def test_office_max_deadline_includes_sunday_send_and_retry(self):
+        from tests.test_max_api import mock_max
+        service = "office_cleaning"
+        task = "Уборка в офисе"
+        sunday = date(2026, 12, 20)
+        self.registry.set_group_chat(SUPER, service, -20003, enabled=True)
+        self.registry.set_service_task_day(SUPER, service, task, -3)
+        slots = {sunday.isoformat(): {task: ["Участник"]}}
+        self.registry.save_schedule_draft(
+            service, "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": task, "needed": 1, "max": 1, "day": -3}],
+            slots=slots, last_served={},
+        )
+        offsets = {sunday.isoformat(): {task: {"Участник": -3}}}
+        self.registry.approve_schedule_plan(
+            SUPER, service, "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days=offsets, approved_fixed_days=offsets,
+        )
+        client, session, response = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, service), -9003, "Команда",
+        )
+        reminder_id = self.registry.add_group_reminder(
+            SUPER, service, 0, "10:00", "{task_assignments}", task=task,
+        )
+        response.status = 503
+        telegram, _, _ = self.process(
+            reminder_id, sunday, {task: ["Участник"]}, today=sunday, service_id=service,
+        )
+        telegram.send_message.assert_awaited_once()
+        session.request.assert_called_once()
+        self.assertEqual(self.registry.pending_max_group_reminders()[0]["last_day"], sunday.isoformat())
+        response.status = 200
+        session.request.reset_mock()
+        telegram, _, _ = self.process(
+            reminder_id, None, {}, today=sunday, service_id=service,
+        )
+        telegram.send_message.assert_not_awaited()
+        session.request.assert_called_once()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+        # A retry cannot use the send-date extension on the following day.
+        reminder_id = self.registry.add_group_reminder(
+            SUPER, service, 0, "11:00", "{task_assignments}", task=task,
+        )
+        response.status = 503
+        self.process(reminder_id, sunday, {task: ["Участник"]}, today=sunday, service_id=service)
+        session.request.reset_mock()
+        self.process(reminder_id, None, {}, today=sunday + timedelta(days=1), service_id=service)
+        session.request.assert_not_called()
+        self.assertEqual(self.registry.pending_max_group_reminders(), [])
+
+    def test_office_period_starts_on_sunday_for_fixed_day_ranges(self):
+        service = "office_cleaning"
+        task = "Уборка в офисе"
+        sunday = date(2026, 12, 20)
+        for offset in (-3, 3):
+            with self.subTest(offset=offset):
+                self.registry.set_service_task_day(SUPER, service, task, offset)
+                slots = {sunday.isoformat(): {task: ["Участник"]}}
+                self.registry.save_schedule_draft(
+                    service, "2026-12", run_id=None, dates=list(slots),
+                    tasks=[{"name": task, "needed": 1, "max": 1, "day": offset}],
+                    slots=slots, last_served={},
+                )
+                offsets = {sunday.isoformat(): {task: {"Участник": offset}}}
+                self.registry.approve_schedule_plan(
+                    SUPER, service, "2026-12", slots, chat_id=None, message_id=None,
+                    approved_slot_days=offsets, approved_fixed_days=offsets,
+                )
+                reminder = {
+                    "service_id": service, "task": task, "task_day": offset,
+                    "reminder_days": 0, "reminder_time": "10:00",
+                    "active_from": sunday.isoformat(), "active_until": sunday.isoformat(),
+                }
+                self.assertEqual(group_reminder_period_offsets(self.registry, reminder), (0, max(0, offset)))
+                self.assertEqual(group_reminder_period_status(self.registry, reminder, sunday), "active")
+                self.assertEqual(group_reminder_period_status(self.registry, reminder, sunday - timedelta(days=1)), "pending")
+                self.assertEqual(
+                    group_reminder_occurrence(datetime(2026, 12, 20, 9, tzinfo=TZ), reminder, self.registry, service),
+                    (sunday, sunday, sunday),
+                )
 
     def test_initial_max_post_checks_deadline_after_rate_limit_wait(self):
         from bot import app

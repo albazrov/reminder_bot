@@ -101,11 +101,11 @@ def reminder_period_status(
 def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
     """Return effective start and end offsets for a group-reminder period.
 
-    A range may override only the end offset: the effective end is the
-    latest eligible actual end (the approved window, or the reminder's
-    default offset for an ordinary week). The start stays on the first
-    week's own day. A single-week range uses its own start when the
-    default start would invert the interval."""
+    The effective end includes the latest eligible actual end (the approved
+    window, or the default offset for an ordinary week). Office-cleaning
+    ranges start on their source Sunday, matching reminder occurrence;
+    other task reminders keep the first week's own day. A single-week
+    range uses its own start if the default would invert the interval."""
     from .schedule_plan import approved_range_window, plan_events
 
     default_offset = reminder_day_offset(reminder)
@@ -159,6 +159,11 @@ def group_reminder_period_offsets(registry, reminder: dict) -> tuple[int, int]:
     if reminder.get("service_id") == "office_cleaning":
         end_offset = max(end_offset, -reminder.get("reminder_days", 0))
     start_offset = default_offset
+    if (
+        reminder.get("service_id") == "office_cleaning"
+        and active_from is not None and week_window(active_from) is not None
+    ):
+        start_offset = 0
     if (
         active_from is not None and active_until is not None
         and active_from == active_until and start_offset > end_offset
