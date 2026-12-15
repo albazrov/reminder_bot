@@ -831,7 +831,9 @@ Deployed environments:
   automatic additions (own-day notes, grouped-option notes, reverse-mode
   explanations) or be replaced when their text equals a built-in template.
   Apply this consistently in previews and delivery; only explicit template
-  fields are substituted. The Telegram question length limit still applies.
+  fields are substituted. Literal lines in custom readiness message templates
+  (including reminders and closing text) are preserved; empty-mention cleanup
+  applies only to built-in templates. The Telegram question length limit still applies.
   Pass `settings["reverse_poll"]` everywhere these are rendered
   (`launch_run` and the `rdy:tplprev` previews `intro`/`q`). The personal
   `DEFAULT_READINESS_REMINDER` is deliberately mode-neutral («не ответил(а)
