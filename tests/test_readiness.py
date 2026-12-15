@@ -206,6 +206,11 @@ class ReadinessDatesTest(unittest.TestCase):
                             service, 2027, 1, "Мой вопрос на {month}",
                             reverse_poll=reverse, range_poll=ranged,
                         ), "Мой вопрос на январь 2027")
+                        for literal in ("👥", "Начало\n👥\nКонец"):
+                            self.assertEqual(readiness.intro_text(
+                                service, people, 2027, 1, deadline, TZ, literal,
+                                reverse_poll=reverse, range_poll=ranged,
+                            ), literal)
 
     def test_answer_dates(self):
         dates = ["2026-11-01", "2026-11-08"]
@@ -508,7 +513,7 @@ class ReadinessFlowTest(unittest.TestCase):
             ),
             "🗳 График Уборка в офисе на декабрь 2026\n"
             "Отметь даты, когда можешь служить. Ответ можно менять до 26.11 20:00.\n"
-            "Постараемся составить график, удобный для всех. Спасибо за твое служение в церкви! ❤️",
+            "Постараемся составить график, удобный для всех. Спасибо за твое служение в церкви! ❤️\n👥",
         )
 
     def test_reverse_window_answer_excludes_the_whole_week(self):
@@ -1596,6 +1601,17 @@ class ReadinessFlowTest(unittest.TestCase):
                          "<b>Только мой текст на ноябрь 2026</b>")
         self.assertEqual(bot.send_poll.await_args.args[1], "Только мой вопрос")
         self.assertTrue(self.registry.get_readiness_settings("sound")["reverse_poll"])
+
+    def test_custom_literal_people_emoji_is_sent_without_a_fallback(self):
+        self.registry.set_readiness_settings(
+            1001, "sound", intro_template="👥", reverse_poll=True,
+        )
+        bot = fake_bot()
+        self.launch(bot)
+        self.assertEqual(bot.send_message.await_args.args[1], "<b>👥</b>")
+        self.assertEqual(
+            readiness.render_template("А\n👥 {people}", people=""), "А",
+        )
 
     def test_custom_intro_and_reminder_templates(self):
         with self.assertRaises(ValueError):

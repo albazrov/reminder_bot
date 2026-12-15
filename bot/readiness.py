@@ -693,9 +693,13 @@ class _Values(dict):
         return "{" + key + "}"
 
 
-def render_template(template: str, **values: str) -> str:
-    """Подстановка полей; строка «👥 » без людей не остаётся пустой."""
+def render_template(
+    template: str, *, clean_empty_people_line: bool = True, **values: str,
+) -> str:
+    """Подстановка полей; встроенный текст очищается от пустой строки людей."""
     text = template.format_map(_Values(values))
+    if not clean_empty_people_line:
+        return text.strip()
     return "\n".join(
         line for line in text.splitlines() if line.strip() != "👥"
     ).strip()
@@ -950,6 +954,7 @@ def intro_text(service: dict, people: list[dict], year: int, month: int,
         selected_template = DEFAULT_READINESS_RANGE_INTRO
     text = render_template(
         selected_template or default,
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
         deadline=local_text(deadline, tz),
