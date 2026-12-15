@@ -819,16 +819,20 @@ Deployed environments:
   service_name/month/month_in, ≤300, sent with `question_parse_mode=None`,
   blank → default); «📝 Тексты» (`show_readiness_texts`, kind "q").
   Poll options by day window (`readiness.option_label`), intro footnote
-  `own_days_note` (`readiness_people.in_roster`) labels namesakes as
+  `own_days_note` in built-in intros (`readiness_people.in_roster`) labels
+  namesakes as
   `Имя (1)`, `Имя (2)`;
   never expose their internal key, Telegram ID, or username in the label.
 - Reverse mode («↔️ Наоборот», `readiness_settings.reverse_poll`, snapshotted
   in `readiness_runs.reverse_poll`): marked options mean «cannot»;
   `question_text(..., reverse_poll)` and `intro_text(..., reverse_poll)` use
   `DEFAULT_READINESS_QUESTION_REVERSE` / `DEFAULT_READINESS_INTRO_REVERSE`
-  when no custom template is set; a custom question gets a «НЕ сможешь»
-  suffix (kept inside the 300 limit), a custom intro an explanatory
-  paragraph. Pass `settings["reverse_poll"]` everywhere these are rendered
+  when no custom template is set. Custom intros and questions must not receive
+  automatic additions (own-day notes, grouped-option notes, reverse-mode
+  explanations) or be replaced when their text equals a built-in template.
+  Apply this consistently in previews and delivery; only explicit template
+  fields are substituted. The Telegram question length limit still applies.
+  Pass `settings["reverse_poll"]` everywhere these are rendered
   (`launch_run` and the `rdy:tplprev` previews `intro`/`q`). The personal
   `DEFAULT_READINESS_REMINDER` is deliberately mode-neutral («не ответил(а)
   на опрос по служению на {month}»); keep new default texts neutral or add
