@@ -7056,7 +7056,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             range_poll=range_poll,
         )
         note = readiness.grouped_options_note(options)
-        if note:
+        if note and not settings.get("intro_template"):
             intro += "\n\n" + note
         labels = [item["label"] for item in options]
         labels.append(readiness.AVAILABLE_ALL_LABEL)

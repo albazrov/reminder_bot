@@ -693,9 +693,13 @@ class _Values(dict):
         return "{" + key + "}"
 
 
-def render_template(template: str, **values: str) -> str:
-    """Подстановка полей; строка «👥 » без людей не остаётся пустой."""
+def render_template(
+    template: str, *, clean_empty_people_line: bool = True, **values: str,
+) -> str:
+    """Подстановка полей; встроенный текст очищается от пустой строки людей."""
     text = template.format_map(_Values(values))
+    if not clean_empty_people_line:
+        return text.strip()
     return "\n".join(
         line for line in text.splitlines() if line.strip() != "👥"
     ).strip()
@@ -945,21 +949,23 @@ def intro_text(service: dict, people: list[dict], year: int, month: int,
     if (
         range_poll and not reverse_poll
         and service.get("id") == "office_cleaning"
-        and template in (None, DEFAULT_READINESS_INTRO)
+        and not template
     ):
         selected_template = DEFAULT_READINESS_RANGE_INTRO
     text = render_template(
         selected_template or default,
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
         deadline=local_text(deadline, tz),
         people=", ".join(mentions),
     )
-    # У кого свой день — сноской после текста (шаблон не нужно менять).
+    # Свой шаблон содержит только выбранный администратором текст и поля.
+    if template:
+        return text
     note = own_days_note(people, own_days_label)
     if reverse_poll:
-        # Свой шаблон мог остаться про «можешь служить» — пояснение
-        # однозначно говорит, что отмечать в этом опросе.
+        # Пояснение режима относится только к встроенному вступлению.
         text += (
             "\n\n↔️ Режим «Наоборот»: отмечай только даты, когда НЕ сможешь "
             "служить. Остальные даты считаются доступными после твоего "
@@ -987,17 +993,14 @@ def question_text(service: dict, year: int, month: int,
     if (
         range_poll and not reverse_poll
         and service.get("id") == "office_cleaning"
-        and template in (None, DEFAULT_READINESS_QUESTION)
+        and not template
     ):
         selected_template = DEFAULT_READINESS_RANGE_QUESTION
-    text = render_template(selected_template or default, **values)
+    # Вопрос не содержит {people}; очистка строки упоминаний ему не нужна.
+    text = (selected_template or default).format_map(_Values(values)).strip()
     if not text.strip():
         # Пустой вопрос Telegram не примет — опрос не запустился бы.
         text = render_template(default, **values)
-    if reverse_poll and template:
-        # Свой вопрос мог остаться про «можешь» — уточнение не обрезается.
-        suffix = " ↔️ Отметь даты, когда НЕ сможешь."
-        return text[:300 - len(suffix)] + suffix
     return text[:300]
 
 
@@ -1005,6 +1008,7 @@ def closed_text(service: dict, run: dict, template: str | None = None) -> str:
     year, month = month_of(run)
     return render_template(
         template or DEFAULT_READINESS_CLOSED,
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
     )
@@ -1019,6 +1023,7 @@ def reminder_text(service: dict, run: dict, tz,
             DEFAULT_READINESS_CHAT_REMINDER if chat
             else DEFAULT_READINESS_REMINDER
         ),
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
         deadline=local_text(run["deadline"], tz),
@@ -1087,7 +1092,7 @@ async def launch_run(
             range_poll=any("window" in option for option in options),
         )
         note = grouped_options_note(options)
-        if note:
+        if note and not settings.get("intro_template"):
             intro_body += "\n\n" + note
         intro = await send_telegram_screen(
             send_chunk, chat_id,
