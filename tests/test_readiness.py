@@ -1607,8 +1607,14 @@ class ReadinessFlowTest(unittest.TestCase):
             1001, "sound", intro_template="👥", reverse_poll=True,
         )
         bot = fake_bot()
-        self.launch(bot)
+        run = self.launch(bot)
         self.assertEqual(bot.send_message.await_args.args[1], "<b>👥</b>")
+        for literal in ("👥", "Начало\n👥\nКонец"):
+            self.assertEqual(readiness.closed_text(self.service(), run, literal), literal)
+            for chat in (False, True):
+                self.assertEqual(readiness.reminder_text(
+                    self.service(), run, TZ, literal, chat=chat,
+                ), literal)
         self.assertEqual(
             readiness.render_template("А\n👥 {people}", people=""), "А",
         )

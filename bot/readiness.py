@@ -1008,6 +1008,7 @@ def closed_text(service: dict, run: dict, template: str | None = None) -> str:
     year, month = month_of(run)
     return render_template(
         template or DEFAULT_READINESS_CLOSED,
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
     )
@@ -1022,6 +1023,7 @@ def reminder_text(service: dict, run: dict, tz,
             DEFAULT_READINESS_CHAT_REMINDER if chat
             else DEFAULT_READINESS_REMINDER
         ),
+        clean_empty_people_line=not bool(template),
         service_name=service["name"],
         month=month_title(year, month),
         deadline=local_text(run["deadline"], tz),
