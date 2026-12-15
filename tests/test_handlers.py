@@ -7582,6 +7582,42 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         self.context.bot.stop_poll = AsyncMock()
         asyncio.run(run())
 
+    def test_custom_poll_text_previews_have_no_automatic_notes(self):
+        self.registry.sync_service_rosters({"sound": [
+            RosterMember("Участник", ("звук", "сборка")),
+        ]})
+        self.registry.set_service_member_day(67890, "sound", "Участник", -3)
+        self.registry.set_readiness_settings(
+            67890, "sound", intro_template="Только мой текст.",
+            question_template="Только мой вопрос.", reverse_poll=True,
+            dates_only=True, hide_poll_task_names=True,
+        )
+        handler = self.callback_handler("on_readiness")
+
+        async def press(data):
+            callback = SimpleNamespace(
+                data=data, from_user=SimpleNamespace(id=67890),
+                message=self.message(67890, ""), answer=AsyncMock(),
+            )
+            await handler(callback)
+            return callback.message.answer.await_args.args[0]
+
+        async def run():
+            for kind, expected in (("intro", "Только мой текст."), ("q", "Только мой вопрос.")):
+                text = await press("rdy:tplprev:sound:" + kind)
+                self.assertEqual(text.split("──────────────────\n\n", 1)[1], expected)
+            overview = await press("rdy:overview:sound")
+            self.assertIn("💬 Сообщение перед опросом:\nТолько мой текст.\n\n📊", overview)
+            self.assertIn("📊 Опрос в Telegram:\nТолько мой вопрос.\n\n", overview)
+            for extra in ("Свой день", "Режим «Наоборот»", "всем вашим задачам"):
+                self.assertNotIn(extra, overview)
+            self.registry.set_readiness_settings(67890, "sound", intro_template=None)
+            builtin = await press("rdy:overview:sound")
+            for extra in ("Свой день", "Режим «Наоборот»", "всем вашим задачам"):
+                self.assertIn(extra, builtin)
+
+        asyncio.run(run())
+
     def test_readiness_menu_layout_and_poll_overview_do_not_send_poll(self):
         self.registry.sync_service_rosters({"sound": [
             RosterMember("Участник графика", ("звук",)),

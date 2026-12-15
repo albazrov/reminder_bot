@@ -179,8 +179,33 @@ class ReadinessDatesTest(unittest.TestCase):
         service = {"name": "Звук"}
         self.assertEqual(
             readiness.question_text(service, 2026, 11, "👥"),
-            "Когда можешь служить в ноябре?",
+            "👥",
         )
+
+    def test_custom_poll_text_has_no_implicit_additions_in_any_service_or_mode(self):
+        people = [{"name": "Участник", "telegram_id": None,
+                   "tasks": ["Задача"], "day_offset": -3}]
+        deadline = datetime(2026, 12, 25, 20, tzinfo=TZ)
+        for service_id in ("office_cleaning", "broadcast", "sound"):
+            for reverse in (False, True):
+                for ranged in (False, True):
+                    with self.subTest(service=service_id, reverse=reverse, ranged=ranged):
+                        service = {"id": service_id, "name": "Служение"}
+                        template = "Мой опрос {service_name} на {month}, до {deadline}."
+                        text = readiness.intro_text(
+                            service, people, 2027, 1, deadline, TZ, template,
+                            reverse_poll=reverse, range_poll=ranged,
+                        )
+                        self.assertEqual(text, "Мой опрос Служение на январь 2027, до 25.12 20:00.")
+                        self.assertEqual(readiness.intro_text(
+                            service, people, 2027, 1, deadline, TZ,
+                            "Выбранные упоминания: {people}", reverse_poll=reverse,
+                            range_poll=ranged,
+                        ), "Выбранные упоминания: Участник")
+                        self.assertEqual(readiness.question_text(
+                            service, 2027, 1, "Мой вопрос на {month}",
+                            reverse_poll=reverse, range_poll=ranged,
+                        ), "Мой вопрос на январь 2027")
 
     def test_answer_dates(self):
         dates = ["2026-11-01", "2026-11-08"]
@@ -473,7 +498,7 @@ class ReadinessFlowTest(unittest.TestCase):
                 service, 2026, 12,
                 "Когда можешь служить в {month_in}?", range_poll=True,
             ),
-            "Выбери дни уборки в офисе",
+            "Когда можешь служить в декабре?",
         )
         self.assertEqual(
             readiness.intro_text(
@@ -481,7 +506,9 @@ class ReadinessFlowTest(unittest.TestCase):
                 datetime(2026, 11, 26, 20, 0, tzinfo=TZ), TZ,
                 DEFAULT_READINESS_INTRO, range_poll=True,
             ),
-            "График уборки на декабрь 2026\nОтметьте подходящие дни.",
+            "🗳 График Уборка в офисе на декабрь 2026\n"
+            "Отметь даты, когда можешь служить. Ответ можно менять до 26.11 20:00.\n"
+            "Постараемся составить график, удобный для всех. Спасибо за твое служение в церкви! ❤️",
         )
 
     def test_reverse_window_answer_excludes_the_whole_week(self):
@@ -865,11 +892,10 @@ class ReadinessFlowTest(unittest.TestCase):
         custom = readiness.question_text(
             service, 2026, 11, "{service_name}: когда в {month_in}?", True
         )
-        self.assertTrue(custom.startswith("Звук: когда в ноябре?"))
-        self.assertIn("НЕ сможешь", custom)
+        self.assertEqual(custom, "Звук: когда в ноябре?")
         long_custom = readiness.question_text(service, 2026, 11, "я" * 400, True)
         self.assertEqual(len(long_custom), 300)
-        self.assertIn("НЕ сможешь", long_custom)
+        self.assertEqual(long_custom, "я" * 300)
 
         self.assertIn("Отметь даты, когда можешь служить", intro())
         self.assertNotIn("Режим «Наоборот»", intro())
@@ -878,8 +904,7 @@ class ReadinessFlowTest(unittest.TestCase):
         self.assertNotIn("Отметь даты, когда можешь служить", reverse)
         self.assertIn("Режим «Наоборот»", reverse)
         custom_intro = intro("Когда можешь служить в {month}?", reverse=True)
-        self.assertTrue(custom_intro.startswith("Когда можешь служить"))
-        self.assertIn("НЕ сможешь", custom_intro)
+        self.assertEqual(custom_intro, "Когда можешь служить в ноябрь 2026?")
 
     def test_launch_in_reverse_mode_asks_for_unavailable_dates(self):
         self.registry.set_readiness_settings(
@@ -1554,6 +1579,23 @@ class ReadinessFlowTest(unittest.TestCase):
         ]
         self.assertEqual(len(people), 2)
         self.assertEqual(len({person["key"] for person in people}), 2)
+
+    def test_custom_intro_delivery_omits_personal_day_and_grouped_options_notes(self):
+        self.registry.set_service_member_day(1001, "sound", "Алексей", -3)
+        self.registry.set_readiness_settings(
+            1001, "sound", dates_only=True, hide_poll_task_names=True,
+            intro_template="Только мой текст на {month}",
+            question_template="Только мой вопрос", reverse_poll=True,
+        )
+        self.assertTrue(readiness.grouped_options_note(
+            readiness.poll_options(self.registry, "sound", 2026, 11),
+        ))
+        bot = fake_bot()
+        self.launch(bot)
+        self.assertEqual(bot.send_message.await_args.args[1],
+                         "<b>Только мой текст на ноябрь 2026</b>")
+        self.assertEqual(bot.send_poll.await_args.args[1], "Только мой вопрос")
+        self.assertTrue(self.registry.get_readiness_settings("sound")["reverse_poll"])
 
     def test_custom_intro_and_reminder_templates(self):
         with self.assertRaises(ValueError):
