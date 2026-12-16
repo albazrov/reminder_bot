@@ -547,6 +547,9 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
         summary.unavailable = _excluded_slot_availability(
             summary, by_person, tuple(week_dates), slot_dates, options,
         )
+        slot_dates, availability = _choose_window_dates(
+            slot_dates, slot_windows, availability, summary.unavailable,
+        )
         common = (
             (settings["month_min"], settings["month_max"])
             if settings["month_min"] or settings["month_max"] is not None
@@ -1449,6 +1452,30 @@ async def send_chat_reminder(
 FREE_DAYS_SHARE = (2, 3)
 
 
+def _choose_window_dates(slot_dates, slot_windows, availability, unavailable):
+    """Use a remaining allowed day of a flexible period, never a fixed day."""
+    dates = dict(slot_dates)
+    available = dict(availability)
+    for slot, (first, last) in slot_windows.items():
+        _, task, person = slot
+        original = dates[slot]
+        blocked = unavailable.get(person, ())
+        allowed = available.get(person)
+        if original not in blocked and (original, task) not in blocked:
+            continue
+        if allowed is not None and original not in allowed and (original, task) not in allowed:
+            continue
+        for offset in range((last - first).days + 1):
+            chosen = first + timedelta(days=offset)
+            if chosen in blocked or (chosen, task) in blocked:
+                continue
+            dates[slot] = chosen
+            if allowed is not None:
+                available[person] = frozenset((*allowed, (chosen, task)))
+            break
+    return dates, available
+
+
 def free_days(registry, run: dict, summary: Summary) -> list[str]:
     """Даты недель, где ответившие не закрывают минимум задач."""
     catalog = registry.plan_tasks(run["service_id"])
@@ -1469,11 +1496,17 @@ def free_days(registry, run: dict, summary: Summary) -> list[str]:
         for key, days in summary.available.items()
     }
     slot_dates = {}
+    slot_windows = {}
     for sunday in weeks:
         for task in catalog:
             for key, person in people.items():
                 if task["name"] not in person["tasks"]:
                     continue
+                window = range_windows.get(sunday.isoformat())
+                if task["day"] is None and person["day_offset"] is None and window and window[0] != window[1]:
+                    slot_windows[(sunday, task["name"], key)] = (
+                        sunday + timedelta(days=window[0]), sunday + timedelta(days=window[1]),
+                    )
                 offset = task["day"]
                 if offset is None:
                     offset = person["day_offset"]
@@ -1489,6 +1522,9 @@ def free_days(registry, run: dict, summary: Summary) -> list[str]:
     ) if options else {}
     unavailable = _excluded_slot_availability(
         summary, people, weeks, slot_dates, options,
+    )
+    slot_dates, availability = _choose_window_dates(
+        slot_dates, slot_windows, availability, unavailable,
     )
     plan = build_plan(PlanInput(
         dates=weeks,

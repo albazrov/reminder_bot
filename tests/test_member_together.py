@@ -306,7 +306,9 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertEqual(schedule_plan.specified_slot_offset(plan, person, "2027-01-03", task), 0)
 
     def test_overlapping_reverse_period_blocks_all_marked_days(self):
-        from bot import readiness
+        import asyncio
+        import logging
+        from bot import readiness, schedule_plan
         from bot.member_together import positions
         r = self.registry
         r.set_service_enabled(1001, "office_cleaning", True)
@@ -317,13 +319,33 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         run = r.create_readiness_run("office_cleaning", "2027-01", status="open",
                                      dates=["2027-01-03", "2027-01-10", "2027-01-17", "2027-01-24", "2027-01-31"],
                                      options=options, reverse_poll=True, all_dates_option=True, poll_id="office")
-        marked = readiness.answer_dates([1], options, reverse_poll=True, all_dates_option=True)
+        marked = readiness.answer_dates([0], options, reverse_poll=True, all_dates_option=True)
         r.record_readiness_answer("office", 555, "", "", marked)
         summary = readiness.summarize(r, run)
         key = next(p["key"] for p in summary.people if p["name"] == "Office A")
         self.assertIn((date(2027, 1, 9), task), summary.unavailable[key])
         self.assertNotIn(date(2027, 1, 9), positions(summary.plan_input, key))
         self.assertIn(date(2027, 1, 17), positions(summary.plan_input, key))
+        self.assertIn(key, summary.plan.slots[(date(2027, 1, 10), task)])
+        self.assertEqual(summary.plan.slot_dates[(date(2027, 1, 10), task, key)], date(2027, 1, 10))
+        self.assertNotIn("2027-01-10", readiness.free_days(r, run, summary))
+        plan = asyncio.run(schedule_plan.build_draft(
+            r, run, None, logging.getLogger("test-together")))
+        person = next(p for p in summary.people if p["key"] == key)
+        self.assertEqual(schedule_plan.specified_slot_offset(plan, person, "2027-01-10", task), 0)
+
+    def test_remaining_window_selection_does_not_move_fixed_days(self):
+        from bot.readiness import _choose_window_dates
+        from datetime import timedelta
+        sunday = date(2027, 1, 10)
+        slot = (sunday, "Task", "A")
+        dates, availability = _choose_window_dates(
+            {slot: sunday - timedelta(days=6)}, {},
+            {"A": frozenset({(sunday - timedelta(days=6), "Task")})},
+            {"A": frozenset({(sunday - timedelta(days=6), "Task")})},
+        )
+        self.assertEqual(dates[slot], sunday - timedelta(days=6))
+        self.assertNotIn((sunday, "Task"), availability["A"])
 
     def test_duplicate_observation_does_not_invalidate_graph_revision(self):
         from unittest.mock import patch
@@ -356,9 +378,30 @@ class MemberTogetherRegistryTest(unittest.TestCase):
                               tasks=catalog, slots=slots, last_served={})
         r.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
         plan = r.get_schedule_plan("sound", "2027-01")
-        self.assertEqual(schedule_plan.plan_summary(r, plan, None).together_notes, [])
+        self.assertEqual(schedule_plan.plan_summary(r, plan, None, draft=False).together_notes, [])
         r.set_replacement("sound", "2027-01-03", two, "B", "Replacement", 777, "", "admin", 1001)
-        self.assertTrue(schedule_plan.plan_summary(r, plan, None).together_notes)
+        self.assertTrue(schedule_plan.plan_summary(r, plan, None, draft=False).together_notes)
+
+    def test_working_pair_dates_follow_changed_task_day_but_publication_is_frozen(self):
+        from bot import schedule_plan
+        r = self.registry
+        one, two = (t["name"] for t in r.list_service_tasks("sound")[:2])
+        for task in (one, two):
+            r.set_service_task_enabled(1001, "sound", task, True)
+            r.set_service_task_day(1001, "sound", task, 0)
+        r.set_service_member_tasks(1001, "sound", "B", [two])
+        r.set_member_together(1001, "sound", "A", "sound", "B")
+        keys = {p["name"]: p["key"] for p in r.readiness_people("sound")}
+        slots = {"2027-01-03": {one: [keys["A"]], two: [keys["B"]]}}
+        catalog = [{"name": t, "needed": 1, "max": 1, "day": 0} for t in (one, two)]
+        r.save_schedule_draft("sound", "2027-01", run_id=None, dates=list(slots),
+                              tasks=catalog, slots=slots, last_served={})
+        r.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None,
+                                approved_slot_days={"2027-01-03": {one: {keys["A"]: 0}, two: {keys["B"]: 0}}})
+        r.set_service_task_day(1001, "sound", two, 1)
+        plan = r.get_schedule_plan("sound", "2027-01")
+        self.assertTrue(schedule_plan.plan_summary(r, plan, None, draft=True).together_notes)
+        self.assertEqual(schedule_plan.plan_summary(r, plan, None, draft=False).together_notes, [])
 
     def test_closing_summary_contains_incompatible_pair_notice(self):
         import asyncio
@@ -543,6 +586,27 @@ class TogetherPlannerTest(unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertEqual(set(result["S"].slots[(first, "Task")]), {"A", "B"})
         self.assertEqual(len(result["S"].slots[(second, "Task")]), 1)
+
+    def test_optional_pair_reservations_cannot_exceed_personal_monthly_limits(self):
+        from dataclasses import replace
+        from bot.schedule_planner import build_plan
+        data = replace(self.data({"A": [0, 1], "B": [0, 1]}),
+                       extra={"Task": 1}, limits={"A": (0, 1), "B": (0, 1)},
+                       personal_limits=frozenset({"A", "B"}))
+        baseline = build_plan(data)
+        result, failures = self.solve({"S": data}, (("S", "A"), ("S", "B")))
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(result["S"].covered_required(), baseline.covered_required())
+        self.assertTrue(all(load <= 1 for load in result["S"].load().values()))
+
+    def test_pair_keeps_unavoidable_required_overload(self):
+        from dataclasses import replace
+        data = replace(self.data({"A": [0, 1], "B": [0, 1]}, needed={"Task": 2}),
+                       limits={"A": (0, 1), "B": (0, 1)})
+        result, failures = self.solve({"S": data}, (("S", "A"), ("S", "B")))
+        self.assertEqual(failures, [])
+        self.assertEqual(result["S"].covered_required(), 4)
+        self.assertEqual(result["S"].load(), {"A": 2, "B": 2})
 
     def test_pair_preserves_dependent_duty_on_the_same_day(self):
         from dataclasses import replace

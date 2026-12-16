@@ -3198,9 +3198,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         name = card["name"]
         message = callback.message
+        screen = (nav_state.get(actor_id) or {}).get("screen")
         try:
             await clean_previous_menu(message, debug)
-            if member_card_state(actor_id, service_id, token) is not card:
+            if (member_card_state(actor_id, service_id, token) is not card
+                    or (nav_state.get(actor_id) or {}).get("screen") != screen):
                 await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
                 return
             if action in ("pair", "pairservices"):

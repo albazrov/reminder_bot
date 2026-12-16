@@ -262,14 +262,14 @@ def plan_run(plan: dict, run: dict | None) -> dict:
     return run
 
 
-def plan_summary(registry, plan: dict, run: dict | None) -> Summary:
+def plan_summary(registry, plan: dict, run: dict | None, *, draft: bool = True) -> Summary:
     """Состав и ответы для экранов графика; без опроса — все свободны."""
     summary = summarize(
         registry, plan_run(plan, run), with_plan=False,
         assume_free=plan["run_id"] is None,
     )
     from .member_together import saved_pair_notes
-    summary.together_notes = saved_pair_notes(registry, plan, summary)
+    summary.together_notes = saved_pair_notes(registry, plan, summary, draft=draft)
     summary.together_notes_checked = True
     return summary
 
@@ -331,10 +331,9 @@ async def prepare_draft(
         for person in assigned:
             actual = summary.plan.slot_dates.get((week, task, person), week)
             original = summary.plan_input.slot_dates.get((week, task, person), week)
-            if actual != original or (
-                (week, task, person) in summary.plan.together_slots
-                and (week, task, person) in summary.plan_input.slot_windows
-            ):
+            window = summary.plan_input.slot_windows.get((week, task, person))
+            if actual != original or (window and (actual != window[0]
+                    or (week, task, person) in summary.plan.together_slots)):
                 days.setdefault(week.isoformat(), {})[task_day_key(person, task)] = (actual - week).days
     plan = {
         "service_id": run["service_id"], "month": month_key(year, month),

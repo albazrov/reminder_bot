@@ -66,6 +66,33 @@ def _valid(plan: Plan, data: PlanInput) -> bool:
     return True
 
 
+def _preserves_monthly_limits(plan: Plan, baseline: Plan, data: PlanInput) -> bool:
+    loads = plan.load()
+    previous_loads = baseline.load()
+    # The independent plan already demonstrates the required coverage attainable
+    # without any new excess. Preserve only its unavoidable required overflow.
+    if any(load > max(high, previous_loads.get(person, 0))
+           for person, load in loads.items()
+           if (high := data.limits.get(person, (0, None))[1]) is not None):
+        return False
+    overloaded = {person for person, load in loads.items()
+                  if (high := data.limits.get(person, (0, None))[1]) is not None and load > high}
+    required_days = {
+        (person, plan.slot_dates.get((*slot, person), slot[0]))
+        for slot, people in plan.slots.items() if len(people) <= data.needed[slot[1]]
+        for person in people
+    }
+    for slot, people in plan.slots.items():
+        # Overloaded people without another required task on this actual day
+        # must fit required seats; optional duties on an already-required day
+        # do not add monthly load.
+        must_be_required = {person for person in people if person in overloaded
+                            and (person, plan.slot_dates.get((*slot, person), slot[0])) not in required_days}
+        if len(must_be_required) > data.needed[slot[1]]:
+            return False
+    return True
+
+
 def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, require_coverage=True) -> Plan | None:
     """Зафиксировать пару и восстановить остальные обязательные места потоком."""
     fixed = {}
@@ -147,7 +174,9 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             plan.slots[slot].append(person)
             if not _valid(plan, constrained):
                 plan.slots[slot].remove(person)
-    if (require_coverage and plan.covered_required() < baseline.covered_required()) or not _valid(plan, constrained):
+    if ((require_coverage and plan.covered_required() < baseline.covered_required())
+            or not _valid(plan, constrained)
+            or not _preserves_monthly_limits(plan, baseline, data)):
         return None
     if any(assigned_days(plan, p) != frozenset(data.slot_dates.get((*slot, p), slot[0]) for slot in chosen)
            for p, chosen in reservations.items()):
@@ -374,7 +403,7 @@ def reconcile(registry, run, primary):
     ]
 
 
-def saved_pair_notes(registry, plan, summary):
+def saved_pair_notes(registry, plan, summary, *, draft: bool):
     """Проверка уже сохранённого черновика, ручных изменений и замен."""
     from . import schedule_plan
 
@@ -383,8 +412,7 @@ def saved_pair_notes(registry, plan, summary):
         return []
     effective = schedule_plan._effective_plan_assignments(
         registry, plan, summary.people,
-        draft=(plan.get("approved") is None or plan["slots"] != plan["approved"]
-               or plan.get("days", {}) != plan.get("approved_days", {})),
+        draft=draft,
         keyed=True,
     )
     own = {}

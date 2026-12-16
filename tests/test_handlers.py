@@ -10704,7 +10704,35 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
                     stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
                     write.assert_not_called()
+            self.assertTrue(cancelled)
             self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_does_not_replace_newer_selection_screen(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            cancelled = False
+            async def cancel(*args, **kwargs):
+                nonlocal cancelled
+                if not cancelled:
+                    cancelled = True
+                    await self.press_inline(confirm.message, "⬅️ К выбору участника", "on_member_card")
+            with patch("bot.handlers.clean_previous_message", side_effect=cancel), \
+                    patch("bot.handlers.clean_previous_message_by_id", side_effect=cancel):
+                with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                    stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                    write.assert_not_called()
+            self.assertTrue(cancelled)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
             self.assertIsNone(self.registry.member_together("sound", "Пётр"))
         asyncio.run(run())
 
