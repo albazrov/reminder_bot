@@ -1,0 +1,388 @@
+"""Согласование пары в прогнозах. Не меняет голоса и сохранённые графики."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from itertools import combinations, islice, product
+
+from .schedule_planner import Plan, PlanInput, _can_serve, build_plan, repair_gaps
+
+
+def assigned_days(plan: Plan, person: str) -> frozenset:
+    return frozenset(plan.slot_dates.get((*slot, person), slot[0])
+                     for slot, people in plan.slots.items() if person in people)
+
+
+def positions(data: PlanInput, person: str) -> dict:
+    result = {}
+    if data.limits.get(person, (0, None))[1] == 0:
+        return result
+    for week in data.dates:
+        for task in sorted(data.tasks.get(person, ())):
+            if task not in data.needed or not _can_serve(data, person, week, task):
+                continue
+            actual = data.slot_dates.get((week, task, person), week)
+            window = data.slot_windows.get((week, task, person), (actual, actual))
+            for i in range((window[1] - window[0]).days + 1):
+                chosen = window[0] + timedelta(days=i)
+                if chosen in data.unavailable.get(person, ()) or (chosen, task) in data.unavailable.get(person, ()):
+                    continue
+                result.setdefault(chosen, []).append((week, task))
+    return result
+
+
+def _valid(plan: Plan, data: PlanInput) -> bool:
+    used = {}
+    for slot, people in plan.slots.items():
+        if len(people) != len(set(people)) or len(people) > data.needed[slot[1]] + data.extra.get(slot[1], 0):
+            return False
+        for person in people:
+            if not _can_serve(data, person, *slot):
+                return False
+            actual = data.slot_dates.get((*slot, person), slot[0])
+            tasks = used.setdefault((person, actual), [])
+            tasks.append(slot[1])
+            primary_tasks = set(tasks) - set(data.dependencies)
+            if len(tasks) != len(set(tasks)) or (
+                len(primary_tasks) > 1
+                and not primary_tasks <= data.bundles.get(person, frozenset())
+            ):
+                return False
+        if slot[1] in data.dependencies:
+            allowed = {person for task in data.dependencies[slot[1]]
+                       for person in plan.slots.get((slot[0], task), ())
+                       if data.slot_dates.get((*slot, person), slot[0]) ==
+                       data.slot_dates.get((slot[0], task, person), slot[0])}
+            if not set(people) <= allowed:
+                return False
+    return True
+
+
+def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict) -> Plan | None:
+    """Зафиксировать пару и восстановить остальные обязательные места потоком."""
+    fixed = {}
+    availability = dict(data.availability)
+    free = dict(data.free)
+    for person, chosen in reservations.items():
+        allowed = {(data.slot_dates.get((*slot, person), slot[0]), slot[1]) for slot in chosen}
+        for week, task in chosen:
+            actual = data.slot_dates.get((week, task, person), week)
+            for duty, anchors in data.dependencies.items():
+                if (task in anchors and _can_serve(data, person, week, duty)
+                        and data.slot_dates.get((week, duty, person), week) == actual):
+                    allowed.add((actual, duty))
+        availability[person] = frozenset(allowed)
+        free[person] = frozenset(slot[0] for slot in chosen)
+        for slot in chosen:
+            fixed.setdefault(slot, set()).add(person)
+    constrained = replace(data, availability=availability, free=free)
+    needed = dict(data.needed)
+    for slot, people in fixed.items():
+        if len(people) > needed[slot[1]] + data.extra.get(slot[1], 0):
+            return None
+        needed[slot[1]] = max(needed[slot[1]], len(people))
+    # repair_gaps работает с обязательными местами; необязательное место
+    # пары на время расчёта становится обязательным, оставаясь в max задачи.
+    flow_data = replace(constrained, needed=needed)
+    plan = Plan({slot: sorted(fixed.get(slot, ())) for slot in baseline.slots},
+                needed=needed, slot_dates=data.slot_dates)
+    # Сохраняем исходное распределение, пока оно не конфликтует с резервом
+    # пары. Поток переставляет только цепочки, нужные для восстановления мест.
+    busy = {(person, data.slot_dates.get((*slot, person), slot[0]))
+            for slot, people in plan.slots.items() for person in people
+            if slot[1] not in data.dependencies}
+    for slot, people in baseline.slots.items():
+        if slot[1] in data.dependencies:
+            continue
+        for person in people:
+            actual = data.slot_dates.get((*slot, person), slot[0])
+            if (person in plan.slots[slot] or len(plan.slots[slot]) >= needed[slot[1]]
+                    or (person, actual) in busy or not _can_serve(constrained, person, *slot)):
+                continue
+            if person in reservations and slot not in reservations[person]:
+                continue
+            plan.slots[slot].append(person)
+            busy.add((person, actual))
+    repair_gaps(plan, flow_data, fixed={slot: frozenset(people) for slot, people in fixed.items()})
+    # Повышенный минимум нужен лишь резерву конкретной даты, а не всему месяцу.
+    for slot, people in plan.slots.items():
+        limit = max(data.needed[slot[1]], len(fixed.get(slot, ())), len(baseline.slots[slot]))
+        if len(people) > limit:
+            keep = sorted(people, key=lambda p: (
+                p not in fixed.get(slot, ()), p not in baseline.slots[slot], p,
+            ))[:limit]
+            plan.slots[slot] = [p for p in people if p in keep]
+    plan.needed = data.needed
+    for duty, anchors in data.dependencies.items():
+        for week in data.dates:
+            slot = (week, duty)
+            candidates = {person for task in anchors for person in plan.slots.get((week, task), ())
+                          if _can_serve(constrained, person, week, duty)
+                          and data.slot_dates.get((week, duty, person), week) ==
+                          data.slot_dates.get((week, task, person), week)}
+            preferred = baseline.slots.get(slot, [])
+            plan.slots[slot] = sorted(candidates, key=lambda p: (
+                p not in preferred, data.last_duty.get(p, data.dates[0]), p,
+            ))[:data.needed[duty]]
+    # Возвращаем прежние необязательные места, когда это по-прежнему допустимо.
+    for slot, people in baseline.slots.items():
+        if slot[1] in data.dependencies:
+            continue
+        for person in people:
+            if person in plan.slots[slot] or len(plan.slots[slot]) >= data.needed[slot[1]] + data.extra.get(slot[1], 0):
+                continue
+            if person in reservations and slot not in reservations[person]:
+                continue
+            high = data.limits.get(person, (0, None))[1]
+            if high is not None and plan.load().get(person, 0) >= high:
+                continue
+            plan.slots[slot].append(person)
+            if not _valid(plan, constrained):
+                plan.slots[slot].remove(person)
+    if plan.covered_required() < baseline.covered_required() or not _valid(plan, constrained):
+        return None
+    if any(assigned_days(plan, p) != frozenset(data.slot_dates.get((*slot, p), slot[0]) for slot in chosen)
+           for p, chosen in reservations.items()):
+        return None
+    return plan
+
+
+def coordinate(plans: dict[str, Plan], inputs: dict[str, PlanInput], pairs: list,
+               *, answer_times: dict | None = None, frozen: dict | None = None,
+               preferred_days: dict | None = None) -> tuple[dict, list]:
+    """Пары ((service,key),(service,key)); frozen — опубликованные назначения.
+
+    Ограниченное детерминированное перечисление резервов + максимальный поток.
+    При невозможности согласования исходные независимые назначения сохраняются.
+    """
+    answer_times, frozen = answer_times or {}, frozen or {}
+    result = {**plans, **frozen}
+    reservations = {service: {} for service in inputs}
+    working_inputs = dict(inputs)
+    failures = []
+    for left, right in sorted(set(tuple(sorted(pair)) for pair in pairs)):
+        endpoints = (left, right)
+        possible = {endpoint: positions(inputs[endpoint[0]], endpoint[1]) for endpoint in endpoints}
+        common = set(possible[left]) & set(possible[right])
+        fixed_days = [assigned_days(frozen[s], p) for s, p in endpoints if s in frozen]
+        if fixed_days:
+            common &= set(fixed_days[0])
+        if not common or any(days != fixed_days[0] for days in fixed_days):
+            reason = ("выбраны разные допустимые даты" if not common
+                      and all(e in answer_times for e in endpoints)
+                      and all(possible[e] for e in endpoints)
+                      else "нет общей допустимой даты")
+            failures.append((left, right, reason))
+            continue
+        anchor = max(endpoints, key=lambda e: (answer_times.get(e, ""), e))
+        desired = (preferred_days.get(anchor, frozenset()) if preferred_days is not None
+                   else assigned_days(result[anchor[0]], anchor[1])) & common
+        counts = sorted(range(1, len(common) + 1), key=lambda n: (abs(n - max(1, len(desired))), n))
+        target_sets = [frozenset(fixed_days[0])] if fixed_days else (
+            ([frozenset(desired)] if desired else []) +
+            [frozenset(group) for n in counts for group in islice(combinations(sorted(common), n), 128)]
+        )
+        found = False
+        attempts = 0
+        for target in target_sets:
+            if attempts >= 512:
+                break
+            if not target or not target <= common:
+                continue
+            choices = [(endpoint, day, possible[endpoint][day])
+                       for endpoint in endpoints if endpoint[0] not in frozen for day in sorted(target)]
+            for selected in islice(product(*(slots for _, _, slots in choices)), 256):
+                attempts += 1
+                if attempts > 512:
+                    break
+                trial_reservations = {s: dict(values) for s, values in reservations.items()}
+                trial_inputs = dict(working_inputs)
+                for endpoint in endpoints:
+                    if endpoint[0] not in frozen:
+                        trial_reservations[endpoint[0]][endpoint[1]] = []
+                for ((service, person), actual, _), slot in zip(choices, selected):
+                    trial_reservations[service][person].append(slot)
+                    data = trial_inputs[service]
+                    dates = {**data.slot_dates, (*slot, person): actual}
+                    availability = dict(data.availability)
+                    if person in availability:
+                        availability[person] = availability[person] | {(actual, slot[1])}
+                    trial_inputs[service] = replace(data, slot_dates=dates, availability=availability)
+                candidates = {}
+                for service in {e[0] for e in endpoints}:
+                    candidate = (frozen[service] if service in frozen else
+                                 _reserved_plan(trial_inputs[service], plans[service], trial_reservations[service]))
+                    if candidate is None:
+                        break
+                    candidates[service] = candidate
+                else:
+                    if all(assigned_days(candidates[s], p) == target for s, p in endpoints):
+                        result.update({s: plan for s, plan in candidates.items() if s not in frozen})
+                        reservations = trial_reservations
+                        working_inputs = trial_inputs
+                        found = True
+                        break
+            if found:
+                break
+        if not found:
+            failures.append((left, right, "назначения не удалось согласовать с ограничениями графика"))
+    return result, failures
+
+
+def _prior_service_days(registry, service, month, people):
+    from datetime import date
+    from . import schedule_plan
+
+    year, number = map(int, month.split("-"))
+    previous_year, previous_month = schedule_plan.previous_month(year, number)
+    previous = registry.get_schedule_plan(service, f"{previous_year:04d}-{previous_month:02d}")
+    served = {}
+    if previous and previous.get("approved") is not None:
+        effective = schedule_plan._effective_plan_assignments(registry, previous, people, keyed=True)
+        for day, tasks in effective.items():
+            for names in tasks.values():
+                for person in names:
+                    served[person] = max(served.get(person, date.min), day)
+    return served
+
+
+def reconcile(registry, run, primary):
+    """Согласовать прогнозы связанных служений одного месяца без записей в БД."""
+    from . import readiness, schedule_plan
+
+    method = getattr(registry, "list_member_together", None)
+    if method is None or not method(run["service_id"]):
+        return
+    month = run["month"]
+    year, number = map(int, month.split("-"))
+    summaries = {run["service_id"]: primary}
+    service_rows = registry.list_services()
+    enabled = {s["id"] for s in service_rows if s["enabled"]}
+    unavailable_notes = []
+    links, queue = [], [run["service_id"]]
+    while queue:
+        service = queue.pop(0)
+        for link in method(service):
+            peer_service = link["peer_service_id"]
+            if peer_service not in enabled or service not in enabled:
+                if service == run["service_id"]:
+                    unavailable_notes.append(
+                        f"ℹ️ Совместное назначение не подтверждено: {link['name']} и "
+                        f"{link['peer_name']} — связанное служение недоступно."
+                    )
+                continue
+            links.append(((service, link["name"]), (peer_service, link["peer_name"])))
+            if peer_service in summaries:
+                continue
+            peer_run = registry.get_readiness_run(peer_service, month)
+            if not peer_run or peer_run["status"] == "skipped":
+                peer_run = schedule_plan.free_run(peer_service, year, number)
+            people = registry.readiness_people(peer_service)
+            served = _prior_service_days(registry, peer_service, month, people)
+            summaries[peer_service] = readiness.summarize(
+                registry, peer_run, assume_free=peer_run["id"] is None,
+                last_served=served, with_together=False,
+            )
+            queue.append(peer_service)
+    people = {(service, p["name"]): p["key"]
+              for service, summary in summaries.items() for p in summary.people}
+    for service, summary in summaries.items():
+        by_id = {p["telegram_id"]: p["key"] for p in summary.people if p["telegram_id"]}
+        for member in registry.list_service_members(service):
+            if member["telegram_id"] in by_id:
+                people[(service, member["name"])] = by_id[member["telegram_id"]]
+    labels = {s["id"]: s["name"] for s in service_rows}
+    names = {(service, p["key"]): f"{p['name']} — {labels.get(service, service)}"
+             for service, summary in summaries.items() for p in summary.people}
+    pairs = [((a[0], people[a]), (b[0], people[b])) for a, b in links if a in people and b in people]
+    plans = {s: summary.plan for s, summary in summaries.items()}
+    frozen = {}
+    for service, summary in summaries.items():
+        saved = registry.get_schedule_plan(service, month)
+        if service != run["service_id"] and saved and (saved.get("approved") is not None or saved.get("edited")):
+            effective = schedule_plan._effective_plan_assignments(
+                registry, saved, summary.people, keyed=True, draft=saved.get("approved") is None,
+            )
+            frozen[service] = Plan({(day, task): list(assigned)
+                                    for day, tasks in effective.items() for task, assigned in tasks.items()},
+                                   summary.plan_input.needed)
+    # Приоритет даты пары должен быть одинаков при любом порядке построения
+    # служений: используем общую сохранённую историю, а не случайный порядок
+    # загрузки истории Excel для текущего открытого экрана.
+    preferred_days = {}
+    for service, summary in summaries.items():
+        preference = build_plan(replace(
+            summary.plan_input,
+            last_served=_prior_service_days(registry, service, month, summary.people),
+        ))
+        preferred_days.update({(service, p["key"]): assigned_days(preference, p["key"])
+                               for p in summary.people})
+    result, failures = coordinate(plans, {s: v.plan_input for s, v in summaries.items()}, pairs,
+                                  preferred_days=preferred_days,
+                                  answer_times={(s, p): t for s, v in summaries.items() for p, t in v.answer_times.items()},
+                                  frozen=frozen)
+    if primary.together_revision != registry.together_revision(run["service_id"], month):
+        from .service_registry import StaleDraftRefresh
+        raise StaleDraftRefresh("Ответы или настройки пары изменились во время расчёта.")
+    primary.plan = result[run["service_id"]]
+    primary.together_notes = unavailable_notes + [
+        f"ℹ️ Совместное назначение не подтверждено: {names[left]} и {names[right]} — {reason}."
+        for left, right, reason in failures if run["service_id"] in (left[0], right[0])
+    ]
+
+
+def saved_pair_notes(registry, plan, summary):
+    """Проверка уже сохранённого черновика, ручных изменений и замен."""
+    from . import schedule_plan
+
+    links = registry.list_member_together(plan["service_id"])
+    if not links:
+        return []
+    effective = schedule_plan._effective_plan_assignments(
+        registry, plan, summary.people, draft=True, keyed=True,
+    )
+    own = {}
+    for day, tasks in effective.items():
+        for assigned in tasks.values():
+            for person in assigned:
+                own.setdefault(person, set()).add(day)
+    by_name = {p["name"]: p["key"] for p in summary.people}
+    by_id = {p["telegram_id"]: p["key"] for p in summary.people if p["telegram_id"]}
+    for member in registry.list_service_members(plan["service_id"]):
+        if member["telegram_id"] in by_id:
+            by_name[member["name"]] = by_id[member["telegram_id"]]
+    labels = {s["id"]: s["name"] for s in registry.list_services()}
+    notes, seen = [], set()
+    for link in links:
+        left = (plan["service_id"], link["name"])
+        right = (link["peer_service_id"], link["peer_name"])
+        pair = tuple(sorted((left, right)))
+        if pair in seen or left[1] not in by_name:
+            continue
+        seen.add(pair)
+        own_days = own.get(by_name[left[1]], set())
+        if right[0] == left[0]:
+            peer_days = own.get(by_name.get(right[1]), set())
+            missing = False
+        else:
+            peer = registry.get_schedule_plan(right[0], plan["month"])
+            missing = peer is None
+            peer_days = set()
+            if peer:
+                people = registry.readiness_people(right[0])
+                member = next((m for m in registry.list_service_members(right[0]) if m["name"] == right[1]), None)
+                person = next((p for p in people if p["name"] == right[1] or (
+                    member and member["telegram_id"] and p["telegram_id"] == member["telegram_id"]
+                )), None)
+                if person:
+                    effective = schedule_plan._effective_plan_assignments(
+                        registry, peer, people, draft=peer.get("approved") is None, keyed=True,
+                    )
+                    peer_days = {day for day, tasks in effective.items()
+                                 if any(person["key"] in assigned for assigned in tasks.values())}
+        if not own_days or own_days != peer_days:
+            reason = ("график второго служения ещё не сформирован" if missing else
+                      "допустимые даты или назначения не совпадают")
+            notes.append(f"ℹ️ Совместное назначение не подтверждено: {left[1]} — {labels.get(left[0], left[0])} "
+                         f"и {right[1]} — {labels.get(right[0], right[0])}; {reason}.")
+    return notes

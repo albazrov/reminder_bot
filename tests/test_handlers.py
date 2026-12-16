@@ -10566,7 +10566,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             source, label, "on_contact_person_choice"
         )
         return await self.press_inline(
-            card.message, "🔗 Привязать Telegram", "on_member_card"
+            card.message, "🔄 Telegram", "on_member_card"
         )
 
     async def type_text(self, text):
@@ -10651,6 +10651,36 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_member_together_layout_choose_confirm_remove_and_stale(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(
+                members.message, "⚪ Пётр · не привязан", "on_contact_person_choice",
+            )
+            rows = card.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            labels = [[button.text for button in row] for row in rows]
+            self.assertEqual(labels, [
+                ["🔄 Telegram", "✏️ Имя"], ["📝 Задачи", "🤝 Вместе"],
+                ["📅 Свой день", "🔢 В месяц"], ["🗑 Удалить из состава"],
+                ["⬅️ К составу", "? Справка"],
+            ])
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+            saved = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+            self.assertEqual(self.registry.member_together("sound", "Пётр")["name"], "Алексей")
+            self.assertEqual(self.registry.member_together("sound", "Алексей")["name"], "Пётр")
+            await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+            pair = await self.press_inline(saved.message, "🤝 Вместе", "on_member_card")
+            deleting = await self.press_inline(pair.message, "Удалить связь", "on_member_card")
+            self.assertIsNotNone(self.registry.member_together("sound", "Пётр"))
+            await self.press_inline(deleting.message, "✅ Удалить связь", "on_member_card")
+            self.assertIsNone(self.registry.member_together("sound", "Алексей"))
+        asyncio.run(run())
+
     def test_member_short_name_edit_reset_cancel_and_stale(self):
         async def run():
             members = await self.open_members()
@@ -10658,7 +10688,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 members.message, "⚪ Пётр · не привязан", "on_contact_person_choice",
             )
             edited = await self.press_inline(
-                card.message, "✏️ Короткое имя", "on_member_card",
+                card.message, "✏️ Имя", "on_member_card",
             )
             self.assertIn("32 символов", "".join(
                 call.args[0] for call in edited.message.answer.await_args_list if call.args
@@ -10669,7 +10699,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ))
             saved = await self.type_text("Петя")
             self.assertEqual(self.registry.service_display_names("sound"), {"Пётр": "Петя"})
-            again = await self.press_inline(saved, "✏️ Короткое имя", "on_member_card")
+            again = await self.press_inline(saved, "✏️ Имя", "on_member_card")
             cancelled = await self.press_inline(
                 again.message, "⬅️ К человеку", "on_member_card",
             )
@@ -10682,7 +10712,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("устарел", stale.answer.await_args.args[0])
             self.assertEqual(self.registry.service_display_names("sound")["Пётр"], "Петя")
             again = await self.press_inline(
-                cancelled.message, "✏️ Короткое имя", "on_member_card",
+                cancelled.message, "✏️ Имя", "on_member_card",
             )
             await self.press_inline(
                 again.message, "🧹 Убрать короткое имя", "on_member_card",
@@ -11367,7 +11397,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "on_contact_person_choice",
             )
             text = card.message.answer.await_args.args[0]
-            self.assertIn("👤 Пётр", text)
+            self.assertIn("👤 ЗВУК › Состав › Пётр", text)
             self.assertIn("Задачи: Пульт", text)
             tasks = await self.press_inline(
                 card.message, "📝 Задачи", "on_member_card"

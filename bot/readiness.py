@@ -273,6 +273,11 @@ class Summary:
     outside: list[dict] = field(default_factory=list)
     not_answered: list[dict] = field(default_factory=list)
     plan: Plan | None = None
+    plan_input: PlanInput | None = None
+    answer_times: dict[str, str] = field(default_factory=dict)
+    together_notes: list[str] = field(default_factory=list)
+    together_revision: str | None = None
+    together_checked: bool = False
     free_count: dict[str, int] = field(default_factory=dict)
     # Служение без задач: в тексте люди сразу под датой.
     implicit: bool = False
@@ -380,16 +385,19 @@ def _excluded_slot_availability(
 def summarize(registry, run: dict, *, with_plan: bool = True,
               last_served: dict[str, date] | None = None,
               assume_free: bool = False, catalog: list[dict] | None = None,
-              settings: dict | None = None) -> Summary:
+              settings: dict | None = None, with_together: bool = True) -> Summary:
     """last_served — последнее служение человека (ключ) в прошлом
     месяце: для интервала между служениями. assume_free — график без
     опроса: все из состава с задачами свободны во все даты."""
+    snapshot_method = getattr(registry, "together_revision", None)
+    together_checked = bool(with_plan and with_together and snapshot_method is not None)
+    revision = snapshot_method(run["service_id"], run["month"]) if together_checked else None
     people = registry.readiness_people(run["service_id"])
     by_id = {
         person["telegram_id"]: person
         for person in people if person["telegram_id"]
     }
-    summary = Summary(people=people)
+    summary = Summary(people=people, together_revision=revision, together_checked=together_checked)
     summary.bundles = week_bundles(registry, run["service_id"], people)
     summary.reverse_poll = bool(run.get("reverse_poll"))
     options = run.get("options") or []
@@ -422,6 +430,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             summary.outside.append(answer)
             continue
         summary.answered[person["key"]] = answer["dates"]
+        summary.answer_times[person["key"]] = answer.get("answered_at", "")
     all_dates = set(option_dates)
     for key, marked in summary.answered.items():
         if summary.reverse_poll:
@@ -489,11 +498,19 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
         by_person = {person["key"]: person for person in people}
         range_windows = option_windows(options)
         slot_dates = {}
+        slot_windows = {}
         for sunday in week_dates:
             for task in catalog:
                 for person in people:
                     if task["name"] not in person["tasks"]:
                         continue
+                    window = range_windows.get(sunday.isoformat())
+                    if window is None and assume_free and len(catalog) == 1:
+                        window = (settings["day_from"], settings["day_to"])
+                    if task["day"] is None and person["day_offset"] is None and window and window[0] != window[1]:
+                        slot_windows[(sunday, task["name"], person["key"])] = (
+                            sunday + timedelta(days=window[0]), sunday + timedelta(days=window[1]),
+                        )
                     offset = task["day"]
                     if offset is None:
                         offset = person["day_offset"]
@@ -539,7 +556,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
                     for duty in dependencies:
                         for key in assignments.get(duty, []):
                             last_duty[key] = max(last_duty.get(key, date.min), day)
-        summary.plan = build_plan(PlanInput(
+        summary.plan_input = PlanInput(
             dates=tuple(sorted(week_dates)),
             needed={task["name"]: task["needed"] for task in catalog},
             extra={
@@ -553,6 +570,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             availability=availability,
             unavailable=summary.unavailable,
             slot_dates=slot_dates,
+            slot_windows=slot_windows,
             reluctant=(
                 frozenset(silent)
                 if allocation_priority == ALLOCATION_RESPONDENTS_FIRST
@@ -572,7 +590,11 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             answer_order={} if assume_free else {
                 key: index for index, key in enumerate(summary.answered)
             },
-        ))
+        )
+        summary.plan = build_plan(summary.plan_input)
+        if with_together:
+            from .member_together import reconcile
+            reconcile(registry, run, summary)
     return summary
 
 
@@ -660,6 +682,9 @@ def progress_text(service_label: str, run: dict, summary: Summary, tz,
         lines += ["", "⏳ Не ответили: " + ", ".join(
             waiting + [f"{name} (без Telegram)" for name in without_telegram]
         )]
+    notes = [note for note in summary.together_notes if not forecast_text or note not in forecast_text]
+    if notes:
+        lines += ["", *notes]
     if forecast_text:
         lines += ["", forecast_text]
     return "\n".join(lines)

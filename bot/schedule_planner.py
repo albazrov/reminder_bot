@@ -108,6 +108,8 @@ class PlanInput:
     answer_order: Mapping[str, int] = field(default_factory=dict)
     # Фактический день задачи в неделе графика, с учётом личного дня.
     slot_dates: Mapping[tuple[date, str, str], date] = field(default_factory=dict)
+    # Допустимое окно гибкой задачи: совместное назначение может выбрать день внутри.
+    slot_windows: Mapping[tuple[date, str, str], tuple[date, date]] = field(default_factory=dict)
     # Задача → сложность (1–3); 1 оставляет прежний вес нагрузки.
     task_difficulty: Mapping[str, int] = field(default_factory=dict)
     # У этих людей личный месячный предел; для них вес задачи не применяется.

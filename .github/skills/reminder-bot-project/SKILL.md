@@ -622,6 +622,20 @@ Deployed environments:
   switch. Approval enforcement for group/personal reminders and monthly
   summaries is released in production as part of PR #84. Safe Excel refresh
   remains in `BACKLOG.md`.
+- Participant pairs («🤝 Вместе», issue #160): `member_together` stores
+  symmetric service/member endpoints with one pair per record. Mutation
+  requires editor rights on both services; member deletion cascades both
+  endpoints without removing the partner. The shared planner reconciles
+  actual dates within or across services, including flexible windows. Latest
+  changed response has priority where a joint assignment is valid; a silent
+  partner follows the respondent, explicit refusal never counts as silence.
+  Incompatible replies leave independent assignments and an informational
+  notice, with no administrator decision or extra approval gate. Preserve
+  published or manually edited peer plans. Never change poll votes; duplicate
+  answer deliveries must not advance answer time. Before saving, compare the
+  complete related-input revision in the same transaction. Recheck manual
+  changes/replacements when showing the graph. The member card uses the
+  approved Telegram/Name, Tasks/Together, Day/Monthly, Delete, Back/Help rows.
 - Week bundles: `service_tasks.same_week` (`set_service_task_same_week`,
   UI `svc_tasks:week|wtog`) and `service_members.week_tasks_json`
   (`set_service_member_week_tasks`, None = as service, [] = never,

@@ -264,10 +264,13 @@ def plan_run(plan: dict, run: dict | None) -> dict:
 
 def plan_summary(registry, plan: dict, run: dict | None) -> Summary:
     """Состав и ответы для экранов графика; без опроса — все свободны."""
-    return summarize(
+    summary = summarize(
         registry, plan_run(plan, run), with_plan=False,
         assume_free=plan["run_id"] is None,
     )
+    from .member_together import saved_pair_notes
+    summary.together_notes = saved_pair_notes(registry, plan, summary)
+    return summary
 
 
 async def prepare_draft(
@@ -291,6 +294,8 @@ async def prepare_draft(
         assume_free=run["id"] is None,
         catalog=catalog, settings=settings,
     )
+    if summary.together_notes:
+        note = "\n".join(filter(None, [note, *summary.together_notes]))
     tasks = plan_tasks(registry, run["service_id"], catalog=catalog)
     default_day = settings["day_from"]
     range_option = next(
@@ -316,13 +321,20 @@ async def prepare_draft(
         }
         for day in run["dates"]
     }
+    days = {}
+    for (week, task), assigned in summary.plan.slots.items():
+        for person in assigned:
+            actual = summary.plan.slot_dates.get((week, task, person), week)
+            original = summary.plan_input.slot_dates.get((week, task, person), week)
+            if actual != original:
+                days.setdefault(week.isoformat(), {})[task_day_key(person, task)] = (actual - week).days
     plan = {
         "service_id": run["service_id"], "month": month_key(year, month),
         "run_id": run["id"], "source": "poll",
         "dates": list(run["dates"]), "tasks": tasks, "slots": slots,
         "last_served": served, "note": note, "edited": 0,
         "approved": None, "approved_at": None, "approved_days": {},
-        "approved_tasks": None, "days": {}, "republish": 0,
+        "approved_tasks": None, "days": days, "republish": 0,
         "dirty": True, "message_ids": [], "baseline": None,
         "chat_id": None, "message_id": None, "updated_at": None,
         "served_offsets": {}, "served_snapshot": False,
@@ -342,7 +354,7 @@ async def build_draft(
         return plan
     if can_save is not None and not can_save():
         return plan
-    fields = ("run_id", "dates", "tasks", "slots", "last_served", "note")
+    fields = ("run_id", "dates", "tasks", "slots", "days", "last_served", "note")
     if existing is not None and all(plan[key] == existing[key] for key in fields):
         current = registry.get_schedule_plan(plan["service_id"], plan["month"])
         if not current or current["updated_at"] != existing["updated_at"]:
@@ -352,11 +364,13 @@ async def build_draft(
         {"expected_updated_at": expected_updated_at, "expected_people": summary.people}
         if can_save is not None else {}
     )
+    if summary.together_checked:
+        save_options["expected_together"] = summary.together_revision
     return registry.save_schedule_draft(
         plan["service_id"], plan["month"],
         run_id=plan["run_id"], dates=plan["dates"], tasks=plan["tasks"],
         slots=plan["slots"], last_served=plan["last_served"],
-        note=plan["note"], **save_options,
+        note=plan["note"], days=plan["days"], **save_options,
     )
 
 
@@ -367,6 +381,11 @@ async def ensure_plan(
     — новый предложенный."""
     plan = registry.get_schedule_plan(run["service_id"], month_key(*month_of(run)))
     if plan is not None and plan["run_id"] == run["id"]:
+        if plan["approved"] is None and not plan["edited"] and registry.list_member_together(run["service_id"]):
+            return await build_draft(
+                registry, run, events_loader, logger, existing=plan, can_save=lambda: True,
+                expected_updated_at=plan["updated_at"],
+            )
         return sync_implicit_task(registry, plan)
     return await build_draft(registry, run, events_loader, logger)
 
@@ -1022,8 +1041,13 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
             f"⚪ Вне состава отметились: {outside_name(answer)} ({days}) — "
             "нет задач"
         )
+    if summary.together_notes:
+        lines += ["", *summary.together_notes]
     if plan.get("note"):
-        lines.append(f"ℹ️ Интервалы: {plan['note']}")
+        note = "\n".join(line for line in plan["note"].splitlines()
+                         if not line.startswith("ℹ️ Совместное назначение не подтверждено:"))
+        if note:
+            lines.append(f"ℹ️ Интервалы: {note}")
     return "\n".join(lines)
 
 
