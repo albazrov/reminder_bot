@@ -3199,6 +3199,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         name = card["name"]
         message = callback.message
         screen = (nav_state.get(actor_id) or {}).get("screen")
+        source = getattr(message, "message_id", None)
+        if (isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
         try:
             await clean_previous_menu(message, debug)
             if (member_card_state(actor_id, service_id, token) is not card
@@ -7624,7 +7629,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
         registry = service_registry()
         summary = await asyncio.to_thread(
-            schedule_plan.plan_summary, registry, plan, run
+            schedule_plan.plan_summary, registry, plan, run,
+            draft=plan.get("approved") is None or bool(plan.get("dirty")),
         )
         text = schedule_plan.plan_text(
             service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
@@ -10669,14 +10675,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 "нового участника"
                             )
                         else:
-                            plan = await schedule_plan.build_draft(
-                                registry, run,
-                                getattr(
-                                    context, "load_upcoming_service_events", None
-                                ),
-                                debug,
-                            )
-                            notice += "\n🔄 График пересчитан"
+                            try:
+                                plan = await schedule_plan.build_draft(
+                                    registry, run,
+                                    getattr(context, "load_upcoming_service_events", None),
+                                    debug,
+                                )
+                            except StaleDraftRefresh:
+                                notice += (
+                                    "\n⚠️ Участник добавлен, но ответы или настройки изменились "
+                                    "во время расчёта. Прежний график сохранён. "
+                                    "Нажмите «🔄 Пересчитать», чтобы учесть нового участника."
+                                )
+                            else:
+                                notice += "\n🔄 График пересчитан"
                 if run is not None and run["status"] == "closed" and (
                     plan is not None
                 ):

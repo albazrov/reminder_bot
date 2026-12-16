@@ -10736,6 +10736,111 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(self.registry.member_together("sound", "Пётр"))
         asyncio.run(run())
 
+    def test_pair_callbacks_from_old_messages_cannot_replace_or_save_current_screen(self):
+        async def run():
+            from itertools import count
+            ids = count(10000)
+            async def press(source, label, handler="on_member_card"):
+                button = next(b for row in source.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                              for b in row if b.text == label)
+                message = self.message(67890, "")
+                message.message_id = source.answer.return_value.message_id
+                message.answer.return_value = SimpleNamespace(message_id=next(ids))
+                callback = SimpleNamespace(data=button.callback_data, from_user=SimpleNamespace(id=67890),
+                                           message=message, answer=AsyncMock())
+                await self.callback_handler(handler)(callback)
+                return callback
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await press(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await press(card.message, "🤝 Вместе")
+            services = await press(pair.message, "Выбрать служение")
+            people = await press(services.message, "ЗВУК")
+            confirm = await press(people.message, "Алексей")
+            with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                old_help = await press(pair.message, "? Справка")
+                self.assertIn("устарел", old_help.answer.await_args.args[0])
+                old_help.message.answer.assert_not_awaited()
+                # Current navigation remains usable even if Telegram kept the old messages.
+                back = await press(confirm.message, "⬅️ К выбору участника")
+                self.assertIn("Выберите служение", back.message.answer.await_args.args[0])
+                stale = await press(confirm.message, "✅ Связать")
+                self.assertIn("устарел", stale.answer.await_args.args[0])
+                stale.message.answer.assert_not_awaited()
+                write.assert_not_called()
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_plan_overview_uses_published_pairs_and_working_dates_when_dirty(self):
+        from bot import readiness, schedule_plan
+        r = self.registry
+        r.set_service_enabled(67890, "sound", True)
+        one, two = (t["name"] for t in r.list_service_tasks("sound")[:2])
+        for task in (one, two):
+            r.set_service_task_enabled(67890, "sound", task, True)
+            r.set_service_task_day(67890, "sound", task, 0)
+        r.bind_service_member(67890, "sound", "A", 111, tasks=[one])
+        r.bind_service_member(67890, "sound", "B", 222, tasks=[two])
+        r.bind_service_member(67890, "sound", "Replacement", 333, tasks=[two])
+        r.set_member_together(67890, "sound", "A", "sound", "B")
+        year, month = readiness.target_month(datetime.now(self.context.timezone).date())
+        key = f"{year:04d}-{month:02d}"
+        day = readiness.month_sundays(year, month)[0].isoformat()
+        keys = {p["name"]: p["key"] for p in r.readiness_people("sound")}
+        slots = {day: {one: [keys["A"]], two: [keys["B"]]}}
+        catalog = [{"name": t, "needed": 1, "max": 1, "day": 0} for t in (one, two)]
+        r.save_schedule_draft("sound", key, run_id=None, dates=[day], tasks=catalog, slots=slots, last_served={})
+        r.approve_schedule_plan(67890, "sound", key, slots, chat_id=None, message_id=None,
+                               approved_slot_days={day: {one: {keys["A"]: 0}, two: {keys["B"]: 0}}})
+        r.set_replacement("sound", day, two, "B", "Replacement", 333, "", "admin", 67890)
+        async def run():
+            for working in (False, True):
+                if working:
+                    r.set_service_task_day(67890, "sound", two, 1)
+                callback = SimpleNamespace(data=f"rdy:plan:sound:{year:04d}{month:02d}",
+                                           from_user=SimpleNamespace(id=67890), message=self.message(67890, ""),
+                                           answer=AsyncMock())
+                with patch("bot.handlers.schedule_plan.plan_summary", wraps=schedule_plan.plan_summary) as summary:
+                    await self.callback_handler("on_readiness")(callback)
+                    self.assertIs(summary.call_args.kwargs["draft"], working)
+                texts = "\n".join(c.args[0] for c in callback.message.answer.await_args_list)
+                self.assertIn("Совместное назначение не подтверждено", texts)
+        asyncio.run(run())
+
+    def test_outside_member_stays_saved_when_joint_draft_refresh_becomes_stale(self):
+        from bot import readiness, schedule_plan
+        from bot.service_registry import StaleDraftRefresh
+        r = self.registry
+        r.set_service_enabled(67890, "sound", True)
+        year, month = readiness.target_month(datetime.now(self.context.timezone).date())
+        key = f"{year:04d}-{month:02d}"
+        days = [d.isoformat() for d in readiness.month_sundays(year, month)]
+        run = r.create_readiness_run("sound", key, status="open", dates=days, poll_id="outside-stale")
+        r.record_readiness_answer("outside-stale", 12345, "", "New member", days[:1])
+        r.close_readiness_run(run["id"])
+        run = r.get_readiness_run_by_id(run["id"])
+        async def press(data):
+            callback = SimpleNamespace(data=data, from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_readiness")(callback)
+            return callback
+        async def execute():
+            original = await schedule_plan.build_draft(r, run, None, logging.getLogger("test-stale-member"))
+            choice = await press(f"rdy:addm:sound:{year:04d}{month:02d}.12345")
+            token = next(b.callback_data.rsplit(":", 1)[-1]
+                         for row in choice.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                         for b in row if b.callback_data.startswith("rdy:addms:"))
+            await press(f"rdy:addmt:sound:{token}.0")
+            with patch("bot.handlers.schedule_plan.build_draft", side_effect=StaleDraftRefresh("changed")):
+                saved = await press(f"rdy:addms:sound:{token}")
+            texts = "\n".join(c.args[0] for c in saved.message.answer.await_args_list)
+            self.assertIn("New member в составе", texts)
+            self.assertIn("Прежний график сохранён", texts)
+            self.assertIn("Пересчитать», чтобы учесть нового участника", texts)
+            self.assertIn(12345, {p["telegram_id"] for p in r.readiness_people("sound")})
+            self.assertEqual(r.get_schedule_plan("sound", key)["slots"], original["slots"])
+        asyncio.run(execute())
+
     def test_member_short_name_edit_reset_cancel_and_stale(self):
         async def run():
             members = await self.open_members()
