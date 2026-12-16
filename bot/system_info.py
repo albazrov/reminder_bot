@@ -179,7 +179,10 @@ def render_system_info(data: dict, tz) -> str:
     if installed and installed == active:
         lines.append(f"Сборка установлена: {_local_time(data.get('installed_at'), tz)}")
     elif installed:
-        lines += [f"Установленный SHA: {code(installed)}", "Запущенная версия отличается от маркера установки."]
+        lines += [f"Установленный SHA: {code(installed)}",
+                  f"Установленная сборка: {_local_time(data.get('installed_at'), tz)}"]
+        lines.append("Запущенная версия отличается от маркера установки." if active else
+                     "Сравнение версий недоступно: активный SHA не определён.")
     else:
         lines.append("Установка: нет данных")
     lines += [f"Часовой пояс: {tz}", "", "Последние обновления бота:"]
@@ -187,5 +190,7 @@ def render_system_info(data: dict, tz) -> str:
     if not history:
         lines.append("Нет сохранённых сведений об успешных установках.")
     for row in history[:5]:
-        lines.append(f"{_local_time(row.get('installed_at'), tz)} · {code(row['sha'][:12])}")
+        sha = row.get("sha")
+        identifier = code(sha[:12]) if isinstance(sha, str) and SHA.fullmatch(sha) else "нет данных"
+        lines.append(f"{_local_time(row.get('installed_at'), tz)} · {identifier}")
     return "\n".join(lines)

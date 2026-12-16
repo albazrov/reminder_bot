@@ -14507,18 +14507,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ]
         )
 
-    async def show_system_info(message, actor_id: int, *, help_screen: bool = False):
+    async def show_system_info(message, actor_id: int, *, owns_screen, help_screen: bool = False):
+        if not owns_screen():
+            return
         registry = service_registry()
         if registry is None or not registry.is_super_admin(actor_id):
             await _send_dialog(message, "❌ Системная информация доступна только суперадминистратору.",
-                               parse_mode=None)
+                               parse_mode=None, _dialog_guard=owns_screen)
             return
         from .system_info import render_system_info
-        shown = (nav_state.get(actor_id) or {}).get("screen")
-        pending = pending_inputs.get(actor_id)
-        def owns_screen():
-            return ((nav_state.get(actor_id) or {}).get("screen") == shown
-                    and pending_inputs.get(actor_id) is pending)
         if help_screen:
             text = (
                 "ℹ️ О системе › Справка\n\n"
@@ -14533,11 +14530,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         else:
             runtime = getattr(context, "system_info", None)
             data = await asyncio.to_thread(runtime.snapshot, registry) if runtime is not None else {}
+            if not owns_screen():
+                return
             # Права могли отозвать во время чтения локальных сведений.
             if not registry.is_super_admin(actor_id):
-                await _send_dialog(message, "❌ Недостаточно прав.", parse_mode=None)
-                return
-            if not owns_screen():
+                await _send_dialog(message, "❌ Недостаточно прав.", parse_mode=None,
+                                   _dialog_guard=owns_screen)
                 return
             text = render_system_info(data, context.timezone)
             rows = [
@@ -14548,7 +14546,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await _send_dialog(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                            parse_mode=None, _dialog_add_button_icons=False,
                            _dialog_keep_rows=True, _dialog_text_limit=2000,
-                           _dialog_guard=owns_screen)
+                           _dialog_guard=lambda: owns_screen() and registry.is_super_admin(actor_id))
 
     async def open_service_admins_menu(
         message: Message, actor_id: int
@@ -14695,9 +14693,29 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Меню устарело. Откройте /start.")
             return
         actor_id = callback.from_user.id
+        diagnostics = operation in {"system_info", "system_info_help"}
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+        expected_pending = pending_inputs.get(actor_id)
+        source = getattr(callback.message, "message_id", None)
+        def owns_system_request():
+            return ((nav_state.get(actor_id) or {}).get("screen") == screen
+                    and pending_inputs.get(actor_id) is expected_pending)
+        if (diagnostics and isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((callback.message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
         await _answer_callback(callback)
-        await clean_and_clear_pending_actor(actor_id)
+        if diagnostics:
+            if not owns_system_request():
+                return
+            if not await clean_and_clear_pending_actor(actor_id, owns_screen=owns_system_request):
+                return
+            expected_pending = None
+        else:
+            await clean_and_clear_pending_actor(actor_id)
         await clean_previous_menu(callback.message, debug)
+        if diagnostics and not owns_system_request():
+            return
         if operation == "my_notifications":
             await open_my_notifications(callback.message, actor_id)
         elif operation == "my_schedule":
@@ -14709,7 +14727,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif operation == "service_admins":
             await open_service_admins_menu(callback.message, actor_id)
         elif operation in {"system_info", "system_info_help"}:
-            await show_system_info(callback.message, actor_id, help_screen=operation == "system_info_help")
+            await show_system_info(callback.message, actor_id, owns_screen=owns_system_request,
+                                   help_screen=operation == "system_info_help")
         else:
             await request_service_input(
                 callback.message, operation, actor_id=actor_id

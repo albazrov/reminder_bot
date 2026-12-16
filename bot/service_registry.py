@@ -6885,10 +6885,14 @@ class ServiceRegistry:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
             raise ValueError("Количество записей должно быть от 1 до 50.")
         with self._connection() as db:
-            return [dict(row) for row in db.execute(
+            history = [dict(row) for row in db.execute(
                 "SELECT sha, installed_at FROM system_release_history WHERE environment=? AND host=? "
                 "ORDER BY installed_at DESC, observed_at DESC LIMIT ?", (environment, host, limit),
             )]
+        for row in history:
+            if not isinstance(row["sha"], str) or not re.fullmatch(r"[0-9a-f]{40}", row["sha"]):
+                row["sha"] = None
+        return history
 
     def member_together(self, service_id: str, name: str) -> dict | None:
         """Одна общая пара; обе карточки читают симметричные записи."""

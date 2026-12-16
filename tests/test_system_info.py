@@ -50,7 +50,7 @@ class SystemInfoTest(unittest.TestCase):
     def test_active_process_version_does_not_change_with_marker(self):
         self.write_marker(B)
         self.runtime.record_confirmed_install(self.registry)
-        self.write_marker(C)
+        self.write_marker(C, "2026-12-16T12:30:00+00:00")
         data = self.runtime.snapshot(self.registry)
         self.assertEqual(data["build_sha"], B)
         self.assertEqual(data["installed_sha"], C)
@@ -59,6 +59,7 @@ class SystemInfoTest(unittest.TestCase):
         self.assertIn(B, text)
         self.assertIn(C, text)
         self.assertIn("отличается", text)
+        self.assertIn("Установленная сборка: 16.12.2026 15:30:00", text)
 
     def test_missing_invalid_large_and_symlink_markers_are_unknown(self):
         self.assertEqual(read_install_marker(self.marker), (None, None))
@@ -77,9 +78,12 @@ class SystemInfoTest(unittest.TestCase):
         self.write_marker(B)
         self.assertFalse(self.runtime.record_confirmed_install(self.registry))
         self.assertEqual(self.runtime.snapshot(self.registry)["history"], [])
-        self.assertIn("Активный SHA: нет данных", plain_text(render_system_info(
-            self.runtime.snapshot(self.registry), ZoneInfo("Europe/Berlin"),
-        )))
+        text = plain_text(render_system_info(self.runtime.snapshot(self.registry), ZoneInfo("Europe/Berlin")))
+        self.assertIn("Активный SHA: нет данных", text)
+        self.assertIn(B, text)
+        self.assertIn("Сравнение версий недоступно", text)
+        self.assertNotIn("отличается", text)
+        self.assertIn("Установленная сборка: 16.12.2026 11:01:00", text)
 
     def test_installed_date_uses_marker_and_requested_timezone(self):
         self.write_marker(B)
@@ -117,6 +121,21 @@ class SystemInfoTest(unittest.TestCase):
             data = self.runtime.snapshot(self.registry)
         self.assertEqual(data["build_sha"], B)
         self.assertEqual(data["history"], [])
+
+    def test_invalid_stored_history_sha_is_unknown_without_breaking_screen(self):
+        with self.registry._connection(notify=False) as db:
+            db.execute("INSERT INTO system_release_history VALUES (?, ?, ?, ?, ?)",
+                       ("test", "host", "garbage", "2026-12-16T10:01:00+00:00", "2026-12-16T10:02:00+00:00"))
+        history = self.registry.list_system_updates("test", "host")
+        self.assertIsNone(history[0]["sha"])
+        text = plain_text(render_system_info(self.runtime.snapshot(self.registry), ZoneInfo("Europe/Moscow")))
+        self.assertIn("16.12.2026 13:01:00 · нет данных", text)
+        self.assertNotIn("garbage", text)
+        for invalid in (None, 42, "a" * 12, "g" * 40):
+            with self.subTest(invalid=invalid):
+                data = self.runtime.snapshot(None)
+                data["history"] = [{"sha": invalid, "installed_at": "2026-12-16T10:01:00+00:00"}]
+                self.assertIn("13:01:00 · нет данных", plain_text(render_system_info(data, ZoneInfo("Europe/Moscow"))))
 
     def test_reading_diagnostics_does_not_write_history(self):
         self.write_marker(B)

@@ -5980,6 +5980,62 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertNotIn("test-host", text)
         asyncio.run(run())
 
+    def test_delayed_system_info_or_help_cannot_replace_start_during_callback_cleanup(self):
+        async def run():
+            for operation in ("system_info", "system_info_help"):
+                for stage in ("answer", "cleanup"):
+                    with self.subTest(operation=operation, stage=stage):
+                        self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+                        callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                                   message=self.message(67890, ""), answer=AsyncMock())
+                        navigated = False
+                        async def navigate(*args, **kwargs):
+                            nonlocal navigated
+                            if not navigated:
+                                navigated = True
+                                await self.message_handler("on_start")(self.message(67890, "/start"))
+                        if stage == "answer":
+                            callback.answer.side_effect = navigate
+                            await self.callback_handler("on_start_menu")(callback)
+                        else:
+                            with patch("bot.handlers.clean_previous_message", side_effect=navigate), \
+                                    patch("bot.handlers.clean_previous_message_by_id", side_effect=navigate):
+                                await self.callback_handler("on_start_menu")(callback)
+                        self.assertTrue(navigated)
+                        self.context.system_info.snapshot.assert_not_called()
+                        callback.message.answer.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_system_info_rejects_old_source_message_and_keeps_current_callback_valid(self):
+        async def run():
+            start = self.message(67890, "/start")
+            start.answer.return_value = SimpleNamespace(message_id=10001)
+            await self.message_handler("on_start")(start)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            async def press(source, operation, result_id):
+                message = self.message(67890, "")
+                message.message_id = source
+                message.answer.return_value = SimpleNamespace(message_id=result_id)
+                callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                           message=message, answer=AsyncMock())
+                await self.callback_handler("on_start_menu")(callback)
+                return callback
+            stale = await press(9999, "system_info", 10002)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+            current = await press(10001, "system_info", 10003)
+            self.assertIn("Активный SHA", current.message.answer.await_args.args[0])
+            old_help = await press(10001, "system_info_help", 10004)
+            self.assertIn("устарел", old_help.answer.await_args.args[0])
+            old_help.message.answer.assert_not_awaited()
+            help_screen = await press(10003, "system_info_help", 10005)
+            self.assertIn("Справка", help_screen.message.answer.await_args.args[0])
+            refreshed = await press(10005, "system_info", 10006)
+            self.assertIn("Активный SHA", refreshed.message.answer.await_args.args[0])
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+        asyncio.run(run())
+
     def test_start_menu_admins_item_offers_add_and_remove(self):
         async def run():
             callback = SimpleNamespace(
