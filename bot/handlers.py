@@ -428,6 +428,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # Клавиатура навигации: shown, helpers (подсказки), back и screen
     # (кнопка «⬅️ …» и ID последнего экрана).
     nav_state: dict[int, dict[str, Any]] = {}
+    system_info_requests: dict[int, object] = {}
     nav_locks: dict[int, asyncio.Lock] = {}
 
     async def track_reply_keyboards(make_request, bot, method):
@@ -1176,6 +1177,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return registry.next_share_request_id()
 
     def clear_pending_actor(actor_id: int) -> None:
+        system_info_requests.pop(actor_id, None)
         pending_inputs.pop(actor_id, None)
         for token, action in list(pending_personal_actions.items()):
             if action[0] == actor_id:
@@ -14694,23 +14696,39 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         actor_id = callback.from_user.id
         diagnostics = operation in {"system_info", "system_info_help"}
+        registry = service_registry()
+        def diagnostics_allowed():
+            return registry is not None and registry.is_super_admin(actor_id)
+        if diagnostics and not diagnostics_allowed():
+            await answer_quietly(callback, "❌ Системная информация доступна только суперадминистратору.")
+            return
+        generation = object()
         screen = (nav_state.get(actor_id) or {}).get("screen")
         expected_pending = pending_inputs.get(actor_id)
         source = getattr(callback.message, "message_id", None)
         def owns_system_request():
             return ((nav_state.get(actor_id) or {}).get("screen") == screen
-                    and pending_inputs.get(actor_id) is expected_pending)
+                    and pending_inputs.get(actor_id) is expected_pending
+                    and system_info_requests.get(actor_id) is generation)
         if (diagnostics and isinstance(screen, int) and isinstance(source, int)
                 and screen not in screen_parts.get((callback.message.chat.id, source), (source,))):
             await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
             return
+        if diagnostics:
+            system_info_requests[actor_id] = generation
         await _answer_callback(callback)
         if diagnostics:
             if not owns_system_request():
                 return
-            if not await clean_and_clear_pending_actor(actor_id, owns_screen=owns_system_request):
+            if not diagnostics_allowed():
+                await answer_quietly(callback, "❌ Недостаточно прав.")
+                return
+            if not await clean_and_clear_pending_actor(
+                actor_id, owns_screen=lambda: owns_system_request() and diagnostics_allowed(),
+            ):
                 return
             expected_pending = None
+            system_info_requests[actor_id] = generation
         else:
             await clean_and_clear_pending_actor(actor_id)
         await clean_previous_menu(callback.message, debug)
