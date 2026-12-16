@@ -2240,7 +2240,8 @@ async def _process_service_reminder(
     try:
         field_values = AssignmentFields()
         group_text = ""
-        if not cancel_pending:
+        rendered_content = not cancel_pending
+        if rendered_content:
             field_values = resolve_assignment_fields(
                 registry, service_id, event_date, group_template,
                 datetime.now(tz).date(), reminder.get("task"),
@@ -2380,7 +2381,7 @@ async def _process_service_reminder(
             and registry.resolve_group_text(current, current_service) == rule_template
             and all(current_approval())
             and (
-                cancel_pending or "{informational_notes" not in group_template
+                not rendered_content or "{informational_notes" not in group_template
                 or _range_informational_notes(
                     registry, credentials.yandex_public_url, service_id, anchor if range_week else event_date,
                 ) == (
@@ -2397,7 +2398,7 @@ async def _process_service_reminder(
             approved_range_week(registry, service_id, event_date)
             if range_week else _approved_assignments_state(registry, service_id, event_date)
         )
-        if same_assignments and not cancel_pending:
+        if same_assignments and rendered_content:
             same_assignments = render_options["visible_task_labels"] == group_task_labels(registry, service_id)
             if same_assignments and "{event_notes" in group_template:
                 same_assignments = current_event_note() == render_options["event_notes"]

@@ -880,6 +880,64 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertEqual(session.request.call_args.kwargs["json"]["text"], "Restored current text")
         self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
 
+    def test_note_restored_during_cancellation_remains_pending_until_reconciled(self):
+        from tests.test_max_api import mock_max
+        for field, already_accepted in ((f, accepted) for f in ("event_notes", "informational_notes") for accepted in (False, True)):
+            with self.subTest(field=field, already_accepted=already_accepted):
+                client, session, response = mock_max()
+                self.registry.max_client = client
+                if not self.registry.get_service("sound").get("max_chat_id"):
+                    self.registry.redeem_max_link_code(
+                        self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+                    )
+                reminder = self.reminder(None)
+                self.registry.update_group_reminder(SUPER, reminder, body="{" + field + "}")
+                key = reminder, SUNDAY.isoformat(), -9001
+                _, _, generation = self.registry.prepare_max_group_reminder(
+                    *key, ["Old note", "Pending"],
+                    run_date=SUNDAY, ordinary_only=False, grouped_text=True,
+                )
+                self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+                note = [""]
+                async def restore_after_post():
+                    note[0] = "Restored note"
+                    return {"message": {"body": {"mid": "accepted"}}}
+                response.json.side_effect = restore_after_post
+                original_prepare = self.registry.prepare_max_group_reminder
+                if already_accepted:
+                    parts, cursor, generation = original_prepare(
+                        *key, [], run_date=SUNDAY, ordinary_only=False, grouped_text=True, cancellation=True,
+                    )
+                    for index in range(cursor, len(parts)):
+                        self.registry.advance_max_group_reminder(*key, index, generation=generation, complete=False)
+                def prepare(*args, **kwargs):
+                    result = original_prepare(*args, **kwargs)
+                    if already_accepted:
+                        note[0] = "Restored note"
+                    return result
+                with patch("bot.app.resolve_event_note", side_effect=lambda *a, **k: note[0]), patch(
+                    "bot.app._range_informational_notes", side_effect=lambda *a, **k: note[0],
+                ), patch("bot.app.format_informational_notes", return_value=""), patch.object(
+                    self.registry, "prepare_max_group_reminder", side_effect=prepare,
+                ):
+                    self.process(reminder, None, {"звук": ["A"]}, today=SUNDAY)
+                if already_accepted:
+                    session.request.assert_not_called()
+                else:
+                    session.request.assert_called_once()
+                    self.assertIn("Больше не актуально", session.request.call_args.kwargs["json"]["text"])
+                self.assertTrue(self.registry.max_group_reminder_pending(*key))
+                self.assertFalse(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
+                response.json.side_effect = None
+                with patch("bot.app.resolve_event_note", return_value=note[0]), patch(
+                    "bot.app._range_informational_notes", return_value=note[0],
+                ), patch("bot.app.format_informational_notes", return_value=note[0]):
+                    self.process(reminder, None, {"звук": ["A"]}, today=SUNDAY)
+                self.assertIn("Restored note", session.request.call_args.kwargs["json"]["text"])
+                self.assertFalse(self.registry.max_group_reminder_pending(*key))
+                self.assertTrue(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
+                self.registry.update_group_reminder(SUPER, reminder, enabled=False)
+
     def test_cancel_after_retraction_without_remaining_parts_does_not_record_delivery(self):
         reminder = self.reminder(None)
         key = reminder, SUNDAY.isoformat(), -9001
