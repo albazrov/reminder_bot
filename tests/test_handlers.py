@@ -5829,6 +5829,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                     "menu:service_notify",
                     "menu:service_contact",
                     "menu:service_admins",
+                    "menu:system_info",
                 ],
             )
 
@@ -5907,6 +5908,200 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.callback_data_list(callback.message),
             )
 
+        asyncio.run(run())
+
+    def system_info_fixture(self):
+        return {
+            "environment": "test", "host": "test-host", "operating_system": "Debian",
+            "build_sha": "b" * 40, "installed_sha": "b" * 40,
+            "started_at": "2026-12-16T10:00:00+00:00",
+            "installed_at": "2026-12-16T10:01:00+00:00",
+            "history": [{"sha": "b" * 40, "installed_at": "2026-12-16T10:01:00+00:00"}],
+        }
+
+    def test_system_info_is_visible_to_super_admin_and_refresh_is_read_only(self):
+        async def run():
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            text = callback.message.answer.await_args.args[0]
+            self.assertIn("test-host", text)
+            self.assertIn("b" * 40, text)
+            self.assertEqual(self.inline_labels(callback.message),
+                             ["🔄 Обновить сведения", "⬅️ К главному меню", "? Справка"])
+            refreshed = await self.press_inline(callback.message, "🔄 Обновить сведения", "on_start_menu")
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+            help_screen = await self.press_inline(refreshed.message, "? Справка", "on_start_menu")
+            self.assertIn("не запускает обновление", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+            self.context.bot.send_document.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_system_info_denies_service_admin_and_participant_callbacks(self):
+        async def run():
+            self.registry.add_service_admin(67890, "sound", 24680)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            for actor in (24680, 99999):
+                for operation in ("system_info", "system_info_help"):
+                    callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=actor),
+                                               message=self.message(actor, ""), answer=AsyncMock())
+                    await self.callback_handler("on_start_menu")(callback)
+                    text = callback.answer.await_args.args[0]
+                    self.assertIn("суперадминистратору", text)
+                    self.assertNotIn("test-host", text)
+                    callback.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_system_info_never_shows_in_a_group_chat(self):
+        async def run():
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, "", chat_type="group"), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            callback.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_system_info_rechecks_permissions_after_read(self):
+        async def run():
+            revoked = False
+            def snapshot(registry):
+                nonlocal revoked
+                revoked = True
+                return self.system_info_fixture()
+            self.context.system_info = SimpleNamespace(snapshot=snapshot)
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            with patch.object(self.registry, "is_super_admin", side_effect=lambda actor: not revoked):
+                await self.callback_handler("on_start_menu")(callback)
+            text = callback.message.answer.await_args.args[0]
+            self.assertIn("Недостаточно прав", text)
+            self.assertNotIn("test-host", text)
+        asyncio.run(run())
+
+    def test_delayed_system_info_or_help_cannot_replace_start_during_callback_cleanup(self):
+        async def run():
+            for operation in ("system_info", "system_info_help"):
+                for stage in ("answer", "cleanup"):
+                    with self.subTest(operation=operation, stage=stage):
+                        self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+                        callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                                   message=self.message(67890, ""), answer=AsyncMock())
+                        navigated = False
+                        async def navigate(*args, **kwargs):
+                            nonlocal navigated
+                            if not navigated:
+                                navigated = True
+                                await self.message_handler("on_start")(self.message(67890, "/start"))
+                        if stage == "answer":
+                            callback.answer.side_effect = navigate
+                            await self.callback_handler("on_start_menu")(callback)
+                        else:
+                            with patch("bot.handlers.clean_previous_message", side_effect=navigate), \
+                                    patch("bot.handlers.clean_previous_message_by_id", side_effect=navigate):
+                                await self.callback_handler("on_start_menu")(callback)
+                        self.assertTrue(navigated)
+                        self.context.system_info.snapshot.assert_not_called()
+                        callback.message.answer.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_system_info_rejects_old_source_message_and_keeps_current_callback_valid(self):
+        async def run():
+            start = self.message(67890, "/start")
+            start.answer.return_value = SimpleNamespace(message_id=10001)
+            await self.message_handler("on_start")(start)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            async def press(source, operation, result_id):
+                message = self.message(67890, "")
+                message.message_id = source
+                message.answer.return_value = SimpleNamespace(message_id=result_id)
+                callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                           message=message, answer=AsyncMock())
+                await self.callback_handler("on_start_menu")(callback)
+                return callback
+            stale = await press(9999, "system_info", 10002)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+            current = await press(10001, "system_info", 10003)
+            self.assertIn("Активный SHA", current.message.answer.await_args.args[0])
+            old_help = await press(10001, "system_info_help", 10004)
+            self.assertIn("устарел", old_help.answer.await_args.args[0])
+            old_help.message.answer.assert_not_awaited()
+            help_screen = await press(10003, "system_info_help", 10005)
+            self.assertIn("Справка", help_screen.message.answer.await_args.args[0])
+            refreshed = await press(10005, "system_info", 10006)
+            self.assertIn("Активный SHA", refreshed.message.answer.await_args.args[0])
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+        asyncio.run(run())
+
+    def test_unauthorized_diagnostics_preserve_current_pending_workflow(self):
+        async def run():
+            self.registry.add_service_admin(67890, "sound", 24680)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            handler = self.callback_handler("on_start_menu")
+            state = inspect.getclosurevars(handler).nonlocals
+            for actor in (24680, 99999):
+                for operation in ("system_info", "system_info_help"):
+                    with self.subTest(actor=actor, operation=operation):
+                        pending = {"operation": "readiness_member", "menu_message_id": 55,
+                                   "menu_chat_id": actor, "selected": ["Task"]}
+                        state["pending_inputs"][actor] = pending
+                        state["nav_state"][actor] = {"screen": 55, "shown": False, "helpers": []}
+                        message = self.message(actor, "")
+                        message.message_id = 55
+                        callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=actor),
+                                                   message=message, answer=AsyncMock())
+                        await handler(callback)
+                        self.assertIs(state["pending_inputs"].get(actor), pending)
+                        self.assertEqual(state["nav_state"][actor]["screen"], 55)
+                        message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_newest_diagnostics_request_wins_when_older_read_finishes_first(self):
+        async def run():
+            start = self.message(67890, "/start")
+            start.answer.return_value = SimpleNamespace(message_id=11001)
+            await self.message_handler("on_start")(start)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock())
+            entered = [asyncio.Event(), asyncio.Event()]
+            release = [asyncio.Event(), asyncio.Event()]
+            count = 0
+            async def read(*args):
+                nonlocal count
+                index = count
+                count += 1
+                entered[index].set()
+                await release[index].wait()
+                return {**self.system_info_fixture(), "host": "older-host" if index == 0 else "newer-host"}
+            def callback(result_id):
+                message = self.message(67890, "")
+                message.message_id = 11001
+                message.answer.return_value = SimpleNamespace(message_id=result_id)
+                return SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=message, answer=AsyncMock())
+            first, second = callback(11002), callback(11003)
+            with patch("bot.handlers.asyncio.to_thread", side_effect=read):
+                old = asyncio.create_task(self.callback_handler("on_start_menu")(first))
+                await asyncio.wait_for(entered[0].wait(), timeout=3)
+                new = asyncio.create_task(self.callback_handler("on_start_menu")(second))
+                try:
+                    await asyncio.wait_for(entered[1].wait(), timeout=3)
+                    release[0].set()
+                    await asyncio.wait_for(old, timeout=3)
+                    release[1].set()
+                    await asyncio.wait_for(new, timeout=3)
+                finally:
+                    for event in release:
+                        event.set()
+                    await asyncio.gather(old, new)
+            first.message.answer.assert_not_awaited()
+            text = second.message.answer.await_args.args[0]
+            self.assertIn("newer-host", text)
+            self.assertNotIn("older-host", text)
         asyncio.run(run())
 
     def test_start_menu_admins_item_offers_add_and_remove(self):

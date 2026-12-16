@@ -428,6 +428,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # Клавиатура навигации: shown, helpers (подсказки), back и screen
     # (кнопка «⬅️ …» и ID последнего экрана).
     nav_state: dict[int, dict[str, Any]] = {}
+    system_info_requests: dict[int, object] = {}
     nav_locks: dict[int, asyncio.Lock] = {}
 
     async def track_reply_keyboards(make_request, bot, method):
@@ -1176,6 +1177,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return registry.next_share_request_id()
 
     def clear_pending_actor(actor_id: int) -> None:
+        system_info_requests.pop(actor_id, None)
         pending_inputs.pop(actor_id, None)
         for token, action in list(pending_personal_actions.items()):
             if action[0] == actor_id:
@@ -14470,6 +14472,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         "my_month": "📆 На месяц",
         "my_notifications": "⏰ Мои уведомления",
         "start": "🏠 Главное меню",
+        "system_info": "ℹ️ О системе",
+        "system_info_help": "? Справка",
     }
 
     def start_menu_operations(
@@ -14483,7 +14487,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "service_settings", "service_notify", "service_contact",
             ])
         if role == ROLE_SUPER_ADMIN:
-            operations.append("service_admins")
+            operations.extend(["service_admins", "system_info"])
         if linked:
             operations.extend(["my_schedule", "my_month", "my_notifications"])
         return operations
@@ -14504,6 +14508,47 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 for operation in operations
             ]
         )
+
+    async def show_system_info(message, actor_id: int, *, owns_screen, help_screen: bool = False):
+        if not owns_screen():
+            return
+        registry = service_registry()
+        if registry is None or not registry.is_super_admin(actor_id):
+            await _send_dialog(message, "❌ Системная информация доступна только суперадминистратору.",
+                               parse_mode=None, _dialog_guard=owns_screen)
+            return
+        from .system_info import render_system_info
+        if help_screen:
+            text = (
+                "ℹ️ О системе › Справка\n\n"
+                "Активный SHA — версия запущенного процесса бота. "
+                "Маркер установки подтверждается после успешного запуска при выкладке. "
+                "Если версии отличаются, обновление ещё не подтверждено или процесс работает с другой сборкой.\n\n"
+                "В истории показаны подтверждённые установки, которые наблюдала эта версия диагностики "
+                "на этом хосте и в этом окружении. Для старых выпусков сведений может не быть. "
+                "«Обновить сведения» только перечитывает информацию и не запускает обновление бота."
+            )
+            rows = [[InlineKeyboardButton(text="⬅️ К сведениям", callback_data="menu:system_info")]]
+        else:
+            runtime = getattr(context, "system_info", None)
+            data = await asyncio.to_thread(runtime.snapshot, registry) if runtime is not None else {}
+            if not owns_screen():
+                return
+            # Права могли отозвать во время чтения локальных сведений.
+            if not registry.is_super_admin(actor_id):
+                await _send_dialog(message, "❌ Недостаточно прав.", parse_mode=None,
+                                   _dialog_guard=owns_screen)
+                return
+            text = render_system_info(data, context.timezone)
+            rows = [
+                [InlineKeyboardButton(text="🔄 Обновить сведения", callback_data="menu:system_info")],
+                [InlineKeyboardButton(text="⬅️ К главному меню", callback_data="menu:start"),
+                 InlineKeyboardButton(text="? Справка", callback_data="menu:system_info_help")],
+            ]
+        await _send_dialog(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                           parse_mode=None, _dialog_add_button_icons=False,
+                           _dialog_keep_rows=True, _dialog_text_limit=2000,
+                           _dialog_guard=lambda: owns_screen() and registry.is_super_admin(actor_id))
 
     async def open_service_admins_menu(
         message: Message, actor_id: int
@@ -14650,9 +14695,45 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Меню устарело. Откройте /start.")
             return
         actor_id = callback.from_user.id
+        diagnostics = operation in {"system_info", "system_info_help"}
+        registry = service_registry()
+        def diagnostics_allowed():
+            return registry is not None and registry.is_super_admin(actor_id)
+        if diagnostics and not diagnostics_allowed():
+            await answer_quietly(callback, "❌ Системная информация доступна только суперадминистратору.")
+            return
+        generation = object()
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+        expected_pending = pending_inputs.get(actor_id)
+        source = getattr(callback.message, "message_id", None)
+        def owns_system_request():
+            return ((nav_state.get(actor_id) or {}).get("screen") == screen
+                    and pending_inputs.get(actor_id) is expected_pending
+                    and system_info_requests.get(actor_id) is generation)
+        if (diagnostics and isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((callback.message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
+        if diagnostics:
+            system_info_requests[actor_id] = generation
         await _answer_callback(callback)
-        await clean_and_clear_pending_actor(actor_id)
+        if diagnostics:
+            if not owns_system_request():
+                return
+            if not diagnostics_allowed():
+                await answer_quietly(callback, "❌ Недостаточно прав.")
+                return
+            if not await clean_and_clear_pending_actor(
+                actor_id, owns_screen=lambda: owns_system_request() and diagnostics_allowed(),
+            ):
+                return
+            expected_pending = None
+            system_info_requests[actor_id] = generation
+        else:
+            await clean_and_clear_pending_actor(actor_id)
         await clean_previous_menu(callback.message, debug)
+        if diagnostics and not owns_system_request():
+            return
         if operation == "my_notifications":
             await open_my_notifications(callback.message, actor_id)
         elif operation == "my_schedule":
@@ -14663,6 +14744,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_start(callback.message, callback.from_user)
         elif operation == "service_admins":
             await open_service_admins_menu(callback.message, actor_id)
+        elif operation in {"system_info", "system_info_help"}:
+            await show_system_info(callback.message, actor_id, owns_screen=owns_system_request,
+                                   help_screen=operation == "system_info_help")
         else:
             await request_service_input(
                 callback.message, operation, actor_id=actor_id
