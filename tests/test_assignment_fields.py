@@ -118,6 +118,26 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertEqual(fields.services["sound"].count("Same"), 2)
         self.assertEqual(fields.services["sound"].count("звук"), 1)
 
+    def test_legacy_fields_keep_dated_person_rows_and_live_source_visibility(self):
+        self.plan("sound", {"звук": ["A", "Guest"]})
+        def render():
+            return resolve_assignment_fields(
+                self.registry, "sound", SUNDAY,
+                "{week_task_assignments} {service_assignments[sound]}",
+                date(2026, 12, 31), legacy_layout=True,
+            )
+        fields = render()
+        for value in (fields.dated_week, fields.dated_services["sound"]):
+            self.assertEqual(plain_text(value).splitlines(), [
+                "🎚️ звук — 03.01.2027 — A", "🎚️ звук — 03.01.2027 — Guest",
+            ])
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)
+        hidden = render()
+        for value in (hidden.dated_week, hidden.dated_services["sound"]):
+            self.assertNotIn("звук", value)
+            self.assertIn("03.01.2027", value)
+            self.assertIn("Guest", value)
+
     def test_manual_preview_is_invalidated_by_visibility_change(self):
         before = self.preview("{task_assignments}", manual=True)
         self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)

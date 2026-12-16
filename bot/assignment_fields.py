@@ -50,10 +50,10 @@ class AssignmentFields:
 def resolve_assignment_fields(
     registry: ServiceRegistry, service_id: str, event_day: date, template: str, cutoff: date,
     task: str | None = None,
-    *, source_sunday: str | None = None,
+    *, source_sunday: str | None = None, legacy_layout: bool = False,
 ) -> AssignmentFields:
     from .event_notes import source_sunday_for_event, validate_event_sunday
-    from .presentation import display_name, person_label, group_task_labels, format_assignment_group
+    from .presentation import display_name, person_label, group_task_labels, format_assignment_group, task_emoji
     from .schedule_plan import WEEKDAYS, _effective_plan_assignments
     from .excel_parser import is_informational_name
     from .service_registry import task_token
@@ -187,6 +187,8 @@ def resolve_assignment_fields(
         visible_labels = group_task_labels(registry, source_id)
         groups = {}
         dated_groups = {}
+        legacy_lines = []
+        legacy_dated_lines = []
         rows = []
         for day, tasks in sorted(assignments.items()):
             for name, keys in sort_tasks_for_display(
@@ -199,6 +201,7 @@ def resolve_assignment_fields(
                         continue
                     record = (day.isoformat(), name, key)
                     kinds = [record in fixed_records]
+                    undated_added = False
                     if kinds[0] and record in flexible_records:
                         kinds.append(False)
                     for is_fixed in kinds:
@@ -228,6 +231,20 @@ def resolve_assignment_fields(
                                 if day != event_day else ""
                             )
                         groups.setdefault((name, day_label), []).append(label)
+                        if legacy_layout:
+                            legacy_day = (
+                                dated_label if window and not is_fixed else
+                                (f" — {day:%d.%m}" if day.isoformat() != sunday else "")
+                            ) if own else ""
+                            heading = f"{task_emoji(name)} {name}" if normalized_name(name) in visible_labels else ""
+                            if own or (day >= cutoff and not undated_added):
+                                legacy_lines.append(
+                                    f"{heading}{legacy_day} — {label}".removeprefix(" — ")
+                                )
+                                undated_added = True
+                            legacy_dated_lines.append(
+                                f"{heading}{dated_label} — {label}".removeprefix(" — ")
+                            )
                         first, last = (start, end) if window and not is_fixed else (day, day)
                         result.coverage.add((source_id, name, (person or {}).get("name") or key, first, last))
                         dated_groups.setdefault((name, dated_label), []).append(label)
@@ -239,7 +256,10 @@ def resolve_assignment_fields(
                                         date_label=day_label, compact=True)
                 for (name, day_label), labels in values.items()
             )
-        value = render_groups(groups), render_groups(dated_groups)
+        value = (
+            ("\n".join(legacy_lines), "\n".join(legacy_dated_lines))
+            if legacy_layout else (render_groups(groups), render_groups(dated_groups))
+        )
         states.append((cache_key, "approved", tuple(rows), tuple(sorted(visible_labels))))
         cache[cache_key] = value
         return value

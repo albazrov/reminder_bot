@@ -91,7 +91,7 @@ if __package__:
         task_assignment_names,
         task_is_informational,
     )
-    from .ui import send_telegram_screen, visible_units
+    from .ui import plain_text, send_telegram_screen, visible_units
     from .secure_fs import open_private_directory
     from .month_summary import send_due_month_summaries
     from .personal_reminders import personal_reminder_block_reason
@@ -1359,7 +1359,7 @@ def _range_group_assignments(snapshot: tuple) -> dict:
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
-    *, covered=frozenset(),
+    *, covered=frozenset(), legacy_layout=False,
 ) -> str:
     task = snapshot[1]
     roles = range_assignment_roles(registry, service_id, sunday, snapshot)
@@ -1369,6 +1369,7 @@ def _range_group_assignment_text(
         f"{start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
         f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
     )
+    groups = {}
     lines = []
     seen = set(covered)
     for event_date, tasks in sorted(snapshot[2].items()):
@@ -1392,12 +1393,18 @@ def _range_group_assignment_text(
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
+                groups.setdefault((first, last, day_label), []).append(label)
     if not lines:
         return "" if covered else "⚪ Ответственные не указаны"
     from .services import normalized_name
-    return format_assignment_group(
-        task, [line.removeprefix("• ") for line in lines],
-        show_label=normalized_name(task) in group_task_labels(registry, service_id),
+    if legacy_layout:
+        return "\n".join(lines)
+    return "\n\n".join(
+        format_assignment_group(
+            task, labels, date_label=f" — {day_label}",
+            show_label=normalized_name(task) in group_task_labels(registry, service_id),
+        )
+        for (_, _, day_label), labels in groups.items()
     )
 
 
@@ -2302,6 +2309,22 @@ async def _process_service_reminder(
         )
         return
 
+    if not cancel_pending and not plain_text(group_text).strip():
+        recipient = "admin:empty-group-text"
+        if not registry.is_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient):
+            if await notify_admin(
+                f"Напоминание «{service['name']}» на {date_text} не отправлено: "
+                "после подстановки полей текст пуст. Проверьте текст напоминания.",
+            ):
+                registry.mark_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient)
+        if max_chat_id is None or not registry.max_group_reminder_pending(
+            reminder_id, event_date.isoformat(), max_chat_id,
+        ):
+            return
+        # Retract accepted parts of an older version rather than sending an
+        # unrelated screen formatter fallback or leaving stale pending parts.
+        cancel_pending = True
+
     group_chat_id = service["group_chat_id"]
     group_recipient = f"group:{group_chat_id}"
     event_iso = event_date.isoformat()
@@ -2578,43 +2601,119 @@ async def _process_service_reminder(
             client = registry.max_client
             if max_preparation_failed:
                 raise MaxAPIError("Не удалось проверить замены для MAX")
-            legacy_text = registry.max_reminder_uses_legacy_text(reminder_id, event_iso, max_chat_id)
+            layout = registry.max_group_reminder_layout(reminder_id, event_iso, max_chat_id)
+            legacy_range = (
+                _range_group_assignment_text(
+                    registry, service_id, event_date, range_snapshot, contacts_by_name,
+                    display_names, legacy_layout=True,
+                ) if layout < 2 and range_week and not cancel_pending else None
+            )
+            legacy_fields = (
+                resolve_assignment_fields(
+                    registry, service_id, event_date, group_template,
+                    datetime.now(tz).date(), reminder.get("task"),
+                    legacy_layout=True, **source_context,
+                ) if layout < 2 and not cancel_pending else field_values
+            )
             if cancel_pending:
                 desired_parts = []
-            elif legacy_text:
+            elif layout == 0:
                 # Preserve the old label layout while an old cursor is unfinished.
                 max_text = _render_group_reminder(
                     group_template, reminder, service, assignments, contacts_by_name,
                     date_text, display_names,
-                    **{**render_options, "visible_task_labels": None},
+                    **{**render_options, "assignment_fields": legacy_fields,
+                       "task_assignments_text": legacy_range},
                 )
                 max_date = date_text
-                if range_text:
+                if legacy_range:
                     start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
                     max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
                     max_text = _render_group_reminder(
                         group_template, reminder, service, assignments, contacts_by_name,
-                        max_date, display_names, **render_options,
+                        max_date, display_names,
+                        **{**render_options, "assignment_fields": legacy_fields,
+                           "task_assignments_text": legacy_range},
                     )
-                    if range_text not in max_text:
-                        max_text += "\n\n" + range_text
+                    if legacy_range not in max_text:
+                        max_text += "\n\n" + legacy_range
                 elif "{task_assignments" not in group_template and not (
                     reminder.get("task") and "{task_responsibles" in group_template
                 ):
                     max_text += "\n\n" + _render_group_reminder(
                         "{task_assignments}", reminder, service, assignments, contacts_by_name,
                         date_text, display_names,
+                        visible_task_labels=render_options["visible_task_labels"],
                     )
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = message_parts(max_text)
+            elif layout == 1:
+                from .services import normalized_name
+
+                max_date = date_text
+                task = reminder.get("task")
+                if legacy_range:
+                    start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
+                    max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
+                    range_task = range_snapshot[1]
+                    range_prefix = (
+                        f"• {range_task}: "
+                        if normalized_name(range_task) in render_options["visible_task_labels"] else "• "
+                    )
+                    max_assignments = "\n".join(
+                        range_prefix + line.removeprefix("• ")
+                        for line in legacy_range.splitlines()
+                    )
+                else:
+                    scoped = {task: assignments[task]} if _reminder_task_names(reminder, assignments) else assignments
+                    max_assignments = format_task_assignments(
+                        scoped, contacts_by_name,
+                        display_names=display_names, service_id=service["id"],
+                        assignment_date=max_date, visible_task_labels=render_options["visible_task_labels"],
+                    )
+                max_text = _render_group_reminder(
+                    group_template, reminder, service, assignments, contacts_by_name,
+                    max_date, display_names,
+                    **{**render_options, "task_assignments_text": max_assignments,
+                       "visible_task_labels": render_options["visible_task_labels"],
+                       "assignment_fields": AssignmentFields(week=legacy_fields.dated_week, services=legacy_fields.dated_services)},
+                )
+                if max_assignments not in max_text:
+                    if legacy_fields.coverage and legacy_range:
+                        missing = _range_group_assignment_text(
+                            registry, service_id, event_date, range_snapshot, contacts_by_name,
+                            display_names, covered=legacy_fields.coverage, legacy_layout=True,
+                        )
+                        max_assignments = "\n".join(
+                            range_prefix + line.removeprefix("• ") for line in missing.splitlines()
+                        )
+                    elif legacy_fields.coverage:
+                        missing = {}
+                        for name, info in scoped.items():
+                            if task_is_informational(info):
+                                continue
+                            people = task_assignment_names(info)
+                            absent = [person for person in people if
+                                      (service_id, name, person, event_date, event_date) not in legacy_fields.coverage]
+                            if absent or not people:
+                                missing[name] = absent
+                        max_assignments = format_task_assignments(
+                            missing, contacts_by_name, display_names=display_names,
+                            service_id=service_id, assignment_date=max_date, visible_task_labels=render_options["visible_task_labels"],
+                        ) if missing else ""
+                    if max_assignments:
+                        max_text += "\n\n" + max_assignments
+                if max_date not in max_text:
+                    max_text = f"🗓 {max_date}\n\n{max_text}"
+                desired_parts = reminder_message_parts(max_text)
             else:
                 desired_parts = reminder_message_parts(group_text)
             if current_max_reminder():
                 parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
-                    grouped_text=not legacy_text,
+                    grouped_text=layout == 2,
                 )
                 if client is None:
                     raise MaxAPIError("Доставка в MAX не настроена")

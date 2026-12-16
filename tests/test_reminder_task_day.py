@@ -757,6 +757,124 @@ class TaskDayProcessingTest(unittest.TestCase):
         session.request.assert_called_once()
         self.assertEqual(session.request.call_args.kwargs["json"]["text"], parts[1])
 
+    def test_pre_upgrade_contextual_queue_keeps_its_layout_and_cursor(self):
+        from bot.max_api import reminder_message_parts
+        from bot.presentation import format_task_assignments
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder = self.reminder("спевка")
+        self.registry.update_group_reminder(SUPER, reminder, body="{sunday_date}\n{task_assignments}")
+        assignments = {"спевка": [f"Participant {index:02} " + "A" * 230 for index in range(20)]}
+        text = "28.10.2026\n" + format_task_assignments(assignments, assignment_date="28.10.2026")
+        parts = reminder_message_parts(text)
+        self.assertEqual(len(parts), 2)
+        key = reminder, WEDNESDAY.isoformat(), -9001
+        _, _, generation = self.registry.prepare_max_group_reminder(
+            *key, parts, run_date=WEDNESDAY, ordinary_only=False,
+        )
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+        with self.registry._connection() as connection:
+            connection.execute("ALTER TABLE max_group_reminder_parts DROP COLUMN layout_version")
+        self.registry.initialize(SUPER, -10001)
+        self.assertEqual(self.registry.max_group_reminder_layout(*key), 1)
+        self.process(reminder, None, assignments)
+        session.request.assert_called_once()
+        self.assertEqual(session.request.call_args.kwargs["json"]["text"], parts[1])
+
+    def test_legacy_retry_reconciles_live_label_visibility(self):
+        from bot.app import _render_group_reminder
+        from bot.max_api import message_parts, reminder_message_parts
+        from bot.presentation import format_task_assignments
+        from tests.test_max_api import mock_max
+
+        for contextual in (0, 1):
+            with self.subTest(contextual=contextual):
+                client, session, _ = mock_max()
+                self.registry.max_client = client
+                if not self.registry.get_service("sound").get("max_chat_id"):
+                    self.registry.redeem_max_link_code(
+                        self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+                    )
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", True)
+                reminder = self.reminder("спевка")
+                template = "{sunday_date}\n{task_assignments}"
+                self.registry.update_group_reminder(SUPER, reminder, body=template)
+                assignments = {"спевка": [f"Participant {index:02} " + "A" * 230 for index in range(20)]}
+                text = (
+                    "28.10.2026\n" + format_task_assignments(assignments, assignment_date="28.10.2026")
+                    if contextual else _render_group_reminder(
+                        template, self.registry.get_group_reminder(reminder), self.registry.get_service("sound"),
+                        assignments, {}, "28.10.2026",
+                    )
+                )
+                parts = (reminder_message_parts if contextual else message_parts)(text)
+                key = reminder, WEDNESDAY.isoformat(), -9001
+                _, _, generation = self.registry.prepare_max_group_reminder(
+                    *key, parts, run_date=WEDNESDAY, ordinary_only=False,
+                )
+                with self.registry._connection() as connection:
+                    connection.execute("UPDATE max_group_reminder_parts SET contextual=? WHERE reminder_id=?", (contextual, reminder))
+                self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", False)
+                self.process(reminder, None, assignments)
+                texts = [c.kwargs["json"]["text"] for c in session.request.call_args_list]
+                self.assertIn("Больше не актуально", "\n".join(texts))
+                self.assertTrue(any("Participant 19" in text for text in texts))
+                self.assertFalse(any("спевка" in text for text in texts if "Больше не актуально" not in text))
+                self.assertFalse(self.registry.pending_max_group_reminders())
+                self.registry.update_group_reminder(SUPER, reminder, enabled=False)
+
+    def test_empty_rendered_text_does_not_send_dialog_fallback_to_either_chat(self):
+        from bot.assignment_fields import AssignmentFields
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder = self.reminder(None)
+        self.registry.update_group_reminder(SUPER, reminder, body="{service_assignments[kitchen]}")
+        with patch("bot.app.resolve_assignment_fields", return_value=AssignmentFields(services={"kitchen": ""})):
+            bot, _, notify = self.process(reminder, SUNDAY, {"звук": ["A"]}, today=SUNDAY)
+        bot.send_message.assert_not_called()
+        session.request.assert_not_called()
+        self.assertIn("текст пуст", notify.call_args.args[2])
+        self.assertFalse(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
+    def test_empty_rendered_retry_retracts_accepted_parts(self):
+        from bot.assignment_fields import AssignmentFields
+        from tests.test_max_api import mock_max
+
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder = self.reminder(None)
+        key = reminder, SUNDAY.isoformat(), -9001
+        _, _, generation = self.registry.prepare_max_group_reminder(
+            *key, ["Accepted message", "Pending message"],
+            run_date=SUNDAY, ordinary_only=False, grouped_text=True,
+        )
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+        self.registry.update_group_reminder(SUPER, reminder, body="{service_assignments[kitchen]}")
+        with patch("bot.app.resolve_assignment_fields", return_value=AssignmentFields(services={"kitchen": ""})):
+            bot, _, _ = self.process(reminder, None, {"звук": ["A"]}, today=SUNDAY)
+        bot.send_message.assert_not_called()
+        session.request.assert_called_once()
+        text = session.request.call_args.kwargs["json"]["text"]
+        self.assertIn("Больше не актуально:\nAccepted message", text)
+        self.assertNotIn("Pending message", text)
+        self.assertNotIn("Продолжайте диалог", text)
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
     def test_max_retry_is_removed_when_task_is_excluded_from_period(self):
         from tests.test_max_api import mock_max
 
@@ -1337,8 +1455,8 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertEqual(preview["period"], "29.10 (чт) – 02.11 (пн)")
         from bot.ui import plain_text
         preview_text = plain_text(preview["text"])
-        self.assertIn("Анна — 27.10 (вт)", preview_text)
-        self.assertIn("Борис — 29.10 (чт) – 02.11 (пн)", preview_text)
+        self.assertIn("звук — 27.10 (вт)\n• Анна", preview_text)
+        self.assertIn("звук — 29.10 (чт) – 02.11 (пн)\n• Борис", preview_text)
         self.assertIn("Вход со двора", preview_text)
         bot = SimpleNamespace(
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=99)),
@@ -1388,8 +1506,10 @@ class TaskDayProcessingTest(unittest.TestCase):
                 self.assertEqual(bot.send_message.await_count, 2)
                 group_text = bot.send_message.await_args_list[0].args[1]
                 report_text = plain_text(bot.send_message.await_args_list[1].args[1])
-                self.assertIn(">Анна</a> — 27.10 (вт)", group_text)
-                self.assertIn(">Борис</a> — 29.10 (чт) – 02.11 (пн)", group_text)
+                self.assertIn("звук — 27.10 (вт)", group_text)
+                self.assertIn(">Анна</a>", group_text)
+                self.assertIn("звук — 29.10 (чт) – 02.11 (пн)", group_text)
+                self.assertIn(">Борис</a>", group_text)
                 self.assertNotIn("Виктор", group_text)
                 self.assertIn("Вход со двора", group_text)
                 self.assertIn("📅 27.10 (вт)", report_text)
@@ -1707,7 +1827,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             self.registry, "sound", sunday, snapshot, contacts_by_name,
         ))
         self.assertEqual(
-            text.splitlines(), ["🎚️ звук", "• B — 29.10 (чт)", "• B — 29.10 (чт) – 02.11 (пн)"],
+            text.splitlines(), ["🎚️ звук — 29.10 (чт)", "• B", "", "🎚️ звук — 29.10 (чт) – 02.11 (пн)", "• B"],
         )
         from bot.admin_report import report_text
 
@@ -1719,6 +1839,21 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn("📅 29.10 (чт)", report)
         self.assertIn("📆 29.10 (чт) – 02.11 (пн)", report)
         self.assertEqual(report.splitlines().count("• B"), 2)
+
+    def test_range_group_shares_one_interval_and_keeps_fixed_day_separate(self):
+        from bot import app
+        from bot.ui import plain_text
+
+        day = SUNDAY - timedelta(days=3)
+        snapshot = ((-3, 1), "звук", {day: {"звук": ["A", "B", "C"]}})
+        roles = {(day, "A"): (False,), (day, "B"): (False,), (day, "C"): (True,)}
+        with patch.object(app, "range_assignment_roles", return_value=roles):
+            text = plain_text(app._range_group_assignment_text(
+                self.registry, "sound", SUNDAY, snapshot, {},
+            ))
+        self.assertEqual(text.count("29.10 (чт) – 02.11 (пн)"), 1)
+        self.assertIn("звук — 29.10 (чт) – 02.11 (пн)\n• A\n• B", text)
+        self.assertIn("звук — 29.10 (чт)\n• C", text)
 
     def test_removed_member_keeps_fixed_date_in_approved_range(self):
         from bot import app, schedule_plan
@@ -1748,7 +1883,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         text = plain_text(app._range_group_assignment_text(
             self.registry, "sound", sunday, snapshot, {},
         ))
-        self.assertTrue(text.endswith(" — 27.10 (вт)"), text)
+        self.assertIn("звук — 27.10 (вт)\n• Анна", text)
 
     def test_empty_range_does_not_send_group_reminder(self):
         from bot import app

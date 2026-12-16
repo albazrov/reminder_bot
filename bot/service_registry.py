@@ -1305,6 +1305,7 @@ class ServiceRegistry:
                 ("max_group_reminder_parts", "removed_parts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("max_group_reminder_parts", "last_day", "TEXT"),
                 ("max_group_reminder_parts", "contextual", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_group_reminder_parts", "layout_version", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "generation", "TEXT NOT NULL DEFAULT ''"),
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
@@ -5495,12 +5496,15 @@ class ServiceRegistry:
                 (reminder_id, event_date, chat_id, generation, generation, index),
             ).fetchone() is not None
 
-    def max_reminder_uses_legacy_text(self, reminder_id, event_date, chat_id) -> bool:
+    def max_group_reminder_layout(self, reminder_id, event_date, chat_id) -> int:
+        """0: original, 1: dated rows, 2: grouped; old rows retain their format."""
         with self._connection(notify=False) as connection:
-            return connection.execute(
-                "SELECT 1 FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=? "
-                "AND contextual=0", (reminder_id, event_date, chat_id),
-            ).fetchone() is not None
+            row = connection.execute(
+                "SELECT contextual, layout_version FROM max_group_reminder_parts "
+                "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                (reminder_id, event_date, chat_id),
+            ).fetchone()
+            return 2 if row is None or row["layout_version"] == 2 else int(bool(row["contextual"]))
 
     def discard_max_group_reminder(self, reminder_id: int, event_date: str, chat_id: int) -> None:
         with self._connection() as connection:
@@ -5517,8 +5521,8 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute(
                 "INSERT OR IGNORE INTO max_group_reminder_parts "
-                "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation) "
-                "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,? FROM group_reminders r "
+                "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation,layout_version) "
+                "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,?,2 FROM group_reminders r "
                 "JOIN max_group_chats c ON c.service_id=r.service_id WHERE r.id=? AND c.chat_id=? AND r.enabled=1 "
                 "AND NOT EXISTS (SELECT 1 FROM group_reminder_deliveries d WHERE d.reminder_id=r.id "
                 "AND d.event_date=? AND d.recipient_key=?)",
@@ -5552,9 +5556,10 @@ class ServiceRegistry:
                 generation = secrets.token_hex(16)
                 connection.execute(
                     "INSERT INTO max_group_reminder_parts (reminder_id, event_date, chat_id, "
-                    "parts_json, version, run_date, ordinary_only, last_day, contextual, generation) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation),
+                    "parts_json, version, run_date, ordinary_only, last_day, contextual, generation, layout_version) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation,
+                     2 if grouped_text else 0),
                 )
                 return parts, 0, generation
             if not parts and row["next_part"] == 0:

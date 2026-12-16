@@ -164,7 +164,9 @@ def format_task_assignments(
         show_label = show_task_names and (
             visible_task_labels is None or normalized_name(task) in visible_task_labels
         )
-        prefix = f"• {assignment_date} · {task}: " if assignment_date else "• "
+        prefix = (
+            f"• {assignment_date} · {task}: " if show_label else f"• {assignment_date}: "
+        ) if assignment_date else "• "
         lines = [f"{task_emoji(task)} {task}"] if show_label and not assignment_date else []
         if not names:
             lines.append(prefix + "Ответственные не указаны")
