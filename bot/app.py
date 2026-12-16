@@ -3541,6 +3541,8 @@ async def _run_locked(args: CliArgs) -> None:
         debug_logger.info("Отслеживание навигации (TRACE) включено")
     credentials = load_credentials()
     templates = load_templates()
+    from .system_info import SystemInfo
+    system_info = SystemInfo.create(PROJECT_DIR)
     tz = get_tz(credentials.timezone)
     try:
         backup_manager = BackupManager(
@@ -3610,6 +3612,7 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger=debug_logger,
             confirmation_locks={},
             service_registry=service_registry,
+            system_info=system_info,
             schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
 
@@ -3900,6 +3903,16 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger=debug_logger,
         )
         if service_registry is not None:
+            async def record_release_info():
+                if await asyncio.to_thread(system_info.record_confirmed_install, service_registry):
+                    scheduler.remove_job("system-release-info")
+
+            scheduler.add_job(
+                record_release_info, "interval", seconds=10, id="system-release-info",
+                replace_existing=True, coalesce=True, max_instances=1,
+                next_run_time=datetime.now(tz),
+            )
+
             async def scheduled_service_reminder(
                 service_id: str,
                 reminder_id: int,

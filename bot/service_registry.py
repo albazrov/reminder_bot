@@ -367,6 +367,15 @@ class ServiceRegistry:
                     PRIMARY KEY(service_id, chat_id, month)
                 );
 
+                CREATE TABLE IF NOT EXISTS system_release_history (
+                    environment TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    sha TEXT NOT NULL,
+                    installed_at TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (environment, host, sha, installed_at)
+                );
+
                 CREATE TABLE IF NOT EXISTS super_admins (
                     telegram_id INTEGER PRIMARY KEY CHECK (telegram_id > 0),
                     created_at TEXT NOT NULL
@@ -6847,6 +6856,39 @@ class ServiceRegistry:
                 connection, actor_id, "service_member_limit", service_id,
                 {"name": name, "month_min": low, "month_max": high},
             )
+
+    def record_system_update(self, environment: str, host: str, sha: str, installed_at: str) -> None:
+        """Только подтверждённая локальная установка; не запускает backup/refresh."""
+        if environment not in ("dev", "test", "prod") or not isinstance(host, str) or not 1 <= len(host) <= 255:
+            raise ValueError("Некорректное окружение или хост.")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Некорректный SHA установки.")
+        if not isinstance(installed_at, str):
+            raise ValueError("Некорректное время установки.")
+        moment = datetime.fromisoformat(installed_at)
+        if moment.tzinfo is None:
+            raise ValueError("Время установки должно содержать часовой пояс.")
+        installed_at = moment.astimezone(timezone.utc).isoformat()
+        with self._connection(notify=False) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO system_release_history VALUES (?, ?, ?, ?, ?)",
+                (environment, host, sha, installed_at, _utc_now()),
+            )
+            db.execute(
+                "DELETE FROM system_release_history WHERE environment=? AND host=? "
+                "AND rowid NOT IN (SELECT rowid FROM system_release_history WHERE environment=? AND host=? "
+                "ORDER BY installed_at DESC, observed_at DESC LIMIT 50)",
+                (environment, host, environment, host),
+            )
+
+    def list_system_updates(self, environment: str, host: str, *, limit: int = 5) -> list[dict]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+            raise ValueError("Количество записей должно быть от 1 до 50.")
+        with self._connection() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT sha, installed_at FROM system_release_history WHERE environment=? AND host=? "
+                "ORDER BY installed_at DESC, observed_at DESC LIMIT ?", (environment, host, limit),
+            )]
 
     def member_together(self, service_id: str, name: str) -> dict | None:
         """Одна общая пара; обе карточки читают симметричные записи."""

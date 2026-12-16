@@ -906,6 +906,15 @@ Deployed environments:
 
 ### Roles, /start, and command menus
 
+- «ℹ️ О системе» is private-chat, super-admin-only, including forged callbacks.
+  Report the cached running build SHA, not a mutable on-disk checkout. Release
+  archives use git export-subst metadata; never guess a SHA from an ancestor
+  repository or a dirty dev tree. Display confirmed local installation times
+  and bounded host/environment-specific history, with explicit unknown values
+  for unavailable metadata. No tokens, credentials, network queries or sudo.
+  Refresh is informational and never triggers deployment/restart. Recheck
+  permissions and screen ownership after asynchronous reads.
+
 - Roles: super admin (registry `super_admins`), service admin, participant;
   the configured main admin (`ADMIN_TG_ID`) additionally gets `/test_notify`
   even if the registry resolves them as a participant.

@@ -14470,6 +14470,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         "my_month": "📆 На месяц",
         "my_notifications": "⏰ Мои уведомления",
         "start": "🏠 Главное меню",
+        "system_info": "ℹ️ О системе",
+        "system_info_help": "? Справка",
     }
 
     def start_menu_operations(
@@ -14483,7 +14485,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "service_settings", "service_notify", "service_contact",
             ])
         if role == ROLE_SUPER_ADMIN:
-            operations.append("service_admins")
+            operations.extend(["service_admins", "system_info"])
         if linked:
             operations.extend(["my_schedule", "my_month", "my_notifications"])
         return operations
@@ -14504,6 +14506,49 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 for operation in operations
             ]
         )
+
+    async def show_system_info(message, actor_id: int, *, help_screen: bool = False):
+        registry = service_registry()
+        if registry is None or not registry.is_super_admin(actor_id):
+            await _send_dialog(message, "❌ Системная информация доступна только суперадминистратору.",
+                               parse_mode=None)
+            return
+        from .system_info import render_system_info
+        shown = (nav_state.get(actor_id) or {}).get("screen")
+        pending = pending_inputs.get(actor_id)
+        def owns_screen():
+            return ((nav_state.get(actor_id) or {}).get("screen") == shown
+                    and pending_inputs.get(actor_id) is pending)
+        if help_screen:
+            text = (
+                "ℹ️ О системе › Справка\n\n"
+                "Активный SHA — версия запущенного процесса бота. "
+                "Маркер установки подтверждается после успешного запуска при выкладке. "
+                "Если версии отличаются, обновление ещё не подтверждено или процесс работает с другой сборкой.\n\n"
+                "В истории показаны подтверждённые установки, которые наблюдала эта версия диагностики "
+                "на этом хосте и в этом окружении. Для старых выпусков сведений может не быть. "
+                "«Обновить сведения» только перечитывает информацию и не запускает обновление бота."
+            )
+            rows = [[InlineKeyboardButton(text="⬅️ К сведениям", callback_data="menu:system_info")]]
+        else:
+            runtime = getattr(context, "system_info", None)
+            data = await asyncio.to_thread(runtime.snapshot, registry) if runtime is not None else {}
+            # Права могли отозвать во время чтения локальных сведений.
+            if not registry.is_super_admin(actor_id):
+                await _send_dialog(message, "❌ Недостаточно прав.", parse_mode=None)
+                return
+            if not owns_screen():
+                return
+            text = render_system_info(data, context.timezone)
+            rows = [
+                [InlineKeyboardButton(text="🔄 Обновить сведения", callback_data="menu:system_info")],
+                [InlineKeyboardButton(text="⬅️ К главному меню", callback_data="menu:start"),
+                 InlineKeyboardButton(text="? Справка", callback_data="menu:system_info_help")],
+            ]
+        await _send_dialog(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                           parse_mode=None, _dialog_add_button_icons=False,
+                           _dialog_keep_rows=True, _dialog_text_limit=2000,
+                           _dialog_guard=owns_screen)
 
     async def open_service_admins_menu(
         message: Message, actor_id: int
@@ -14663,6 +14708,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_start(callback.message, callback.from_user)
         elif operation == "service_admins":
             await open_service_admins_menu(callback.message, actor_id)
+        elif operation in {"system_info", "system_info_help"}:
+            await show_system_info(callback.message, actor_id, help_screen=operation == "system_info_help")
         else:
             await request_service_input(
                 callback.message, operation, actor_id=actor_id
