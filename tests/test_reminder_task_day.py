@@ -875,6 +875,13 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertNotIn("Продолжайте диалог", text)
         self.assertFalse(self.registry.pending_max_group_reminders())
 
+    def test_manual_max_queue_rejects_empty_text_without_dialog_fallback(self):
+        before = self.registry.pending_max_messages()
+        for text in ("", " \n\t"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "пуст"):
+                self.registry.queue_manual_max_reminder("sound", -9001, "empty", text)
+        self.assertEqual(self.registry.pending_max_messages(), before)
+
     def test_max_retry_is_removed_when_task_is_excluded_from_period(self):
         from tests.test_max_api import mock_max
 

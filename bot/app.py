@@ -1648,6 +1648,9 @@ async def get_group_reminder_preview(
         debug_logger.exception("Не удалось подготовить поля группового шаблона")
         result["error"] = "Ошибка в синтаксисе шаблона."
         return result
+    if not plain_text(result["text"]).strip():
+        result["error"] = "После подстановки полей текст пуст. Проверьте текст напоминания."
+        return result
     result["has_data"] = True
     return result
 

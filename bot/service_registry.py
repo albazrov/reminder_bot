@@ -3411,6 +3411,10 @@ class ServiceRegistry:
 
     def queue_manual_max_reminder(self, service_id: str, chat_id: int, request_id: str, text: str) -> bool:
         from .max_api import reminder_message_parts
+        from .ui import plain_text
+
+        if not plain_text(text).strip():
+            raise ValueError("После подстановки полей текст напоминания пуст.")
 
         with self._connection(notify=False) as connection:
             return self._queue_max_message(

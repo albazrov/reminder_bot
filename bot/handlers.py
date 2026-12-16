@@ -4565,6 +4565,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif not result or not result.get("has_data"):
             reason = (result or {}).get("error") or "Не удалось загрузить график."
             text, rows = f"⚠️ Сейчас отправить нельзя: {reason}", [[back]]
+        elif not plain_text(result.get("text") or "").strip():
+            text, rows = "⚠️ После подстановки полей текст пуст. Проверьте текст напоминания.", [[back]]
         elif service.get("group_chat_id") and visible_units(result["text"]) > TELEGRAM_TEXT_LIMIT:
             text, rows = (
                 "⚠️ Сообщение длиннее лимита Telegram и не будет отправлено.",
@@ -12456,6 +12458,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     or not (service.get("group_chat_id") or service.get("max_chat_id"))
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
+                    return
+                if not plain_text(prepared.get("text") or "").strip():
+                    await _answer_callback(callback, "⚠️ Текст напоминания пуст. Откройте предпросмотр заново.")
                     return
                 ttl_hours = reminder.get("ttl_hours")
                 if ttl_hours is None:

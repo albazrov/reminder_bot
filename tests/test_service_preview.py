@@ -60,7 +60,7 @@ class ServicePreviewTest(unittest.TestCase):
         )
 
     def _group_reminder_preview(
-        self, registry, temp_dir, assignments, body=None
+        self, registry, temp_dir, assignments, body=None, *, manual=False
     ):
         reminder = registry.list_group_reminders("sound")[0]
         credentials = SimpleNamespace(
@@ -84,9 +84,27 @@ class ServicePreviewTest(unittest.TestCase):
                     registry,
                     logging.getLogger("test-group-reminder-preview"),
                     body=body,
+                    manual=manual,
                 )
 
         return asyncio.run(run()), reminder
+
+    def test_empty_assignment_field_cannot_be_confirmed_for_manual_delivery(self):
+        from bot.assignment_fields import AssignmentFields
+        with tempfile.TemporaryDirectory() as temp_dir:
+            registry = ServiceRegistry(Path(temp_dir) / "registry.sqlite3")
+            registry.initialize(67890, -100)
+            for manual in (False, True):
+                with self.subTest(manual=manual), patch(
+                    "bot.app.resolve_assignment_fields",
+                    return_value=AssignmentFields(services={"kitchen": ""}),
+                ), patch("bot.app._has_approved_schedule_for_event", return_value=True):
+                    result, _ = self._group_reminder_preview(
+                        registry, temp_dir, {"звук": ["A"]},
+                        body="{service_assignments[kitchen]}", manual=manual,
+                    )
+                self.assertFalse(result["has_data"])
+                self.assertIn("текст пуст", result["error"])
 
     def _template_preview(self, registry, temp_dir, kind, template,
                           assignments, found=True):
