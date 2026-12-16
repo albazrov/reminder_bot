@@ -2613,6 +2613,34 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_manual_reminder_rejects_empty_preview_and_stale_empty_confirmation(self):
+        import inspect
+        async def run():
+            self.registry.set_group_chat(67890, "sound", -100555, enabled=True)
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9001, "Команда",
+            )
+            self.context.get_group_reminder_preview = AsyncMock(return_value={
+                "has_data": True, "text": " \n", "date": "25.10.2026", "event_date": "2026-10-25",
+            })
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            rejected = await self._click(card.message, lambda button: button.text == "📤 Отправить сейчас")
+            self.assertIn("текст пуст", rejected.message.answer.await_args.args[0])
+            self.context.get_group_reminder_preview.return_value["text"] = "Valid reminder"
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            confirm = await self._click(card.message, lambda button: button.text == "📤 Отправить сейчас")
+            state = inspect.getclosurevars(self.callback_handler("on_group_reminder_action")).nonlocals
+            state["pending_inputs"][12345]["send_now"]["text"] = "\n"
+            self.context.bot.send_message.reset_mock()
+            rejected = await self._click(confirm.message, lambda button: button.text == "✅ Отправить")
+            self.assertIn("Текст напоминания пуст", rejected.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+            self.assertFalse(any(m["event_key"].startswith("manual:")
+                                 for m in self.registry.pending_max_messages("sound")))
+        asyncio.run(run())
+
     def test_assignment_field_picker_preserves_text_and_rejects_stale_choices(self):
         from bot.assignment_fields import assignment_field
 
