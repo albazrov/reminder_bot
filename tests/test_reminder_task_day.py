@@ -117,13 +117,15 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.registry.set_service_task_enabled(SUPER, "sound", "спевка", True)
         self.registry.set_service_task_day(SUPER, "sound", "спевка", -4)
         self.registry.set_group_chat(SUPER, "sound", -20002, enabled=True)
+        for task in self.registry.list_service_tasks("sound"):
+            self.registry.set_service_task_schedule_label(SUPER, "sound", task["name"], True)
 
     def tearDown(self):
         self._tmp.cleanup()
 
     def reminder(self, task: str | None, days: int = 0) -> int:
         reminder_id = self.registry.add_group_reminder(
-            SUPER, "sound", days, "10:00", f"Текст {task}",
+            SUPER, "sound", days, "10:00", f"Текст {task}\n{{task_assignments}}",
             allow_duplicate=True,
         )
         if task:
@@ -190,6 +192,89 @@ class TaskDayProcessingTest(unittest.TestCase):
         for text in (telegram, max_text):
             self.assertIn("Мария", text)
             self.assertNotIn("не привязан", text)
+
+    def test_grouped_text_and_visibility_are_equal_in_telegram_and_max(self):
+        import html
+        import re
+        from tests.test_max_api import mock_max
+        for visible in (True, False):
+            with self.subTest(visible=visible):
+                client, session, _ = mock_max()
+                self.registry.max_client = client
+                if not self.registry.get_service("sound").get("max_chat_id"):
+                    self.registry.redeem_max_link_code(
+                        self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда")
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", visible)
+                reminder = self.reminder(None)
+                self.registry.update_group_reminder(SUPER, reminder,
+                                                   body="Дата {sunday_date}\n\n{task_assignments}")
+                telegram, _, _ = self.process(reminder, SUNDAY, {"звук": ["A", "B"]}, today=SUNDAY)
+                tg_text = html.unescape(re.sub(r"<[^>]+>", "", telegram.send_message.call_args.args[1]))
+                max_text = session.request.call_args.kwargs["json"]["text"]
+                self.assertEqual(max_text, tg_text)
+                self.assertEqual(max_text.count("звук"), int(visible))
+                self.assertEqual(max_text.count("01.11.2026"), 1)
+                self.assertIn("• A\n• B", max_text)
+                self.registry.update_group_reminder(SUPER, reminder, enabled=False)
+
+    def test_max_does_not_inject_hidden_assignments_into_custom_text(self):
+        from tests.test_max_api import mock_max
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда")
+        self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", False)
+        reminder = self.reminder(None)
+        body = "Своя строка: звук. Не менять этот текст."
+        self.registry.update_group_reminder(SUPER, reminder, body=body)
+        telegram, _, _ = self.process(reminder, SUNDAY, {"звук": ["A"]}, today=SUNDAY)
+        self.assertEqual(session.request.call_args.kwargs["json"]["text"], body)
+        self.assertEqual(telegram.send_message.call_args.args[1], "<b>" + body + "</b>")
+
+    def test_visibility_change_during_partial_max_delivery_refreshes_pending_text(self):
+        from tests.test_max_api import mock_max
+        client, session, response = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда")
+        reminder = self.reminder(None)
+        self.registry.update_group_reminder(SUPER, reminder, body="{task_assignments}\n{event_notes}")
+        async def change_visibility():
+            self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", False)
+            return {"message": {"body": {"mid": "m"}}}
+        response.json.side_effect = change_visibility
+        names = [f"Participant {index:02} " + "A" * 230 for index in range(20)]
+        with patch("bot.app.resolve_event_note", return_value="A note"):
+            self.process(reminder, SUNDAY, {"звук": names}, today=SUNDAY)
+        session.request.assert_called_once()
+        self.assertTrue(self.registry.pending_max_group_reminders())
+        with patch("bot.app.resolve_event_note", return_value="A note"):
+            self.process(reminder, None, {"звук": names}, today=SUNDAY)
+        fresh = "\n".join(c.kwargs["json"]["text"] for c in session.request.call_args_list[1:])
+        self.assertIn("Актуальный текст", fresh)
+        self.assertNotIn("звук", fresh)
+        self.assertIn("Participant 19", fresh)
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
+    def test_grouped_correction_detects_people_swapping_tasks_and_resumes_cursor(self):
+        from bot.presentation import format_task_assignments
+        reminder = self.reminder(None)
+        key = reminder, SUNDAY.isoformat(), -9001
+        def prepare(assignments):
+            return self.registry.prepare_max_group_reminder(
+                *key, [format_task_assignments(assignments), "Окончание"],
+                run_date=SUNDAY, ordinary_only=False, grouped_text=True)
+        old = {"звук": ["A"], "сборка": ["B"]}
+        new = {"звук": ["B"], "сборка": ["A"]}
+        parts, _, generation = prepare(old)
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+        changed, cursor, generation = prepare(new)
+        self.assertEqual(cursor, 1)
+        self.assertEqual(changed[0], parts[0])
+        self.assertIn("Актуальный текст", changed[cursor])
+        self.assertIn("звук\n• B", changed[cursor])
+        self.assertIn("сборка\n• A", changed[cursor])
+        self.assertEqual(prepare(new), (changed, cursor, generation))
 
     def test_transient_ack_failure_retries_database_without_reposting(self):
         import sqlite3
@@ -415,7 +500,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         bot, _, _ = self.process(reminder_id, None, {}, today=date(2026, 11, 2))
 
         session.request.assert_called_once()
-        self.assertIn("03.11.2026", session.request.call_args.kwargs["json"]["text"])
+        self.assertIn("03.11", session.request.call_args.kwargs["json"]["text"])
         bot.send_message.assert_not_awaited()
         self.assertEqual(self.registry.pending_max_group_reminders(), [])
 
@@ -540,7 +625,8 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertGreater(session.request.call_count, 1)
         texts = [call.kwargs["json"]["text"] for call in session.request.call_args_list]
         self.assertTrue(all("Заметка к служению" not in text for text in texts))
-        self.assertEqual(sum("Участник 00" in text for text in texts), 1)
+        self.assertEqual(sum("Участник 00" in text for text in texts), 2)
+        self.assertIn("Актуальный текст", texts[1])
         self.assertFalse(self.registry.pending_max_group_reminders())
 
     def test_telegram_delivery_write_failure_leaves_max_recoverable(self):
@@ -613,10 +699,12 @@ class TaskDayProcessingTest(unittest.TestCase):
 
         new_names = ["Новый участник", *old_names[:-1]]
         self.process(reminder_id, None, {"спевка": new_names})
-        self.assertEqual(len(sent_parts), 3)
+        self.assertEqual(len(sent_parts), 4)
         self.assertIn("Новый участник", sent_parts[2])
         self.assertNotIn("Прежний участник 19", sent_parts[2])
-        self.assertNotIn("Прежний участник 00", sent_parts[2])
+        self.assertIn("Прежний участник 00", sent_parts[2])
+        self.assertIn("Актуальный текст", sent_parts[2])
+        self.assertNotIn("Прежний участник 19", "\n".join(sent_parts[2:]))
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
@@ -1619,7 +1707,7 @@ class TaskDayProcessingTest(unittest.TestCase):
             self.registry, "sound", sunday, snapshot, contacts_by_name,
         ))
         self.assertEqual(
-            text.splitlines(), ["• B — 29.10 (чт)", "• B — 29.10 (чт) – 02.11 (пн)"],
+            text.splitlines(), ["🎚️ звук", "• B — 29.10 (чт)", "• B — 29.10 (чт) – 02.11 (пн)"],
         )
         from bot.admin_report import report_text
 

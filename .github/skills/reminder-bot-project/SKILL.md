@@ -335,6 +335,17 @@ Deployed environments:
 
 ### Group and personal reminders
 
+- Group reminders share one semantic render for Telegram/MAX, including previews
+  and manual sends. MAX strips Telegram links, never injects task/date prefixes,
+  hidden assignments or fields missing from an administrator's template.
+  Live «Обозначать» applies to all dynamic group assignment fields, scoped to
+  each source service; preserve manually written text, individual dates and
+  periods. Group multiple people by task/date with a single optional heading.
+  Include visibility in stale-preview/delivery checks. Unchanged MAX retries
+  resume accepted cursors; a changed grouped message after partial delivery
+  sends a complete current clarification, because a Counter of bare names
+  cannot detect moves between tasks/days. Retain legacy queue compatibility.
+
 - Group reminders are independent records with their own `reminder_days`,
   `reminder_time`, enabled state, and optional body. `body = NULL` resolves
   through the service default template and then the built-in default.

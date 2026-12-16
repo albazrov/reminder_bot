@@ -82,6 +82,8 @@ if __package__:
         display_name,
         format_informational_notes,
         format_task_assignments,
+        format_assignment_group,
+        group_task_labels,
         format_task_responsibles,
         person_label,
         personal_reminder_header,
@@ -164,6 +166,8 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         display_name,
         format_informational_notes,
         format_task_assignments,
+        format_assignment_group,
+        group_task_labels,
         format_task_responsibles,
         person_label,
         personal_reminder_header,
@@ -1388,7 +1392,13 @@ def _range_group_assignment_text(
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
-    return "\n".join(lines) or ("" if covered else "⚪ Ответственные не указаны")
+    if not lines:
+        return "" if covered else "⚪ Ответственные не указаны"
+    from .services import normalized_name
+    return format_assignment_group(
+        task, [line.removeprefix("• ") for line in lines],
+        show_label=normalized_name(task) in group_task_labels(registry, service_id),
+    )
 
 
 def _range_report_assignments(registry, service_id: str, sunday: date) -> dict:
@@ -1412,10 +1422,12 @@ def _group_preview_state(registry, public_url: str, service_id: str,
                          event_date: date,
                          source_sunday: date | None = None) -> list | tuple:
     if source_sunday is not None:
-        return approved_range_week(registry, service_id, source_sunday)
-    return _approved_service_events(
-        registry, public_url, event_date, event_date, service_ids={service_id},
-    )
+        state = approved_range_week(registry, service_id, source_sunday)
+    else:
+        state = _approved_service_events(
+            registry, public_url, event_date, event_date, service_ids={service_id},
+        )
+    return state, tuple(sorted(group_task_labels(registry, service_id)))
 
 
 async def get_group_reminder_preview(
@@ -1470,7 +1482,7 @@ async def get_group_reminder_preview(
         )
         display_date = period_label
         event_date = sunday
-        date_text = sunday.strftime("%d.%m.%Y")
+        date_text = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
     else:
         date_text = event_date.strftime("%d.%m.%Y")
     result = {
@@ -1590,6 +1602,7 @@ async def get_group_reminder_preview(
             template, reminder, service, assignments, contacts_by_name,
             date_text, registry.service_display_names(service["id"]),
             assignment_fields=field_values,
+            visible_task_labels=group_task_labels(registry, service["id"]),
             informational_notes=(
                 _range_informational_notes(
                     registry, credentials.yandex_public_url, service["id"], anchor,
@@ -1709,6 +1722,7 @@ async def get_template_preview(
                 date_text,
                 registry.service_display_names(service_id),
                 assignment_fields=field_values,
+                visible_task_labels=group_task_labels(registry, service["id"]),
                 event_notes=resolve_event_note(
                     registry, service_id, event_date,
                     template=template or DEFAULT_GROUP_TEMPLATE,
@@ -1768,6 +1782,7 @@ def _render_group_reminder(
     assignment_fields: AssignmentFields | None = None,
     task_assignments_text: str | None = None,
     informational_notes: str | None = None,
+    visible_task_labels: set[str] | None = None,
 ) -> str:
     """Текст группового напоминания; для задачи — только её ответственные."""
     task = reminder.get("task") or ""
@@ -1785,7 +1800,7 @@ def _render_group_reminder(
                 else format_task_assignments(
                     scoped, contacts_by_name,
                     display_names=display_names,
-                    service_id=service["id"],
+                    service_id=service["id"], visible_task_labels=visible_task_labels,
                 )
             ),
             informational_notes=(
@@ -2239,6 +2254,7 @@ async def _process_service_reminder(
 
             render_options = dict(
                 assignment_fields=field_values,
+                visible_task_labels=group_task_labels(registry, service["id"]),
                 informational_notes=(
                     _range_informational_notes(
                         registry, credentials.yandex_public_url, service_id, anchor,
@@ -2248,9 +2264,13 @@ async def _process_service_reminder(
                 task_assignments_text=range_text,
                 event_notes=current_event_note(),
             )
+            reminder_date_text = date_text
+            if range_week:
+                start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
+                reminder_date_text = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
             group_text = _render_group_reminder(
                 group_template, reminder, service, assignments, contacts_by_name,
-                date_text, display_names, **render_options,
+                reminder_date_text, display_names, **render_options,
             )
     except (AttributeError, IndexError, KeyError, ValueError, sqlite3.Error) as exc:
         debug_logger.exception("Не удалось подготовить групповое напоминание")
@@ -2340,7 +2360,8 @@ async def _process_service_reminder(
             if range_week else _approved_assignments_state(registry, service_id, event_date)
         )
         if same_assignments and not cancel_pending:
-            if "{event_notes" in group_template:
+            same_assignments = render_options["visible_task_labels"] == group_task_labels(registry, service_id)
+            if same_assignments and "{event_notes" in group_template:
                 same_assignments = current_event_note() == render_options["event_notes"]
             if same_assignments and range_week:
                 same_assignments = range_text == _range_group_assignment_text(
@@ -2557,10 +2578,16 @@ async def _process_service_reminder(
             client = registry.max_client
             if max_preparation_failed:
                 raise MaxAPIError("Не удалось проверить замены для MAX")
+            legacy_text = registry.max_reminder_uses_legacy_text(reminder_id, event_iso, max_chat_id)
             if cancel_pending:
                 desired_parts = []
-            elif registry.max_reminder_uses_legacy_text(reminder_id, event_iso, max_chat_id):
-                max_text = group_text
+            elif legacy_text:
+                # Preserve the old label layout while an old cursor is unfinished.
+                max_text = _render_group_reminder(
+                    group_template, reminder, service, assignments, contacts_by_name,
+                    date_text, display_names,
+                    **{**render_options, "visible_task_labels": None},
+                )
                 max_date = date_text
                 if range_text:
                     start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
@@ -2582,61 +2609,12 @@ async def _process_service_reminder(
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = message_parts(max_text)
             else:
-                max_date = date_text
-                task = reminder.get("task")
-                if range_text:
-                    start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
-                    max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
-                    range_task = range_snapshot[1]
-                    max_assignments = "\n".join(
-                        f"• {range_task}: {line.removeprefix('• ')}"
-                        for line in range_text.splitlines()
-                    )
-                else:
-                    scoped = {task: assignments[task]} if _reminder_task_names(reminder, assignments) else assignments
-                    max_assignments = format_task_assignments(
-                        scoped, contacts_by_name,
-                        display_names=display_names, service_id=service["id"],
-                        assignment_date=max_date,
-                    )
-                max_text = _render_group_reminder(
-                    group_template, reminder, service, assignments, contacts_by_name,
-                    max_date, display_names,
-                    **{**render_options, "task_assignments_text": max_assignments,
-                       "assignment_fields": AssignmentFields(week=field_values.dated_week, services=field_values.dated_services)},
-                )
-                if max_assignments not in max_text:
-                    if field_values.coverage and range_text:
-                        missing = _range_group_assignment_text(
-                            registry, service_id, event_date, range_snapshot, contacts_by_name,
-                            display_names, covered=field_values.coverage,
-                        )
-                        max_assignments = "\n".join(
-                            f"• {range_task}: {line.removeprefix('• ')}" for line in missing.splitlines()
-                        )
-                    elif field_values.coverage:
-                        missing = {}
-                        for name, info in scoped.items():
-                            if task_is_informational(info):
-                                continue
-                            people = task_assignment_names(info)
-                            absent = [person for person in people if
-                                      (service_id, name, person, event_date, event_date) not in field_values.coverage]
-                            if absent or not people:
-                                missing[name] = absent
-                        max_assignments = format_task_assignments(
-                            missing, contacts_by_name, display_names=display_names,
-                            service_id=service_id, assignment_date=max_date,
-                        ) if missing else ""
-                    if max_assignments:
-                        max_text += "\n\n" + max_assignments
-                if max_date not in max_text:
-                    max_text = f"🗓 {max_date}\n\n{max_text}"
-                desired_parts = reminder_message_parts(max_text)
+                desired_parts = reminder_message_parts(group_text)
             if current_max_reminder():
                 parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
+                    grouped_text=not legacy_text,
                 )
                 if client is None:
                     raise MaxAPIError("Доставка в MAX не настроена")
@@ -3303,7 +3281,7 @@ async def _prepare_service_test_previews(
         rendered_assignment_names,
         contacts_by_name,
         display_names=registry.service_display_names(service["id"]),
-        service_id=service["id"],
+        service_id=service["id"], visible_task_labels=group_task_labels(registry, service["id"]),
     )
     effective_group_template = (
         service["group_template"]

@@ -53,11 +53,11 @@ def resolve_assignment_fields(
     *, source_sunday: str | None = None,
 ) -> AssignmentFields:
     from .event_notes import source_sunday_for_event, validate_event_sunday
-    from .presentation import display_name, person_label, task_emoji
+    from .presentation import display_name, person_label, group_task_labels, format_assignment_group
     from .schedule_plan import WEEKDAYS, _effective_plan_assignments
     from .excel_parser import is_informational_name
     from .service_registry import task_token
-    from .services import sort_tasks_for_display
+    from .services import normalized_name, sort_tasks_for_display
 
     fields = [name for _, name, _, _ in Formatter().parse(template) if name]
     references = {
@@ -184,8 +184,9 @@ def resolve_assignment_fields(
             for task_name, keys in tasks.items()
             for key in keys
         }
-        dated_lines = []
-        lines = []
+        visible_labels = group_task_labels(registry, source_id)
+        groups = {}
+        dated_groups = {}
         rows = []
         for day, tasks in sorted(assignments.items()):
             for name, keys in sort_tasks_for_display(
@@ -200,7 +201,6 @@ def resolve_assignment_fields(
                     kinds = [record in fixed_records]
                     if kinds[0] and record in flexible_records:
                         kinds.append(False)
-                    undated_added = False
                     for is_fixed in kinds:
                         window = windows.get(name)
                         if day < cutoff and not (
@@ -220,22 +220,27 @@ def resolve_assignment_fields(
                                 f" — {start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
                                 f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
                             )
-                            day_label = dated_label if own else ""
+                            day_label = dated_label
                         else:
                             dated_label = f" — {day:%d.%m.%Y}"
                             day_label = (
                                 f" — {day:%d.%m}"
-                                if own and day.isoformat() != sunday else ""
+                                if day != event_day else ""
                             )
-                        if own or (day >= cutoff and not undated_added):
-                            undated_added = True
-                            lines.append(f"{task_emoji(name)} {name}{day_label} — {label}")
+                        groups.setdefault((name, day_label), []).append(label)
                         first, last = (start, end) if window and not is_fixed else (day, day)
                         result.coverage.add((source_id, name, (person or {}).get("name") or key, first, last))
-                        dated_lines.append(f"{task_emoji(name)} {name}{dated_label} — {label}")
+                        dated_groups.setdefault((name, dated_label), []).append(label)
                         rows.append((day.isoformat(), name, key, label, day_label, dated_label))
-        value = "\n".join(lines), "\n".join(dated_lines)
-        states.append((cache_key, "approved", tuple(rows)))
+        def render_groups(values):
+            return "\n\n".join(
+                format_assignment_group(name, labels,
+                                        show_label=normalized_name(name) in visible_labels,
+                                        date_label=day_label, compact=True)
+                for (name, day_label), labels in values.items()
+            )
+        value = render_groups(groups), render_groups(dated_groups)
+        states.append((cache_key, "approved", tuple(rows), tuple(sorted(visible_labels))))
         cache[cache_key] = value
         return value
 

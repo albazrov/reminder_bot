@@ -219,7 +219,8 @@ class ServicePreviewTest(unittest.TestCase):
                 "Напоминание о служении «Звук» в воскресенье 25.10.2026:",
                 result["text"],
             )
-            self.assertIn("Микшер", result["text"])
+            self.assertNotIn("Микшер", result["text"])
+            self.assertIn("Алексей", result["text"])
 
     def test_group_reminder_preview_uses_reminder_body_when_set(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -546,7 +547,8 @@ class ServicePreviewTest(unittest.TestCase):
 
             self.assertIn("Звук", preview["group_text"])
             group_text = plain_text(preview["group_text"])
-            self.assertIn("🎚️ Микшер\n• Алексей", group_text)
+            self.assertNotIn("Микшер", group_text)
+            self.assertIn("• Алексей", group_text)
             self.assertNotIn("12345", group_text)
             self.assertIn(
                 '<a href="tg://user?id=12345">Алексей</a>',
@@ -608,7 +610,8 @@ class ServicePreviewTest(unittest.TestCase):
 
             preview = asyncio.run(run())
 
-            self.assertIn("Микшер", preview["group_text"])
+            self.assertNotIn("Микшер", preview["group_text"])
+            self.assertIn("Алексей", preview["group_text"])
             self.assertNotIn("Праздник", preview["group_text"])
             self.assertEqual(
                 [item["task"] for item in preview["personal_messages"]],

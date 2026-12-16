@@ -124,6 +124,24 @@ def format_task_responsibles(
     )
 
 
+def group_task_labels(registry, service_id: str) -> set[str]:
+    """Live task visibility shared by group previews and both transports."""
+    return {normalized_name(name) for task in registry.list_service_tasks(service_id)
+            if task.get("show_schedule_label")
+            for name in (task["name"], *task.get("aliases", ()))}
+
+
+def format_assignment_group(task: str, names: list[str], *, show_label: bool,
+                            date_label: str = "", compact: bool = False) -> str:
+    heading = f"{task_emoji(task)} {task}" if show_label else ""
+    heading += date_label if heading else date_label.removeprefix(" — ")
+    if compact and len(names) == 1:
+        return f"{heading} — {names[0]}" if heading else names[0]
+    lines = [heading] if heading else []
+    lines.extend(f"• {name}" for name in names)
+    return "\n".join(lines)
+
+
 def format_task_assignments(
     assignments: dict[str, dict[str, Any] | list[str]],
     contacts: dict[tuple[str, str], dict] | None = None,

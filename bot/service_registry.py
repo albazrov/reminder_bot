@@ -2297,7 +2297,7 @@ class ServiceRegistry:
     def set_service_task_schedule_label(
         self, actor_id: int, service_id: str, task: str, show: bool,
     ) -> None:
-        """Настраивает подпись задачи в графике и заголовке личного напоминания."""
+        """Подпись задачи в графике, групповых и заголовке личного напоминания."""
         _validate_positive_id(actor_id, "actor_id")
         if not isinstance(show, bool):
             raise ValueError("Для подписи задачи выберите «да» или «нет».")
@@ -5528,7 +5528,7 @@ class ServiceRegistry:
 
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
-        run_date: date, ordinary_only: bool, last_day: date | None = None,
+        run_date: date, ordinary_only: bool, last_day: date | None = None, grouped_text: bool = False,
     ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
@@ -5594,6 +5594,21 @@ class ServiceRegistry:
                     retained += 1
                 if str(retained) in saved_removals:
                     retained += 1
+            if grouped_text and parts:
+                # Identical names under different headings have different meaning.
+                # A line Counter cannot detect task/day swaps in a grouped message.
+                # Keep the accepted cursor and publish a complete current version.
+                updates = reminder_message_parts(
+                    "Уточнение к напоминанию. Актуальный текст:\n\n" + "\n\n".join(parts)
+                )
+                combined = saved_parts[:retained] + updates
+                removals = {index: lines for index, lines in saved_removals.items() if int(index) < retained}
+                connection.execute(
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json=?, generation=? "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                    (json.dumps(combined, ensure_ascii=False), version, json.dumps(removals), generation, *key),
+                )
+                return combined, next_part, generation
             confirmed = saved_parts[:retained]
             acknowledged: Counter[str] = Counter()
             acknowledged_order = []
