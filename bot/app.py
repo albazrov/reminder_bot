@@ -2366,6 +2366,18 @@ async def _process_service_reminder(
         return (
             current_group("max_chat_id", max_chat_id)
             and datetime.now(tz).date() <= last_max_day
+            and current_max_render()
+        )
+
+    def current_max_render() -> bool:
+        # An accepted POST still counts when only eligibility was disabled.
+        # Changed visible content must instead stay pending for reconciliation.
+        current = registry.get_group_reminder(reminder_id)
+        current_service = registry.get_service(service_id)
+        return bool(
+            current and current_service
+            and all(current.get(field) == reminder.get(field) for field in ("task", "task_day"))
+            and registry.resolve_group_text(current, current_service) == rule_template
             and all(current_approval())
             and (
                 cancel_pending or "{informational_notes" not in group_template
@@ -2717,10 +2729,18 @@ async def _process_service_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
                     grouped_text=layout == 2,
+                    cancellation=cancel_pending,
                 )
                 if client is None:
                     raise MaxAPIError("Доставка в MAX не настроена")
                 if generation is not None:
+                    if next_part == len(parts) and current_max_reminder():
+                        # The last accepted POST was retained for fresh rendering.
+                        # Its version is still current: finish without reposting it.
+                        registry.advance_max_group_reminder(
+                            reminder_id, event_iso, max_chat_id, next_part,
+                            generation=generation, complete=True, cancellation=cancel_pending,
+                        )
                     for index in range(next_part, len(parts)):
                         if not await client.send_message(
                             max_chat_id, parts[index],
@@ -2732,9 +2752,16 @@ async def _process_service_reminder(
                         # MAX мог принять сообщение, пока правило редактировали.
                         for attempt in range(3):
                             try:
+                                complete = index == len(parts) - 1
+                                if complete:
+                                    try:
+                                        complete = current_max_render()
+                                    except Exception:
+                                        debug_logger.exception("Не удалось подтвердить актуальность принятой части MAX")
+                                        complete = False
                                 advanced = registry.advance_max_group_reminder(
                                     reminder_id, event_iso, max_chat_id, index,
-                                    generation=generation, complete=index == len(parts) - 1,
+                                    generation=generation, complete=complete, cancellation=cancel_pending,
                                 )
                                 break
                             except sqlite3.OperationalError:

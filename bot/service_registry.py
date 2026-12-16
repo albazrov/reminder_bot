@@ -5537,6 +5537,7 @@ class ServiceRegistry:
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
         run_date: date, ordinary_only: bool, last_day: date | None = None, grouped_text: bool = False,
+        cancellation: bool = False,
     ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
@@ -5679,11 +5680,12 @@ class ServiceRegistry:
                 connection.execute(
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
                 )
-                connection.execute(
-                    "INSERT OR IGNORE INTO group_reminder_deliveries "
-                    "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
-                    (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
-                )
+                if not cancellation:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO group_reminder_deliveries "
+                        "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
+                        (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
+                    )
                 return [], 0, None
             parts = saved_parts[:next_part] + pending
             connection.execute(
@@ -5696,6 +5698,7 @@ class ServiceRegistry:
     def advance_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, index: int, *,
         generation: str, complete: bool,
+        cancellation: bool = False,
     ) -> bool:
         with self._connection() as connection:
             key = (reminder_id, event_date, chat_id, generation, index)
@@ -5704,11 +5707,12 @@ class ServiceRegistry:
                 deleted = connection.execute("DELETE FROM max_group_reminder_parts " + match, key)
                 if not deleted.rowcount:
                     return False
-                connection.execute(
-                    "INSERT OR IGNORE INTO group_reminder_deliveries "
-                    "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
-                    (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
-                )
+                if not cancellation:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO group_reminder_deliveries "
+                        "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
+                        (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
+                    )
                 return True
             return bool(connection.execute(
                 "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,

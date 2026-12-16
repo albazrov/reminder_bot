@@ -726,7 +726,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         bot, _, _ = self.process(reminder_id, None, {"звук": ["Иван"]})
         session.request.assert_called_once()
         self.assertIn("Больше не актуально:\nспевка — Анна", session.request.call_args.kwargs["json"]["text"])
-        self.assertTrue(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
+        self.assertFalse(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
         bot.send_message.assert_not_called()
 
     def test_legacy_max_retry_finishes_with_original_parts(self):
@@ -874,6 +874,62 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertNotIn("Pending message", text)
         self.assertNotIn("Продолжайте диалог", text)
         self.assertFalse(self.registry.pending_max_group_reminders())
+        self.assertFalse(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+        self.registry.update_group_reminder(SUPER, reminder, body="Restored current text")
+        self.process(reminder, SUNDAY, {"звук": ["A"]}, today=SUNDAY)
+        self.assertEqual(session.request.call_args.kwargs["json"]["text"], "Restored current text")
+        self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+
+    def test_cancel_after_retraction_without_remaining_parts_does_not_record_delivery(self):
+        reminder = self.reminder(None)
+        key = reminder, SUNDAY.isoformat(), -9001
+        def prepare(parts, cancellation=False):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=SUNDAY, ordinary_only=False, cancellation=cancellation,
+            )
+        _, _, generation = prepare(["A", "B"])
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+        parts, cursor, generation = prepare(["B"])
+        self.assertIn("Больше не актуально:\nA", parts[cursor])
+        self.registry.advance_max_group_reminder(*key, cursor, generation=generation, complete=False)
+        self.assertEqual(prepare([], cancellation=True), ([], 0, None))
+        self.assertFalse(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+        self.assertFalse(self.registry.max_group_reminder_pending(*key))
+        _, _, generation = prepare(["Restored"])
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=True)
+        self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+
+    def test_label_change_during_final_post_keeps_receipt_for_fresh_reconciliation(self):
+        from tests.test_max_api import mock_max
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                client, session, response = mock_max()
+                self.registry.max_client = client
+                if not self.registry.get_service("sound").get("max_chat_id"):
+                    self.registry.redeem_max_link_code(
+                        self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+                    )
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", True)
+                reminder = self.reminder(None)
+                async def change_after_post():
+                    self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", False)
+                    return {"message": {"body": {"mid": "accepted"}}}
+                response.json.side_effect = change_after_post
+                self.process(reminder, SUNDAY, {"звук": ["A"]}, today=SUNDAY)
+                session.request.assert_called_once()
+                self.assertTrue(self.registry.pending_max_group_reminders())
+                self.assertFalse(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+                response.json.side_effect = None
+                if restore:
+                    self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", True)
+                self.process(reminder, None, {"звук": ["A"]}, today=SUNDAY)
+                self.assertEqual(session.request.call_count, 1 if restore else 2)
+                if not restore:
+                    self.assertIn("Актуальный текст", session.request.call_args.kwargs["json"]["text"])
+                    self.assertNotIn("звук", session.request.call_args.kwargs["json"]["text"])
+                self.assertFalse(self.registry.pending_max_group_reminders())
+                self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+                self.registry.update_group_reminder(SUPER, reminder, enabled=False)
 
     def test_manual_max_queue_rejects_empty_text_without_dialog_fallback(self):
         before = self.registry.pending_max_messages()
@@ -881,6 +937,33 @@ class TaskDayProcessingTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "пуст"):
                 self.registry.queue_manual_max_reminder("sound", -9001, "empty", text)
         self.assertEqual(self.registry.pending_max_messages(), before)
+
+    def test_final_receipt_rechecks_render_after_a_database_retry(self):
+        from tests.test_max_api import mock_max
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder = self.reminder(None)
+        advance = self.registry.advance_max_group_reminder
+        attempts = 0
+        def lock_then_change_label(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "звук", False)
+                raise sqlite3.OperationalError("locked")
+            return advance(*args, **kwargs)
+        with patch.object(self.registry, "advance_max_group_reminder", side_effect=lock_then_change_label):
+            self.process(reminder, SUNDAY, {"звук": ["A"]}, today=SUNDAY)
+        session.request.assert_called_once()
+        self.assertTrue(self.registry.pending_max_group_reminders())
+        self.assertFalse(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+        self.process(reminder, None, {"звук": ["A"]}, today=SUNDAY)
+        self.assertEqual(session.request.call_count, 2)
+        self.assertIn("Актуальный текст", session.request.call_args.kwargs["json"]["text"])
+        self.assertFalse(self.registry.pending_max_group_reminders())
 
     def test_max_retry_is_removed_when_task_is_excluded_from_period(self):
         from tests.test_max_api import mock_max
@@ -1179,6 +1262,14 @@ class TaskDayProcessingTest(unittest.TestCase):
         session.request.assert_called_once()
         bot.send_message.assert_awaited_once()
         self.assertEqual(sends, [("telegram", -20002), ("max", -9001)])
+        self.assertFalse(self.registry.is_group_reminder_delivered(
+            reminder_id, WEDNESDAY.isoformat(), "max:-9001",
+        ))
+        self.assertTrue(self.registry.pending_max_group_reminders())
+        with patch.object(app, "_approved_assignments_state", side_effect=lambda *args: current):
+            retry, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+        retry.send_message.assert_not_awaited()
+        session.request.assert_called_once()
         self.assertTrue(self.registry.is_group_reminder_delivered(
             reminder_id, WEDNESDAY.isoformat(), "max:-9001",
         ))
@@ -1253,9 +1344,19 @@ class TaskDayProcessingTest(unittest.TestCase):
                 session.request.assert_called_once()
                 bot.send_message.assert_awaited_once()
                 self.assertEqual(sends, [("telegram", -20002), ("max", -9001)])
-                self.assertTrue(self.registry.is_group_reminder_delivered(
+                self.assertEqual(self.registry.is_group_reminder_delivered(
                     reminder_id, WEDNESDAY.isoformat(), "max:-9001",
-                ))
+                ), setting != "template")
+                if setting == "template":
+                    self.assertTrue(self.registry.pending_max_group_reminders())
+                    response.json.side_effect = None
+                    retry, _, _ = self.process(reminder_id, None, {"спевка": ["Елисей"]})
+                    retry.send_message.assert_not_awaited()
+                    self.assertIn("Новый текст", session.request.call_args.kwargs["json"]["text"])
+                    self.assertFalse(self.registry.pending_max_group_reminders())
+                    self.assertTrue(self.registry.is_group_reminder_delivered(
+                        reminder_id, WEDNESDAY.isoformat(), "max:-9001",
+                    ))
                 self.assertTrue(self.registry.is_group_reminder_delivered(
                     reminder_id, WEDNESDAY.isoformat(), "group:-20002",
                 ))
