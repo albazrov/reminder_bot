@@ -2927,6 +2927,72 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
+    async def show_member_together(message, actor_id, service_id, *,
+                                   selection=None, page=0, notice=None):
+        registry = service_registry()
+        card = pending_inputs[actor_id]["member_card"]
+        token, name = card["token"], card["name"]
+        service = service_by_id(registry, service_id)
+        path = f"🤝 {service_label(service)} › Состав › {name} › Вместе"
+        peer = registry.member_together(service_id, name)
+        rows = []
+        lines = [path]
+        if notice:
+            lines += [notice]
+        if selection is not None:
+            if selection == "services":
+                choices = [(item["id"], service_label(item))
+                           for item in registry.list_services()
+                           if item["enabled"] and is_service_admin(actor_id, item["id"])]
+                lines += ["Выберите служение."]
+            else:
+                if not is_service_admin(actor_id, selection):
+                    raise PermissionError("Нет прав на выбранное служение.")
+                choices = [(item["name"], item["name"])
+                           for item in registry.list_service_members(selection)
+                           if (selection, item["name"]) != (service_id, name)]
+                lines += [f"Выберите участника: {service_label(service_by_id(registry, selection))}."]
+            page = max(0, min(page, max(0, (len(choices) - 1) // 5)))
+            nonce = secrets.token_hex(2)
+            card["pair_choices"] = (nonce, selection, choices)
+            card.pop("pair_confirm", None)
+            for i in range(page * 5, min(len(choices), page * 5 + 5)):
+                rows.append([member_button(choices[i][1], "pairchoose", service_id,
+                                           token, f"{nonce}.{i}")])
+            nav = []
+            if page:
+                nav.append(member_button("⬅️ Назад", "pairpage", service_id,
+                                         token, f"{nonce}.{page - 1}"))
+            if (page + 1) * 5 < len(choices):
+                nav.append(member_button("Далее ➡️", "pairpage", service_id,
+                                         token, f"{nonce}.{page + 1}"))
+            if nav:
+                rows.append(nav)
+            if not choices:
+                lines += ["Нет доступных участников."]
+            rows.append([member_button("⬅️ К настройке пары", "pair", service_id, token)])
+        else:
+            card.pop("pair_choices", None)
+            card.pop("pair_confirm", None)
+            if peer:
+                peer_service = service_by_id(registry, peer["service_id"])
+                peer_label = service_label(peer_service) if peer_service else "служение недоступно"
+                lines += [f"В один день: {peer['name']} — {peer_label}."]
+                rows.append([
+                    member_button("Изменить участника", "pairservices", service_id, token),
+                    member_button("Удалить связь", "pairdelete", service_id, token),
+                ])
+            else:
+                lines += ["Совместное служение не настроено.",
+                          "Выберите участника своего или другого служения."]
+                rows.append([member_button("Выбрать служение", "pairservices", service_id, token)])
+            rows.append([member_button("⬅️ К участнику", "card", service_id, token),
+                         member_button("? Справка", "pairhelp", service_id, token)])
+        await _send_dialog(message, "\n".join(lines),
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                           _dialog_keep_rows=True,
+                           _dialog_keyboard_limit=sum(len(row) for row in rows), _dialog_add_button_icons=False, parse_mode=None)
+
     async def show_member_card(
         message: Message, actor_id: int, service_id: str, name: str,
         notice: str | None = None,
@@ -2965,7 +3031,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         else:
             origin = "⚠️ нет в «Списках»"
         lines = [
-            f"👤 {name} · {service_label(service)}",
+            f"👤 {service_label(service)} › Состав › {name}",
             "",
             "Telegram: " + (
                 (f"@{username}" if username else f"ID {telegram_id}")
@@ -2993,6 +3059,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             ),
         ]
+        peer = registry.member_together(service_id, name)
+        lines.append("🤝 Вместе: " + (
+            f"{peer['name']} — {next((service_label(s) for s in registry.list_services() if s['id'] == peer['service_id']), 'служение недоступно')}"
+            if peer else "не настроено"
+        ))
         if len(tasks) > 1:
             lines.append("🔗 В одну неделю: " + member_week_label(
                 registry, service_id, (member or {}).get("week_tasks"), tasks,
@@ -3008,15 +3079,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         rows = [
-            [member_button(
-                "🔄 Изменить Telegram" if telegram_id else "🔗 Привязать Telegram",
-                "bind", service_id, token,
-            )],
-            [member_button("✏️ Короткое имя", "short", service_id, token)],
+            [member_button("🔄 Telegram", "bind", service_id, token),
+             member_button("✏️ Имя", "short", service_id, token)],
         ]
+        actions = []
         if registry.list_service_tasks(service_id):
-            # У служения без задач все в нём — выбирать нечего.
-            rows.append([member_button("📝 Задачи", "tasks", service_id, token)])
+            actions.append(member_button("📝 Задачи", "tasks", service_id, token))
+        if member is not None:
+            actions.append(member_button("🤝 Вместе", "pair", service_id, token))
+        if actions:
+            rows.append(actions)
         if member is not None:
             rows.append([
                 member_button("📅 Свой день", "day", service_id, token),
@@ -3031,11 +3103,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             rows.append([
                 member_button("🗑 Удалить из состава", "del", service_id, token)
             ])
-        rows.append([member_button("⬅️ К составу", "back", service_id, token)])
+        rows.append([member_button("⬅️ К составу", "back", service_id, token),
+                     member_button("? Справка", "help", service_id, token)])
         await _send_dialog(
             message, "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
+            _dialog_keyboard_limit=sum(len(row) for row in rows), _dialog_add_button_icons=False,
             parse_mode=None,
         )
 
@@ -3124,9 +3198,86 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         name = card["name"]
         message = callback.message
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+        source = getattr(message, "message_id", None)
+        if (isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
         try:
             await clean_previous_menu(message, debug)
-            if action == "card":
+            if (member_card_state(actor_id, service_id, token) is not card
+                    or (nav_state.get(actor_id) or {}).get("screen") != screen):
+                await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                return
+            if action in ("pair", "pairservices"):
+                await show_member_together(message, actor_id, service_id,
+                                           selection="services" if action == "pairservices" else None)
+            elif action in ("help", "pairhelp"):
+                await _send_dialog(
+                    message, f"ℹ️ {service_label(service_by_id(registry, service_id))} › Состав › {name} › Справка\n\n"
+                    "«Имя» меняет короткое имя участника. «Telegram» меняет привязку аккаунта. "
+                    "«Вместе» связывает назначения двух участников в один день. "
+                    "Неответивший следует датам второго. При несовместимых ответах "
+                    "пара для графика не подтверждается: показывается уведомление, "
+                    "ответ администратора не требуется. «Свой день» и месячный лимит сохраняются.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        member_button("⬅️ К участнику", "card", service_id, token),
+                    ]]), parse_mode=None,
+                )
+            elif action in ("pairchoose", "pairpage"):
+                choices = card.get("pair_choices")
+                nonce, _, index = (arg or "").partition(".")
+                if not choices or choices[0] != nonce or not index.isdigit():
+                    raise ValueError("Этот выбор уже устарел. Откройте настройку пары заново.")
+                _, selection, values = choices
+                if action == "pairpage":
+                    await show_member_together(message, actor_id, service_id,
+                                               selection=selection, page=int(index))
+                elif int(index) >= len(values):
+                    raise ValueError("Этот выбор уже устарел.")
+                elif selection == "services":
+                    await show_member_together(message, actor_id, service_id,
+                                               selection=values[int(index)][0])
+                else:
+                    if not is_service_admin(actor_id, selection):
+                        raise PermissionError("Нет прав на выбранное служение.")
+                    peer_name = values[int(index)][0]
+                    confirm = secrets.token_hex(2)
+                    card["pair_confirm"] = (confirm, selection, peer_name,
+                                               registry.member_together(service_id, name))
+                    card.pop("pair_choices", None)
+                    await _send_dialog(
+                        message, f"🤝 {service_label(service_by_id(registry, service_id))} › Состав › {name} › Вместе\n"
+                        f"Связать назначения в один день?\n\n{name} — {service_label(service_by_id(registry, service_id))}\n"
+                        f"{peer_name} — {service_label(service_by_id(registry, selection))}",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                            [member_button("✅ Связать", "pairset", service_id, token, confirm)],
+                            [member_button("⬅️ К выбору участника", "pairservices", service_id, token)],
+                        ]), parse_mode=None,
+                    )
+            elif action == "pairdelete":
+                peer = registry.member_together(service_id, name)
+                if not peer:
+                    raise ValueError("Связь уже удалена.")
+                confirm = secrets.token_hex(2)
+                card["pair_confirm"] = (confirm, None, None, peer)
+                await _send_dialog(
+                    message, f"🤝 {service_label(service_by_id(registry, service_id))} › Состав › {name} › Вместе\nУдалить связь? Сохранённые назначения останутся.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [member_button("✅ Удалить связь", "pairset", service_id, token, confirm)],
+                        [member_button("⬅️ К настройке пары", "pair", service_id, token)],
+                    ]), parse_mode=None,
+                )
+            elif action == "pairset":
+                confirm = card.get("pair_confirm")
+                if not confirm or confirm[0] != arg or confirm[3] != registry.member_together(service_id, name):
+                    raise ValueError("Настройка изменилась. Откройте пару заново.")
+                registry.set_member_together(
+                    actor_id, service_id, name, confirm[1], confirm[2], expected_peer=confirm[3],
+                )
+                await show_member_card(message, actor_id, service_id, name, "✅ Настройка пары сохранена.")
+            elif action == "card":
                 await show_member_card(message, actor_id, service_id, name)
             elif action == "back":
                 pending_inputs[actor_id].pop("member_card", None)
@@ -7478,7 +7629,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
         registry = service_registry()
         summary = await asyncio.to_thread(
-            schedule_plan.plan_summary, registry, plan, run
+            schedule_plan.plan_summary, registry, plan, run,
+            draft=plan.get("approved") is None or bool(plan.get("dirty")),
         )
         text = schedule_plan.plan_text(
             service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
@@ -10523,14 +10675,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 "нового участника"
                             )
                         else:
-                            plan = await schedule_plan.build_draft(
-                                registry, run,
-                                getattr(
-                                    context, "load_upcoming_service_events", None
-                                ),
-                                debug,
-                            )
-                            notice += "\n🔄 График пересчитан"
+                            try:
+                                plan = await schedule_plan.build_draft(
+                                    registry, run,
+                                    getattr(context, "load_upcoming_service_events", None),
+                                    debug,
+                                )
+                            except StaleDraftRefresh:
+                                notice += (
+                                    "\n⚠️ Участник добавлен, но ответы или настройки изменились "
+                                    "во время расчёта. Прежний график сохранён. "
+                                    "Нажмите «🔄 Пересчитать», чтобы учесть нового участника."
+                                )
+                            else:
+                                notice += "\n🔄 График пересчитан"
                 if run is not None and run["status"] == "closed" and (
                     plan is not None
                 ):

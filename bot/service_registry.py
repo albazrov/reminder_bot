@@ -828,6 +828,24 @@ class ServiceRegistry:
                     PRIMARY KEY (service_id, name)
                 );
 
+                CREATE TABLE IF NOT EXISTS member_together (
+                    service_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    peer_service_id TEXT NOT NULL,
+                    peer_name TEXT NOT NULL,
+                    created_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (service_id, name),
+                    UNIQUE (peer_service_id, peer_name),
+                    CHECK (service_id != peer_service_id OR name != peer_name),
+                    FOREIGN KEY (service_id, name)
+                        REFERENCES service_members(service_id, name)
+                        ON DELETE CASCADE ON UPDATE CASCADE,
+                    FOREIGN KEY (peer_service_id, peer_name)
+                        REFERENCES service_members(service_id, name)
+                        ON DELETE CASCADE ON UPDATE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS service_display_names (
                     service_id TEXT NOT NULL REFERENCES services(id)
                         ON DELETE CASCADE,
@@ -1262,6 +1280,7 @@ class ServiceRegistry:
                 ("readiness_runs", "result_sent", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "closed_announced",
                  "INTEGER NOT NULL DEFAULT 0"),
+                ("readiness_answers", "username_seen_at", "TEXT"),
                 ("readiness_runs", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("readiness_runs", "reverse_poll",
                  "INTEGER NOT NULL DEFAULT 0"),
@@ -4441,12 +4460,12 @@ class ServiceRegistry:
                 "WHERE username = :name "
                 # Ответ на опрос не в счёт, если позже бот видел у этого
                 # ID другой username (человек сменил его).
-                "UNION ALL SELECT telegram_id, answered_at FROM "
+                "UNION ALL SELECT telegram_id, COALESCE(username_seen_at, answered_at) FROM "
                 "readiness_answers AS answer WHERE lower(username) = :name "
                 "AND NOT EXISTS (SELECT 1 FROM seen_usernames AS seen "
                 "WHERE seen.telegram_id = answer.telegram_id "
                 "AND seen.username != :name "
-                "AND seen.seen_at > answer.answered_at)"
+                "AND seen.seen_at > COALESCE(answer.username_seen_at, answer.answered_at))"
                 ") ORDER BY seen DESC LIMIT 1",
                 {"name": username},
             ).fetchone()
@@ -6829,6 +6848,127 @@ class ServiceRegistry:
                 {"name": name, "month_min": low, "month_max": high},
             )
 
+    def member_together(self, service_id: str, name: str) -> dict | None:
+        """Одна общая пара; обе карточки читают симметричные записи."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT peer_service_id AS service_id, peer_name AS name "
+                "FROM member_together WHERE service_id = ? AND name = ?",
+                (service_id, name),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_member_together(self, service_id: str) -> list[dict]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT name, peer_service_id, peer_name FROM member_together "
+                "WHERE service_id = ? ORDER BY name", (service_id,),
+            )]
+
+    def together_revision(self, service_id: str, month: str, *, connection=None) -> str | None:
+        """Снимок входов связанной группы: защищает сохранение от гонок."""
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            if connection is None:
+                db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM member_together WHERE service_id=?", (service_id,)).fetchone():
+                return None
+            services, pending, values = set(), [service_id], []
+            while pending:
+                current = pending.pop()
+                if current in services:
+                    continue
+                services.add(current)
+                rows = db.execute("SELECT * FROM member_together WHERE service_id=? ORDER BY name", (current,)).fetchall()
+                values.append(["pairs", current, [dict(row) for row in rows]])
+                pending += [row["peer_service_id"] for row in rows]
+            for current in sorted(services):
+                for table in ("services", "service_members", "service_tasks", "service_task_dependencies", "readiness_settings",
+                              "responsible_contacts", "service_replacements"):
+                    field = "id" if table == "services" else "service_id"
+                    rows = db.execute(f"SELECT * FROM {table} WHERE {field}=? ORDER BY rowid", (current,)).fetchall()
+                    values.append([table, current, [dict(row) for row in rows]])
+                rows = db.execute("SELECT * FROM readiness_runs WHERE service_id=? AND month=?", (current, month)).fetchall()
+                values.append(["runs", current, [dict(row) for row in rows]])
+                for row in rows:
+                    answers = db.execute(
+                        "SELECT run_id, telegram_id, username, full_name, dates_json, answered_at "
+                        "FROM readiness_answers WHERE run_id=? ORDER BY telegram_id", (row["id"],),
+                    ).fetchall()
+                    values.append(["answers", row["id"], [dict(a) for a in answers]])
+                plans = db.execute(
+                    "SELECT service_id, month, edited, approved_at, updated_at FROM schedule_plans "
+                    "WHERE service_id=? AND (month < ? OR (month=? AND (edited=1 OR approved_json IS NOT NULL))) "
+                    "ORDER BY month", (current, month, month),
+                ).fetchall()
+                values.append(["plans", current, [dict(row) for row in plans]])
+            return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def set_member_together(
+        self, actor_id: int, service_id: str, name: str,
+        peer_service_id: str | None = None, peer_name: str | None = None,
+        *, expected_peer=_UNSET,
+    ) -> None:
+        """Атомарно заменить/удалить пару с проверкой прав на оба служения."""
+        _validate_positive_id(actor_id, "actor_id")
+        if (peer_service_id is None) != (peer_name is None):
+            raise ValueError("Выберите служение и участника.")
+        if (service_id, name) == (peer_service_id, peer_name):
+            raise ValueError("Выберите другого участника.")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(connection, actor_id, service_id)
+            if not connection.execute(
+                "SELECT 1 FROM service_members WHERE service_id = ? AND name = ?",
+                (service_id, name),
+            ).fetchone():
+                raise ValueError("Участник больше не входит в состав.")
+            old = connection.execute(
+                "SELECT peer_service_id, peer_name FROM member_together "
+                "WHERE service_id = ? AND name = ?", (service_id, name),
+            ).fetchone()
+            actual_peer = ({"service_id": old["peer_service_id"], "name": old["peer_name"]}
+                           if old else None)
+            if expected_peer is not _UNSET and expected_peer != actual_peer:
+                raise ValueError("Настройка изменилась. Откройте пару заново.")
+            if old:
+                self._require_service_editor(connection, actor_id, old["peer_service_id"])
+            if peer_service_id is not None:
+                self._require_service_editor(connection, actor_id, peer_service_id)
+                if not connection.execute(
+                    "SELECT 1 FROM service_members m JOIN services s ON s.id=m.service_id "
+                    "WHERE m.service_id=? AND m.name=? AND s.archived=0 AND s.enabled=1",
+                    (peer_service_id, peer_name),
+                ).fetchone():
+                    raise ValueError("Выбранный участник или служение больше недоступны.")
+                ids = [row[0] for row in connection.execute(
+                    "SELECT telegram_id FROM service_members WHERE "
+                    "(service_id=? AND name=?) OR (service_id=? AND name=?)",
+                    (service_id, name, peer_service_id, peer_name),
+                )]
+                if len(ids) == 2 and ids[0] is not None and ids[0] == ids[1]:
+                    raise ValueError("Выберите другого человека, а не его запись в другом служении.")
+                occupied = connection.execute(
+                    "SELECT peer_service_id, peer_name FROM member_together "
+                    "WHERE service_id=? AND name=?", (peer_service_id, peer_name),
+                ).fetchone()
+                if occupied and tuple(occupied) != (service_id, name):
+                    raise ValueError("У выбранного участника уже настроена другая пара.")
+            connection.execute(
+                "DELETE FROM member_together WHERE (service_id=? AND name=?) "
+                "OR (peer_service_id=? AND peer_name=?)",
+                (service_id, name, service_id, name),
+            )
+            if peer_service_id is not None:
+                now = _utc_now()
+                connection.executemany(
+                    "INSERT INTO member_together VALUES (?, ?, ?, ?, ?, ?)",
+                    [(service_id, name, peer_service_id, peer_name, actor_id, now),
+                     (peer_service_id, peer_name, service_id, name, actor_id, now)],
+                )
+            self._audit(connection, actor_id, "member_together", service_id,
+                        {"name": name, "peer_service_id": peer_service_id,
+                         "peer_name": peer_name})
+
     def remove_service_member(
         self, actor_id: int, service_id: str, name: str,
     ) -> bool:
@@ -8813,12 +8953,19 @@ class ServiceRegistry:
         note: str | None = None,
         expected_updated_at=_UNSET,
         expected_people: list[dict] | None = None,
+        expected_together=_UNSET,
+        days: dict | None = None,
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection() as connection:
-            if expected_updated_at is not _UNSET:
+            if expected_updated_at is not _UNSET or expected_together is not _UNSET:
                 connection.execute("BEGIN IMMEDIATE")
+            if expected_together is not _UNSET and expected_together != self.together_revision(
+                service_id, month, connection=connection,
+            ):
+                raise StaleDraftRefresh("Настройка пары, ответы или связанный график изменились во время расчёта.")
+            if expected_updated_at is not _UNSET:
                 current = connection.execute(
                     "SELECT updated_at FROM schedule_plans WHERE service_id = ? AND month = ?",
                     (service_id, month),
@@ -8850,6 +8997,11 @@ class ServiceRegistry:
                     note, _utc_now(),
                 ),
             )
+            if days:
+                connection.execute(
+                    "UPDATE schedule_plans SET days_json=? WHERE service_id=? AND month=?",
+                    (json.dumps(days, ensure_ascii=False), service_id, month),
+                )
         return self.get_schedule_plan(service_id, month)
 
     def rename_plan_task(
@@ -9562,21 +9714,24 @@ class ServiceRegistry:
                     (run["id"], telegram_id),
                 )
                 return True
+            now = _utc_now()
             connection.execute(
                 """
                 INSERT INTO readiness_answers (
                     run_id, telegram_id, username, full_name, dates_json,
-                    answered_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    answered_at, username_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, telegram_id) DO UPDATE SET
                     username = excluded.username,
                     full_name = excluded.full_name,
                     dates_json = excluded.dates_json,
-                    answered_at = excluded.answered_at
+                    answered_at = CASE WHEN readiness_answers.dates_json != excluded.dates_json
+                        THEN excluded.answered_at ELSE readiness_answers.answered_at END,
+                    username_seen_at = excluded.username_seen_at
                 """,
                 (
                     run["id"], telegram_id, (username or "").lstrip("@"),
-                    full_name or "", json.dumps(sorted(dates)), _utc_now(),
+                    full_name or "", json.dumps(sorted(dates)), now, now,
                 ),
             )
         return True
