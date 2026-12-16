@@ -4021,6 +4021,19 @@ async def _run_locked(args: CliArgs) -> None:
                 next_run_time=datetime.now(tz),
             )
 
+            async def refresh_public_release_metadata():
+                try:
+                    await system_info.refresh_release_metadata(service_registry)
+                except Exception:
+                    # Missing public metadata must not delay bot startup/delivery.
+                    debug_logger.debug("Сведения GitHub о релизе пока недоступны", exc_info=True)
+
+            scheduler.add_job(
+                refresh_public_release_metadata, "interval", seconds=600,
+                id="system-public-release-metadata", replace_existing=True,
+                coalesce=True, max_instances=1, next_run_time=datetime.now(tz),
+            )
+
             async def scheduled_service_reminder(
                 service_id: str,
                 reminder_id: int,

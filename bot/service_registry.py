@@ -376,6 +376,14 @@ class ServiceRegistry:
                     PRIMARY KEY (environment, host, sha, installed_at)
                 );
 
+                CREATE TABLE IF NOT EXISTS system_release_metadata (
+                    sha TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (sha, branch)
+                );
+
                 CREATE TABLE IF NOT EXISTS super_admins (
                     telegram_id INTEGER PRIMARY KEY CHECK (telegram_id > 0),
                     created_at TEXT NOT NULL
@@ -6908,6 +6916,44 @@ class ServiceRegistry:
                 "ORDER BY installed_at DESC, observed_at DESC LIMIT 50)",
                 (environment, host, environment, host),
             )
+
+    def store_release_metadata(self, metadata: dict) -> None:
+        from .release_info import validate_release
+
+        if not isinstance(metadata, dict):
+            raise ValueError("Некорректные сведения о релизе.")
+        valid = validate_release(metadata, metadata.get("sha"), metadata.get("branch"))
+        if valid is None:
+            raise ValueError("Некорректные сведения о релизе.")
+        with self._connection(notify=False) as db:
+            db.execute(
+                "INSERT INTO system_release_metadata VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(sha, branch) DO UPDATE SET metadata_json=excluded.metadata_json, observed_at=excluded.observed_at",
+                (valid["sha"], valid["branch"], json.dumps(valid), _utc_now()),
+            )
+            db.execute(
+                "DELETE FROM system_release_metadata WHERE branch=? AND rowid NOT IN "
+                "(SELECT rowid FROM system_release_metadata WHERE branch=? ORDER BY observed_at DESC, rowid DESC LIMIT 50)",
+                (valid["branch"], valid["branch"]),
+            )
+
+    def release_metadata(self, sha: str | None, branch: str) -> dict | None:
+        from .release_info import validate_release
+
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or branch not in {"test", "main"}:
+            return None
+        with self._connection(notify=False) as db:
+            row = db.execute(
+                "SELECT metadata_json FROM system_release_metadata WHERE sha=? AND branch=?", (sha, branch),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            if not isinstance(row["metadata_json"], str) or len(row["metadata_json"]) > 4096:
+                return None
+            return validate_release(json.loads(row["metadata_json"]), sha, branch)
+        except (TypeError, ValueError):
+            return None
 
     def list_system_updates(self, environment: str, host: str, *, limit: int = 5) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:

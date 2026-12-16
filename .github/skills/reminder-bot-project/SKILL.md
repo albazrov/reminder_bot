@@ -918,11 +918,18 @@ Deployed environments:
 ### Roles, /start, and command menus
 
 - «ℹ️ О системе» is private-chat, super-admin-only, including forged callbacks.
-  Report the cached running build SHA, not a mutable on-disk checkout. Release
+  Use the cached running build SHA internally, not a mutable on-disk checkout. Release
   archives use git export-subst metadata; never guess a SHA from an ancestor
   repository or a dirty dev tree. Display confirmed local installation times
   and bounded host/environment-specific history, with explicit unknown values
-  for unavailable metadata. No tokens, credentials, network queries or sudo.
+  for unavailable metadata. Display merged PR and declared issue references as
+  safe inline links instead of hex identifiers, plus disk/RAM available/total
+  and node uptime (days/hours/minutes). Match metadata to the exact active SHA;
+  never substitute the repository's latest PR. Public GitHub metadata may be
+  fetched by a bounded background job without tokens and cached locally. UI
+  snapshots/refreshes remain local and never trigger network queries or sudo.
+  Missing/invalid metadata and unsupported statistics stay explicitly unknown.
+  Never display tokens or credentials.
   Refresh is informational and never triggers deployment/restart. Recheck
   permissions and screen ownership after asynchronous reads.
 

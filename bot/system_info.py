@@ -1,10 +1,13 @@
-"""Local diagnostics for the running process; no network or elevated commands."""
+"""Local UI diagnostics with separately refreshed public release metadata."""
 from __future__ import annotations
 
 import ast
+import asyncio
+import math
 import os
 import platform
 import re
+import shutil
 import socket
 import sqlite3
 import stat
@@ -14,6 +17,49 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _read_stat_file(path: Path, limit: int = 65536) -> str:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("Invalid statistics file")
+        raw = os.read(fd, limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Statistics file exceeds limit")
+        return raw.decode("ascii")
+    finally:
+        os.close(fd)
+
+
+def local_resources(project: Path, *, proc: Path = Path("/proc")) -> dict:
+    """Available capacity and node uptime; unsupported statistics stay unknown."""
+    result = dict(disk_total=None, disk_available=None, ram_total=None,
+                  ram_available=None, uptime_seconds=None)
+    try:
+        disk = shutil.disk_usage(project)
+        if disk.total > 0 and 0 <= disk.free <= disk.total:
+            result.update(disk_total=disk.total, disk_available=disk.free)
+    except (OSError, ValueError):
+        pass
+    try:
+        values = {name: int(number) * 1024 for name, number in re.findall(
+            r"^(MemTotal|MemAvailable):\s+([0-9]+)\s+kB\s*$",
+            _read_stat_file(proc / "meminfo"), re.M,
+        )}
+        total, available = values["MemTotal"], values["MemAvailable"]
+        if 0 < total < 2**63 and 0 <= available <= total:
+            result.update(ram_total=total, ram_available=available)
+    except (OSError, KeyError, ValueError, UnicodeError):
+        pass
+    try:
+        uptime = float(_read_stat_file(proc / "uptime", 256).split()[0])
+        if math.isfinite(uptime) and 0 <= uptime < 2**53:
+            result["uptime_seconds"] = int(uptime)
+    except (OSError, IndexError, ValueError, UnicodeError):
+        pass
+    return result
 
 
 def archive_build(project: Path) -> tuple[str | None, str | None]:
@@ -105,6 +151,7 @@ class SystemInfo:
     started_at: str
     marker: Path | None
     _recorded: bool = False
+    project: Path | None = None
 
     @classmethod
     def create(cls, project: Path, *, environment: str | None = None):
@@ -123,7 +170,28 @@ class SystemInfo:
         except OSError:
             host = "неизвестный хост"
         return cls(environment, host, operating_system_name(), sha, commit_time,
-                   datetime.now(timezone.utc).isoformat(), marker)
+                   datetime.now(timezone.utc).isoformat(), marker, project=project)
+
+    async def refresh_release_metadata(self, registry) -> None:
+        """Background public metadata lookup; no credentials and no UI requests."""
+        from .release_info import fetch_release
+
+        branch = {"test": "test", "prod": "main"}.get(self.environment)
+        if branch is None or registry is None:
+            return
+        installed, _ = read_install_marker(self.marker)
+        history = await asyncio.to_thread(
+            registry.list_system_updates, self.environment, self.host, limit=5,
+        )
+        for sha in dict.fromkeys((self.build_sha, installed, *(row.get("sha") for row in history))):
+            if not isinstance(sha, str) or not SHA.fullmatch(sha):
+                continue
+            cached = await asyncio.to_thread(registry.release_metadata, sha, branch)
+            if cached is None:
+                value = await fetch_release(sha, branch)
+                await asyncio.to_thread(registry.store_release_metadata, value)
+                # Bound each tick to one missing revision and its issue refs.
+                return
 
     def record_confirmed_install(self, registry) -> bool:
         if self._recorded:
@@ -141,9 +209,15 @@ class SystemInfo:
     def snapshot(self, registry) -> dict:
         installed_sha, installed_at = read_install_marker(self.marker)
         history = []
+        release = installed_release = None
+        branch = {"test": "test", "prod": "main"}.get(self.environment)
         if registry is not None:
             try:
                 history = registry.list_system_updates(self.environment, self.host, limit=5)
+                release = registry.release_metadata(self.build_sha, branch)
+                installed_release = registry.release_metadata(installed_sha, branch)
+                for row in history:
+                    row["release"] = registry.release_metadata(row.get("sha"), branch)
             except (sqlite3.Error, OSError):
                 pass
         return {
@@ -151,6 +225,8 @@ class SystemInfo:
             "operating_system": self.operating_system, "build_sha": self.build_sha,
             "started_at": self.started_at, "installed_sha": installed_sha,
             "installed_at": installed_at, "history": history,
+            "release": release, "installed_release": installed_release,
+            "resources": local_resources(self.project or (self.marker.parent if self.marker else Path.cwd())),
         }
 
 
@@ -164,33 +240,74 @@ def _local_time(value: str | None, tz) -> str:
         return "нет данных"
 
 
-def render_system_info(data: dict, tz) -> str:
-    from .ui import code
+def _capacity(available, total) -> str:
+    if (type(available) is not int or type(total) is not int
+            or not 0 <= available <= total < 2**63 or total <= 0):
+        return "нет данных"
+    def amount(value):
+        if value >= 1024**3:
+            return f"{value / 1024**3:.1f} ГиБ".replace(".", ",")
+        return f"{value / 1024**2:.0f} МиБ"
+    return f"{amount(available)} из {amount(total)}"
 
-    active = data.get("build_sha")
-    installed = data.get("installed_sha")
+
+def _uptime(seconds) -> str:
+    if type(seconds) is not int or not 0 <= seconds < 2**53:
+        return "нет данных"
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    return f"{days:02d} дн. {hours:02d} ч. {rest // 60:02d} мин."
+
+
+def render_system_info(data: dict, tz) -> str:
+    from .ui import github_link
+    from .release_info import WEB_ROOT, validate_release
+
+    active, installed = data.get("build_sha"), data.get("installed_sha")
+    branch = {"test": "test", "prod": "main"}.get(data.get("environment"))
+    release = validate_release(data.get("release"), active, branch)
+    installed_release = validate_release(data.get("installed_release"), installed, branch)
+    def pr_link(metadata):
+        if metadata is None:
+            return "нет данных"
+        number = metadata["pr"]
+        return github_link(f"{WEB_ROOT}/pull/{number}", f"PR #{number}")
+    resources = data.get("resources") or {}
     host = data.get("host") or "нет данных"
     lines = [
         "ℹ️ О системе", "", f"Окружение: {data.get('environment', 'dev').upper()}",
         f"Хост: {data.get('operating_system', 'нет данных')} · {host}",
-        f"Активный SHA: {code(active) if active else 'нет данных'}",
-        f"Бот запущен: {_local_time(data.get('started_at'), tz)}",
+        f"Релиз: {pr_link(release)}",
     ]
+    if release is None:
+        lines.append("Задачи: нет данных")
+    elif release["issues"]:
+        lines.append("Задачи: " + " · ".join(
+            github_link(f"{WEB_ROOT}/issues/{number}", f"#{number}")
+            for number in release["issues"]
+        ))
+    else:
+        lines.append("Задачи: не указаны в описании PR")
+    lines.append(f"Бот запущен: {_local_time(data.get('started_at'), tz)}")
     if installed and installed == active:
         lines.append(f"Сборка установлена: {_local_time(data.get('installed_at'), tz)}")
     elif installed:
-        lines += [f"Установленный SHA: {code(installed)}",
+        lines += [f"Установленный релиз: {pr_link(installed_release)}",
                   f"Установленная сборка: {_local_time(data.get('installed_at'), tz)}"]
         lines.append("Запущенная версия отличается от маркера установки." if active else
-                     "Сравнение версий недоступно: активный SHA не определён.")
+                     "Сравнение версий недоступно: активная версия не определена.")
     else:
         lines.append("Установка: нет данных")
-    lines += [f"Часовой пояс: {tz}", "", "Последние обновления бота:"]
+    lines += [
+        "", "Диск: свободно " + _capacity(resources.get("disk_available"), resources.get("disk_total")),
+        "RAM: доступно " + _capacity(resources.get("ram_available"), resources.get("ram_total")),
+        "Узел работает: " + _uptime(resources.get("uptime_seconds")),
+        f"Часовой пояс: {tz}", "", "Последние обновления бота:",
+    ]
     history = data.get("history") or []
     if not history:
         lines.append("Нет сохранённых сведений об успешных установках.")
     for row in history[:5]:
-        sha = row.get("sha")
-        identifier = code(sha[:12]) if isinstance(sha, str) and SHA.fullmatch(sha) else "нет данных"
-        lines.append(f"{_local_time(row.get('installed_at'), tz)} · {identifier}")
+        metadata = validate_release(row.get("release"), row.get("sha"), branch)
+        lines.append(f"{_local_time(row.get('installed_at'), tz)} · {pr_link(metadata)}")
     return "\n".join(lines)

@@ -5945,9 +5945,11 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             "started_at": "2026-12-16T10:00:00+00:00",
             "installed_at": "2026-12-16T10:01:00+00:00",
             "history": [{"sha": "b" * 40, "installed_at": "2026-12-16T10:01:00+00:00"}],
+            "release": {"repository": "albazrov/reminder_bot", "sha": "b" * 40, "branch": "test", "pr": 165, "issues": [162]},
         }
 
     def test_system_info_is_visible_to_super_admin_and_refresh_is_read_only(self):
+        from bot.ui import plain_text
         async def run():
             self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
             callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
@@ -5955,7 +5957,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_start_menu")(callback)
             text = callback.message.answer.await_args.args[0]
             self.assertIn("test-host", text)
-            self.assertIn("b" * 40, text)
+            self.assertIn("PR #165", plain_text(text))
+            self.assertNotIn("b" * 40, text)
             self.assertEqual(self.inline_labels(callback.message),
                              ["🔄 Обновить сведения", "⬅️ К главному меню", "? Справка"])
             refreshed = await self.press_inline(callback.message, "🔄 Обновить сведения", "on_start_menu")
@@ -6054,14 +6057,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             stale.message.answer.assert_not_awaited()
             self.context.system_info.snapshot.assert_not_called()
             current = await press(10001, "system_info", 10003)
-            self.assertIn("Активный SHA", current.message.answer.await_args.args[0])
+            self.assertIn("Релиз:", current.message.answer.await_args.args[0])
             old_help = await press(10001, "system_info_help", 10004)
             self.assertIn("устарел", old_help.answer.await_args.args[0])
             old_help.message.answer.assert_not_awaited()
             help_screen = await press(10003, "system_info_help", 10005)
             self.assertIn("Справка", help_screen.message.answer.await_args.args[0])
             refreshed = await press(10005, "system_info", 10006)
-            self.assertIn("Активный SHA", refreshed.message.answer.await_args.args[0])
+            self.assertIn("Релиз:", refreshed.message.answer.await_args.args[0])
             self.assertEqual(self.context.system_info.snapshot.call_count, 2)
         asyncio.run(run())
 
