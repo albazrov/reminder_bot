@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
-from itertools import combinations, islice, product
+from itertools import chain, combinations, product
 
 from .schedule_planner import Plan, PlanInput, _can_serve, build_plan, repair_gaps
 
@@ -19,10 +19,18 @@ def positions(data: PlanInput, person: str) -> dict:
         return result
     for week in data.dates:
         for task in sorted(data.tasks.get(person, ())):
-            if task not in data.needed or not _can_serve(data, person, week, task):
+            if task not in data.needed or week not in data.free.get(person, ()):
                 continue
             actual = data.slot_dates.get((week, task, person), week)
-            window = data.slot_windows.get((week, task, person), (actual, actual))
+            window = data.slot_windows.get((week, task, person))
+            if window is None:
+                if not _can_serve(data, person, week, task):
+                    continue
+                window = (actual, actual)
+            else:
+                available = data.availability.get(person)
+                if available is not None and actual not in available and (actual, task) not in available:
+                    continue
             for i in range((window[1] - window[0]).days + 1):
                 chosen = window[0] + timedelta(days=i)
                 if chosen in data.unavailable.get(person, ()) or (chosen, task) in data.unavailable.get(person, ()):
@@ -58,7 +66,7 @@ def _valid(plan: Plan, data: PlanInput) -> bool:
     return True
 
 
-def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict) -> Plan | None:
+def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, require_coverage=True) -> Plan | None:
     """Зафиксировать пару и восстановить остальные обязательные места потоком."""
     fixed = {}
     availability = dict(data.availability)
@@ -139,32 +147,35 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict) -> Plan 
             plan.slots[slot].append(person)
             if not _valid(plan, constrained):
                 plan.slots[slot].remove(person)
-    if plan.covered_required() < baseline.covered_required() or not _valid(plan, constrained):
+    if (require_coverage and plan.covered_required() < baseline.covered_required()) or not _valid(plan, constrained):
         return None
     if any(assigned_days(plan, p) != frozenset(data.slot_dates.get((*slot, p), slot[0]) for slot in chosen)
            for p, chosen in reservations.items()):
         return None
+    plan.together_slots = frozenset((*slot, person)
+                                     for person, chosen in reservations.items() for slot in chosen)
     return plan
 
 
 def coordinate(plans: dict[str, Plan], inputs: dict[str, PlanInput], pairs: list,
                *, answer_times: dict | None = None, frozen: dict | None = None,
                preferred_days: dict | None = None) -> tuple[dict, list]:
-    """Пары ((service,key),(service,key)); frozen — опубликованные назначения.
+    """Совместный поиск по всем парам с пересмотром предыдущих резервов.
 
-    Ограниченное детерминированное перечисление резервов + максимальный поток.
-    При невозможности согласования исходные независимые назначения сохраняются.
+    Сначала проверяются ограниченные пары и предпочтения последнего ответа.
+    При несовместимости ищется максимальное число подтверждённых пар.
+    Бюджет ограничивает тяжёлые комбинации; неподтверждение не объявляется
+    доказательством невозможности. Исходное покрытие не уменьшается.
     """
     answer_times, frozen = answer_times or {}, frozen or {}
-    result = {**plans, **frozen}
-    reservations = {service: {} for service in inputs}
-    working_inputs = dict(inputs)
-    failures = []
+    initial = {**plans, **frozen}
+    candidates, failures = [], []
     for left, right in sorted(set(tuple(sorted(pair)) for pair in pairs)):
         endpoints = (left, right)
-        possible = {endpoint: positions(inputs[endpoint[0]], endpoint[1]) for endpoint in endpoints}
+        possible = {e: positions(inputs[e[0]], e[1]) for e in endpoints}
         common = set(possible[left]) & set(possible[right])
-        fixed_days = [assigned_days(frozen[s], p) for s, p in endpoints if s in frozen]
+        fixed_days = [assigned_days(frozen[service], person)
+                      for service, person in endpoints if service in frozen]
         if fixed_days:
             common &= set(fixed_days[0])
         if not common or any(days != fixed_days[0] for days in fixed_days):
@@ -176,30 +187,47 @@ def coordinate(plans: dict[str, Plan], inputs: dict[str, PlanInput], pairs: list
             continue
         anchor = max(endpoints, key=lambda e: (answer_times.get(e, ""), e))
         desired = (preferred_days.get(anchor, frozenset()) if preferred_days is not None
-                   else assigned_days(result[anchor[0]], anchor[1])) & common
-        counts = sorted(range(1, len(common) + 1), key=lambda n: (abs(n - max(1, len(desired))), n))
-        target_sets = [frozenset(fixed_days[0])] if fixed_days else (
-            ([frozenset(desired)] if desired else []) +
-            [frozenset(group) for n in counts for group in islice(combinations(sorted(common), n), 128)]
+                   else assigned_days(initial[anchor[0]], anchor[1])) & common
+        candidates.append((endpoints, possible, common, fixed_days, desired))
+    candidates.sort(key=lambda c: (len(c[2]), c[0]))
+    best, best_chosen = initial, frozenset()
+    attempts = 0
+    budget = 10000
+
+    def valid_state(current, chosen):
+        return all(current[service].covered_required() >= baseline.covered_required()
+                   for service, baseline in plans.items() if service not in frozen) and all(
+            assigned_days(current[left[0]], left[1]) and
+            assigned_days(current[left[0]], left[1]) == assigned_days(current[right[0]], right[1])
+            for left, right in chosen
         )
-        found = False
-        attempts = 0
-        for target in target_sets:
-            if attempts >= 512:
-                break
-            if not target or not target <= common:
+
+    def trials(candidate, reservations, working_inputs):
+        nonlocal attempts
+        endpoints, possible, common, fixed_days, desired = candidate
+        counts = sorted(range(1, len(common) + 1), key=lambda n: (abs(n - max(1, len(desired))), n))
+        targets = ([frozenset(fixed_days[0])] if fixed_days else chain(
+            [frozenset(desired)] if desired else [],
+            (frozenset(group) for n in counts for group in combinations(sorted(common), n)),
+        ))
+        seen_targets = set()
+        for target in targets:
+            if attempts >= budget:
+                return
+            if not target or target in seen_targets or not target <= common:
                 continue
+            seen_targets.add(target)
             choices = [(endpoint, day, possible[endpoint][day])
                        for endpoint in endpoints if endpoint[0] not in frozen for day in sorted(target)]
-            for selected in islice(product(*(slots for _, _, slots in choices)), 256):
+            for selected in product(*(slots for _, _, slots in choices)):
+                if attempts >= budget:
+                    return
                 attempts += 1
-                if attempts > 512:
-                    break
-                trial_reservations = {s: dict(values) for s, values in reservations.items()}
+                trial_reservations = {service: dict(values) for service, values in reservations.items()}
                 trial_inputs = dict(working_inputs)
-                for endpoint in endpoints:
-                    if endpoint[0] not in frozen:
-                        trial_reservations[endpoint[0]][endpoint[1]] = []
+                for service, person in endpoints:
+                    if service not in frozen:
+                        trial_reservations[service][person] = []
                 for ((service, person), actual, _), slot in zip(choices, selected):
                     trial_reservations[service][person].append(slot)
                     data = trial_inputs[service]
@@ -208,25 +236,39 @@ def coordinate(plans: dict[str, Plan], inputs: dict[str, PlanInput], pairs: list
                     if person in availability:
                         availability[person] = availability[person] | {(actual, slot[1])}
                     trial_inputs[service] = replace(data, slot_dates=dates, availability=availability)
-                candidates = {}
-                for service in {e[0] for e in endpoints}:
-                    candidate = (frozen[service] if service in frozen else
-                                 _reserved_plan(trial_inputs[service], plans[service], trial_reservations[service]))
-                    if candidate is None:
+                trial_plans = {}
+                for service in sorted({e[0] for e in endpoints}):
+                    proposed = frozen.get(service)
+                    if proposed is None:
+                        proposed = _reserved_plan(trial_inputs[service], plans[service],
+                                                  trial_reservations[service], require_coverage=False)
+                    if proposed is None:
                         break
-                    candidates[service] = candidate
+                    trial_plans[service] = proposed
                 else:
-                    if all(assigned_days(candidates[s], p) == target for s, p in endpoints):
-                        result.update({s: plan for s, plan in candidates.items() if s not in frozen})
-                        reservations = trial_reservations
-                        working_inputs = trial_inputs
-                        found = True
-                        break
-            if found:
-                break
-        if not found:
-            failures.append((left, right, "назначения не удалось согласовать с ограничениями графика"))
-    return result, failures
+                    if all(assigned_days(trial_plans[service], person) == target for service, person in endpoints):
+                        yield trial_plans, trial_reservations, trial_inputs
+
+    def search(index, current, reservations, working_inputs, chosen):
+        nonlocal best, best_chosen
+        if len(chosen) > len(best_chosen) and valid_state(current, chosen):
+            best, best_chosen = current, chosen
+        if (index == len(candidates) or len(best_chosen) == len(candidates)
+                or len(chosen) + len(candidates) - index <= len(best_chosen) or attempts >= budget):
+            return
+        candidate = candidates[index]
+        for proposed, new_reservations, new_inputs in trials(candidate, reservations, working_inputs):
+            search(index + 1, {**current, **proposed}, new_reservations, new_inputs,
+                   chosen | {candidate[0]})
+            if len(best_chosen) == len(candidates):
+                return
+        search(index + 1, current, reservations, working_inputs, chosen)
+
+    search(0, initial, {service: {} for service in inputs}, dict(inputs), frozenset())
+    for endpoints, *_ in candidates:
+        if endpoints not in best_chosen:
+            failures.append((*endpoints, "назначения не удалось согласовать с ограничениями графика"))
+    return best, sorted(failures)
 
 
 def _prior_service_days(registry, service, month, people):
@@ -325,6 +367,7 @@ def reconcile(registry, run, primary):
         from .service_registry import StaleDraftRefresh
         raise StaleDraftRefresh("Ответы или настройки пары изменились во время расчёта.")
     primary.plan = result[run["service_id"]]
+    primary.together_notes_checked = True
     primary.together_notes = unavailable_notes + [
         f"ℹ️ Совместное назначение не подтверждено: {names[left]} и {names[right]} — {reason}."
         for left, right, reason in failures if run["service_id"] in (left[0], right[0])
@@ -339,7 +382,10 @@ def saved_pair_notes(registry, plan, summary):
     if not links:
         return []
     effective = schedule_plan._effective_plan_assignments(
-        registry, plan, summary.people, draft=True, keyed=True,
+        registry, plan, summary.people,
+        draft=(plan.get("approved") is None or plan["slots"] != plan["approved"]
+               or plan.get("days", {}) != plan.get("approved_days", {})),
+        keyed=True,
     )
     own = {}
     for day, tasks in effective.items():

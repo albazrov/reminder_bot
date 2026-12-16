@@ -270,6 +270,7 @@ def plan_summary(registry, plan: dict, run: dict | None) -> Summary:
     )
     from .member_together import saved_pair_notes
     summary.together_notes = saved_pair_notes(registry, plan, summary)
+    summary.together_notes_checked = True
     return summary
 
 
@@ -281,6 +282,7 @@ async def prepare_draft(
     run["id"] is None — режим без опроса, все участники свободны.
     """
     year, month = month_of(run)
+    input_revision = registry.together_revision(run["service_id"], month_key(year, month))
     people = registry.readiness_people(run["service_id"])
     served, note = await last_served(
         registry, run["service_id"], year, month, people, events_loader,
@@ -293,7 +295,10 @@ async def prepare_draft(
         last_served={key: date.fromisoformat(day) for key, day in served.items()},
         assume_free=run["id"] is None,
         catalog=catalog, settings=settings,
+        input_revision=input_revision, input_revision_checked=True,
     )
+    if input_revision != registry.together_revision(run["service_id"], month_key(year, month)):
+        raise StaleDraftRefresh("Входные данные связанного графика изменились во время расчёта.")
     if summary.together_notes:
         note = "\n".join(filter(None, [note, *summary.together_notes]))
     tasks = plan_tasks(registry, run["service_id"], catalog=catalog)
@@ -326,7 +331,10 @@ async def prepare_draft(
         for person in assigned:
             actual = summary.plan.slot_dates.get((week, task, person), week)
             original = summary.plan_input.slot_dates.get((week, task, person), week)
-            if actual != original:
+            if actual != original or (
+                (week, task, person) in summary.plan.together_slots
+                and (week, task, person) in summary.plan_input.slot_windows
+            ):
                 days.setdefault(week.isoformat(), {})[task_day_key(person, task)] = (actual - week).days
     plan = {
         "service_id": run["service_id"], "month": month_key(year, month),
@@ -381,11 +389,6 @@ async def ensure_plan(
     — новый предложенный."""
     plan = registry.get_schedule_plan(run["service_id"], month_key(*month_of(run)))
     if plan is not None and plan["run_id"] == run["id"]:
-        if plan["approved"] is None and not plan["edited"] and registry.list_member_together(run["service_id"]):
-            return await build_draft(
-                registry, run, events_loader, logger, existing=plan, can_save=lambda: True,
-                expected_updated_at=plan["updated_at"],
-            )
         return sync_implicit_task(registry, plan)
     return await build_draft(registry, run, events_loader, logger)
 
@@ -997,6 +1000,8 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
         "",
         overview + f" · закрыто мест {done} из {total}",
     ]
+    if summary.together_notes:
+        lines += ["", *summary.together_notes]
     used_silent = False
     for day in plan["dates"]:
         used_silent |= any(
@@ -1041,11 +1046,12 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
             f"⚪ Вне состава отметились: {outside_name(answer)} ({days}) — "
             "нет задач"
         )
-    if summary.together_notes:
-        lines += ["", *summary.together_notes]
     if plan.get("note"):
-        note = "\n".join(line for line in plan["note"].splitlines()
-                         if not line.startswith("ℹ️ Совместное назначение не подтверждено:"))
+        stored = [line for line in plan["note"].splitlines()
+                  if line.startswith("ℹ️ Совместное назначение не подтверждено:")]
+        if not summary.together_notes_checked:
+            lines += [line for line in stored if line not in summary.together_notes]
+        note = "\n".join(line for line in plan["note"].splitlines() if line not in stored)
         if note:
             lines.append(f"ℹ️ Интервалы: {note}")
     return "\n".join(lines)

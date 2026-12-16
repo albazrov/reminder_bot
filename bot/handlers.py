@@ -3200,6 +3200,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         message = callback.message
         try:
             await clean_previous_menu(message, debug)
+            if member_card_state(actor_id, service_id, token) is not card:
+                await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                return
             if action in ("pair", "pairservices"):
                 await show_member_together(message, actor_id, service_id,
                                            selection="services" if action == "pairservices" else None)

@@ -127,6 +127,7 @@ class Plan:
     slots: dict[tuple[date, str], list[str]]
     needed: Mapping[str, int]
     slot_dates: Mapping[tuple[date, str, str], date] = field(default_factory=dict)
+    together_slots: frozenset[tuple[date, str, str]] = frozenset()
 
     def load(self) -> dict[str, int]:
         """Количество фактических дней служения у каждого человека."""

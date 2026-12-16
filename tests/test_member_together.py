@@ -225,6 +225,162 @@ class MemberTogetherRegistryTest(unittest.TestCase):
                                   slots={}, last_served={}, expected_together=revision)
         self.assertIsNone(r.get_schedule_plan("sound", "2027-01"))
 
+    def test_duplicate_vote_updates_username_observation_but_not_vote_time(self):
+        from unittest.mock import patch
+        r = self.registry
+        run = self.make_runs()["sound"]
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T09:00:00+00:00"):
+            r.note_seen_username(333, "new")
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T10:00:00+00:00"):
+            r.record_readiness_answer("poll-sound", 111, "old", "", ["2027-01-03"])
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T11:00:00+00:00"):
+            r.note_seen_username(111, "other")
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T12:00:00+00:00"):
+            r.record_readiness_answer("poll-sound", 111, "new", "", ["2027-01-03"])
+        self.assertEqual(r.known_telegram_id("new"), 111)
+        self.assertEqual(r.list_readiness_answers(run["id"])[0]["answered_at"], "2026-12-01T10:00:00+00:00")
+
+    def test_username_observation_migration_preserves_legacy_votes(self):
+        r = self.registry
+        run = self.make_runs()["sound"]
+        r.record_readiness_answer("poll-sound", 111, "member", "", ["2027-01-03"])
+        before = r.list_readiness_answers(run["id"])
+        with r._connection() as db:
+            db.execute("ALTER TABLE readiness_answers DROP COLUMN username_seen_at")
+        r.initialize(1001, -10001)
+        self.assertEqual(r.list_readiness_answers(run["id"]), before)
+        self.assertEqual(r.known_telegram_id("member"), 111)
+
+    def test_dependency_change_invalidates_related_revision(self):
+        from bot.service_registry import StaleDraftRefresh
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        tasks = r.list_service_tasks("sound")
+        duty, anchor = tasks[-1]["name"], tasks[0]["name"]
+        for task in (duty, anchor):
+            r.set_service_task_enabled(1001, "sound", task, True)
+            r.set_service_task_day(1001, "sound", task, 0)
+        r.set_task_dependency(1001, "sound", duty, [anchor])
+        revision = r.together_revision("sound", "2027-01")
+        r.set_task_dependency(1001, "sound", duty, [])
+        self.assertNotEqual(revision, r.together_revision("sound", "2027-01"))
+        with self.assertRaises(StaleDraftRefresh):
+            r.save_schedule_draft("sound", "2027-01", run_id=None, dates=[], tasks=[],
+                                  slots={}, last_served={}, expected_together=revision)
+
+    def test_catalog_changed_before_summary_is_rejected(self):
+        import asyncio
+        import logging
+        from unittest.mock import patch
+        from bot import readiness, schedule_plan
+        from bot.service_registry import StaleDraftRefresh
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        run = self.make_runs()["sound"]
+        original = schedule_plan.summarize
+        def changed(*args, **kwargs):
+            task = r.list_service_tasks("sound")[0]["name"]
+            r.set_service_task_day(1001, "sound", task, -4)
+            return original(*args, **kwargs)
+        with patch("bot.schedule_plan.summarize", side_effect=changed):
+            with self.assertRaises(StaleDraftRefresh):
+                asyncio.run(schedule_plan.build_draft(r, run, None, logging.getLogger("test-together")))
+        self.assertIsNone(r.get_schedule_plan("sound", "2027-01"))
+
+    def test_selected_period_start_is_saved_as_an_exact_day(self):
+        import asyncio
+        import logging
+        from bot import schedule_plan
+        r = self.registry
+        r.set_service_enabled(1001, "office_cleaning", True)
+        task = r.list_service_tasks("office_cleaning")[0]["name"]
+        r.set_service_task_window(1001, "office_cleaning", task, 0, 2)
+        for name, user in (("Office A", 555), ("Office spare", 666)):
+            r.bind_service_member(1001, "office_cleaning", name, user, tasks=[task])
+        r.set_member_together(1001, "office_cleaning", "Office A", "kitchen", "C")
+        self.make_runs()
+        r.record_readiness_answer("poll-kitchen", 333, "", "", ["2027-01-03"])
+        plan = asyncio.run(schedule_plan.build_draft(
+            r, schedule_plan.free_run("office_cleaning", 2027, 1), None, logging.getLogger("test-together")))
+        person = next(p for p in r.readiness_people("office_cleaning") if p["name"] == "Office A")
+        self.assertEqual(schedule_plan.specified_slot_offset(plan, person, "2027-01-03", task), 0)
+
+    def test_overlapping_reverse_period_blocks_all_marked_days(self):
+        from bot import readiness
+        from bot.member_together import positions
+        r = self.registry
+        r.set_service_enabled(1001, "office_cleaning", True)
+        task = r.list_service_tasks("office_cleaning")[0]["name"]
+        r.set_service_task_window(1001, "office_cleaning", task, -6, 6)
+        r.bind_service_member(1001, "office_cleaning", "Office A", 555, tasks=[task])
+        options = readiness.poll_options(r, "office_cleaning", 2027, 1)
+        run = r.create_readiness_run("office_cleaning", "2027-01", status="open",
+                                     dates=["2027-01-03", "2027-01-10", "2027-01-17", "2027-01-24", "2027-01-31"],
+                                     options=options, reverse_poll=True, all_dates_option=True, poll_id="office")
+        marked = readiness.answer_dates([1], options, reverse_poll=True, all_dates_option=True)
+        r.record_readiness_answer("office", 555, "", "", marked)
+        summary = readiness.summarize(r, run)
+        key = next(p["key"] for p in summary.people if p["name"] == "Office A")
+        self.assertIn((date(2027, 1, 9), task), summary.unavailable[key])
+        self.assertNotIn(date(2027, 1, 9), positions(summary.plan_input, key))
+        self.assertIn(date(2027, 1, 17), positions(summary.plan_input, key))
+
+    def test_duplicate_observation_does_not_invalidate_graph_revision(self):
+        from unittest.mock import patch
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        self.make_runs()
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T10:00:00+00:00"):
+            r.record_readiness_answer("poll-sound", 111, "same", "", ["2027-01-03"])
+        before = r.together_revision("sound", "2027-01")
+        with patch("bot.service_registry._utc_now", return_value="2026-12-01T11:00:00+00:00"):
+            r.record_readiness_answer("poll-sound", 111, "same", "", ["2027-01-03"])
+        self.assertEqual(before, r.together_revision("sound", "2027-01"))
+
+    def test_approved_replacement_removes_joint_confirmation(self):
+        from bot import schedule_plan
+        r = self.registry
+        tasks = r.list_service_tasks("sound")[:2]
+        one, two = (t["name"] for t in tasks)
+        for task in (one, two):
+            r.set_service_task_enabled(1001, "sound", task, True)
+            r.set_service_task_day(1001, "sound", task, 0)
+        r.set_service_member_tasks(1001, "sound", "B", [two])
+        r.bind_service_member(1001, "sound", "Replacement", 777, tasks=[two])
+        r.set_member_together(1001, "sound", "A", "sound", "B")
+        people = r.readiness_people("sound")
+        keys = {p["name"]: p["key"] for p in people}
+        slots = {"2027-01-03": {one: [keys["A"]], two: [keys["B"]]}}
+        catalog = [{"name": t, "needed": 1, "max": 1, "day": 0} for t in (one, two)]
+        r.save_schedule_draft("sound", "2027-01", run_id=None, dates=list(slots),
+                              tasks=catalog, slots=slots, last_served={})
+        r.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        plan = r.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(schedule_plan.plan_summary(r, plan, None).together_notes, [])
+        r.set_replacement("sound", "2027-01-03", two, "B", "Replacement", 777, "", "admin", 1001)
+        self.assertTrue(schedule_plan.plan_summary(r, plan, None).together_notes)
+
+    def test_closing_summary_contains_incompatible_pair_notice(self):
+        import asyncio
+        import logging
+        from zoneinfo import ZoneInfo
+        from bot import readiness
+        from tests.test_readiness import fake_bot
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        runs = self.make_runs()
+        r.record_readiness_answer("poll-sound", 111, "", "", ["2027-01-03"])
+        r.record_readiness_answer("poll-kitchen", 333, "", "", ["2027-01-10"])
+        r.close_readiness_run(runs["sound"]["id"])
+        run = r.get_readiness_run_by_id(runs["sound"]["id"])
+        bot = fake_bot()
+        asyncio.run(readiness.finish_run(bot, r, run, r.get_service("sound"),
+                                         ZoneInfo("Europe/Moscow"), 1001,
+                                         logging.getLogger("test-together"), 700))
+        texts = [str(call.args[1] if len(call.args) > 1 else call.kwargs.get("text", ""))
+                 for call in bot.send_message.await_args_list]
+        self.assertTrue(any("Совместное назначение не подтверждено" in text for text in texts), texts)
+
     def test_permissions_required_on_both_services(self):
         r = self.registry
         r.add_service_admin(1001, "sound", 2002)
@@ -262,6 +418,46 @@ class TogetherPlannerTest(unittest.TestCase):
         self.assertTrue(assigned_days(plans["S"], "A"))
         self.assertEqual(assigned_days(plans["S"], "A"), assigned_days(plans["S"], "B"))
         self.assertEqual(plans["S"].covered_required(), 4)
+
+    def test_all_pairs_can_revise_shared_day_choice(self):
+        from dataclasses import replace
+        from bot.schedule_planner import Plan
+        from bot.member_together import coordinate, assigned_days
+        data = self.data({"A": [0, 1], "B": [0, 1], "C": [0], "D": [0], "X": [1], "Y": [1]},
+                         needed={"Task": 2})
+        first, second = data.dates
+        baseline = Plan({(first, "Task"): ["C", "D"], (second, "Task"): ["X", "Y"]}, data.needed)
+        pairs = [(("S", "A"), ("S", "B")), (("S", "C"), ("S", "D"))]
+        result, failures = coordinate({"S": baseline}, {"S": data}, pairs,
+                                      preferred_days={("S", "B"): frozenset({first})})
+        self.assertEqual(failures, [])
+        self.assertEqual(assigned_days(result["S"], "A"), frozenset({second}))
+        self.assertEqual(assigned_days(result["S"], "B"), frozenset({second}))
+        self.assertEqual(assigned_days(result["S"], "C"), frozenset({first}))
+        self.assertEqual(assigned_days(result["S"], "D"), frozenset({first}))
+
+    def test_search_revisits_earlier_pair_after_later_conflict(self):
+        from bot.schedule_planner import Plan, PlanInput
+        from bot.member_together import coordinate, assigned_days
+        first, second, third = dates = tuple(date(2027, 1, n) for n in (3, 10, 17))
+        free = {"A": {first, second}, "B": {first, second},
+                "C": {second, third}, "D": {second, third},
+                "E": {first, third}, "F": {first, third},
+                "X": {second}, "Y": {second}}
+        data = PlanInput(dates=dates, needed={"Task": 2},
+                         free={p: frozenset(values) for p, values in free.items()},
+                         tasks={p: frozenset({"Task"}) for p in free})
+        baseline = Plan({(first, "Task"): ["A", "B"], (second, "Task"): ["X", "Y"],
+                         (third, "Task"): ["C", "D"]}, data.needed)
+        pairs = [(("S", "A"), ("S", "B")), (("S", "C"), ("S", "D")),
+                 (("S", "E"), ("S", "F"))]
+        preferred = {("S", "B"): frozenset({first}), ("S", "D"): frozenset({third}),
+                     ("S", "F"): frozenset({first})}
+        result, failures = coordinate({"S": baseline}, {"S": data}, pairs, preferred_days=preferred)
+        self.assertEqual(failures, [])
+        self.assertEqual(assigned_days(result["S"], "A"), frozenset({first}))
+        self.assertEqual(assigned_days(result["S"], "C"), frozenset({second}))
+        self.assertEqual(assigned_days(result["S"], "E"), frozenset({third}))
 
     def test_cross_service_and_latest_answer_priority(self):
         from bot.member_together import assigned_days

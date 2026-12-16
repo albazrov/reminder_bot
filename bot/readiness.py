@@ -276,6 +276,7 @@ class Summary:
     plan_input: PlanInput | None = None
     answer_times: dict[str, str] = field(default_factory=dict)
     together_notes: list[str] = field(default_factory=list)
+    together_notes_checked: bool = False
     together_revision: str | None = None
     together_checked: bool = False
     free_count: dict[str, int] = field(default_factory=dict)
@@ -379,19 +380,38 @@ def _excluded_slot_availability(
         for key, marked in summary.answered.items()
     }
     excluded = {key: values for key, values in excluded.items() if values}
-    return slot_availability(excluded, people, weeks, slot_dates, options)
+    result = slot_availability(excluded, people, weeks, slot_dates, options)
+    # Исключённое окно запрещает все фактические дни, даже если они
+    # также входят в соседнее выбранное окно.
+    for key, marked in excluded.items():
+        blocked = set(result.get(key, ()))
+        for option in options:
+            if "window" not in option:
+                continue
+            value = option_key(option["date"], option_task(option))
+            if value not in marked and option["date"] not in marked:
+                continue
+            start, end = option["window"]
+            for sunday, task in option_slots(option):
+                if task in people[key]["tasks"]:
+                    blocked.update((sunday + timedelta(days=offset), task)
+                                   for offset in range(start, end + 1))
+        result[key] = frozenset(blocked)
+    return result
 
 
 def summarize(registry, run: dict, *, with_plan: bool = True,
               last_served: dict[str, date] | None = None,
               assume_free: bool = False, catalog: list[dict] | None = None,
-              settings: dict | None = None, with_together: bool = True) -> Summary:
+              settings: dict | None = None, with_together: bool = True,
+              input_revision: str | None = None, input_revision_checked: bool = False) -> Summary:
     """last_served — последнее служение человека (ключ) в прошлом
     месяце: для интервала между служениями. assume_free — график без
     опроса: все из состава с задачами свободны во все даты."""
     snapshot_method = getattr(registry, "together_revision", None)
     together_checked = bool(with_plan and with_together and snapshot_method is not None)
-    revision = snapshot_method(run["service_id"], run["month"]) if together_checked else None
+    revision = (input_revision if input_revision_checked else
+                snapshot_method(run["service_id"], run["month"]) if together_checked else None)
     people = registry.readiness_people(run["service_id"])
     by_id = {
         person["telegram_id"]: person
@@ -1746,13 +1766,13 @@ async def finish_run(
         registry.mark_readiness_run(run["id"], closed_announced=True)
     if run["result_sent"]:
         return
-    from .schedule_plan import ensure_plan, plan_text, visible_schedule, window_of
+    from .schedule_plan import ensure_plan, plan_summary, plan_text, visible_schedule, window_of
 
     try:
         # Итог — предложенный график (сохраняется в базе для правки).
         plan = await ensure_plan(registry, run, events_loader, logger)
         summary = await asyncio.to_thread(
-            summarize, registry, run, with_plan=False
+            plan_summary, registry, plan, run
         )
         text = plan_text(
             service["name"], visible_schedule(registry, plan), summary, tz,

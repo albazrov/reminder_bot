@@ -10673,12 +10673,39 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             saved = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
             self.assertEqual(self.registry.member_together("sound", "Пётр")["name"], "Алексей")
             self.assertEqual(self.registry.member_together("sound", "Алексей")["name"], "Пётр")
-            await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+            with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                write.assert_not_called()
+            self.assertIn("устарел", stale.answer.await_args.args[0])
             pair = await self.press_inline(saved.message, "🤝 Вместе", "on_member_card")
             deleting = await self.press_inline(pair.message, "Удалить связь", "on_member_card")
             self.assertIsNotNone(self.registry.member_together("sound", "Пётр"))
             await self.press_inline(deleting.message, "✅ Удалить связь", "on_member_card")
             self.assertIsNone(self.registry.member_together("sound", "Алексей"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_cancelled_during_menu_cleanup_does_not_write(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            cancelled = False
+            async def cancel(*args, **kwargs):
+                nonlocal cancelled
+                if not cancelled:
+                    cancelled = True
+                    await self.message_handler("on_start")(self.message(67890, "/start"))
+            with patch("bot.handlers.clean_previous_message", side_effect=cancel), \
+                    patch("bot.handlers.clean_previous_message_by_id", side_effect=cancel):
+                with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                    stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                    write.assert_not_called()
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
         asyncio.run(run())
 
     def test_member_short_name_edit_reset_cancel_and_stale(self):

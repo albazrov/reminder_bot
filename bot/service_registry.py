@@ -1280,6 +1280,7 @@ class ServiceRegistry:
                 ("readiness_runs", "result_sent", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "closed_announced",
                  "INTEGER NOT NULL DEFAULT 0"),
+                ("readiness_answers", "username_seen_at", "TEXT"),
                 ("readiness_runs", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("readiness_runs", "reverse_poll",
                  "INTEGER NOT NULL DEFAULT 0"),
@@ -4459,12 +4460,12 @@ class ServiceRegistry:
                 "WHERE username = :name "
                 # Ответ на опрос не в счёт, если позже бот видел у этого
                 # ID другой username (человек сменил его).
-                "UNION ALL SELECT telegram_id, answered_at FROM "
+                "UNION ALL SELECT telegram_id, COALESCE(username_seen_at, answered_at) FROM "
                 "readiness_answers AS answer WHERE lower(username) = :name "
                 "AND NOT EXISTS (SELECT 1 FROM seen_usernames AS seen "
                 "WHERE seen.telegram_id = answer.telegram_id "
                 "AND seen.username != :name "
-                "AND seen.seen_at > answer.answered_at)"
+                "AND seen.seen_at > COALESCE(answer.username_seen_at, answer.answered_at))"
                 ") ORDER BY seen DESC LIMIT 1",
                 {"name": username},
             ).fetchone()
@@ -6881,7 +6882,7 @@ class ServiceRegistry:
                 values.append(["pairs", current, [dict(row) for row in rows]])
                 pending += [row["peer_service_id"] for row in rows]
             for current in sorted(services):
-                for table in ("services", "service_members", "service_tasks", "readiness_settings",
+                for table in ("services", "service_members", "service_tasks", "service_task_dependencies", "readiness_settings",
                               "responsible_contacts", "service_replacements"):
                     field = "id" if table == "services" else "service_id"
                     rows = db.execute(f"SELECT * FROM {table} WHERE {field}=? ORDER BY rowid", (current,)).fetchall()
@@ -6889,7 +6890,10 @@ class ServiceRegistry:
                 rows = db.execute("SELECT * FROM readiness_runs WHERE service_id=? AND month=?", (current, month)).fetchall()
                 values.append(["runs", current, [dict(row) for row in rows]])
                 for row in rows:
-                    answers = db.execute("SELECT * FROM readiness_answers WHERE run_id=? ORDER BY telegram_id", (row["id"],)).fetchall()
+                    answers = db.execute(
+                        "SELECT run_id, telegram_id, username, full_name, dates_json, answered_at "
+                        "FROM readiness_answers WHERE run_id=? ORDER BY telegram_id", (row["id"],),
+                    ).fetchall()
                     values.append(["answers", row["id"], [dict(a) for a in answers]])
                 plans = db.execute(
                     "SELECT service_id, month, edited, approved_at, updated_at FROM schedule_plans "
@@ -9710,22 +9714,24 @@ class ServiceRegistry:
                     (run["id"], telegram_id),
                 )
                 return True
+            now = _utc_now()
             connection.execute(
                 """
                 INSERT INTO readiness_answers (
                     run_id, telegram_id, username, full_name, dates_json,
-                    answered_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    answered_at, username_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, telegram_id) DO UPDATE SET
                     username = excluded.username,
                     full_name = excluded.full_name,
                     dates_json = excluded.dates_json,
                     answered_at = CASE WHEN readiness_answers.dates_json != excluded.dates_json
-                        THEN excluded.answered_at ELSE readiness_answers.answered_at END
+                        THEN excluded.answered_at ELSE readiness_answers.answered_at END,
+                    username_seen_at = excluded.username_seen_at
                 """,
                 (
                     run["id"], telegram_id, (username or "").lstrip("@"),
-                    full_name or "", json.dumps(sorted(dates)), _utc_now(),
+                    full_name or "", json.dumps(sorted(dates)), now, now,
                 ),
             )
         return True
