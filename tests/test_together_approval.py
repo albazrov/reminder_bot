@@ -282,6 +282,25 @@ class TogetherApprovalTest(unittest.TestCase):
         )
         self.assertEqual(check.warnings, ())
 
+    def test_removing_duplicate_does_not_repeat_old_aggregate_conflict(self):
+        for service in ("sound", "kitchen"):
+            self.r.set_service_task_day(1001, service, self.tasks[service], 1)
+            self.frozen_save(service, "2027-01-31", "2027-01")
+        self.frozen_save("kitchen", "2027-02-07", "2027-02")
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -6)
+        self.frozen_save("sound", "2027-02-07", "2027-02")
+        # Luda already serves Feb1/Feb8, Ivan Feb1. Removing one of his two
+        # Feb1 assignments leaves the same aggregate discrepancy at Feb8.
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 2, 1), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertEqual(check.warnings, ())
+        other = next(p["key"] for p in self.r.readiness_people("sound") if p["name"] == "Other")
+        plan = self.r.set_schedule_slots(1001, "sound", "2027-02", {
+            "2027-02-07": {self.tasks["sound"]: [other]},
+        })
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
+
     def test_edit_compares_peer_actual_date_from_previous_source_month(self):
         plan = self.boundary_plans()
         self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -5)

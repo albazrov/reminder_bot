@@ -105,7 +105,11 @@ def _conflicts(registry, plan, *, replacement=None):
             adjacent = registry.get_schedule_plan(service_id, own_month)
             if adjacent is not None and adjacent.get("approved") is not None:
                 days = _days(_assignments(registry, adjacent, people, keys), own_key)
-                own_days.update(day for day in days if in_scope(day))
+                adjacent_days = {day for day in days if in_scope(day)}
+                own_days.update(adjacent_days)
+                before_days.update(adjacent_days)
+        if plan.get("approved") is not None and own_days == before_days:
+            continue
         peer_days = {day for days in peer_months.values() for day in days if in_scope(day)}
         if month not in peer_months and not peer_days:
             continue
