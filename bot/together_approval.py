@@ -30,6 +30,13 @@ def _dates(days):
     return ", ".join(day.strftime("%d.%m.%Y") for day in sorted(days)) or "нет назначений"
 
 
+def _assignments(registry, plan, people, keys, *, draft=False):
+    from . import schedule_plan
+    assignments = schedule_plan._effective_plan_assignments(registry, plan, people, draft=draft, keyed=True)
+    return {day: {task: [keys.get(person, person) for person in assigned]
+                  for task, assigned in tasks.items()} for day, tasks in assignments.items()}
+
+
 def _conflicts(registry, plan, *, replacement=None):
     from . import schedule_plan
 
@@ -37,13 +44,11 @@ def _conflicts(registry, plan, *, replacement=None):
     people = registry.readiness_people(service_id)
     keys = _member_keys(registry, service_id, people)
     before = (
-        schedule_plan._effective_plan_assignments(registry, plan, people, keyed=True)
+        _assignments(registry, plan, people, keys)
         if plan.get("approved") is not None else {}
     )
     if replacement is None:
-        after = schedule_plan._effective_plan_assignments(
-            registry, plan, people, draft=True, keyed=True,
-        )
+        after = _assignments(registry, plan, people, keys, draft=True)
     else:
         moment = date.fromisoformat(replacement["event_date"])
         current = before.get(moment, {})
@@ -68,9 +73,10 @@ def _conflicts(registry, plan, *, replacement=None):
         if plan.get("approved") is not None and own_days == _days(before, own_key):
             continue
         peer_people = registry.readiness_people(peer_service)
-        peer_key = _member_keys(registry, peer_service, peer_people).get(link["peer_name"])
-        peer_days = _days(schedule_plan._effective_plan_assignments(
-            registry, peer, peer_people, keyed=True,
+        peer_keys = _member_keys(registry, peer_service, peer_people)
+        peer_key = peer_keys.get(link["peer_name"])
+        peer_days = _days(_assignments(
+            registry, peer, peer_people, peer_keys,
         ), peer_key)
         if own_days == peer_days:
             continue

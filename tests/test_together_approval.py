@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import json
 from datetime import date
 from pathlib import Path
 import tempfile
@@ -14,6 +15,9 @@ from tests.test_schedule_plan import fake_bot
 
 class TogetherApprovalTest(unittest.TestCase):
     def setUp(self):
+        clock = patch("bot.service_registry._current_month", return_value="2026-12")
+        clock.start()
+        self.addCleanup(clock.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.r = ServiceRegistry(Path(folder.name) / "private" / "registry.sqlite3")
@@ -110,6 +114,33 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(len(warnings), 2)
         self.assertTrue(any("Ivan" in warning and "Luda" in warning for warning in warnings))
         self.assertTrue(any("Other" in warning and "Peer2" in warning for warning in warnings))
+
+    def alias_slots(self, service, alias, user):
+        self.r.bind_service_member(1001, service, alias, user, tasks=[self.tasks[service]])
+        # A legacy saved plan can retain the alternate roster name after identity merging.
+        slots = {"2027-01-03": {self.tasks[service]: [alias]}}
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET slots_json=?, approved_json=? WHERE service_id=? AND month='2027-01'",
+                       (json.dumps(slots), json.dumps(slots), service))
+
+    def test_old_own_alias_does_not_hide_edit_or_outgoing_replacement(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.save("sound", "2027-01-03", approved=True)
+        self.alias_slots("sound", "IvanOld", 111)
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 1, 3), self.tasks["sound"], "IvanOld", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertIn("После замены: нет назначений", check.warnings[0])
+        plan = self.r.set_schedule_slots(1001, "sound", "2027-01", {
+            "2027-01-10": {self.tasks["sound"]: ["IvanOld"]},
+        })
+        self.assertIn("После утверждения: 10.01.2027", together_approval.check_plan(self.r, plan).warnings[0])
+
+    def test_old_peer_alias_does_not_create_false_conflict(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.alias_slots("kitchen", "LudaOld", 222)
+        plan = self.save("sound", "2027-01-03")
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
 
     def test_replacement_checks_outgoing_and_incoming_members(self):
         self.save("kitchen", "2027-01-10", approved=True)
@@ -211,6 +242,96 @@ class TogetherApprovalTest(unittest.TestCase):
             self.assertNotIn("Luda", body)
             self.assertNotIn("Нарушится совместное", body)
         self.assertEqual(self.r.get_schedule_plan("kitchen", "2027-01")["dates"], ["2027-01-10"])
+
+    def test_rejected_new_publication_is_removed_without_retrying_approval(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+
+        async def change_peer(*args, **kwargs):
+            self.save("kitchen", "2027-01-10", approved=True)
+            return SimpleNamespace(message_id=55)
+
+        bot.send_message.side_effect = change_peer
+        original = self.r.approve_schedule_plan
+        with patch.object(self.r, "approve_schedule_plan", wraps=original) as approve:
+            with self.assertRaises(StaleTogetherConfirmation):
+                asyncio.run(schedule_plan.publish(
+                    bot, self.r, self.r.get_service("sound"), plan, 1001,
+                    logging.getLogger("test-together-approval"), 4096, expected_together=check.revisions,
+                ))
+            self.assertEqual(len([call for call in approve.call_args_list if call.args[1] == "sound"]), 1)
+        bot.delete_message.assert_awaited_once_with(-100555, 55)
+        bot.pin_chat_message.assert_not_awaited()
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+
+    def test_rejected_edit_restores_approved_text_and_png(self):
+        for mode in ("text", "png"):
+            with self.subTest(mode=mode):
+                self.save("kitchen", "2027-01-03", approved=True)
+                plan = self.save("sound", "2027-01-03")
+                self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+                self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
+                                             chat_id=-100555, message_id=41, publication_format=mode)
+                other = next(p["key"] for p in self.r.readiness_people("sound") if p["name"] == "Other")
+                plan = self.r.set_schedule_slots(1001, "sound", "2027-01", {
+                    "2027-01-03": {self.tasks["sound"]: [other]},
+                })
+                check = together_approval.check_plan(self.r, plan)
+                bot = fake_bot()
+                bot.edit_message_media = AsyncMock()
+                calls = []
+
+                async def change_peer(*args, **kwargs):
+                    calls.append((args, kwargs))
+                    if len(calls) == 1:
+                        self.save("kitchen", "2027-01-10", approved=True)
+
+                edit = bot.edit_message_text if mode == "text" else bot.edit_message_media
+                edit.side_effect = change_peer
+                with (patch.object(schedule_plan, "plan_png", return_value=b"old-png"),
+                      patch("bot.schedule_png.fits_telegram_photo", return_value=True)):
+                    with self.assertRaises(StaleTogetherConfirmation):
+                        asyncio.run(schedule_plan.publish(
+                            bot, self.r, self.r.get_service("sound"), plan, 1001,
+                            logging.getLogger("test-together-approval"), 4096,
+                            expected_together=check.revisions, mode=mode,
+                            png_data=b"new-png" if mode == "png" else None,
+                        ))
+                self.assertEqual(len(calls), 2)
+                if mode == "text":
+                    self.assertIn("Other", calls[0][0][0])
+                    self.assertIn("Ivan", calls[1][0][0])
+                    self.assertNotIn("Other", calls[1][0][0])
+                else:
+                    self.assertEqual(calls[0][1]["media"].media.data, b"new-png")
+                    self.assertEqual(calls[1][1]["media"].media.data, b"old-png")
+                saved = self.r.get_schedule_plan("sound", "2027-01")
+                self.assertEqual(saved["message_ids"], [41])
+                self.assertEqual(saved["approved"]["2027-01-03"][self.tasks["sound"]], ["Ivan"])
+
+    def test_failed_rollback_is_reported_as_unsaved_publication(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+
+        async def change_peer(*args, **kwargs):
+            self.save("kitchen", "2027-01-10", approved=True)
+            return SimpleNamespace(message_id=55)
+
+        bot.send_message.side_effect = change_peer
+        bot.delete_message.side_effect = RuntimeError("cannot delete")
+        with patch.object(self.r, "mark_schedule_publication_stale", side_effect=RuntimeError("cannot mark")):
+            with self.assertRaises(schedule_plan.PublishedNotSaved):
+                asyncio.run(schedule_plan.publish(
+                    bot, self.r, self.r.get_service("sound"), plan, 1001,
+                    logging.getLogger("test-together-approval"), 4096, expected_together=check.revisions,
+                ))
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
     def test_stale_request_confirmation_releases_claim_without_failure_broadcast(self):
         from bot.replacement import finish_replacement
@@ -359,6 +480,9 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
             self.save("kitchen", self.days[1], True)
             updated = await self.press(action(warning, "confirm"), "on_replace_action")
+            self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
+            # A second queued tap from the older warning cannot acknowledge the refreshed one.
+            await self.press(action(warning, "confirm"), "on_replace_action")
             self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
             self.assertIn(date.fromisoformat(self.days[1]).strftime("%d.%m.%Y"),
                           "\n".join(c.args[0] for c in updated.message.answer.await_args_list))

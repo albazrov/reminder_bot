@@ -9706,6 +9706,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             mode=preview["mode"],
                             expected_together=together.revisions,
                         )
+                    except StaleTogetherConfirmation:
+                        notice = (
+                            "⚠️ Публикация отменена: связанные даты изменились. "
+                            "Откройте предпросмотр заново и проверьте предупреждение."
+                        )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
                     except schedule_plan.PublishedNotSaved:
@@ -17411,9 +17416,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             pending["task"], pending["old_name"], substitute,
         )
         pending["together_warnings"] = together.warnings
+        pending["confirm_no"] = pending.get("confirm_no", 0) + 1
         rows = [[
             replace_button("⚠️ Назначить с расхождением" if together.warnings else "✅ Назначить",
-                           pending, "confirm"),
+                           pending, "confirm", pending["confirm_no"]),
             replace_button("⬅️ Назад", pending, "candidates"),
         ]]
         rows.append(replace_bottom(pending))
@@ -17611,6 +17617,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "tg" and step == "replace_candidate" and selected:
             await ask_replace_telegram_user(message, actor_id, pending)
         elif action == "confirm" and step == "replace_confirm" and selected:
+            if arg != str(pending.get("confirm_no")):
+                await _answer_callback(callback, "⚠️ Экран устарел. Откройте подтверждение заново.")
+                return
             substitute = pending["substitute"]
             event = pending["event"]
             together = together_approval.check_replacement(
