@@ -37,6 +37,27 @@ class ReleaseInfoTest(unittest.TestCase):
         self.assertEqual(request.await_count, 4)
         self.assertNotIn("/issues/999", [c.args[0] for c in request.await_args_list])
 
+    def test_foreign_markdown_labels_and_url_fragments_are_not_local_issues(self):
+        pull = self.pull()
+        pull["body"] = (
+            "[#160](https://github.com/other/repo/issues/160) "
+            '[foreign #161](<https://github.com/other/repo/issues/161> "title") '
+            "[#162][foreign]\n[foreign]: https://github.com/other/repo/issues/162\n"
+            "https://example.com/page#163 "
+            '[foreign](https://example.com/page "#167") '
+            "https://other.example/?url=https://github.com/albazrov/reminder_bot/issues/168 "
+            "Refs #164, [local](https://github.com/albazrov/reminder_bot/issues/165) "
+            "https://github.com/albazrov/reminder_bot/issues/166"
+        )
+        async def request(path):
+            if "/commits/" in path:
+                return [pull]
+            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
+        mocked = AsyncMock(side_effect=request)
+        result = asyncio.run(fetch_release(SHA, "test", request=mocked))
+        self.assertEqual(result["issues"], [164, 165, 166])
+        self.assertEqual(mocked.await_count, 4)
+
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (
             {"merged_at": None}, {"merge_commit_sha": "b" * 40},

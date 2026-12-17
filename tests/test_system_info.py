@@ -121,6 +121,25 @@ class SystemInfoTest(unittest.TestCase):
         self.assertEqual(self.runtime.snapshot(self.registry)["history"][0]["release"], previous)
         self.registry.on_change.assert_not_called()
 
+    def test_unresolvable_current_revision_does_not_block_history_or_its_own_retry(self):
+        self.write_marker(B)
+        self.registry.record_system_update("test", "host", A, "2026-12-15T10:00:00+00:00")
+        previous = {"repository": "albazrov/reminder_bot", "sha": A, "branch": "test", "pr": 163, "issues": [162]}
+        current = {**previous, "sha": B, "pr": 165}
+        with patch("bot.release_info.fetch_release", new=AsyncMock(side_effect=[
+            ValueError("no matching merged PR"), previous, current,
+        ])) as fetch:
+            with self.assertRaises(ValueError):
+                asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertIsNone(self.runtime.snapshot(self.registry)["release"])
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertEqual(self.runtime.snapshot(self.registry)["history"][0]["release"], previous)
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+        self.assertEqual([c.args for c in fetch.await_args_list], [(B, "test"), (A, "test"), (B, "test")])
+        self.assertEqual(self.runtime.snapshot(self.registry)["release"], current)
+        self.assertLessEqual(len(self.runtime._release_attempts), 2)
+        self.registry.on_change.assert_not_called()
+
     def test_only_confirmed_matching_install_is_recorded_once(self):
         self.write_marker(A)
         self.assertFalse(self.runtime.record_confirmed_install(self.registry))

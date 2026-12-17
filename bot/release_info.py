@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from aiohttp import ClientSession, ClientTimeout
 
@@ -76,8 +77,29 @@ async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
         raise ValueError("Invalid release description")
     # Explicit same-repository references only; issue endpoints also return PRs,
     # so verify each reference before presenting it as a task.
-    numbers = {int(n) for n in re.findall(r"(?<![\w/\\])#([1-9][0-9]{0,8})\b", body)}
-    numbers.update(int(n) for n in re.findall(re.escape(WEB_ROOT) + r"/issues/([1-9][0-9]{0,8})\b", body))
+    # A link label such as [#160](https://github.com/other/repo/issues/160)
+    # is not a bare local reference. Keep its destination, never its label.
+    def link_destination(match):
+        target = match[1].strip()
+        if target.startswith("<"):
+            target = target.split(">", 1)[0][1:]
+        else:
+            target = target.split(maxsplit=1)[0] if target else ""
+        return " " + target + " "
+
+    references = re.sub(r"\[[^\]\n]*\]\(([^)\n]*)\)", link_destination, body)
+    references = re.sub(r"\[[^\]\n]*\]\[[^\]\n]*\]", " ", references)
+    numbers = set()
+    for url in re.findall(r"https?://[^\s<>\"']+", references):
+        try:
+            parsed = urlsplit(url.rstrip(".,;!"))
+        except ValueError:
+            continue
+        local_issue = re.fullmatch(r"/" + re.escape(REPOSITORY) + r"/issues/([1-9][0-9]{0,8})/?", parsed.path)
+        if parsed.scheme == "https" and parsed.netloc == "github.com" and local_issue:
+            numbers.add(int(local_issue[1]))
+    bare_references = re.sub(r"https?://[^\s<>]+", " ", references)
+    numbers.update(int(n) for n in re.findall(r"(?<![\w/\\])#([1-9][0-9]{0,8})\b", bare_references))
     if len(numbers) > MAX_ISSUES:
         raise ValueError("Too many release references")
     issues = []

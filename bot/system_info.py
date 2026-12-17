@@ -12,7 +12,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -152,6 +152,7 @@ class SystemInfo:
     marker: Path | None
     _recorded: bool = False
     project: Path | None = None
+    _release_attempts: dict[str, int] = field(default_factory=dict, repr=False)
 
     @classmethod
     def create(cls, project: Path, *, environment: str | None = None):
@@ -183,15 +184,21 @@ class SystemInfo:
         history = await asyncio.to_thread(
             registry.list_system_updates, self.environment, self.host, limit=5,
         )
-        for sha in dict.fromkeys((self.build_sha, installed, *(row.get("sha") for row in history))):
-            if not isinstance(sha, str) or not SHA.fullmatch(sha):
-                continue
-            cached = await asyncio.to_thread(registry.release_metadata, sha, branch)
-            if cached is None:
-                value = await fetch_release(sha, branch)
-                await asyncio.to_thread(registry.store_release_metadata, value)
-                # Bound each tick to one missing revision and its issue refs.
-                return
+        candidates = [sha for sha in dict.fromkeys((self.build_sha, installed, *(row.get("sha") for row in history)))
+                      if isinstance(sha, str) and SHA.fullmatch(sha)]
+        self._release_attempts = {sha: count for sha, count in self._release_attempts.items() if sha in candidates}
+        missing = []
+        for sha in candidates:
+            if await asyncio.to_thread(registry.release_metadata, sha, branch) is None:
+                missing.append(sha)
+        if missing:
+            # Try each unknown revision before retrying a failed one. The active
+            # revision wins ties; failures remain retryable without blocking history.
+            sha = min(missing, key=lambda value: self._release_attempts.get(value, 0))
+            self._release_attempts[sha] = self._release_attempts.get(sha, 0) + 1
+            value = await fetch_release(sha, branch)
+            await asyncio.to_thread(registry.store_release_metadata, value)
+            # Bound each tick to one missing revision and its issue refs.
 
     def record_confirmed_install(self, registry) -> bool:
         if self._recorded:
