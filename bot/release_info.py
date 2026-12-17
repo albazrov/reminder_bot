@@ -112,7 +112,7 @@ def _reference_text(body: str) -> str:
                 # Preserve the first literal/shortcut; the second label may
                 # start a valid link with the following label. At most two
                 # scans per label, without rewinding over the first one.
-                chunks.append(" " if label in definitions else body[start:index])
+                chunks.append(body[start:index])
             continue
         if index == length or body[index] != "(":
             chunks.append(" " if label in definitions else body[start:index])

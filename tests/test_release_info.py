@@ -147,6 +147,16 @@ class ReleaseInfoTest(unittest.TestCase):
         self.assertLessEqual(len(result), len(body))
         self.assertNotIn('#160', result)
 
+    def test_undefined_second_label_keeps_first_literal_even_if_defined(self):
+        pull = self.pull()
+        pull["body"] = '[#160][missing]\n\n[#160]: https://example.com/foreign'
+        async def request(path):
+            if "/commits/" in path:
+                return [pull]
+            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
+        result = asyncio.run(fetch_release(SHA, "test", request=request))
+        self.assertEqual(result["issues"], [160])
+
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (
             {"merged_at": None}, {"merge_commit_sha": "b" * 40},
