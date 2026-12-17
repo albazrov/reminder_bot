@@ -79,9 +79,44 @@ class ReleaseInfoTest(unittest.TestCase):
                 pull = self.pull()
                 pull["body"] = body
                 request = AsyncMock(return_value=[pull])
-                result = asyncio.run(fetch_release(SHA, "test", request=request))
-                self.assertEqual(result["issues"], [])
+                if body.startswith("[["):
+                    with self.assertRaisesRegex(ValueError, "Unterminated"):
+                        asyncio.run(fetch_release(SHA, "test", request=request))
+                else:
+                    result = asyncio.run(fetch_release(SHA, "test", request=request))
+                    self.assertEqual(result["issues"], [])
                 request.assert_awaited_once()
+
+    def test_standalone_brackets_reference_links_and_nested_destination_titles(self):
+        pull = self.pull()
+        pull["body"] = (
+            'Refs [#160] and #162. [foreign](https://example.com/a(b) "#167") '
+            '[#168][foreign] [#169]\n'
+            '[foreign]: https://example.com/issues/168\n'
+            '[#169]: https://example.com/issues/169\n'
+        )
+        async def request(path):
+            if "/commits/" in path:
+                return [pull]
+            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
+        result = asyncio.run(fetch_release(SHA, "test", request=request))
+        self.assertEqual(result["issues"], [160, 162])
+
+    def test_unterminated_title_is_not_cached_as_an_empty_issue_list(self):
+        pull = self.pull()
+        pull["body"] = '[foreign](https://example.com "unclosed)\nRefs #160'
+        request = AsyncMock(return_value=[pull])
+        with self.assertRaisesRegex(ValueError, "Unterminated Markdown title"):
+            asyncio.run(fetch_release(SHA, "test", request=request))
+        request.assert_awaited_once()
+
+    def test_reference_reuse_does_not_expand_a_bounded_description(self):
+        from bot.release_info import _reference_text
+        body = '[ref]: https://example.com/' + 'a' * 30000 + '\n' + '[#160][ref] ' * 2000
+        self.assertLessEqual(len(body), 65536)
+        references = _reference_text(body)
+        self.assertLessEqual(len(references), len(body))
+        self.assertNotIn("#160", references)
 
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (

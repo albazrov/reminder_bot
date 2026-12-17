@@ -41,9 +41,34 @@ def validate_release(value, sha: str, branch: str) -> dict | None:
 
 
 def _reference_text(body: str) -> str:
-    """Discard Markdown labels in one pass, retaining link destinations only."""
+    """Linear Markdown-label filtering; malformed links remain retryable."""
+    definitions = {}
+    definition = re.compile(r"(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(<[^>\n]*>|[^\s\n]+)[^\n]*$")
+
+    def reference_definition(match):
+        target = match[2].removeprefix("<").removesuffix(">")
+        definitions[" ".join(match[1].casefold().split())] = target
+        return " " + target + " "
+
+    body = definition.sub(reference_definition, body)
     chunks = []
     index, length = 0, len(body)
+
+    def label_end(start):
+        depth, end = 1, start + 1
+        while end < length and depth:
+            char = body[end]
+            end += 1
+            if char == "\\" and end < length:
+                end += 1
+            elif char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+        if depth:
+            raise ValueError("Unterminated Markdown label")
+        return end
+
     while index < length:
         start = index
         if body[index] != "[":
@@ -52,52 +77,69 @@ def _reference_text(body: str) -> str:
                 index += 1
             chunks.append(body[start:index])
             continue
-        depth = 1
-        index += 1
-        while index < length and depth:
-            char = body[index]
-            index += 1
-            if char == "\\" and index < length:
-                index += 1
-            elif char == "[":
-                depth += 1
-            elif char == "]":
-                depth -= 1
-        chunks.append(" ")
-        if depth or index == length or body[index] != "(":
+        index = label_end(start)
+        label = " ".join(body[start + 1:index - 1].casefold().split())
+        if index < length and body[index] == "[":
+            end = label_end(index)
+            reference = " ".join(body[index + 1:end - 1].casefold().split()) or label
+            if reference in definitions:
+                # Definition destinations already occur once in the text.
+                # Repeating a long URL per use would expand a bounded body.
+                chunks.append(" ")
+            else:
+                chunks.append(body[start:end])
+            index = end
+            continue
+        if index == length or body[index] != "(":
+            chunks.append(" " if label in definitions else body[start:index])
             continue
         index += 1
         while index < length and body[index].isspace():
             index += 1
-        start = index
+        target_start = index
         if index < length and body[index] == "<":
             index += 1
-            start = index
+            target_start = index
             while index < length and body[index] != ">":
                 index += 1
-            chunks.append(body[start:index])
-        else:
-            while index < length and not body[index].isspace() and body[index] != ")":
-                index += 1
-            chunks.append(body[start:index])
-        # Skip optional titles and the remaining closing delimiter. Each
-        # character is scanned at most twice, even for malformed/nested input.
-        depth, quote = 1, None
-        while index < length and depth:
-            char = body[index]
+            if index == length:
+                raise ValueError("Unterminated Markdown destination")
+            target = body[target_start:index]
             index += 1
-            if char == "\\" and index < length:
+        else:
+            depth = 0
+            while index < length:
+                char = body[index]
+                if depth == 0 and (char.isspace() or char == ")"):
+                    break
                 index += 1
-            elif quote:
-                if char == quote:
-                    quote = None
-            elif char in ("\"", "'"):
-                quote = char
-            elif char == "(":
-                depth += 1
-            elif char == ")":
-                depth -= 1
-        chunks.append(" ")
+                if char == "\\" and index < length:
+                    index += 1
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+            if depth:
+                raise ValueError("Unterminated Markdown destination")
+            target = body[target_start:index]
+        while index < length and body[index].isspace():
+            index += 1
+        if index < length and body[index] in ("\"", "'", "("):
+            delimiter = ")" if body[index] == "(" else body[index]
+            index += 1
+            while index < length and body[index] != delimiter:
+                if body[index] == "\\" and index + 1 < length:
+                    index += 1
+                index += 1
+            if index == length:
+                raise ValueError("Unterminated Markdown title")
+            index += 1
+            while index < length and body[index].isspace():
+                index += 1
+        if index == length or body[index] != ")":
+            raise ValueError("Unterminated Markdown link")
+        index += 1
+        chunks.append(" " + target + " ")
     return "".join(chunks)
 
 
