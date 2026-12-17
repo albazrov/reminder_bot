@@ -4562,10 +4562,12 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
+        scheduler_paused = False
         try:
             if scheduler is not None and scheduler.running:
                 try:
                     scheduler.pause()
+                    scheduler_paused = True
                 except Exception:
                     debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
             await _drain_update_handlers(dp, debug_logger)
@@ -4579,7 +4581,8 @@ async def _run_locked(args: CliArgs) -> None:
                     await asyncio.gather(background_task, return_exceptions=True)
             try:
                 if scheduler is not None and scheduler.running:
-                    scheduler.pause()
+                    if not scheduler_paused:
+                        scheduler.pause()
                     await asyncio.sleep(0)
                     if active_jobs:
                         _done, pending = await asyncio.wait(
