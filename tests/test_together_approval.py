@@ -235,6 +235,53 @@ class TogetherApprovalTest(unittest.TestCase):
         )
         return self.r.get_schedule_plan("sound", "2027-02")
 
+    def frozen_save(self, service, day, month):
+        plan = self.save(service, day, month=month)
+        self.r.approve_schedule_plan(
+            1001, service, month, plan["slots"], chat_id=None, message_id=None,
+            approved_slot_days=schedule_plan.approved_slot_days(plan, self.r.readiness_people(service)),
+        )
+        return self.r.get_schedule_plan(service, month)
+
+    def test_adjacent_approvals_use_same_actual_scope_for_both_people(self):
+        for service in ("sound", "kitchen"):
+            self.r.set_service_task_day(1001, service, self.tasks[service], 1)
+            self.frozen_save(service, "2027-01-31", "2027-01")
+        self.frozen_save("kitchen", "2027-02-07", "2027-02")
+        plan = self.save("sound", "2027-02-07", month="2027-02")
+        check = together_approval.check_plan(self.r, plan)
+        self.assertEqual(check.warnings, ())
+        self.frozen_save("sound", "2027-01-24", "2027-01")
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.check_together_revision("sound", check.revisions)
+
+    def test_outside_calendar_peer_day_can_be_covered_by_own_next_month(self):
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -6)
+        self.r.set_service_task_day(1001, "kitchen", self.tasks["kitchen"], 1)
+        self.frozen_save("sound", "2027-03-07", "2027-03")
+        peer = self.save("kitchen", "2027-02-21", month="2027-02")
+        key = next(p["key"] for p in self.r.readiness_people("kitchen") if p["name"] == "Luda")
+        slots = {day: {self.tasks["kitchen"]: [key]} for day in ("2027-02-21", "2027-02-28")}
+        self.r.save_schedule_draft("kitchen", "2027-02", run_id=None, dates=list(slots),
+                                   tasks=peer["tasks"], slots=slots, last_served={})
+        peer = self.r.get_schedule_plan("kitchen", "2027-02")
+        self.r.approve_schedule_plan(1001, "kitchen", "2027-02", slots, chat_id=None, message_id=None,
+                                     approved_slot_days=schedule_plan.approved_slot_days(peer, self.r.readiness_people("kitchen")))
+        plan = self.save("sound", "2027-02-28", month="2027-02")
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
+
+    def test_adjacent_own_approval_retains_day_after_replacement(self):
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 1)
+        self.r.set_service_task_day(1001, "kitchen", self.tasks["kitchen"], 1)
+        self.frozen_save("sound", "2027-01-31", "2027-01")
+        self.frozen_save("kitchen", "2027-01-31", "2027-01")
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -6)
+        self.frozen_save("sound", "2027-02-07", "2027-02")
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 2, 1), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertEqual(check.warnings, ())
+
     def test_edit_compares_peer_actual_date_from_previous_source_month(self):
         plan = self.boundary_plans()
         self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -5)

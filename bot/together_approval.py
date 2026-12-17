@@ -87,18 +87,27 @@ def _conflicts(registry, plan, *, replacement=None):
         peer_people = registry.readiness_people(peer_service)
         peer_keys = _member_keys(registry, peer_service, peer_people)
         peer_key = peer_keys.get(link["peer_name"])
-        peer_days, published = set(), False
+        peer_months = {}
         for peer_month in sorted(_source_months(month)):
             peer = registry.get_schedule_plan(peer_service, peer_month)
             if peer is None or peer.get("approved") is None:
                 continue
-            days = _days(_assignments(registry, peer, peer_people, peer_keys), peer_key)
-            if peer_month != month:
-                days = {day for day in days if day.strftime("%Y-%m") == month
-                        or day in own_days or day in before_days}
-            published |= peer_month == month or bool(days)
-            peer_days.update(days)
-        if not published:
+            peer_months[peer_month] = _days(_assignments(registry, peer, peer_people, peer_keys), peer_key)
+        # Both sides use one actual-date scope: calendar month plus the dates of
+        # the target plans (including dates being removed). Adjacent own approvals
+        # can retain a common day even when this particular assignment is removed.
+        scope = own_days | before_days | peer_months.get(month, set())
+
+        def in_scope(day):
+            return day.strftime("%Y-%m") == month or day in scope
+
+        for own_month in sorted(_source_months(month) - {month}):
+            adjacent = registry.get_schedule_plan(service_id, own_month)
+            if adjacent is not None and adjacent.get("approved") is not None:
+                days = _days(_assignments(registry, adjacent, people, keys), own_key)
+                own_days.update(day for day in days if in_scope(day))
+        peer_days = {day for days in peer_months.values() for day in days if in_scope(day)}
+        if month not in peer_months and not peer_days:
             continue
         if own_days == peer_days:
             continue
