@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 import tempfile
 import unittest
@@ -542,7 +542,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.h.setUp()
         self.addCleanup(self.h.doCleanups)
         self.r = self.h.registry
-        today = date.today()
+        today = datetime.now(self.h.context.timezone).date()
         year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
         self.days = [day.isoformat() for day in month_sundays(year, month)]
         self.month = f"{year:04d}-{month:02d}"
