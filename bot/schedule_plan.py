@@ -44,7 +44,7 @@ from .readiness import (
     task_lines,
 )
 from .service_registry import (
-    MaxSchedulePublication, StaleDraftRefresh, plan_target_thread, schedule_publications,
+    MaxSchedulePublication, StaleDraftRefresh, StaleTogetherConfirmation, plan_target_thread, schedule_publications,
 )
 from .services import (
     ScheduleColumn, normalized_name, split_day_key, task_day_key,
@@ -2995,6 +2995,7 @@ async def publish(
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
     mode: str | None = None,
+    expected_together: dict | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -3098,13 +3099,82 @@ async def publish(
     for fmt in modes:
         edit_source = publication_edit_source(service, plan, fmt)
         if edit_source is not None:
-            _, reference = edit_source
+            source_format, reference = edit_source
+            if expected_together is not None and source_format != fmt:
+                continue  # Keep the original format intact until guarded approval commits.
             if len(reference["message_ids"]) == part_counts[fmt]:
                 edit_sources[fmt] = reference
 
-    def note_edit() -> None:
+    rollback = {}
+    rollback_plan = {**plan, "approval_warnings": saved_warnings}
+    if expected_together is not None:
+        # Prepare a recoverable approved version before touching existing posts.
+        # If it cannot fit the old parts, send a new post and retain the old one until commit.
+        for fmt, reference in list(edit_sources.items()):
+            try:
+                previous_media = None
+                if fmt == "text":
+                    previous_chunks = render_screen_chunks(
+                        approved_publication_preview(registry, service, rollback_plan), limit=text_limit,
+                    )
+                    count = len(previous_chunks)
+                else:
+                    previous_png = await asyncio.to_thread(plan_png, registry, rollback_plan)
+                    previous_title = publication_title(service, plan["month"], True, settings)
+                    caption, *rest = screen_text_chunks(plain_text(previous_title), limit=1024)
+                    previous_chunks = render_screen_chunks("\n".join(rest), limit=text_limit) if rest else []
+                    previous_type = InputMediaPhoto if fits_telegram_photo(previous_png) else InputMediaDocument
+                    previous_media = previous_type(
+                        media=BufferedInputFile(previous_png, filename=f"{service['id']}-{plan['month']}.png"),
+                        caption=caption, parse_mode=None,
+                    )
+                    count = 1 + len(previous_chunks)
+                if count != len(reference["message_ids"]):
+                    raise ValueError("Изменилось число частей утверждённого графика")
+                rollback[fmt] = (previous_chunks, previous_media)
+            except Exception:
+                logger.info("Для безопасного обновления график будет отправлен новым сообщением", exc_info=True)
+                edit_sources.pop(fmt)
+    edited_refs = {}
+
+    def note_edit(fmt) -> None:
         nonlocal edited_message
         edited_message = True
+        edited_refs[fmt] = edit_sources[fmt]
+
+    async def undo_rejected_publication():
+        failed = False
+        for message in sent:
+            try:
+                await bot.delete_message(chat_id, message.message_id)
+            except TelegramBadRequest as exc:
+                if "message to delete not found" in str(exc).lower():
+                    continue
+                failed = True
+                logger.exception("Не удалось удалить отклонённую публикацию графика")
+            except Exception:
+                failed = True
+                logger.exception("Не удалось удалить отклонённую публикацию графика")
+        for fmt, reference in edited_refs.items():
+            try:
+                previous_chunks, previous_media = rollback[fmt]
+                restored = (
+                    await _edit_publication(bot, chat_id, reference["message_ids"], previous_chunks, lambda: None)
+                    if fmt == "text" else await _edit_png_publication(
+                        bot, chat_id, reference["message_ids"], previous_media, previous_chunks, lambda: None,
+                    )
+                )
+                if not restored:
+                    raise RuntimeError("Telegram не восстановил утверждённый график")
+            except Exception:
+                failed = True
+                logger.exception("Не удалось восстановить отклонённую правку графика")
+        if failed:
+            try:
+                registry.mark_schedule_publication_stale(service["id"], plan)
+            except Exception:
+                logger.exception("Не удалось отметить отклонённую публикацию графика")
+            raise PublishedNotSaved("Не удалось полностью отменить отклонённую публикацию графика")
 
     async def send_chunk(chat, body, *, send=bot.send_message, **kwargs):
         message = await send_to_service_group(
@@ -3144,6 +3214,7 @@ async def publish(
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
     send_telegram = chat_id is not None and not telegram_already_sent
+    registry.check_together_revision(service["id"], expected_together)
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -3151,9 +3222,9 @@ async def publish(
             if reference is not None:
                 ids = reference["message_ids"]
                 edited = (
-                    await _edit_publication(bot, chat_id, ids, chunks[fmt], note_edit)
+                    await _edit_publication(bot, chat_id, ids, chunks[fmt], lambda: note_edit(fmt))
                     if fmt == "text" else await _edit_png_publication(
-                        bot, chat_id, ids, media, chunks[fmt], note_edit,
+                        bot, chat_id, ids, media, chunks[fmt], lambda: note_edit(fmt),
                     )
                 )
                 if edited:
@@ -3189,11 +3260,14 @@ async def publish(
                 stale_saved = registry.mark_schedule_publication_stale(service["id"], plan)
             except Exception:
                 logger.exception("Не удалось отметить частично обновлённый график")
+        remaining = []
         for message in sent:
             try:
                 await bot.delete_message(chat_id, message.message_id)
             except Exception:
+                remaining.append(message)
                 logger.info("Часть графика не удалена", exc_info=True)
+        sent[:] = remaining
         if max_chat_id and isinstance(exc, Exception):
             logger.warning("График не отправлен в Telegram", exc_info=True)
             telegram_failed = True
@@ -3260,8 +3334,12 @@ async def publish(
                 max_preparation_failed_chat=max_chat_id if max_failed else None,
                 # Explicit publication can still recover an edited post that was removed.
                 telegram_signature=telegram_signature if telegram_sent else None,
+                expected_together=expected_together,
             )
             break
+        except StaleTogetherConfirmation:
+            await undo_rejected_publication()
+            raise
         except Exception as exc:  # noqa: BLE001
             if attempt:
                 # Повторное «Утвердить» опубликовало бы график второй раз;

@@ -265,6 +265,10 @@ class StaleDraftRefresh(ValueError):
     """График изменился после начала автоматического расчёта."""
 
 
+class StaleTogetherConfirmation(ValueError):
+    """Связанные назначения изменились после предпросмотра подтверждения."""
+
+
 class ServiceRegistry:
     def __init__(
         self, path: Path, on_change: Callable[[], None] | None = None
@@ -4656,6 +4660,7 @@ class ServiceRegistry:
         request_id: str | None = None,
         on_max_error: Callable[[Exception], None] | None = None,
         on_max_queued: Callable[[int], None] | None = None,
+        expected_together: dict | None = None,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4678,6 +4683,7 @@ class ServiceRegistry:
             # подряд не назначат замену дважды.
             connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
             now = _utc_now()
             if request_id is not None:
                 self.validate_replacement_request(
@@ -7022,6 +7028,55 @@ class ServiceRegistry:
                 ).fetchall()
                 values.append(["plans", current, [dict(row) for row in plans]])
             return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def together_approval_revision(self, service_id: str, month: str, *, connection=None) -> str | None:
+        """Approval inputs only: votes and peers' unpublished edits cannot stale a confirmation."""
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            if connection is None:
+                db.execute("BEGIN")
+            links = [dict(row) for row in db.execute(
+                "SELECT name, peer_service_id, peer_name FROM member_together "
+                "WHERE service_id=? AND peer_service_id<>? ORDER BY name",
+                (service_id, service_id),
+            )]
+            if not links:
+                return None
+            values = [["pairs", links]]
+            for current in sorted({service_id, *(link["peer_service_id"] for link in links)}):
+                row = db.execute("SELECT name FROM services WHERE id=?", (current,)).fetchone()
+                values.append(["name", current, row["name"] if row else None])
+                # Identity aliases and fallback dates are resolved from the current catalog.
+                for table in ("service_members", "responsible_contacts", "service_tasks"):
+                    rows = db.execute(f"SELECT * FROM {table} WHERE service_id=? ORDER BY rowid", (current,)).fetchall()
+                    values.append([table, current, [dict(row) for row in rows]])
+                fields = (
+                    "month, tasks_json, slots_json, days_json, approved_json, approved_at, "
+                    "approved_tasks_json, approved_days_json, approved_slot_days_json, approved_fixed_days_json"
+                    if current == service_id else
+                    "month, approved_json, approved_at, approved_tasks_json, approved_days_json, "
+                    "approved_slot_days_json, approved_fixed_days_json"
+                )
+                rows = db.execute(
+                    f"SELECT {fields} FROM schedule_plans WHERE service_id=? AND month=?"
+                    + ("" if current == service_id else " AND approved_json IS NOT NULL"),
+                    (current, month),
+                ).fetchall()
+                values.append(["plan", current, [dict(row) for row in rows]])
+                rows = db.execute(
+                    "SELECT * FROM service_replacements WHERE service_id=? ORDER BY rowid", (current,),
+                ).fetchall()
+                values.append(["replacements", current, [dict(row) for row in rows]])
+            return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def check_together_revision(self, service_id: str, expected: dict | None, *, connection=None) -> None:
+        """Check again inside the write transaction; None preserves non-UI callers."""
+        if expected is not None and any(
+            self.together_approval_revision(service_id, month, connection=connection) != revision
+            for month, revision in expected.items()
+        ):
+            raise StaleTogetherConfirmation(
+                "Связанные графики или настройки изменились. Проверьте предупреждение заново."
+            )
 
     def set_member_together(
         self, actor_id: int, service_id: str, name: str,
@@ -9638,6 +9693,7 @@ class ServiceRegistry:
         max_preparation_failed_chat: int | None = None,
         telegram_pending: bool = False,
         telegram_signature: str | None = None,
+        expected_together: dict | None = None,
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -9650,6 +9706,7 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
