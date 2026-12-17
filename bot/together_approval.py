@@ -34,9 +34,10 @@ def _assignments(registry, plan, people, keys, *, draft=False):
     from . import schedule_plan
     # Saved aliases must inherit the same personal date before dates are calculated,
     # not just be merged afterwards. Keep the saved spelling for replacement chains.
+    # Alias views have no Telegram ID: ID lookup must still find one canonical person.
     by_key = {person["key"]: person for person in people}
     people = [*people, *(
-        {**by_key[key], "key": alias, "name": alias}
+        {**by_key[key], "key": alias, "name": alias, "telegram_id": None}
         for alias, key in keys.items() if alias not in by_key and key in by_key
     )]
     assignments = schedule_plan._effective_plan_assignments(registry, plan, people, draft=draft, keyed=True)

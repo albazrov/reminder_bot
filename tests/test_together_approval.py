@@ -156,6 +156,20 @@ class TogetherApprovalTest(unittest.TestCase):
         )
         self.assertIn("После замены: нет назначений", check.warnings[0])
 
+    def test_alias_metadata_does_not_duplicate_incoming_telegram_identity(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.bind_service_member(1001, "sound", "IvanOld", 111, tasks=[self.tasks["sound"]])
+        self.save("sound", "2027-01-03", approved=True, name="Other")
+        self.r.set_replacement("sound", "2027-01-03", self.tasks["sound"],
+                               "Other", "Telegram display name", 111, "", "admin", 1001)
+        plan = self.r.get_schedule_plan("sound", "2027-01")
+        people = self.r.readiness_people("sound")
+        keys = together_approval._member_keys(self.r, "sound", people)
+        effective = together_approval._assignments(self.r, plan, people, keys)
+        self.assertIn(keys["Ivan"], effective[date(2027, 1, 3)][self.tasks["sound"]])
+        # Reverting the replacement through publication must warn that Ivan loses the common day.
+        self.assertTrue(together_approval.check_plan(self.r, plan).warnings)
+
     def test_replacement_checks_outgoing_and_incoming_members(self):
         self.save("kitchen", "2027-01-10", approved=True)
         self.save("sound", "2027-01-10", approved=True)
