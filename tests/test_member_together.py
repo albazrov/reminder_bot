@@ -53,6 +53,21 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertIsNone(r.member_together("sound", "A2"))
         self.assertIsNone(r.member_together("kitchen", "D"))
 
+    def test_rebound_alias_cannot_silently_remove_unconfirmed_second_pair(self):
+        r = self.registry
+        task = r.list_service_tasks("sound")[0]["name"]
+        r.bind_service_member(1001, "sound", "A2", 555, tasks=[task])
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        r.set_member_together(1001, "sound", "A2", "kitchen", "D")
+        expected = r.member_together("sound", "A")
+        r.bind_service_member(1001, "sound", "A2", 111, tasks=[task])
+        before = r.list_member_together("sound")
+        for peer, name in ((None, None), ("sound", "B")):
+            with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, "разные пары"):
+                r.set_member_together(1001, "sound", "A", peer, name, expected_peer=expected)
+            self.assertEqual(r.list_member_together("sound"), before)
+            self.assertEqual(r.member_together("kitchen", "D")["name"], "A2")
+
     def test_peer_setting_restored_still_invalidates_revision(self):
         r = self.registry
         r.set_member_together(1001, "sound", "A", "kitchen", "C")

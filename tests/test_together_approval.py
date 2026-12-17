@@ -552,6 +552,41 @@ class TogetherApprovalTest(unittest.TestCase):
                 ))
         self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
+    def test_stale_poll_request_is_retired_and_stopped_after_reapproval(self):
+        from bot.replacement import finish_replacement
+        from zoneinfo import ZoneInfo
+        self.save("sound", "2027-01-03", approved=True)
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.create_replacement_poll("stale", "sound", "2027-01-03", self.tasks["sound"],
+                                       "Ivan", 111, -10001, 201, 1001, "2027-01-02T00:00:00+00:00")
+        poll = self.r.get_replacement_poll("stale")
+        self.save("sound", "2027-01-03", approved=True)
+        check = together_approval.check_replacement(self.r, "sound", date(2027, 1, 3),
+                                                   self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333})
+        bot = fake_bot()
+        self.assertFalse(asyncio.run(finish_replacement(
+            bot, self.r, poll, {"name": "Other", "telegram_id": 333}, source="admin", actor_id=1001,
+            admin_actor_id=1001, tz=ZoneInfo("UTC"), logger=logging.getLogger("test"),
+            report_limit=4096, expected_together=check.revisions)))
+        bot.stop_poll.assert_awaited_once_with(-10001, 201)
+        self.assertTrue(self.r.get_replacement_poll("stale")["filled"])
+        self.assertEqual(self.r.get_replacement_poll("stale")["status"], "closed")
+        self.assertEqual(self.r.list_replacements("sound", "2027-01-03"), [])
+
+    def test_guarded_preview_describes_separate_post_and_unguarded_edit_does_not(self):
+        plan = self.save("sound", "2027-01-03", approved=True)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
+                                     chat_id=-100555, message_id=41)
+        plan = self.r.get_schedule_plan("sound", "2027-01")
+        service = self.r.get_service("sound")
+        self.assertEqual(schedule_plan.publication_preview_action(service, plan, ("text",)),
+                         "Обновится сообщение в чате.")
+        self.assertIn("отдельным сообщением", schedule_plan.publication_preview_action(
+            service, plan, ("text",), guarded=True))
+        self.assertIn("заново", schedule_plan.publication_preview_action(
+            service, plan, ("text", "png"), guarded=True))
+
     def test_guarded_poll_commits_claim_before_stopping_telegram_poll(self):
         from bot.replacement import finish_replacement
         from zoneinfo import ZoneInfo

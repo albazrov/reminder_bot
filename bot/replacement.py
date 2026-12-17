@@ -311,18 +311,20 @@ async def finish_replacement(
         registry.check_together_revision(poll["service_id"], expected_together)
     guarded = expected_together is not None
     # A rejected manual confirmation must leave the original poll usable.
-    was_open = (registry.get_replacement_poll(poll["poll_id"])["status"] == "open"
+    current_poll = registry.get_replacement_poll(poll["poll_id"]) if guarded else None
+    was_open = (bool(current_poll and current_poll["status"] == "open")
                 if guarded else registry.close_replacement_poll(poll["poll_id"]))
     if not was_open and substitute is None:
         return False
-    if was_open and poll["message_id"] and not guarded:
-        try:
-            await bot.stop_poll(poll["chat_id"], poll["message_id"])
-        except Exception:  # noqa: BLE001
-            logger.info(
-                "Опрос замены %s не остановлен", poll["poll_id"],
-                exc_info=True,
-            )
+    async def stop_poll():
+        if was_open and poll["message_id"]:
+            try:
+                await bot.stop_poll(poll["chat_id"], poll["message_id"])
+            except Exception:
+                logger.info("Опрос замены %s не остановлен", poll["poll_id"], exc_info=True)
+
+    if not guarded:
+        await stop_poll()
     service = registry.get_service(poll["service_id"])
     if service is None:
         return True
@@ -339,11 +341,16 @@ async def finish_replacement(
             logger,
         )
 
+    async def retire_stale_request():
+        if registry.claim_replacement_request(poll["poll_id"]):
+            if guarded:
+                await stop_poll()
+            await notify_stale()
+
     try:
         registry.validate_replacement_request(poll)
     except StaleReplacementRequest:
-        if registry.claim_replacement_request(poll["poll_id"]):
-            await notify_stale()
+        await retire_stale_request()
         return False
     if substitute is None:
         answer = choose_volunteer(registry, poll)
@@ -372,13 +379,10 @@ async def finish_replacement(
         )
         if not assigned:
             return False
-        if guarded and was_open and poll["message_id"]:
-            try:
-                await bot.stop_poll(poll["chat_id"], poll["message_id"])
-            except Exception:
-                logger.info("Опрос замены %s не остановлен", poll["poll_id"], exc_info=True)
+        if guarded:
+            await stop_poll()
     except StaleReplacementRequest:
-        await notify_stale()
+        await retire_stale_request()
         return False
     except StaleTogetherConfirmation:
         raise

@@ -2703,7 +2703,8 @@ def publication_edit_source(service: dict, plan: dict, mode: str) -> tuple[str, 
     return None
 
 
-def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]) -> str:
+def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...], *,
+                               guarded: bool = False) -> str:
     update, switch, _ = publication_policy(service)
     if plan.get("moved"):
         if len(modes) > 1:
@@ -2715,7 +2716,7 @@ def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]
             return "Бот отправит выбранный формат в новый чат. Другой формат останется в прежнем чате."
         return "Бот отправит график в новое место."
     if len(modes) > 1:
-        if update == "new":
+        if guarded or update == "new":
             return "Бот отправит текст и картинку заново и удалит прежние сообщения."
         return "Обновятся текст и картинка."
     current = {
@@ -2727,6 +2728,8 @@ def publication_preview_action(service: dict, plan: dict, modes: tuple[str, ...]
     mode = modes[0]
     if switch == "add" and mode not in current:
         return "Прежний формат останется в чате, рядом появится второй."
+    if guarded:
+        return "Бот отправит новую версию отдельным сообщением, затем удалит заменённую публикацию."
     edit_source = publication_edit_source(service, plan, mode)
     if edit_source is not None:
         if edit_source[0] != mode:

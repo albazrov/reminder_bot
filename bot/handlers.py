@@ -9573,7 +9573,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if notice:
                     body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
             update = schedule_plan.publication_edit_source(service, plan, mode) is not None
-            publication_action = schedule_plan.publication_preview_action(service, plan, modes)
+            publication_action = schedule_plan.publication_preview_action(service, plan, modes, guarded=True)
             if publication_action:
                 header += f"\n{publication_action}"
             rows = [

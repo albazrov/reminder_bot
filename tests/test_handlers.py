@@ -9986,6 +9986,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
             )
             self.assertIn("График будет отправлен картинкой", preview.message.answer.await_args.args[0])
+            self.assertIn("отдельным сообщением", preview.message.answer.await_args.args[0])
             self.assertIn("добавлен — ", preview.message.answer.await_args.args[0])
             self.context.bot.edit_message_media.assert_not_awaited()
             await self._click(
@@ -10959,6 +10960,30 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("устарел", stale.answer.await_args.args[0])
             stale.message.answer.assert_not_awaited()
             self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_back_restores_second_participant_page(self):
+        for index in range(8):
+            self.registry.bind_service_member(67890, "sound", f"Участник {index}",
+                                               8000 + index, tasks=["звук"])
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            first = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            second = await self.press_inline(first.message, "Далее ➡️", "on_member_card")
+            rows = second.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            expected = [[button.text for button in row] for row in rows]
+            chosen = next(b.text for row in rows for b in row
+                          if b.callback_data.startswith("mbr:pairchoose:"))
+            confirm = await self.press_inline(second.message, chosen, "on_member_card")
+            back = await self.press_inline(confirm.message, "⬅️ К выбору участника", "on_member_card")
+            rows = back.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([[button.text for button in row] for row in rows], expected)
+            first_rows = first.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertNotEqual([[b.text for b in row] for row in first_rows], expected)
         asyncio.run(run())
 
     def test_pair_callbacks_from_old_messages_cannot_replace_or_save_current_screen(self):

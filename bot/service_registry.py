@@ -7147,6 +7147,16 @@ class ServiceRegistry:
                 "SELECT peer_service_id, peer_name FROM member_together "
                 "WHERE service_id=? AND name=?", (service_id, alias),
             )]
+            peer_identities = {
+                (row["peer_service_id"], self._member_aliases(
+                    connection, row["peer_service_id"], row["peer_name"],
+                )[0]) for row in old_rows
+            }
+            if len(peer_identities) > 1:
+                raise ValueError(
+                    "У записей одного Telegram-аккаунта настроены разные пары. "
+                    "Сначала проверьте привязки Telegram этих записей в составе."
+                )
             old = old_rows[0] if old_rows else None
             actual_peer = ({"service_id": old["peer_service_id"], "name": old["peer_name"]}
                            if old else None)
