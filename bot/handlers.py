@@ -71,7 +71,7 @@ from .replacement import (
     start_replacement_search,
 )
 from .notifier import CONFIRM_PREFIX, TELEGRAM_TEXT_LIMIT, _notify_admin
-from . import readiness, schedule_plan
+from . import readiness, schedule_plan, together_approval
 from .personal_reminders import personal_reminder_forecast
 from .month_summary import (
     linked_assignments,
@@ -101,6 +101,7 @@ from .service_registry import (
     READINESS_PHRASES,
     ServiceRegistry,
     StaleDraftRefresh,
+    StaleTogetherConfirmation,
     USER_REMINDER_BODY_LIMIT,
     USER_REMINDERS_PER_SERVICE,
     SHORT_NAME_LIMIT,
@@ -9635,42 +9636,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if schedule_plan.publication_policy(service) != preview["policy"]:
                             raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
-                        warnings = registry.task_assignment_warnings(
-                            service_id, plan["slots"], complete=True, month=key,
-                            days=plan.get("days"),
-                        )
-                        acknowledged = warnings if pending.get("warnings") == warnings else None
-                        if warnings and acknowledged is None:
-                            token = secrets.token_hex(4)
-                            publication_owner.pending = {
-                                "operation": "plan_warning", "service_id": service_id,
-                                "month": key, "revision": rev, "token": token,
-                                "warnings": warnings,
-                                "publication": preview,
-                            }
-                            pending_inputs[actor_id] = publication_owner.pending
-                            await _send_dialog(
-                                callback.message,
-                                "⚠️ График требует внимания\n\n"
-                                + "\n".join(warnings)
-                                + "\n\nОтветственные не будут удалены или заменены. "
-                                "График можно утвердить как есть, приняв эти "
-                                "предупреждения, или вернуться и исправить его.",
-                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                                    [readiness_button(
-                                        "⚠️ Утвердить с предупреждениями", "pokok",
-                                        service_id, plan_arg(plan, token),
-                                    )],
-                                    [readiness_button(
-                                        "⬅️ К графику", "plan", service_id,
-                                        key.replace("-", ""),
-                                    )],
-                                ]),
-                                _dialog_guard=owns_screen, _dialog_keep_rows=True,
-                                _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
-                                parse_mode=None,
-                            )
-                            return
                         png = None
                         if "png_digest" in preview:
                             png = await render_publication_png(registry, plan, working=True)
@@ -9683,6 +9648,49 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             if (png_changed or plan_version(current_plan) != preview["version"]
                                     or registry.get_service(service_id) != service):
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        warnings = registry.task_assignment_warnings(
+                            service_id, plan["slots"], complete=True, month=key,
+                            days=plan.get("days"),
+                        )
+                        together = together_approval.check_plan(registry, plan)
+                        acknowledged = warnings if (
+                            pending.get("warnings") == warnings
+                            and pending.get("together_warnings") == together.warnings
+                        ) else None
+                        if (warnings or together.warnings) and acknowledged is None:
+                            token = secrets.token_hex(4)
+                            publication_owner.pending = {
+                                "operation": "plan_warning", "service_id": service_id,
+                                "month": key, "revision": rev, "token": token,
+                                "warnings": warnings,
+                                "together_warnings": together.warnings,
+                                "publication": preview,
+                            }
+                            pending_inputs[actor_id] = publication_owner.pending
+                            await _send_dialog(
+                                callback.message,
+                                f"⚠️ {service_label(service)} › График › {month_title(*map(int, key.split('-')))} › Утверждение\n\n"
+                                "График требует внимания\n\n"
+                                + "\n\n".join([*warnings, *together.warnings])
+                                + "\n\nОтветственные не будут удалены или заменены. "
+                                "График можно утвердить как есть, приняв эти "
+                                "предупреждения, или вернуться и исправить его.",
+                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                    [readiness_button(
+                                        ("⚠️ Утвердить с расхождением" if together.warnings
+                                         else "⚠️ Утвердить с предупреждениями"), "pokok",
+                                        service_id, plan_arg(plan, token),
+                                    )],
+                                    [readiness_button(
+                                        "⬅️ К графику", "plan", service_id,
+                                        key.replace("-", ""),
+                                    )],
+                                ]),
+                                _dialog_guard=owns_screen, _dialog_keep_rows=True,
+                                _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
+                                parse_mode=None,
+                            )
+                            return
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
                         if not owns_screen():
@@ -9696,6 +9704,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             png_data=png, expected_text=preview.get("text"),
                             expected_png_title=preview.get("png_title"),
                             mode=preview["mode"],
+                            expected_together=together.revisions,
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
@@ -16884,6 +16893,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def close_replacement_poll(
         poll_id: str, substitute: dict | None = None,
         actor_id: int | None = None,
+        *, expected_together: dict | None = None,
     ) -> bool:
         """Итог опроса по сроку (substitute=None) или замена по /change
         (в том числе для запроса без опроса или с закрытым опросом)."""
@@ -16896,6 +16906,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             source="admin" if substitute else "poll", actor_id=actor_id,
             admin_actor_id=context.admin_id, tz=context.timezone,
             logger=debug, report_limit=TELEGRAM_TEXT_LIMIT,
+            **({"expected_together": expected_together} if expected_together is not None else {}),
         )
         cancel = getattr(context, "cancel_replacement_close", None)
         if closed and substitute is not None and callable(cancel):
@@ -16967,6 +16978,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def admin_assign_replacement(
         actor_id: int, service_id: str, event_date, task: str,
         old_name: str, substitute: dict,
+        *, expected_together: dict | None = None,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
@@ -16976,7 +16988,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         if request is not None:
             return await close_replacement_poll(
-                request["poll_id"], substitute, actor_id
+                request["poll_id"], substitute, actor_id, expected_together=expected_together,
             )
         service = registry.get_service(service_id)
         if service is None:
@@ -16986,6 +16998,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             substitute, source="admin", actor_id=actor_id,
             admin_actor_id=context.admin_id, logger=debug,
             report_limit=TELEGRAM_TEXT_LIMIT, expect_current=True,
+            expected_together=expected_together,
         ):
             return False
         interaction.info(
@@ -17393,8 +17406,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def show_replace_confirm(message: Message, pending: dict) -> None:
         pending["step"] = "replace_confirm"
         substitute = pending["substitute"]
+        together = together_approval.check_replacement(
+            service_registry(), pending["service_id"], pending["event"].event_date,
+            pending["task"], pending["old_name"], substitute,
+        )
+        pending["together_warnings"] = together.warnings
         rows = [[
-            replace_button("✅ Назначить", pending, "confirm"),
+            replace_button("⚠️ Назначить с расхождением" if together.warnings else "✅ Назначить",
+                           pending, "confirm"),
             replace_button("⬅️ Назад", pending, "candidates"),
         ]]
         rows.append(replace_bottom(pending))
@@ -17409,7 +17428,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             f"{person_label(substitute['name'], substitute.get('username'))}"
             "\n\n"
             "ℹ️ Замена действует только на эту дату и главнее графика. Чат "
-            "служения, админы и заменяющий получат сообщение.",
+            "служения, админы и заменяющий получат сообщение."
+            + ("\n\n" + "\n\n".join(together.warnings) if together.warnings else ""),
             rows,
         )
 
@@ -17593,13 +17613,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "confirm" and step == "replace_confirm" and selected:
             substitute = pending["substitute"]
             event = pending["event"]
+            together = together_approval.check_replacement(
+                registry, service_id, event.event_date, pending["task"],
+                pending["old_name"], substitute,
+            )
+            if together.warnings != pending.get("together_warnings"):
+                await show_replace_confirm(message, pending)
+                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
+                return
             # Повторное нажатие во время назначения не дублирует замену.
             pending["step"] = "replace_assigning"
             try:
                 done = await admin_assign_replacement(
                     actor_id, service_id, event.event_date, pending["task"],
                     pending["old_name"], substitute,
+                    expected_together=together.revisions,
                 )
+            except StaleTogetherConfirmation:
+                await show_replace_confirm(message, pending)
+                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
+                return
             except Exception:  # noqa: BLE001
                 debug.exception("Не удалось назначить замену с экрана")
                 pending["step"] = "replace_confirm"
@@ -17802,11 +17835,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 f"{target_date:%d.%m} — выберите другого человека."
             )
             return
+        together = together_approval.check_replacement(
+            registry, service_id, target_date, task, names[0], substitute,
+        )
+        if together.warnings:
+            await reply(
+                (("\n\n".join(together.warnings) + "\n\n") if is_private else "")
+                + "⚠️ Замена нарушит совместное служение «Вместе». "
+                "Для подтверждения откройте в личном чате бота «📅 График» → «🔁 Замены»."
+            )
+            return
         try:
             done = await admin_assign_replacement(
                 message.from_user.id, service_id, target_date, task,
                 names[0], substitute,
+                expected_together=together.revisions,
             )
+        except StaleTogetherConfirmation:
+            await reply("⚠️ Связанные назначения изменились. Откройте «📅 График» → «🔁 Замены» заново.")
+            return
         except Exception:  # noqa: BLE001
             debug.exception("Не удалось назначить замену")
             await reply("❌ Не удалось назначить замену. Подробности в журнале.")

@@ -15,7 +15,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
 from .presentation import apply_replacements, is_replaced  # noqa: F401
-from .service_registry import MaxScheduleNeedsRepublish, StaleReplacementRequest
+from .service_registry import MaxScheduleNeedsRepublish, StaleReplacementRequest, StaleTogetherConfirmation
 from .ui import send_telegram_screen, user_link
 
 POLL_COLLECT = timedelta(hours=12)
@@ -301,11 +301,14 @@ async def finish_replacement(
     tz,
     logger: logging.Logger,
     report_limit: int,
+    expected_together: dict | None = None,
 ) -> bool:
     """Закрывает опрос и назначает замену (substitute=None — по ответам).
 
     Опрос без подходящего «Могу» закрывается, а запрос ждёт /change.
     False — итог по сроку уже подведён или замену уже назначили."""
+    if expected_together is not None:
+        registry.check_together_revision(poll["service_id"], expected_together)
     was_open = registry.close_replacement_poll(poll["poll_id"])
     if not was_open and substitute is None:
         return False
@@ -362,10 +365,14 @@ async def finish_replacement(
             substitute, source=source, actor_id=actor_id,
             admin_actor_id=admin_actor_id, logger=logger,
             report_limit=report_limit, request_id=poll["poll_id"],
+            **({"expected_together": expected_together} if expected_together is not None else {}),
         )
     except StaleReplacementRequest:
         await notify_stale()
         return False
+    except StaleTogetherConfirmation:
+        registry.release_replacement_request(poll["poll_id"])
+        raise
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось назначить замену по опросу %s", poll["poll_id"])
         try:
@@ -399,6 +406,7 @@ async def assign_replacement(
     report_limit: int,
     expect_current: bool = False,
     request_id: str | None = None,
+    expected_together: dict | None = None,
 ) -> bool:
     """Сохраняет замену и сообщает о ней чату, админам и заменяющему.
 
@@ -413,6 +421,7 @@ async def assign_replacement(
         substitute.get("telegram_id"), substitute.get("username") or "",
         source, actor_id, expect_current=expect_current, request_id=request_id,
         on_max_error=max_errors.append, on_max_queued=max_messages.append,
+        **({"expected_together": expected_together} if expected_together is not None else {}),
     ):
         return False
     try:

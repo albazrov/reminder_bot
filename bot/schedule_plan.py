@@ -2995,6 +2995,7 @@ async def publish(
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
     mode: str | None = None,
+    expected_together: dict | None = None,
 ) -> dict:
     """«✅ Утвердить»: график в чат служения, затем отметка в базе.
     Первая публикация закрепляется; обновление правит закреплённую и
@@ -3144,6 +3145,7 @@ async def publish(
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
     send_telegram = chat_id is not None and not telegram_already_sent
+    registry.check_together_revision(service["id"], expected_together)
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -3260,6 +3262,7 @@ async def publish(
                 max_preparation_failed_chat=max_chat_id if max_failed else None,
                 # Explicit publication can still recover an edited post that was removed.
                 telegram_signature=telegram_signature if telegram_sent else None,
+                expected_together=expected_together,
             )
             break
         except Exception as exc:  # noqa: BLE001

@@ -1,0 +1,374 @@
+import asyncio
+import logging
+from datetime import date
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from bot import schedule_plan, together_approval
+from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
+from tests.test_schedule_plan import fake_bot
+
+
+class TogetherApprovalTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.r = ServiceRegistry(Path(folder.name) / "private" / "registry.sqlite3")
+        self.r.initialize(1001, -10001)
+        self.tasks = {}
+        for service, name, user in (("sound", "Ivan", 111), ("kitchen", "Luda", 222)):
+            self.r.set_service_enabled(1001, service, True)
+            task = self.r.list_service_tasks(service)[0]["name"]
+            self.tasks[service] = task
+            self.r.set_service_task_day(1001, service, task, 0)
+            self.r.bind_service_member(1001, service, name, user, tasks=[task])
+        self.r.bind_service_member(1001, "sound", "Other", 333, tasks=[self.tasks["sound"]])
+        self.r.set_member_together(1001, "sound", "Ivan", "kitchen", "Luda")
+
+    def save(self, service, day, *, approved=False, name=None, month="2027-01"):
+        name = name or {"sound": "Ivan", "kitchen": "Luda"}[service]
+        people = self.r.readiness_people(service)
+        key = next(p["key"] for p in people if p["name"] == name)
+        slots = {day: {self.tasks[service]: [key]}}
+        task_day = next(t["day"] for t in self.r.plan_tasks(service) if t["name"] == self.tasks[service])
+        self.r.save_schedule_draft(
+            service, month, run_id=None, dates=[day],
+            tasks=[{"name": self.tasks[service], "needed": 1, "max": 1, "day": task_day}],
+            slots=slots, last_served={},
+        )
+        if approved:
+            self.r.approve_schedule_plan(1001, service, month, slots, chat_id=None, message_id=None)
+        return self.r.get_schedule_plan(service, month)
+
+    def edit(self, day):
+        key = next(p["key"] for p in self.r.readiness_people("sound") if p["name"] == "Ivan")
+        return self.r.set_schedule_slots(1001, "sound", "2027-01", {
+            day: {self.tasks["sound"]: [key]},
+        })
+
+    def test_new_plan_names_services_and_exact_dates_are_private(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.assertEqual(len(check.warnings), 1)
+        for text in ("Ivan", "Luda", "10.01.2027", "03.01.2027", "Кухня"):
+            self.assertIn(text, check.warnings[0])
+        # A warning is not persisted as public task-assignment warning text.
+        self.assertNotIn("Вместе", schedule_plan.publication_text(
+            self.r.get_service("sound"), plan, self.r.readiness_people("sound"),
+            schedule_plan.window_of(self.r, "sound"), self.r.get_readiness_settings("sound"),
+        ))
+
+    def test_unapproved_peer_does_not_require_confirmation(self):
+        self.save("kitchen", "2027-01-10")
+        plan = self.save("sound", "2027-01-03")
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
+
+    def test_peer_working_changes_do_not_replace_approved_dates(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        captured = together_approval.check_plan(self.r, plan)
+        peer = self.r.get_schedule_plan("kitchen", "2027-01")
+        self.r.set_schedule_slots(1001, "kitchen", "2027-01", {
+            "2027-01-03": peer["slots"]["2027-01-10"],
+        })
+        self.r.check_together_revision("sound", captured.revisions)
+        self.assertIn("10.01.2027", together_approval.check_plan(self.r, plan).warnings[0])
+
+    def test_new_poll_answer_does_not_invalidate_published_dates_confirmation(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        captured = together_approval.check_plan(self.r, plan)
+        self.r.create_readiness_run("kitchen", "2027-01", status="open",
+                                    dates=["2027-01-03", "2027-01-10"], poll_id="new-answer")
+        self.r.record_readiness_answer("new-answer", 222, "", "Luda", ["2027-01-03"])
+        self.r.check_together_revision("sound", captured.revisions)
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, captured.warnings)
+
+    def test_unchanged_old_conflict_is_not_reported_again(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03", approved=True)
+        self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
+
+    def test_edit_warns_and_fixing_conflict_does_not_warn(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        self.save("sound", "2027-01-10", approved=True)
+        self.assertTrue(together_approval.check_plan(self.r, self.edit("2027-01-17")).warnings)
+        self.assertEqual(together_approval.check_plan(self.r, self.edit("2027-01-10")).warnings, ())
+
+    def test_multiple_pairs_are_all_listed(self):
+        self.r.bind_service_member(1001, "kitchen", "Peer2", 444, tasks=[self.tasks["kitchen"]])
+        self.r.set_member_together(1001, "sound", "Other", "kitchen", "Peer2")
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        other = next(p["key"] for p in self.r.readiness_people("sound") if p["name"] == "Other")
+        plan["slots"]["2027-01-03"][self.tasks["sound"]].append(other)
+        warnings = together_approval.check_plan(self.r, plan).warnings
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("Ivan" in warning and "Luda" in warning for warning in warnings))
+        self.assertTrue(any("Other" in warning and "Peer2" in warning for warning in warnings))
+
+    def test_replacement_checks_outgoing_and_incoming_members(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        self.save("sound", "2027-01-10", approved=True)
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 1, 10), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertIn("После замены: нет назначений", check.warnings[0])
+        self.save("sound", "2027-01-03", approved=True, name="Other")
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 1, 3), self.tasks["sound"], "Other", {"name": "Ivan", "telegram_id": 111},
+        )
+        self.assertIn("После замены: 03.01.2027", check.warnings[0])
+
+    def test_replacement_resolving_conflict_is_allowed(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.save("sound", "2027-01-03", approved=True, name="Other")
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 1, 3), self.tasks["sound"], "Other", {"name": "Ivan", "telegram_id": 111},
+        )
+        self.assertEqual(check.warnings, ())
+
+    def test_actual_task_days_are_compared(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 1)
+        plan = self.r.get_schedule_plan("sound", "2027-01")
+        self.assertIn("04.01.2027", together_approval.check_plan(self.r, plan).warnings[0])
+
+    def test_peer_replacements_are_included(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.set_replacement("kitchen", "2027-01-03", self.tasks["kitchen"],
+                               "Luda", "Someone", None, "", "admin", 1001)
+        plan = self.save("sound", "2027-01-03")
+        self.assertIn("В утверждённом графике: нет назначений", together_approval.check_plan(self.r, plan).warnings[0])
+
+    def test_individual_day_changes_actual_date(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], None)
+        self.r.set_service_member_day(1001, "sound", "Ivan", -3)
+        plan = self.save("sound", "2027-01-03")
+        self.assertIn("31.12.2026", together_approval.check_plan(self.r, plan).warnings[0])
+
+    def test_replacement_at_month_boundary_checks_source_month(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], None)
+        self.r.set_service_member_day(1001, "sound", "Ivan", -3)
+        self.save("sound", "2027-01-03", approved=True)
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2026, 12, 31), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertIn("После замены: нет назначений", check.warnings[0])
+        self.assertIn("2027-01", check.revisions)
+
+    def test_changed_peer_invalidates_approval_and_replacement_atomically(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03", approved=True)
+        check = together_approval.check_plan(self.r, plan)
+        self.save("kitchen", "2027-01-10", approved=True)
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
+                                         chat_id=None, message_id=None, expected_together=check.revisions)
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.set_replacement("sound", "2027-01-03", self.tasks["sound"],
+                                   "Ivan", "Other", 333, "", "admin", 1001,
+                                   expected_together=check.revisions)
+        self.assertEqual(self.r.list_replacements("sound", "2027-01-03"), [])
+
+    def test_stale_publication_sends_nothing(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.save("kitchen", "2027-01-10", approved=True)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        with self.assertRaises(StaleTogetherConfirmation):
+            asyncio.run(schedule_plan.publish(
+                bot, self.r, self.r.get_service("sound"), plan, 1001,
+                logging.getLogger("test-together-approval"), 4096,
+                expected_together=check.revisions,
+            ))
+        bot.send_message.assert_not_awaited()
+
+    def test_explicit_acceptance_publishes_without_private_warning(self):
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        saved = asyncio.run(schedule_plan.publish(
+            bot, self.r, self.r.get_service("sound"), plan, 1001,
+            logging.getLogger("test-together-approval"), 4096,
+            expected_together=check.revisions,
+        ))
+        self.assertIsNotNone(saved["approved"])
+        self.assertTrue(check.warnings)
+        for call in bot.send_message.await_args_list:
+            body = call.args[1] if len(call.args) > 1 else call.kwargs.get("text", "")
+            self.assertNotIn("Luda", body)
+            self.assertNotIn("Нарушится совместное", body)
+        self.assertEqual(self.r.get_schedule_plan("kitchen", "2027-01")["dates"], ["2027-01-10"])
+
+    def test_stale_request_confirmation_releases_claim_without_failure_broadcast(self):
+        from bot.replacement import finish_replacement
+        from zoneinfo import ZoneInfo
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.save("sound", "2027-01-03", approved=True)
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 1, 3), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.r.create_replacement_poll("guard", "sound", "2027-01-03", self.tasks["sound"],
+                                       "Ivan", 111, -10001, 201, 1001, "2027-01-02T00:00:00+00:00")
+        poll = self.r.get_replacement_poll("guard")
+        bot = fake_bot()
+
+        async def change_peer(*args):
+            self.save("kitchen", "2027-01-10", approved=True)
+
+        bot.stop_poll.side_effect = change_peer
+        with self.assertRaises(StaleTogetherConfirmation):
+            asyncio.run(finish_replacement(
+                bot, self.r, poll, {"name": "Other", "telegram_id": 333},
+                source="admin", actor_id=1001, admin_actor_id=1001,
+                tz=ZoneInfo("UTC"), logger=logging.getLogger("test-together-approval"),
+                report_limit=4096, expected_together=check.revisions,
+            ))
+        self.assertFalse(self.r.get_replacement_poll("guard")["filled"])
+        self.assertEqual(self.r.list_replacements("sound", "2027-01-03"), [])
+        bot.send_message.assert_not_awaited()
+
+
+class TogetherApprovalHandlerTest(unittest.TestCase):
+    def setUp(self):
+        from tests.test_handlers import ServiceManagementHandlerTest
+        from bot.readiness import month_sundays
+        self.h = ServiceManagementHandlerTest()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.r = self.h.registry
+        today = date.today()
+        year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+        self.days = [day.isoformat() for day in month_sundays(year, month)]
+        self.month = f"{year:04d}-{month:02d}"
+        self.tasks = {}
+        for service, name, user in (("sound", "Ivan", 111), ("kitchen", "Luda", 222)):
+            self.r.set_service_enabled(67890, service, True)
+            task = self.r.list_service_tasks(service)[0]["name"]
+            self.tasks[service] = task
+            self.r.set_service_task_day(67890, service, task, 0)
+            self.r.bind_service_member(67890, service, name, user, tasks=[task])
+        self.r.bind_service_member(67890, "sound", "Other", 333, username="other", tasks=[self.tasks["sound"]])
+        self.r.set_member_together(67890, "sound", "Ivan", "kitchen", "Luda")
+        self.r.set_group_chat(67890, "sound", -100555, enabled=True)
+        self.h.context.bot.send_message.return_value = SimpleNamespace(message_id=99)
+
+    def save(self, service, day, approved=False):
+        people = self.r.readiness_people(service)
+        name = {"sound": "Ivan", "kitchen": "Luda"}[service]
+        key = next(p["key"] for p in people if p["name"] == name)
+        slots = {day: {self.tasks[service]: [key]}}
+        self.r.save_schedule_draft(service, self.month, run_id=None, dates=[day],
+                                   tasks=[{"name": self.tasks[service], "needed": 1, "max": 1, "day": 0}],
+                                   slots=slots, last_served={})
+        if approved:
+            self.r.approve_schedule_plan(67890, service, self.month, slots, chat_id=None, message_id=None)
+        return self.r.get_schedule_plan(service, self.month)
+
+    async def press(self, data, handler="on_readiness"):
+        cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=67890),
+                             message=self.h.message(67890, ""), answer=AsyncMock())
+        await self.h.callback_handler(handler)(cb)
+        return cb
+
+    def button(self, cb, prefix):
+        return next(data for data in self.h.callback_data_list(cb.message) if data.startswith(prefix))
+
+    def test_publication_requires_acknowledgement_again_after_peer_changes(self):
+        self.save("kitchen", self.days[0], True)
+        plan = self.save("sound", self.days[1])
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            with patch.object(schedule_plan, "publish", new=AsyncMock(return_value=plan)) as publish:
+                warning = await self.press(self.button(preview, "rdy:pokok:"))
+                self.assertIn("Luda", "\n".join(c.args[0] for c in warning.message.answer.await_args_list))
+                publish.assert_not_awaited()
+                self.save("kitchen", self.days[2], True)
+                updated = await self.press(self.button(warning, "rdy:pokok:"))
+                text = "\n".join(c.args[0] for c in updated.message.answer.await_args_list)
+                self.assertIn(date.fromisoformat(self.days[2]).strftime("%d.%m.%Y"), text)
+                publish.assert_not_awaited()
+                await self.press(self.button(updated, "rdy:pokok:"))
+                publish.assert_awaited_once()
+                self.assertEqual(publish.await_args.kwargs["expected_together"],
+                                 together_approval.check_plan(self.r, plan).revisions)
+                self.assertNotIn("Luda", "\n".join(publish.await_args.kwargs["acknowledged_warnings"]))
+
+        asyncio.run(run())
+
+    def test_change_command_cannot_bypass_warning_or_disclose_peer_in_group(self):
+        self.save("kitchen", self.days[0], True)
+        self.save("sound", self.days[0], True)
+        from bot.excel_parser import ServiceEvent, ServiceAssignment
+        moment = date.fromisoformat(self.days[0])
+        self.h.context.load_upcoming_service_events = AsyncMock(return_value=[
+            ServiceEvent("sound", moment, (ServiceAssignment(self.tasks["sound"], "Ivan"),)),
+        ])
+
+        async def run():
+            handler = self.h.message_handler("on_change_command")
+            for kind in ("private", "group"):
+                msg = self.h.message(67890, f"/change {self.tasks['sound']} @other {moment:%d.%m.%Y}", kind)
+                if kind == "group":
+                    msg.chat.id = -100555
+                await handler(msg)
+                text = "\n".join(c.args[0] for c in msg.answer.await_args_list)
+                self.assertIn("Для подтверждения", text)
+                self.assertEqual("Luda" in text, kind == "private")
+                self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
+
+        asyncio.run(run())
+
+    def test_replacement_screen_rechecks_dates_then_saves_once(self):
+        self.save("kitchen", self.days[0], True)
+        self.save("sound", self.days[0], True)
+        from bot.excel_parser import ServiceEvent, ServiceAssignment
+        moment = date.fromisoformat(self.days[0])
+        self.h.context.load_upcoming_service_events = AsyncMock(return_value=[
+            ServiceEvent("sound", moment, (ServiceAssignment(self.tasks["sound"], "Ivan"),)),
+        ])
+
+        async def run():
+            def action(cb, name):
+                return next(data for data in self.h.callback_data_list(cb.message)
+                            if data.startswith("rpl:") and f":{name}:" in data)
+
+            opened = await self.press("rdy:repl:sound")
+            week = await self.press(action(opened, "week"), "on_replace_action")
+            choices = await self.press(action(week, "item"), "on_replace_action")
+            choice = next(button.callback_data
+                          for row in choices.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                          for button in row if "Other" in button.text)
+            warning = await self.press(choice, "on_replace_action")
+            self.assertIn("Luda", "\n".join(c.args[0] for c in warning.message.answer.await_args_list))
+            self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
+            self.save("kitchen", self.days[1], True)
+            updated = await self.press(action(warning, "confirm"), "on_replace_action")
+            self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
+            self.assertIn(date.fromisoformat(self.days[1]).strftime("%d.%m.%Y"),
+                          "\n".join(c.args[0] for c in updated.message.answer.await_args_list))
+            # Test the save path while replacing only network announcements with a mock.
+            with patch("bot.replacement._announce_replacement", new=AsyncMock(return_value=[])):
+                await self.press(action(updated, "confirm"), "on_replace_action")
+                await self.press(action(updated, "confirm"), "on_replace_action")
+            replacements = self.r.list_replacements("sound", self.days[0])
+            self.assertEqual(len(replacements), 1)
+            self.assertEqual(replacements[0]["new_name"], "Other")
+
+        asyncio.run(run())
+
