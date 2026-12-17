@@ -371,4 +371,3 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertEqual(replacements[0]["new_name"], "Other")
 
         asyncio.run(run())
-
