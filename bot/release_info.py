@@ -40,6 +40,67 @@ def validate_release(value, sha: str, branch: str) -> dict | None:
     return {key: value[key] for key in ("repository", "sha", "branch", "pr", "issues")}
 
 
+def _reference_text(body: str) -> str:
+    """Discard Markdown labels in one pass, retaining link destinations only."""
+    chunks = []
+    index, length = 0, len(body)
+    while index < length:
+        start = index
+        if body[index] != "[":
+            index += 1
+            while index < length and body[index] != "[":
+                index += 1
+            chunks.append(body[start:index])
+            continue
+        depth = 1
+        index += 1
+        while index < length and depth:
+            char = body[index]
+            index += 1
+            if char == "\\" and index < length:
+                index += 1
+            elif char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+        chunks.append(" ")
+        if depth or index == length or body[index] != "(":
+            continue
+        index += 1
+        while index < length and body[index].isspace():
+            index += 1
+        start = index
+        if index < length and body[index] == "<":
+            index += 1
+            start = index
+            while index < length and body[index] != ">":
+                index += 1
+            chunks.append(body[start:index])
+        else:
+            while index < length and not body[index].isspace() and body[index] != ")":
+                index += 1
+            chunks.append(body[start:index])
+        # Skip optional titles and the remaining closing delimiter. Each
+        # character is scanned at most twice, even for malformed/nested input.
+        depth, quote = 1, None
+        while index < length and depth:
+            char = body[index]
+            index += 1
+            if char == "\\" and index < length:
+                index += 1
+            elif quote:
+                if char == quote:
+                    quote = None
+            elif char in ("\"", "'"):
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+        chunks.append(" ")
+    return "".join(chunks)
+
+
 async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
     if not isinstance(sha, str) or not SHA.fullmatch(sha) or not isinstance(branch, str) or branch not in {"test", "main"}:
         raise ValueError("Unknown release revision")
@@ -77,20 +138,9 @@ async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
         raise ValueError("Invalid release description")
     # Explicit same-repository references only; issue endpoints also return PRs,
     # so verify each reference before presenting it as a task.
-    # A link label such as [#160](https://github.com/other/repo/issues/160)
-    # is not a bare local reference. Keep its destination, never its label.
-    def link_destination(match):
-        target = match[1].strip()
-        if target.startswith("<"):
-            target = target.split(">", 1)[0][1:]
-        else:
-            target = target.split(maxsplit=1)[0] if target else ""
-        return " " + target + " "
-
-    references = re.sub(r"\[[^\]\n]*\]\(([^)\n]*)\)", link_destination, body)
-    references = re.sub(r"\[[^\]\n]*\]\[[^\]\n]*\]", " ", references)
+    references = _reference_text(body)
     numbers = set()
-    for url in re.findall(r"https?://[^\s<>\"']+", references):
+    for url in re.findall(r"https?://[^\s<>\"')\]]+", references):
         try:
             parsed = urlsplit(url.rstrip(".,;!"))
         except ValueError:

@@ -58,6 +58,31 @@ class ReleaseInfoTest(unittest.TestCase):
         self.assertEqual(result["issues"], [164, 165, 166])
         self.assertEqual(mocked.await_count, 4)
 
+    def test_parenthesized_issue_url_and_nested_foreign_label(self):
+        pull = self.pull()
+        pull["body"] = (
+            "(https://github.com/albazrov/reminder_bot/issues/160) "
+            "[[foreign #161]](https://other.example/issue) "
+            "[own](<https://github.com/albazrov/reminder_bot/issues/162>) "
+            "Refs #164"
+        )
+        async def request(path):
+            if "/commits/" in path:
+                return [pull]
+            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
+        result = asyncio.run(fetch_release(SHA, "test", request=request))
+        self.assertEqual(result["issues"], [160, 162, 164])
+
+    def test_maximum_unclosed_markdown_input_keeps_request_budget(self):
+        for body in ("[" * 65536, "[](" + "[" * 65532 + ")"):
+            with self.subTest(prefix=body[:3]):
+                pull = self.pull()
+                pull["body"] = body
+                request = AsyncMock(return_value=[pull])
+                result = asyncio.run(fetch_release(SHA, "test", request=request))
+                self.assertEqual(result["issues"], [])
+                request.assert_awaited_once()
+
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (
             {"merged_at": None}, {"merge_commit_sha": "b" * 40},
