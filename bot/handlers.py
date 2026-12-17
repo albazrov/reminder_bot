@@ -3249,14 +3249,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     confirm = secrets.token_hex(2)
                     card["pair_confirm"] = (confirm, selection, peer_name,
                                                registry.member_together(service_id, name))
-                    card.pop("pair_choices", None)
                     await _send_dialog(
                         message, f"🤝 {service_label(service_by_id(registry, service_id))} › Состав › {name} › Вместе\n"
                         f"Связать назначения в один день?\n\n{name} — {service_label(service_by_id(registry, service_id))}\n"
                         f"{peer_name} — {service_label(service_by_id(registry, selection))}",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                             [member_button("✅ Связать", "pairset", service_id, token, confirm)],
-                            [member_button("⬅️ К выбору участника", "pairservices", service_id, token)],
+                            [member_button("⬅️ К выбору участника", "pairpage", service_id, token,
+                                           f"{nonce}.{int(index) // 5}")],
                         ]), parse_mode=None,
                     )
             elif action == "pairdelete":
@@ -11161,18 +11161,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     {**loaded, "service_id": service_id},
                     people,
                 )
-                warnings = registry.task_assignment_warnings(
+                task_warnings = registry.task_assignment_warnings(
                     service_id, loaded["slots"], tasks=loaded["tasks"],
                     complete=True, month=pending["month"], days=loaded["days"],
                     approved_slot_days=approved_days, excel_roster_changes=changes,
                 )
-                acknowledged = (
-                    warnings if action == "warnok"
-                    and pending.get("warnings") == warnings else None
-                )
+                candidate = {**(registry.get_schedule_plan(service_id, pending["month"]) or {}),
+                             **loaded, "service_id": service_id, "month": pending["month"]}
+                candidate.setdefault("approved", None)
+                together = together_approval.check_plan(registry, candidate)
+                warnings = task_warnings + list(together.warnings)
+                confirmed = (action == "warnok" and pending.get("warnings") == warnings
+                             and pending.get("together_revision") == together.revisions)
+                acknowledged = task_warnings if confirmed else None
                 if warnings and acknowledged is None:
                     token = secrets.token_urlsafe(6)
-                    pending.update(token=token, warnings=warnings)
+                    pending.update(token=token, warnings=warnings, together_revision=together.revisions)
                     lines = [
                         "⚠️ График из Excel требует внимания", "",
                         *warnings, "",
@@ -11209,6 +11213,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     excel_new_tasks=loaded["new_tasks"],
                     excel_roster_assignments=loaded["roster_assignments"],
                     expected_roster_changes=changes, expected_catalog=pending["catalog"],
+                    expected_together=together.revisions,
                 )
                 pending_inputs.pop(actor_id, None)
             year, month = map(int, pending["month"].split("-"))

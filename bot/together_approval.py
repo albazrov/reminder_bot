@@ -46,7 +46,16 @@ def _assignments(registry, plan, people, keys, *, draft=False):
         {**by_key[key], "key": alias, "name": alias, "telegram_id": None}
         for alias, key in keys.items() if alias not in by_key and key in by_key
     )]
-    assignments = schedule_plan._effective_plan_assignments(registry, plan, people, draft=draft, keyed=True)
+    assignments = {}
+    sources = [None] if draft else sorted(plan.get("approved") or {})
+    for source in sources:
+        effective = schedule_plan._effective_plan_assignments(
+            registry, plan, people, draft=draft, keyed=True, source_sunday=source,
+        )
+        for day, tasks in effective.items():
+            target = assignments.setdefault(day, {})
+            for task, assigned in tasks.items():
+                target.setdefault(task, []).extend(assigned)
     return {day: {task: [keys.get(person, person) for person in assigned]
                   for task, assigned in tasks.items()} for day, tasks in assignments.items()}
 

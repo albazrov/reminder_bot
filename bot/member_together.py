@@ -93,15 +93,27 @@ def _preserves_monthly_limits(plan: Plan, baseline: Plan, data: PlanInput) -> bo
     return True
 
 
-def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, require_coverage=True) -> Plan | None:
+def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, require_coverage=True,
+                   _anchors=None) -> Plan | None:
     """Зафиксировать пару и восстановить остальные обязательные места потоком."""
-    fixed = {}
+    fixed = {slot: set(people) for slot, people in (_anchors or {}).items()}
+    reservation_slots = {person: set(chosen) for person, chosen in reservations.items()}
     availability = dict(data.availability)
     free = dict(data.free)
     for person, chosen in reservations.items():
         allowed = {(data.slot_dates.get((*slot, person), slot[0]), slot[1]) for slot in chosen}
         for week, task in chosen:
             actual = data.slot_dates.get((week, task, person), week)
+            bundle = data.bundles.get(person, frozenset())
+            if task in bundle:
+                for companion in bundle:
+                    slot = (week, companion)
+                    if (companion in data.needed and _can_serve(data, person, *slot)
+                            and data.slot_dates.get((*slot, person), week) == actual):
+                        allowed.add((actual, companion))
+                        reservation_slots[person].add(slot)
+                        if person in baseline.slots.get(slot, ()):
+                            fixed.setdefault(slot, set()).add(person)
             for duty, anchors in data.dependencies.items():
                 if (task in anchors and _can_serve(data, person, week, duty)
                         and data.slot_dates.get((week, duty, person), week) == actual):
@@ -134,7 +146,7 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             if (person in plan.slots[slot] or len(plan.slots[slot]) >= needed[slot[1]]
                     or (person, actual) in busy or not _can_serve(constrained, person, *slot)):
                 continue
-            if person in reservations and slot not in reservations[person]:
+            if person in reservations and slot not in reservation_slots[person]:
                 continue
             plan.slots[slot].append(person)
             busy.add((person, actual))
@@ -158,7 +170,7 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
         for person in sorted(people, key=lambda value: value not in duty_anchors):
             if person in plan.slots[slot] or len(plan.slots[slot]) >= data.needed[slot[1]] + data.extra.get(slot[1], 0):
                 continue
-            if person in reservations and slot not in reservations[person]:
+            if person in reservations and slot not in reservation_slots[person]:
                 continue
             high = data.limits.get(person, (0, None))[1]
             if high is not None and plan.load().get(person, 0) >= high:
@@ -179,6 +191,44 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             plan.slots[slot] = sorted(candidates, key=lambda p: (
                 p not in preferred, data.last_duty.get(p, data.dates[0]), p,
             ))[:data.needed[duty]]
+    if _anchors is None and plan.covered_required() < baseline.covered_required():
+        # A pair may displace the only duty-qualified person while every primary
+        # seat remains full. Ordinary gap repair cannot see that lost duty.
+        # Try reserving an eligible anchor seat as part of the primary repair.
+        missing = []
+        for duty, anchors in sorted(data.dependencies.items()):
+            for week in data.dates:
+                if len(plan.slots.get((week, duty), ())) >= data.needed[duty]:
+                    continue
+                choices = []
+                for person in sorted(data.tasks):
+                    if not _can_serve(constrained, person, week, duty):
+                        continue
+                    for anchor in sorted(anchors):
+                        slot = (week, anchor)
+                        if (not _can_serve(constrained, person, *slot)
+                                or data.slot_dates.get((*slot, person), week) !=
+                                data.slot_dates.get((week, duty, person), week)):
+                            continue
+                        if person in reservations and slot not in reservation_slots[person]:
+                            continue
+                        choices.append((slot, person))
+                if choices:
+                    missing.append(choices)
+        for trial, choices in enumerate(product(*missing) if missing else ()):
+            if trial >= 128:
+                break
+            anchor_fixed = {}
+            for slot, person in choices:
+                anchor_fixed.setdefault(slot, set()).add(person)
+            if any(len(people | fixed.get(slot, set())) >
+                   data.needed[slot[1]] + data.extra.get(slot[1], 0)
+                   for slot, people in anchor_fixed.items()):
+                continue
+            repaired = _reserved_plan(data, baseline, reservations,
+                                      require_coverage=True, _anchors=anchor_fixed)
+            if repaired is not None:
+                return repaired
     if ((require_coverage and plan.covered_required() < baseline.covered_required())
             or not _valid(plan, constrained)
             or not _preserves_monthly_limits(plan, baseline, data)):
@@ -206,7 +256,9 @@ def coordinate(plans: dict[str, Plan], inputs: dict[str, PlanInput], pairs: list
     candidates, failures = [], []
     for left, right in sorted(set(tuple(sorted(pair)) for pair in pairs)):
         endpoints = (left, right)
-        possible = {e: positions(inputs[e[0]], e[1]) for e in endpoints}
+        possible = {e: ({day: [] for day in assigned_days(frozen[e[0]], e[1])}
+                        if e[0] in frozen else positions(inputs[e[0]], e[1]))
+                    for e in endpoints}
         common = set(possible[left]) & set(possible[right])
         fixed_days = [assigned_days(frozen[service], person)
                       for service, person in endpoints if service in frozen]

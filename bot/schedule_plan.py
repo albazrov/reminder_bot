@@ -3100,47 +3100,17 @@ async def publish(
         edit_source = publication_edit_source(service, plan, fmt)
         if edit_source is not None:
             source_format, reference = edit_source
-            if expected_together is not None and source_format != fmt:
-                continue  # Keep the original format intact until guarded approval commits.
+            if expected_together is not None:
+                # The exact Telegram payload (initial/update title, text, media)
+                # is not persisted. A regenerated approval is not a safe rollback.
+                # Keep the original untouched until the guarded save commits.
+                continue
             if len(reference["message_ids"]) == part_counts[fmt]:
                 edit_sources[fmt] = reference
-
-    rollback = {}
-    rollback_plan = {**plan, "approval_warnings": saved_warnings}
-    if expected_together is not None:
-        # Prepare a recoverable approved version before touching existing posts.
-        # If it cannot fit the old parts, send a new post and retain the old one until commit.
-        for fmt, reference in list(edit_sources.items()):
-            try:
-                previous_media = None
-                if fmt == "text":
-                    previous_chunks = render_screen_chunks(
-                        approved_publication_preview(registry, service, rollback_plan), limit=text_limit,
-                    )
-                    count = len(previous_chunks)
-                else:
-                    previous_png = await asyncio.to_thread(plan_png, registry, rollback_plan)
-                    previous_title = publication_title(service, plan["month"], True, settings)
-                    caption, *rest = screen_text_chunks(plain_text(previous_title), limit=1024)
-                    previous_chunks = render_screen_chunks("\n".join(rest), limit=text_limit) if rest else []
-                    previous_type = InputMediaPhoto if fits_telegram_photo(previous_png) else InputMediaDocument
-                    previous_media = previous_type(
-                        media=BufferedInputFile(previous_png, filename=f"{service['id']}-{plan['month']}.png"),
-                        caption=caption, parse_mode=None,
-                    )
-                    count = 1 + len(previous_chunks)
-                if count != len(reference["message_ids"]):
-                    raise ValueError("Изменилось число частей утверждённого графика")
-                rollback[fmt] = (previous_chunks, previous_media)
-            except Exception:
-                logger.info("Для безопасного обновления график будет отправлен новым сообщением", exc_info=True)
-                edit_sources.pop(fmt)
-    edited_refs = {}
 
     def note_edit(fmt) -> None:
         nonlocal edited_message
         edited_message = True
-        edited_refs[fmt] = edit_sources[fmt]
 
     async def undo_rejected_publication():
         failed = False
@@ -3155,20 +3125,6 @@ async def publish(
             except Exception:
                 failed = True
                 logger.exception("Не удалось удалить отклонённую публикацию графика")
-        for fmt, reference in edited_refs.items():
-            try:
-                previous_chunks, previous_media = rollback[fmt]
-                restored = (
-                    await _edit_publication(bot, chat_id, reference["message_ids"], previous_chunks, lambda: None)
-                    if fmt == "text" else await _edit_png_publication(
-                        bot, chat_id, reference["message_ids"], previous_media, previous_chunks, lambda: None,
-                    )
-                )
-                if not restored:
-                    raise RuntimeError("Telegram не восстановил утверждённый график")
-            except Exception:
-                failed = True
-                logger.exception("Не удалось восстановить отклонённую правку графика")
         if failed:
             try:
                 registry.mark_schedule_publication_stale(service["id"], plan)
@@ -3378,7 +3334,9 @@ async def publish(
                 logger.info("Прежний график не откреплён", exc_info=True)
 
     unsent_notice = None
-    if telegram_sent and not approved_only and show_changes and len(edited_modes) == len(modes):
+    if (telegram_sent and not approved_only and show_changes
+            and (len(edited_modes) == len(modes)
+                 or (expected_together is not None and old_publications))):
         notice = update_notice(service, display_plan, people, settings)
         if notice:
             try:

@@ -309,10 +309,13 @@ async def finish_replacement(
     False — итог по сроку уже подведён или замену уже назначили."""
     if expected_together is not None:
         registry.check_together_revision(poll["service_id"], expected_together)
-    was_open = registry.close_replacement_poll(poll["poll_id"])
+    guarded = expected_together is not None
+    # A rejected manual confirmation must leave the original poll usable.
+    was_open = (registry.get_replacement_poll(poll["poll_id"])["status"] == "open"
+                if guarded else registry.close_replacement_poll(poll["poll_id"]))
     if not was_open and substitute is None:
         return False
-    if was_open and poll["message_id"]:
+    if was_open and poll["message_id"] and not guarded:
         try:
             await bot.stop_poll(poll["chat_id"], poll["message_id"])
         except Exception:  # noqa: BLE001
@@ -357,26 +360,33 @@ async def finish_replacement(
             logger,
         )
         return True
-    if not registry.claim_replacement_request(poll["poll_id"]):
+    if not guarded and not registry.claim_replacement_request(poll["poll_id"]):
         return False
     try:
-        await assign_replacement(
+        assigned = await assign_replacement(
             bot, registry, service, event_date, poll["task"], poll["old_name"],
             substitute, source=source, actor_id=actor_id,
             admin_actor_id=admin_actor_id, logger=logger,
             report_limit=report_limit, request_id=poll["poll_id"],
-            **({"expected_together": expected_together} if expected_together is not None else {}),
+            **({"expected_together": expected_together, "claim_request": True} if guarded else {}),
         )
+        if not assigned:
+            return False
+        if guarded and was_open and poll["message_id"]:
+            try:
+                await bot.stop_poll(poll["chat_id"], poll["message_id"])
+            except Exception:
+                logger.info("Опрос замены %s не остановлен", poll["poll_id"], exc_info=True)
     except StaleReplacementRequest:
         await notify_stale()
         return False
     except StaleTogetherConfirmation:
-        registry.release_replacement_request(poll["poll_id"])
         raise
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось назначить замену по опросу %s", poll["poll_id"])
         try:
-            registry.release_replacement_request(poll["poll_id"])
+            if not guarded:
+                registry.release_replacement_request(poll["poll_id"])
         except Exception:  # noqa: BLE001
             logger.exception("Не удалось вернуть запрос замены %s", poll["poll_id"])
         await _notify(
@@ -407,6 +417,7 @@ async def assign_replacement(
     expect_current: bool = False,
     request_id: str | None = None,
     expected_together: dict | None = None,
+    claim_request: bool = False,
 ) -> bool:
     """Сохраняет замену и сообщает о ней чату, админам и заменяющему.
 
@@ -422,6 +433,7 @@ async def assign_replacement(
         source, actor_id, expect_current=expect_current, request_id=request_id,
         on_max_error=max_errors.append, on_max_queued=max_messages.append,
         **({"expected_together": expected_together} if expected_together is not None else {}),
+        **({"claim_request": True} if claim_request else {}),
     ):
         return False
     try:

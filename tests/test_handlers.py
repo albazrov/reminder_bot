@@ -9966,7 +9966,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             actor_id, "sound", month, {day: {"звук": ["Алексей", "Борис"]}},
         )
         self.context.bot.edit_message_media = AsyncMock()
-        self.context.bot.send_photo = AsyncMock()
+        self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=42))
 
         async def run():
             clicked = SimpleNamespace(
@@ -9991,9 +9991,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self._click(
                 preview.message, lambda button: button.text == "🔄 Обновить в чате", actor_id=actor_id,
             )
-            self.context.bot.edit_message_media.assert_awaited_once()
-            self.assertEqual(self.context.bot.edit_message_media.await_args.kwargs["message_id"], 41)
-            self.context.bot.send_photo.assert_not_awaited()
+            self.context.bot.edit_message_media.assert_not_awaited()
+            self.context.bot.send_photo.assert_awaited_once()
             group_messages = [
                 call.args[1] for call in self.context.bot.send_message.await_args_list
                 if call.args[0] == chat_id
@@ -10989,7 +10988,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 old_help.message.answer.assert_not_awaited()
                 # Current navigation remains usable even if Telegram kept the old messages.
                 back = await press(confirm.message, "⬅️ К выбору участника")
-                self.assertIn("Выберите служение", back.message.answer.await_args.args[0])
+                self.assertIn("Выберите участника", back.message.answer.await_args.args[0])
                 stale = await press(confirm.message, "✅ Связать")
                 self.assertIn("устарел", stale.answer.await_args.args[0])
                 stale.message.answer.assert_not_awaited()

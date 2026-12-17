@@ -4661,6 +4661,7 @@ class ServiceRegistry:
         on_max_error: Callable[[Exception], None] | None = None,
         on_max_queued: Callable[[int], None] | None = None,
         expected_together: dict | None = None,
+        claim_request: bool = False,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4751,6 +4752,15 @@ class ServiceRegistry:
                     "\n".join(errors)
                     + "\nСначала назначьте дополнительную обязанность другому участнику смены."
                 )
+            if claim_request:
+                if request_id is None:
+                    raise ValueError("Не указан запрос замены")
+                claimed = connection.execute(
+                    "UPDATE replacement_polls SET filled=1, status='closed' "
+                    "WHERE poll_id=? AND filled=0", (request_id,),
+                )
+                if not claimed.rowcount:
+                    return False
             max_source = None
             if on_max_error is not None and source_sunday in matching:
                 try:
@@ -5618,6 +5628,19 @@ class ServiceRegistry:
                     retained += 1
                 if str(retained) in saved_removals:
                     retained += 1
+            if grouped_text and cancellation and not parts:
+                # A grouped correction replaces a whole snapshot, possibly over
+                # several accepted parts. Do not subtract its headings/names as
+                # if they were independent old assignments.
+                combined = saved_parts[:next_part] + [
+                    "Уточнение к напоминанию. Больше не актуально: ранее отправленные части этого напоминания отменены."
+                ]
+                connection.execute(
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='{}', generation=? "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                    (json.dumps(combined, ensure_ascii=False), version, generation, *key),
+                )
+                return combined, next_part, generation
             if grouped_text and parts:
                 # Identical names under different headings have different meaning.
                 # A line Counter cannot detect task/day swaps in a grouped message.
@@ -6974,15 +6997,31 @@ class ServiceRegistry:
                 row["sha"] = None
         return history
 
+    @staticmethod
+    def _member_aliases(connection, service_id, name) -> list[str]:
+        row = connection.execute(
+            "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?",
+            (service_id, name),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return [name]
+        return [r[0] for r in connection.execute(
+            "SELECT name FROM service_members WHERE service_id=? AND telegram_id=? ORDER BY name",
+            (service_id, row[0]),
+        )]
+
     def member_together(self, service_id: str, name: str) -> dict | None:
-        """Одна общая пара; обе карточки читают симметричные записи."""
+        """Одна пара на человека, включая имена одного Telegram-аккаунта."""
         with self._connection() as connection:
-            row = connection.execute(
-                "SELECT peer_service_id AS service_id, peer_name AS name "
-                "FROM member_together WHERE service_id = ? AND name = ?",
-                (service_id, name),
-            ).fetchone()
-        return dict(row) if row else None
+            aliases = self._member_aliases(connection, service_id, name)
+            for alias in aliases:
+                row = connection.execute(
+                    "SELECT peer_service_id AS service_id, peer_name AS name "
+                    "FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
 
     def list_member_together(self, service_id: str) -> list[dict]:
         with self._connection() as connection:
@@ -7008,6 +7047,12 @@ class ServiceRegistry:
                 values.append(["pairs", current, [dict(row) for row in rows]])
                 pending += [row["peer_service_id"] for row in rows]
             for current in sorted(services):
+                # Monotonic audit IDs also detect settings changed and restored
+                # while a worker was reading the related service.
+                audit = db.execute(
+                    "SELECT MAX(id) FROM configuration_audit WHERE service_id=?", (current,),
+                ).fetchone()[0]
+                values.append(["audit_revision", current, audit])
                 for table in ("services", "service_members", "service_tasks", "service_task_dependencies", "readiness_settings",
                               "responsible_contacts", "service_replacements"):
                     field = "id" if table == "services" else "service_id"
@@ -7097,16 +7142,18 @@ class ServiceRegistry:
                 (service_id, name),
             ).fetchone():
                 raise ValueError("Участник больше не входит в состав.")
-            old = connection.execute(
+            aliases = self._member_aliases(connection, service_id, name)
+            old_rows = [row for alias in aliases for row in connection.execute(
                 "SELECT peer_service_id, peer_name FROM member_together "
-                "WHERE service_id = ? AND name = ?", (service_id, name),
-            ).fetchone()
+                "WHERE service_id=? AND name=?", (service_id, alias),
+            )]
+            old = old_rows[0] if old_rows else None
             actual_peer = ({"service_id": old["peer_service_id"], "name": old["peer_name"]}
                            if old else None)
             if expected_peer is not _UNSET and expected_peer != actual_peer:
                 raise ValueError("Настройка изменилась. Откройте пару заново.")
-            if old:
-                self._require_service_editor(connection, actor_id, old["peer_service_id"])
+            for row in old_rows:
+                self._require_service_editor(connection, actor_id, row["peer_service_id"])
             if peer_service_id is not None:
                 self._require_service_editor(connection, actor_id, peer_service_id)
                 if not connection.execute(
@@ -7122,17 +7169,21 @@ class ServiceRegistry:
                 )]
                 if len(ids) == 2 and ids[0] is not None and ids[0] == ids[1]:
                     raise ValueError("Выберите другого человека, а не его запись в другом служении.")
-                occupied = connection.execute(
-                    "SELECT peer_service_id, peer_name FROM member_together "
-                    "WHERE service_id=? AND name=?", (peer_service_id, peer_name),
-                ).fetchone()
-                if occupied and tuple(occupied) != (service_id, name):
-                    raise ValueError("У выбранного участника уже настроена другая пара.")
-            connection.execute(
-                "DELETE FROM member_together WHERE (service_id=? AND name=?) "
-                "OR (peer_service_id=? AND peer_name=?)",
-                (service_id, name, service_id, name),
-            )
+                peer_aliases = self._member_aliases(connection, peer_service_id, peer_name)
+                for alias in peer_aliases:
+                    occupied = connection.execute(
+                        "SELECT peer_service_id, peer_name FROM member_together "
+                        "WHERE service_id=? AND name=?", (peer_service_id, alias),
+                    ).fetchone()
+                    if occupied and (occupied["peer_service_id"] != service_id
+                                     or occupied["peer_name"] not in aliases):
+                        raise ValueError("У выбранного участника уже настроена другая пара.")
+            for alias in aliases:
+                connection.execute(
+                    "DELETE FROM member_together WHERE (service_id=? AND name=?) "
+                    "OR (peer_service_id=? AND peer_name=?)",
+                    (service_id, alias, service_id, alias),
+                )
             if peer_service_id is not None:
                 now = _utc_now()
                 connection.executemany(
@@ -9491,6 +9542,7 @@ class ServiceRegistry:
         excel_roster_assignments: Sequence[tuple[str, str]] = (),
         expected_roster_changes: list[dict] | None = None,
         expected_catalog: list[dict] | None = None,
+        expected_together: dict | None = None,
     ) -> dict:
         """«📊 График Excel» → «✅ Подтвердить» (решение 15): график месяца
         из Excel как есть — итоговый график в боте (утверждён, без
@@ -9502,6 +9554,7 @@ class ServiceRegistry:
             now = _utc_now()
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
             if expected_catalog is not None and (
                 self.list_service_tasks(service_id, connection=connection) != expected_catalog
             ):
