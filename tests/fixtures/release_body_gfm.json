@@ -1,0 +1,124 @@
+{
+  "source": "GitHub POST /markdown; mode=gfm; context=albazrov/reminder_bot; 2026-12-17. Anchor presentation attributes removed; href and rendered structure retained. No HTTP in unit tests.",
+  "cases": [
+    {
+      "name": "foreign_links",
+      "markdown": "[#160](https://other.example/160) Refs #162, [local](https://github.com/albazrov/reminder_bot/issues/164)",
+      "html": "<p dir=\"auto\"><a href=\"https://other.example/160\">#160</a> Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a>, <a href=\"https://github.com/albazrov/reminder_bot/issues/164\">local</a></p>",
+      "issues": [
+        162,
+        164
+      ]
+    },
+    {
+      "name": "parentheses",
+      "markdown": "(https://github.com/albazrov/reminder_bot/issues/160) [[foreign #161]](https://other.example) Refs #162, #164",
+      "html": "<p dir=\"auto\">(<a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a>) <a href=\"https://other.example\">[foreign #161]</a> Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a>, <a href=\"https://github.com/albazrov/reminder_bot/issues/164\">#164</a></p>",
+      "issues": [
+        160,
+        162,
+        164
+      ]
+    },
+    {
+      "name": "standalone_brackets",
+      "markdown": "Refs [#160] and #162. [foreign](https://example.com/a(b) \"#167\")",
+      "html": "<p dir=\"auto\">Refs [<a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a>] and <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a>. <a href=\"https://example.com/a(b)\">foreign</a></p>",
+      "issues": [
+        160,
+        162
+      ]
+    },
+    {
+      "name": "reference_chain",
+      "markdown": "[unresolved][foreign #160][ref]\n\n[ref]: https://example.com/foreign",
+      "html": "<p dir=\"auto\">[unresolved]<a href=\"https://example.com/foreign\">foreign #160</a></p>",
+      "issues": []
+    },
+    {
+      "name": "undefined_second",
+      "markdown": "[#160][missing]\n\n[#160]: https://example.com/foreign",
+      "html": "<p dir=\"auto\">[<a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a>][missing]</p>",
+      "issues": [
+        160
+      ]
+    },
+    {
+      "name": "code_in_undefined_label",
+      "markdown": "[`#160`][missing]\n\n[`#160`]: https://example.com/foreign",
+      "html": "<p dir=\"auto\">[<code class=\"notranslate\">#160</code>][missing]</p>",
+      "issues": []
+    },
+    {
+      "name": "invalid_definition_prose",
+      "markdown": "[notes]: https://example.com Refs #160",
+      "html": "<p dir=\"auto\">[notes]: <a href=\"https://example.com\">https://example.com</a> Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a></p>",
+      "issues": [
+        160
+      ]
+    },
+    {
+      "name": "unclosed_title",
+      "markdown": "[foreign](https://example.com \"unclosed)\nRefs #160",
+      "html": "<p dir=\"auto\">[foreign](<a href=\"https://example.com\">https://example.com</a> \"unclosed)<br>\nRefs <a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a></p>",
+      "issues": [
+        160
+      ]
+    },
+    {
+      "name": "escaped_bracket",
+      "markdown": "Use \\[ as a literal. Refs #162",
+      "html": "<p dir=\"auto\">Use [ as a literal. Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a></p>",
+      "issues": [
+        162
+      ]
+    },
+    {
+      "name": "escaped_issue",
+      "markdown": "Literal \\#160. Refs #162",
+      "html": "<p dir=\"auto\">Literal <a href=\"https://github.com/albazrov/reminder_bot/issues/160\">#160</a>. Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a></p>",
+      "issues": [
+        160,
+        162
+      ]
+    },
+    {
+      "name": "code_blocks",
+      "markdown": "`#160`\n\n```text\n#164 https://github.com/albazrov/reminder_bot/issues/160\n```\n\nRefs #162",
+      "html": "<p dir=\"auto\"><code class=\"notranslate\">#160</code></p>\n<pre lang=\"text\" class=\"notranslate\"><code class=\"notranslate\">#164 https://github.com/albazrov/reminder_bot/issues/160\n</code></pre>\n<p dir=\"auto\">Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a></p>",
+      "issues": [
+        162
+      ]
+    },
+    {
+      "name": "comments",
+      "markdown": "<!-- #160 -->Refs #162",
+      "html": "Refs <a href=\"https://github.com/albazrov/reminder_bot/issues/162\">#162</a>",
+      "issues": [
+        162
+      ]
+    },
+    {
+      "name": "relative_link",
+      "markdown": "[task](/albazrov/reminder_bot/issues/160)",
+      "html": "<p dir=\"auto\"><a href=\"/albazrov/reminder_bot/issues/160\">task</a></p>",
+      "issues": [
+        160
+      ]
+    },
+    {
+      "name": "own_link_code_label",
+      "markdown": "[`example`](https://github.com/albazrov/reminder_bot/issues/160)",
+      "html": "<p dir=\"auto\"><a href=\"https://github.com/albazrov/reminder_bot/issues/160\"><code class=\"notranslate\">example</code></a></p>",
+      "issues": [
+        160
+      ]
+    },
+    {
+      "name": "foreign_reference",
+      "markdown": "[#160][foreign]\n\n[foreign]: https://example.com/foreign",
+      "html": "<p dir=\"auto\"><a href=\"https://example.com/foreign\">#160</a></p>",
+      "issues": []
+    }
+  ]
+}

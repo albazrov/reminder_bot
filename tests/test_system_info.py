@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import io
 import os
 import subprocess
@@ -7,12 +8,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 from bot.service_registry import ServiceRegistry
-from bot.system_info import SystemInfo, active_build, read_install_marker, render_system_info
-from bot.ui import plain_text
+from bot.system_info import SystemInfo, active_build, read_install_marker, render_system_info, local_resources
+from bot.ui import plain_text, render_screen_chunks
 
 A = "a" * 40
 B = "b" * 40
@@ -36,6 +37,109 @@ class SystemInfoTest(unittest.TestCase):
         epoch = datetime.fromisoformat(moment).timestamp()
         os.utime(self.marker, (epoch, epoch))
 
+    def test_available_ram_and_node_uptime_are_read_locally(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        (proc / "meminfo").write_text("MemTotal: 2048000 kB\nMemFree: 1 kB\nMemAvailable: 1024000 kB\n")
+        (proc / "uptime").write_text("90061.25 12345.0\n")
+        stats = local_resources(self.root, proc=proc)
+        self.assertEqual(stats["ram_available"], 1024000 * 1024)
+        self.assertEqual(stats["ram_total"], 2048000 * 1024)
+        self.assertEqual(stats["uptime_seconds"], 90061)
+        self.assertGreater(stats["disk_total"], stats["disk_available"])
+
+    def test_unavailable_or_invalid_resources_are_unknown(self):
+        proc = self.root / "proc"
+        proc.mkdir()
+        with patch("bot.system_info.shutil.disk_usage", side_effect=OSError):
+            self.assertTrue(all(v is None for v in local_resources(self.root, proc=proc).values()))
+        (proc / "meminfo").write_text("MemTotal: 100 kB\nMemAvailable: 101 kB\n")
+        (proc / "uptime").write_text("nan 123")
+        stats = local_resources(self.root, proc=proc)
+        self.assertIsNone(stats["ram_available"])
+        self.assertIsNone(stats["uptime_seconds"])
+        (proc / "meminfo").unlink()
+        (proc / "meminfo").symlink_to(self.marker)
+        self.marker.write_text("MemTotal: 100 kB\nMemAvailable: 50 kB\n")
+        self.assertIsNone(local_resources(self.root, proc=proc)["ram_total"])
+
+    def test_release_links_resources_and_node_uptime_replace_hex_identifiers(self):
+        self.write_marker(B)
+        self.registry.store_release_metadata({
+            "repository": "albazrov/reminder_bot", "sha": B, "branch": "test", "pr": 165, "issues": [160, 162],
+        })
+        with patch("bot.system_info.local_resources", return_value={
+            "disk_total": 10 * 1024**3, "disk_available": 3 * 1024**3,
+            "ram_total": 2 * 1024**3, "ram_available": 1024**3, "uptime_seconds": 90061,
+        }), patch("bot.release_info.fetch_release", new=AsyncMock()) as fetch:
+            data = self.runtime.snapshot(self.registry)
+            text = render_system_info(data, ZoneInfo("Europe/Berlin"))
+        fetch.assert_not_awaited()
+        html = "".join(render_screen_chunks(text))
+        self.assertIn('href="https://github.com/albazrov/reminder_bot/pull/165"', html)
+        for number in (160, 162):
+            self.assertIn(f'href="https://github.com/albazrov/reminder_bot/issues/{number}"', html)
+        self.assertNotIn(B, plain_text(text))
+        self.assertIn("Диск: свободно 3,0 ГиБ из 10,0 ГиБ", text)
+        self.assertIn("RAM: доступно 1,0 ГиБ из 2,0 ГиБ", text)
+        self.assertIn("Узел работает: 01 дн. 01 ч. 01 мин.", text)
+
+    def test_metadata_refresh_is_background_cached_and_does_not_notify_registry(self):
+        self.write_marker(B)
+        value = {"repository": "albazrov/reminder_bot", "sha": B, "branch": "test", "pr": 163, "issues": [162]}
+        with patch("bot.release_info.fetch_release", new=AsyncMock(return_value=value)) as fetch:
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+        fetch.assert_awaited_once_with(B, "test")
+        self.registry.on_change.assert_not_called()
+        self.assertEqual(self.runtime.snapshot(self.registry)["release"], value)
+
+    def test_metadata_failure_stays_unknown_and_a_later_background_retry_can_succeed(self):
+        self.write_marker(B)
+        value = {"repository": "albazrov/reminder_bot", "sha": B, "branch": "test", "pr": 163, "issues": [162]}
+        with patch("bot.release_info.fetch_release", new=AsyncMock(side_effect=[OSError("rate limit"), value])):
+            with self.assertRaises(OSError):
+                asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertIsNone(self.runtime.snapshot(self.registry)["release"])
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+        self.assertEqual(self.runtime.snapshot(self.registry)["release"], value)
+        self.registry.on_change.assert_not_called()
+
+    def test_background_backfills_confirmed_history_after_current_revision(self):
+        self.write_marker(B)
+        self.registry.record_system_update("test", "host", A, "2026-12-15T10:00:00+00:00")
+        current = {"repository": "albazrov/reminder_bot", "sha": B, "branch": "test", "pr": 165, "issues": [162]}
+        previous = {"repository": "albazrov/reminder_bot", "sha": A, "branch": "test", "pr": 163, "issues": [162]}
+        with patch("bot.release_info.fetch_release", new=AsyncMock(side_effect=[current, previous])) as fetch:
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertIsNone(self.runtime.snapshot(self.registry)["history"][0]["release"])
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+        self.assertEqual(fetch.await_args_list[0].args, (B, "test"))
+        self.assertEqual(fetch.await_args_list[1].args, (A, "test"))
+        self.assertEqual(fetch.await_count, 2)
+        self.assertEqual(self.runtime.snapshot(self.registry)["history"][0]["release"], previous)
+        self.registry.on_change.assert_not_called()
+
+    def test_unresolvable_current_revision_does_not_block_history_or_its_own_retry(self):
+        self.write_marker(B)
+        self.registry.record_system_update("test", "host", A, "2026-12-15T10:00:00+00:00")
+        previous = {"repository": "albazrov/reminder_bot", "sha": A, "branch": "test", "pr": 163, "issues": [162]}
+        current = {**previous, "sha": B, "pr": 165}
+        with patch("bot.release_info.fetch_release", new=AsyncMock(side_effect=[
+            ValueError("no matching merged PR"), previous, current,
+        ])) as fetch:
+            with self.assertRaises(ValueError):
+                asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertIsNone(self.runtime.snapshot(self.registry)["release"])
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+            self.assertEqual(self.runtime.snapshot(self.registry)["history"][0]["release"], previous)
+            asyncio.run(self.runtime.refresh_release_metadata(self.registry))
+        self.assertEqual([c.args for c in fetch.await_args_list], [(B, "test"), (A, "test"), (B, "test")])
+        self.assertEqual(self.runtime.snapshot(self.registry)["release"], current)
+        self.assertLessEqual(len(self.runtime._release_attempts), 2)
+        self.registry.on_change.assert_not_called()
+
     def test_only_confirmed_matching_install_is_recorded_once(self):
         self.write_marker(A)
         self.assertFalse(self.runtime.record_confirmed_install(self.registry))
@@ -51,13 +155,19 @@ class SystemInfoTest(unittest.TestCase):
         self.write_marker(B)
         self.runtime.record_confirmed_install(self.registry)
         self.write_marker(C, "2026-12-16T12:30:00+00:00")
+        for sha, number, issues in ((B, 163, [162]), (C, 165, [164])):
+            self.registry.store_release_metadata({
+                "repository": "albazrov/reminder_bot", "sha": sha, "branch": "test", "pr": number, "issues": issues,
+            })
         data = self.runtime.snapshot(self.registry)
         self.assertEqual(data["build_sha"], B)
         self.assertEqual(data["installed_sha"], C)
         self.assertEqual(data["history"][0]["sha"], B)
         text = plain_text(render_system_info(data, ZoneInfo("Europe/Moscow")))
-        self.assertIn(B, text)
-        self.assertIn(C, text)
+        self.assertIn("Релиз: PR #163", text)
+        self.assertIn("Установленный релиз: PR #165", text)
+        self.assertNotIn(B, text)
+        self.assertNotIn(C, text)
         self.assertIn("отличается", text)
         self.assertIn("Установленная сборка: 16.12.2026 15:30:00", text)
 
@@ -79,8 +189,8 @@ class SystemInfoTest(unittest.TestCase):
         self.assertFalse(self.runtime.record_confirmed_install(self.registry))
         self.assertEqual(self.runtime.snapshot(self.registry)["history"], [])
         text = plain_text(render_system_info(self.runtime.snapshot(self.registry), ZoneInfo("Europe/Berlin")))
-        self.assertIn("Активный SHA: нет данных", text)
-        self.assertIn(B, text)
+        self.assertIn("Релиз: нет данных", text)
+        self.assertNotIn(B, text)
         self.assertIn("Сравнение версий недоступно", text)
         self.assertNotIn("отличается", text)
         self.assertIn("Установленная сборка: 16.12.2026 11:01:00", text)
