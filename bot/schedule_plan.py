@@ -3099,11 +3099,14 @@ async def publish(
     for fmt in modes:
         edit_source = publication_edit_source(service, plan, fmt)
         if edit_source is not None:
-            _, reference = edit_source
+            source_format, reference = edit_source
+            if expected_together is not None and source_format != fmt:
+                continue  # Keep the original format intact until guarded approval commits.
             if len(reference["message_ids"]) == part_counts[fmt]:
                 edit_sources[fmt] = reference
 
     rollback = {}
+    rollback_plan = {**plan, "approval_warnings": saved_warnings}
     if expected_together is not None:
         # Prepare a recoverable approved version before touching existing posts.
         # If it cannot fit the old parts, send a new post and retain the old one until commit.
@@ -3112,11 +3115,11 @@ async def publish(
                 previous_media = None
                 if fmt == "text":
                     previous_chunks = render_screen_chunks(
-                        approved_publication_preview(registry, service, plan), limit=text_limit,
+                        approved_publication_preview(registry, service, rollback_plan), limit=text_limit,
                     )
                     count = len(previous_chunks)
                 else:
-                    previous_png = await asyncio.to_thread(plan_png, registry, plan)
+                    previous_png = await asyncio.to_thread(plan_png, registry, rollback_plan)
                     previous_title = publication_title(service, plan["month"], True, settings)
                     caption, *rest = screen_text_chunks(plain_text(previous_title), limit=1024)
                     previous_chunks = render_screen_chunks("\n".join(rest), limit=text_limit) if rest else []
@@ -3144,6 +3147,11 @@ async def publish(
         for message in sent:
             try:
                 await bot.delete_message(chat_id, message.message_id)
+            except TelegramBadRequest as exc:
+                if "message to delete not found" in str(exc).lower():
+                    continue
+                failed = True
+                logger.exception("Не удалось удалить отклонённую публикацию графика")
             except Exception:
                 failed = True
                 logger.exception("Не удалось удалить отклонённую публикацию графика")
@@ -3252,11 +3260,14 @@ async def publish(
                 stale_saved = registry.mark_schedule_publication_stale(service["id"], plan)
             except Exception:
                 logger.exception("Не удалось отметить частично обновлённый график")
+        remaining = []
         for message in sent:
             try:
                 await bot.delete_message(chat_id, message.message_id)
             except Exception:
+                remaining.append(message)
                 logger.info("Часть графика не удалена", exc_info=True)
+        sent[:] = remaining
         if max_chat_id and isinstance(exc, Exception):
             logger.warning("График не отправлен в Telegram", exc_info=True)
             telegram_failed = True

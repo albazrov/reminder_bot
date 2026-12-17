@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from aiogram.exceptions import TelegramBadRequest
 
 from bot import schedule_plan, together_approval
 from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
@@ -223,6 +224,39 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertIn("После замены: нет назначений", check.warnings[0])
         self.assertIn("2027-01", check.revisions)
 
+    def boundary_plans(self):
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -6)
+        self.r.set_service_task_day(1001, "kitchen", self.tasks["kitchen"], 1)
+        self.save("kitchen", "2027-01-31", approved=True)
+        plan = self.save("sound", "2027-02-07", month="2027-02")
+        self.r.approve_schedule_plan(
+            1001, "sound", "2027-02", plan["slots"], chat_id=None, message_id=None,
+            approved_slot_days=schedule_plan.approved_slot_days(plan, self.r.readiness_people("sound")),
+        )
+        return self.r.get_schedule_plan("sound", "2027-02")
+
+    def test_edit_compares_peer_actual_date_from_previous_source_month(self):
+        plan = self.boundary_plans()
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], -5)
+        plan = self.r.get_schedule_plan("sound", "2027-02")
+        check = together_approval.check_plan(self.r, plan)
+        self.assertIn("После утверждения: 02.02.2027", check.warnings[0])
+        self.assertIn("В утверждённом графике: 01.02.2027", check.warnings[0])
+        self.save("kitchen", "2027-01-24", approved=True)
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.check_together_revision("sound", check.revisions)
+
+    def test_replacement_checks_and_guards_peer_previous_source_month(self):
+        self.boundary_plans()
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2027, 2, 1), self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertIn("В утверждённом графике: 01.02.2027", check.warnings[0])
+        self.save("kitchen", "2027-01-24", approved=True)
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.set_replacement("sound", "2027-02-01", self.tasks["sound"], "Ivan", "Other", 333,
+                                   "", "admin", 1001, expected_together=check.revisions)
+
     def test_changed_peer_invalidates_approval_and_replacement_atomically(self):
         self.save("kitchen", "2027-01-03", approved=True)
         plan = self.save("sound", "2027-01-03", approved=True)
@@ -303,6 +337,9 @@ class TogetherApprovalTest(unittest.TestCase):
                 self.r.set_group_chat(1001, "sound", -100555, enabled=True)
                 self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
                                              chat_id=-100555, message_id=41, publication_format=mode)
+                with self.r._connection() as db:
+                    db.execute("UPDATE schedule_plans SET approval_warnings_json=? WHERE service_id='sound' AND month='2027-01'",
+                               (json.dumps(["saved-warning"]),))
                 other = next(p["key"] for p in self.r.readiness_people("sound") if p["name"] == "Other")
                 plan = self.r.set_schedule_slots(1001, "sound", "2027-01", {
                     "2027-01-03": {self.tasks["sound"]: [other]},
@@ -333,12 +370,72 @@ class TogetherApprovalTest(unittest.TestCase):
                     self.assertIn("Other", calls[0][0][0])
                     self.assertIn("Ivan", calls[1][0][0])
                     self.assertNotIn("Other", calls[1][0][0])
+                    self.assertIn("saved-warning", calls[1][0][0])
                 else:
                     self.assertEqual(calls[0][1]["media"].media.data, b"new-png")
                     self.assertEqual(calls[1][1]["media"].media.data, b"old-png")
                 saved = self.r.get_schedule_plan("sound", "2027-01")
                 self.assertEqual(saved["message_ids"], [41])
                 self.assertEqual(saved["approved"]["2027-01-03"][self.tasks["sound"]], ["Ivan"])
+
+    def test_rejected_format_switch_retains_original_text_post(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
+                                     chat_id=-100555, message_id=41)
+        plan = self.r.get_schedule_plan("sound", "2027-01")
+        check = together_approval.check_plan(self.r, plan)
+        bot = fake_bot()
+        bot.edit_message_media = AsyncMock()
+
+        async def change_peer(*args, **kwargs):
+            self.save("kitchen", "2027-01-10", approved=True)
+            return SimpleNamespace(message_id=55)
+
+        bot.send_photo = AsyncMock(side_effect=change_peer)
+        with patch("bot.schedule_png.fits_telegram_photo", return_value=True):
+            with self.assertRaises(StaleTogetherConfirmation):
+                asyncio.run(schedule_plan.publish(
+                    bot, self.r, self.r.get_service("sound"), plan, 1001,
+                    logging.getLogger("test-together-approval"), 4096,
+                    expected_together=check.revisions, mode="png", png_data=b"new-png",
+                ))
+        bot.edit_message_media.assert_not_awaited()
+        bot.delete_message.assert_awaited_once_with(-100555, 55)
+        saved = self.r.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(saved["message_ids"], [41])
+        self.assertEqual(saved["publication_format"], "text")
+
+    def test_max_fallback_stale_cleanup_accepts_already_deleted_parts(self):
+        for missing in (False, True):
+            with self.subTest(already_missing=missing):
+                self.save("kitchen", "2027-01-03", approved=True)
+                plan = self.save("sound", "2027-01-03")
+                self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+                check = together_approval.check_plan(self.r, plan)
+                bot = fake_bot()
+                sent = []
+
+                async def fail_second_part(*args, **kwargs):
+                    sent.append(True)
+                    if len(sent) > 1:
+                        raise RuntimeError("second part rejected")
+                    self.save("kitchen", "2027-01-10", approved=True)
+                    return SimpleNamespace(message_id=55)
+
+                bot.send_message.side_effect = fail_second_part
+                if missing:
+                    bot.delete_message.side_effect = TelegramBadRequest(method=None, message="Bad Request: message to delete not found")
+                service = {**self.r.get_service("sound"), "max_chat_id": 123}
+                with patch.object(schedule_plan, "_max_publication", return_value=None):
+                    with self.assertRaises(StaleTogetherConfirmation):
+                        asyncio.run(schedule_plan.publish(
+                            bot, self.r, service, plan, 1001, logging.getLogger("test-together-approval"),
+                            60, expected_together=check.revisions,
+                        ))
+                self.assertEqual(bot.delete_message.await_count, 2 if missing else 1)
+                self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
     def test_failed_rollback_is_reported_as_unsaved_publication(self):
         self.save("kitchen", "2027-01-03", approved=True)

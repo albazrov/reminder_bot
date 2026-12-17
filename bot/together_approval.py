@@ -30,6 +30,12 @@ def _dates(days):
     return ", ".join(day.strftime("%d.%m.%Y") for day in sorted(days)) or "нет назначений"
 
 
+def _source_months(month):
+    first = date.fromisoformat(month + "-01")
+    return {(first - timedelta(days=1)).strftime("%Y-%m"), month,
+            (first + timedelta(days=32)).strftime("%Y-%m")}
+
+
 def _assignments(registry, plan, people, keys, *, draft=False):
     from . import schedule_plan
     # Saved aliases must inherit the same personal date before dates are calculated,
@@ -72,20 +78,28 @@ def _conflicts(registry, plan, *, replacement=None):
         peer_service = link["peer_service_id"]
         if peer_service == service_id:
             continue
-        peer = registry.get_schedule_plan(peer_service, month)
-        if peer is None or peer.get("approved") is None:
-            continue
         own_key = keys.get(link["name"])
         own_days = _days(after, own_key)
+        before_days = _days(before, own_key)
         # Existing conflicts unaffected by this operation do not need acceptance again.
-        if plan.get("approved") is not None and own_days == _days(before, own_key):
+        if plan.get("approved") is not None and own_days == before_days:
             continue
         peer_people = registry.readiness_people(peer_service)
         peer_keys = _member_keys(registry, peer_service, peer_people)
         peer_key = peer_keys.get(link["peer_name"])
-        peer_days = _days(_assignments(
-            registry, peer, peer_people, peer_keys,
-        ), peer_key)
+        peer_days, published = set(), False
+        for peer_month in sorted(_source_months(month)):
+            peer = registry.get_schedule_plan(peer_service, peer_month)
+            if peer is None or peer.get("approved") is None:
+                continue
+            days = _days(_assignments(registry, peer, peer_people, peer_keys), peer_key)
+            if peer_month != month:
+                days = {day for day in days if day.strftime("%Y-%m") == month
+                        or day in own_days or day in before_days}
+            published |= peer_month == month or bool(days)
+            peer_days.update(days)
+        if not published:
+            continue
         if own_days == peer_days:
             continue
         warnings.append(
@@ -103,7 +117,7 @@ def _conflicts(registry, plan, *, replacement=None):
 def check_plan(registry, plan):
     """Capture warnings and the revision checked again before publication/save."""
     service_id, month = plan["service_id"], plan["month"]
-    revisions = {month: registry.together_approval_revision(service_id, month)}
+    revisions = {key: registry.together_approval_revision(service_id, key) for key in sorted(_source_months(month))}
     warnings = _conflicts(registry, plan)
     registry.check_together_revision(service_id, revisions)
     return TogetherApproval(tuple(warnings), revisions)
@@ -113,7 +127,8 @@ def check_replacement(registry, service_id, event_date, task, old_name, substitu
     # A task before/after Sunday may belong to a schedule in an adjacent month.
     months = sorted({(event_date + timedelta(days=offset)).strftime("%Y-%m")
                      for offset in (-6, 0, 6)})
-    revisions = {month: registry.together_approval_revision(service_id, month) for month in months}
+    watched = set().union(*(_source_months(month) for month in months))
+    revisions = {month: registry.together_approval_revision(service_id, month) for month in sorted(watched)}
     replacement = {
         "event_date": event_date.isoformat(), "task": task, "old_name": old_name,
         "new_name": substitute["name"], "telegram_id": substitute.get("telegram_id"),
