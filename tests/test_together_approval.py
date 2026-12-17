@@ -142,6 +142,20 @@ class TogetherApprovalTest(unittest.TestCase):
         plan = self.save("sound", "2027-01-03")
         self.assertEqual(together_approval.check_plan(self.r, plan).warnings, ())
 
+    def test_old_alias_keeps_individual_day_before_identity_comparison(self):
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.set_service_task_day(1001, "sound", self.tasks["sound"], None)
+        self.r.set_service_member_day(1001, "sound", "Ivan", -3)
+        self.save("sound", "2027-01-03", approved=True)
+        self.alias_slots("sound", "IvanOld", 111)
+        plan = self.r.get_schedule_plan("sound", "2027-01")
+        plan["approved"] = None  # A new draft retaining the saved alias.
+        self.assertIn("После утверждения: 31.12.2026", together_approval.check_plan(self.r, plan).warnings[0])
+        check = together_approval.check_replacement(
+            self.r, "sound", date(2026, 12, 31), self.tasks["sound"], "IvanOld", {"name": "Other", "telegram_id": 333},
+        )
+        self.assertIn("После замены: нет назначений", check.warnings[0])
+
     def test_replacement_checks_outgoing_and_incoming_members(self):
         self.save("kitchen", "2027-01-10", approved=True)
         self.save("sound", "2027-01-10", approved=True)

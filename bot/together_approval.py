@@ -32,6 +32,13 @@ def _dates(days):
 
 def _assignments(registry, plan, people, keys, *, draft=False):
     from . import schedule_plan
+    # Saved aliases must inherit the same personal date before dates are calculated,
+    # not just be merged afterwards. Keep the saved spelling for replacement chains.
+    by_key = {person["key"]: person for person in people}
+    people = [*people, *(
+        {**by_key[key], "key": alias, "name": alias}
+        for alias, key in keys.items() if alias not in by_key and key in by_key
+    )]
     assignments = schedule_plan._effective_plan_assignments(registry, plan, people, draft=draft, keyed=True)
     return {day: {task: [keys.get(person, person) for person in assigned]
                   for task, assigned in tasks.items()} for day, tasks in assignments.items()}
