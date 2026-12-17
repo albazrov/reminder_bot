@@ -17420,8 +17420,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         rows = [[
             replace_button("⚠️ Назначить с расхождением" if together.warnings else "✅ Назначить",
                            pending, "confirm", pending["confirm_no"]),
-            replace_button("⬅️ Назад", pending, "candidates"),
         ]]
+        back = replace_button("⬅️ Назад", pending, "candidates")
+        if together.warnings:
+            rows.append([back])
+        else:
+            rows[0].append(back)
         rows.append(replace_bottom(pending))
         await send_replace_screen(
             message,

@@ -648,6 +648,11 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                           for row in choices.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
                           for button in row if "Other" in button.text)
             warning = await self.press(choice, "on_replace_action")
+            confirmation_row = next(
+                row for row in warning.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                if any(":confirm:" in (button.callback_data or "") for button in row)
+            )
+            self.assertEqual(len(confirmation_row), 1)
             self.assertIn("Luda", "\n".join(c.args[0] for c in warning.message.answer.await_args_list))
             self.assertEqual(self.r.list_replacements("sound", self.days[0]), [])
             self.save("kitchen", self.days[1], True)
