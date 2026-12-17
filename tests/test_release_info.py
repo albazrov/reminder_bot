@@ -20,7 +20,10 @@ class ReleaseInfoTest(unittest.TestCase):
     def pull(self):
         return {"number": 165, "merge_commit_sha": SHA, "merged_at": "2026-12-16T20:00:00Z",
                 "base": {"ref": "test", "repo": {"full_name": REPOSITORY}},
-                "body": "Refs #160, #162. PR #163. other/repo#999."}
+                "body": "Refs #160, #162. PR #163. other/repo#999.",
+                "body_html": '<p>Refs <a href="https://github.com/albazrov/reminder_bot/issues/160">#160</a>, '
+                             '<a href="https://github.com/albazrov/reminder_bot/issues/162">#162</a>. '
+                             '<a href="https://github.com/albazrov/reminder_bot/issues/163">PR #163</a>.</p>'}
 
     def test_exact_merged_revision_and_real_same_repository_issues_only(self):
         pull = self.pull()
@@ -37,125 +40,69 @@ class ReleaseInfoTest(unittest.TestCase):
         self.assertEqual(request.await_count, 4)
         self.assertNotIn("/issues/999", [c.args[0] for c in request.await_args_list])
 
-    def test_foreign_markdown_labels_and_url_fragments_are_not_local_issues(self):
-        pull = self.pull()
-        pull["body"] = (
-            "[#160](https://github.com/other/repo/issues/160) "
-            '[foreign #161](<https://github.com/other/repo/issues/161> "title") '
-            "[#162][foreign]\n[foreign]: https://github.com/other/repo/issues/162\n"
-            "https://example.com/page#163 "
-            '[foreign](https://example.com/page "#167") '
-            "https://other.example/?url=https://github.com/albazrov/reminder_bot/issues/168 "
-            "Refs #164, [local](https://github.com/albazrov/reminder_bot/issues/165) "
-            "https://github.com/albazrov/reminder_bot/issues/166"
-        )
+    def rendered(self, html, *, raw="Refs #999"):
+        pull = {**self.pull(), "body": raw, "body_html": html}
         async def request(path):
             if "/commits/" in path:
                 return [pull]
             return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
-        mocked = AsyncMock(side_effect=request)
-        result = asyncio.run(fetch_release(SHA, "test", request=mocked))
-        self.assertEqual(result["issues"], [164, 165, 166])
-        self.assertEqual(mocked.await_count, 4)
+        return asyncio.run(fetch_release(SHA, "test", request=request))
 
-    def test_parenthesized_issue_url_and_nested_foreign_label(self):
+    def test_recorded_github_rendering_preserves_all_markdown_regressions(self):
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "release_body_gfm.json").read_text())
+        self.assertGreaterEqual(len(fixture["cases"]), 15)
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(self.rendered(case["html"], raw=case["markdown"])["issues"], case["issues"])
+
+    def test_missing_html_never_falls_back_to_guessing_raw_markdown(self):
         pull = self.pull()
-        pull["body"] = (
-            "(https://github.com/albazrov/reminder_bot/issues/160) "
-            "[[foreign #161]](https://other.example/issue) "
-            "[own](<https://github.com/albazrov/reminder_bot/issues/162>) "
-            "Refs #164"
-        )
-        async def request(path):
-            if "/commits/" in path:
-                return [pull]
-            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
-        result = asyncio.run(fetch_release(SHA, "test", request=request))
-        self.assertEqual(result["issues"], [160, 162, 164])
+        del pull["body_html"]
+        with self.assertRaisesRegex(ValueError, "rendered description is missing"):
+            asyncio.run(fetch_release(SHA, "test", request=AsyncMock(return_value=[pull])))
 
-    def test_maximum_unclosed_markdown_input_keeps_request_budget(self):
-        for body in ("[" * 65536, "[](" + "[" * 65532 + ")"):
-            with self.subTest(prefix=body[:3]):
-                pull = self.pull()
-                pull["body"] = body
-                request = AsyncMock(return_value=[pull])
-                if body.startswith("[["):
-                    with self.assertRaisesRegex(ValueError, "Unterminated"):
-                        asyncio.run(fetch_release(SHA, "test", request=request))
-                else:
-                    result = asyncio.run(fetch_release(SHA, "test", request=request))
-                    self.assertEqual(result["issues"], [])
-                request.assert_awaited_once()
+    def test_invalid_html_type_stays_unknown(self):
+        for value in (42, {}, None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.rendered(value)
 
-    def test_standalone_brackets_reference_links_and_nested_destination_titles(self):
-        pull = self.pull()
-        pull["body"] = (
-            'Refs [#160] and #162. [foreign](https://example.com/a(b) "#167") '
-            '[#168][foreign] [#169]\n'
-            '[foreign]: https://example.com/issues/168\n'
-            '[#169]: https://example.com/issues/169\n'
-        )
-        async def request(path):
-            if "/commits/" in path:
-                return [pull]
-            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
-        result = asyncio.run(fetch_release(SHA, "test", request=request))
-        self.assertEqual(result["issues"], [160, 162])
+    def test_null_description_is_a_known_empty_task_list(self):
+        self.assertEqual(self.rendered(None, raw=None)["issues"], [])
 
-    def test_unterminated_title_is_not_cached_as_an_empty_issue_list(self):
-        pull = self.pull()
-        pull["body"] = '[foreign](https://example.com "unclosed)\nRefs #160'
-        request = AsyncMock(return_value=[pull])
-        with self.assertRaisesRegex(ValueError, "Unterminated Markdown title"):
-            asyncio.run(fetch_release(SHA, "test", request=request))
-        request.assert_awaited_once()
+    def test_rendered_body_has_a_byte_limit(self):
+        with self.assertRaisesRegex(ValueError, "rendered release description"):
+            self.rendered("Я" * (1024 * 1024 // 2 + 1))
 
-    def test_reference_reuse_does_not_expand_a_bounded_description(self):
-        from bot.release_info import _reference_text
-        body = '[ref]: https://example.com/' + 'a' * 30000 + '\n' + '[#160][ref] ' * 2000
-        self.assertLessEqual(len(body), 65536)
-        references = _reference_text(body)
-        self.assertLessEqual(len(references), len(body))
-        self.assertNotIn("#160", references)
+    def test_links_inside_code_pre_and_hidden_blocks_are_excluded(self):
+        url = "https://github.com/albazrov/reminder_bot/issues/160"
+        for tag in ("code", "pre", "style", "script"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.rendered(f'<{tag}><a href="{url}">#160</a></{tag}>')["issues"], [])
+        with self.assertRaisesRegex(ValueError, "Unclosed"):
+            self.rendered('<pre><a href="' + url + '">#160</a>')
 
-    def test_invalid_reference_suffix_is_rejected_without_caching_empty_tasks(self):
-        pull = self.pull()
-        pull["body"] = '[notes]: https://example.com Refs #160'
-        request = AsyncMock(return_value=[pull])
-        with self.assertRaisesRegex(ValueError, "Markdown title"):
-            asyncio.run(fetch_release(SHA, "test", request=request))
-        request.assert_awaited_once()
+    def test_foreign_unsafe_and_pull_request_destinations_are_not_issues(self):
+        urls = ("https://example.com/albazrov/reminder_bot/issues/160",
+                "https://github.com/other/repo/issues/160", "javascript:#160",
+                "https://github.com/albazrov/reminder_bot/pull/160",
+                "https://github.com@other.example/albazrov/reminder_bot/issues/160")
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.rendered(f'<a href="{url}">#160</a>')["issues"], [])
 
-    def test_literal_escaped_bracket_and_reference_chain_preserve_real_tasks_only(self):
-        pull = self.pull()
-        pull["body"] = (
-            r"Use \[ as a literal. Refs #162 "
-            "[unresolved][foreign #160][ref]\n\n"
-            '[ref]: https://example.com/foreign "title"\n'
-        )
-        async def request(path):
-            if "/commits/" in path:
-                return [pull]
-            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
-        result = asyncio.run(fetch_release(SHA, "test", request=request))
-        self.assertEqual(result["issues"], [162])
+    def test_long_literal_markdown_is_only_rendered_text(self):
+        self.assertEqual(self.rendered('<p>' + '[' * 65536 + '</p>')["issues"], [])
 
-    def test_long_unresolved_reference_chain_is_bounded_and_excludes_foreign_labels(self):
-        from bot.release_info import _reference_text
-        body = '[unknown]' * 4000 + '[foreign #160][ref]\n[ref]: https://example.com/foreign'
-        result = _reference_text(body)
-        self.assertLessEqual(len(result), len(body))
-        self.assertNotIn('#160', result)
+    def test_many_reused_foreign_links_do_not_create_local_tasks(self):
+        html = '<a href="https://example.com/foreign">#160</a>' * 2000
+        self.assertEqual(self.rendered(html)["issues"], [])
 
-    def test_undefined_second_label_keeps_first_literal_even_if_defined(self):
-        pull = self.pull()
-        pull["body"] = '[#160][missing]\n\n[#160]: https://example.com/foreign'
-        async def request(path):
-            if "/commits/" in path:
-                return [pull]
-            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
-        result = asyncio.run(fetch_release(SHA, "test", request=request))
-        self.assertEqual(result["issues"], [160])
+    def test_root_relative_and_entity_encoded_links_are_validated(self):
+        for url in ("/albazrov/reminder_bot/issues/160?x=1&amp;y=2",
+                    "//github.com/albazrov/reminder_bot/issues/160",
+                    "https://GITHUB.COM:443/albazrov/reminder_bot/issues/160"):
+            with self.subTest(url=url):
+                self.assertEqual(self.rendered(f'<a href="{url}">task</a>')["issues"], [160])
 
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (
@@ -178,7 +125,7 @@ class ReleaseInfoTest(unittest.TestCase):
 
     def test_reference_budget_and_cached_payload_validation(self):
         pull = self.pull()
-        pull["body"] = "Refs " + " ".join(f"#{n}" for n in range(1, 12))
+        pull["body_html"] = " ".join(f'<a href="https://github.com/albazrov/reminder_bot/issues/{n}">#{n}</a>' for n in range(1, 12))
         request = AsyncMock(return_value=[pull])
         with self.assertRaises(ValueError):
             asyncio.run(fetch_release(SHA, "test", request=request))
@@ -222,7 +169,7 @@ class ReleaseInfoTest(unittest.TestCase):
 
     def test_http_reads_all_chunks_with_no_authentication_or_redirects(self):
         pull = self.pull()
-        pull["body"] = "Refs #160"
+        pull["body_html"] = '<a href="https://github.com/albazrov/reminder_bot/issues/160">#160</a>'
         session = Mock()
         session.get.side_effect = [
             self.response(json.dumps([pull]).encode()),
@@ -236,6 +183,7 @@ class ReleaseInfoTest(unittest.TestCase):
         for call in session.get.call_args_list:
             self.assertTrue(call.args[0].startswith(API_ROOT + "/"))
             self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertEqual(call.kwargs["headers"]["Accept"], "application/vnd.github.full+json")
             self.assertNotIn("Authorization", call.kwargs["headers"])
             self.assertNotIn("auth", call.kwargs)
 

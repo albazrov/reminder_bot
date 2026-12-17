@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from aiohttp import ClientSession, ClientTimeout
@@ -40,123 +41,52 @@ def validate_release(value, sha: str, branch: str) -> dict | None:
     return {key: value[key] for key in ("repository", "sha", "branch", "pr", "issues")}
 
 
-def _markdown_title_end(text: str, index: int) -> int:
-    if index >= len(text) or text[index] not in ("\"", "'", "("):
-        raise ValueError("Invalid Markdown title")
-    delimiter = ")" if text[index] == "(" else text[index]
-    index += 1
-    while index < len(text) and text[index] != delimiter:
-        if text[index] == "\\" and index + 1 < len(text):
-            index += 1
-        index += 1
-    if index == len(text):
-        raise ValueError("Unterminated Markdown title")
-    return index + 1
+class _IssueLinks(HTMLParser):
+    """Use GitHub-rendered links; never interpret Markdown or code examples."""
+    _BLOCKED = {"code", "pre", "script", "style"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocked = []
+        self.urls = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._BLOCKED:
+            self.blocked.append(tag)
+        elif tag == "a" and not self.blocked:
+            href = dict(attrs).get("href")
+            if isinstance(href, str):
+                self.urls.add(href)
+
+    def handle_endtag(self, tag):
+        if tag in self._BLOCKED:
+            if not self.blocked or self.blocked[-1] != tag:
+                raise ValueError("Invalid rendered code block")
+            self.blocked.pop()
 
 
-def _reference_text(body: str) -> str:
-    """Linear Markdown-label filtering; malformed links remain retryable."""
-    definitions = {}
-    definition = re.compile(r"(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(<[^>\n]*>|[^\s\n]+)([^\n]*)$")
-
-    def reference_definition(match):
-        suffix = match[3].strip()
-        if suffix and _markdown_title_end(suffix, 0) != len(suffix):
-            raise ValueError("Invalid Markdown reference suffix")
-        target = match[2].removeprefix("<").removesuffix(">")
-        definitions[" ".join(match[1].casefold().split())] = target
-        return " " + target + " "
-
-    body = definition.sub(reference_definition, body)
-    chunks = []
-    index, length = 0, len(body)
-
-    def label_end(start):
-        depth, end = 1, start + 1
-        while end < length and depth:
-            char = body[end]
-            end += 1
-            if char == "\\" and end < length:
-                end += 1
-            elif char == "[":
-                depth += 1
-            elif char == "]":
-                depth -= 1
-        if depth:
-            raise ValueError("Unterminated Markdown label")
-        return end
-
-    while index < length:
-        start = index
-        if body[index] == "\\" and index + 1 < length:
-            chunks.append(body[index:index + 2])
-            index += 2
+def _issue_numbers(html: str) -> set[int]:
+    parser = _IssueLinks()
+    parser.feed(html)
+    parser.close()
+    if parser.blocked:
+        raise ValueError("Unclosed rendered code block")
+    numbers = set()
+    for url in parser.urls:
+        # GitHub keeps root-relative destinations in rendered descriptions.
+        if url.startswith("/"):
+            url = "https:" + url if url.startswith("//") else "https://github.com" + url
+        try:
+            parsed = urlsplit(url)
+            own_host = (parsed.scheme == "https" and parsed.hostname == "github.com"
+                        and parsed.username is None and parsed.password is None
+                        and parsed.port in (None, 443))
+        except ValueError:
             continue
-        if body[index] != "[":
-            index += 1
-            while index < length and body[index] not in "[\\":
-                index += 1
-            chunks.append(body[start:index])
-            continue
-        index = label_end(start)
-        label = " ".join(body[start + 1:index - 1].casefold().split())
-        if index < length and body[index] == "[":
-            end = label_end(index)
-            reference = " ".join(body[index + 1:end - 1].casefold().split()) or label
-            if reference in definitions:
-                # Definition destinations already occur once in the text.
-                # Repeating a long URL per use would expand a bounded body.
-                chunks.append(" ")
-                index = end
-            else:
-                # Preserve the first literal/shortcut; the second label may
-                # start a valid link with the following label. At most two
-                # scans per label, without rewinding over the first one.
-                chunks.append(body[start:index])
-            continue
-        if index == length or body[index] != "(":
-            chunks.append(" " if label in definitions else body[start:index])
-            continue
-        index += 1
-        while index < length and body[index].isspace():
-            index += 1
-        target_start = index
-        if index < length and body[index] == "<":
-            index += 1
-            target_start = index
-            while index < length and body[index] != ">":
-                index += 1
-            if index == length:
-                raise ValueError("Unterminated Markdown destination")
-            target = body[target_start:index]
-            index += 1
-        else:
-            depth = 0
-            while index < length:
-                char = body[index]
-                if depth == 0 and (char.isspace() or char == ")"):
-                    break
-                index += 1
-                if char == "\\" and index < length:
-                    index += 1
-                elif char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-            if depth:
-                raise ValueError("Unterminated Markdown destination")
-            target = body[target_start:index]
-        while index < length and body[index].isspace():
-            index += 1
-        if index < length and body[index] in ("\"", "'", "("):
-            index = _markdown_title_end(body, index)
-            while index < length and body[index].isspace():
-                index += 1
-        if index == length or body[index] != ")":
-            raise ValueError("Unterminated Markdown link")
-        index += 1
-        chunks.append(" " + target + " ")
-    return "".join(chunks)
+        issue = re.fullmatch(r"/" + re.escape(REPOSITORY) + r"/issues/([1-9][0-9]{0,8})/?", parsed.path)
+        if own_host and issue:
+            numbers.add(int(issue[1]))
+    return numbers
 
 
 async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
@@ -167,7 +97,7 @@ async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
             async def get(path):
                 async with session.get(
                     API_ROOT + path, allow_redirects=False,
-                    headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2026-03-10"},
+                    headers={"Accept": "application/vnd.github.full+json", "X-GitHub-Api-Version": "2026-03-10"},
                 ) as response:
                     response.raise_for_status()
                     if response.status != 200:
@@ -191,23 +121,16 @@ async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
     if len(matches) != 1:
         raise ValueError("Merged release pull request is unknown")
     pull = matches[0]
-    body = pull.get("body") or ""
-    if not isinstance(body, str) or len(body) > 65536:
-        raise ValueError("Invalid release description")
-    # Explicit same-repository references only; issue endpoints also return PRs,
-    # so verify each reference before presenting it as a task.
-    references = _reference_text(body)
-    numbers = set()
-    for url in re.findall(r"https?://[^\s<>\"')\]]+", references):
-        try:
-            parsed = urlsplit(url.rstrip(".,;!"))
-        except ValueError:
-            continue
-        local_issue = re.fullmatch(r"/" + re.escape(REPOSITORY) + r"/issues/([1-9][0-9]{0,8})/?", parsed.path)
-        if parsed.scheme == "https" and parsed.netloc == "github.com" and local_issue:
-            numbers.add(int(local_issue[1]))
-    bare_references = re.sub(r"https?://[^\s<>]+", " ", references)
-    numbers.update(int(n) for n in re.findall(r"(?<![\w/\\])#([1-9][0-9]{0,8})\b", bare_references))
+    if "body_html" not in pull:
+        raise ValueError("GitHub rendered description is missing")
+    html = pull["body_html"]
+    if html is None and pull.get("body") is None:
+        html = ""
+    if not isinstance(html, str) or len(html.encode("utf-8")) > 1024 * 1024:
+        raise ValueError("Invalid rendered release description")
+    # The full media type renders GFM on GitHub, including issue autolinks.
+    # Use GitHub's rendering of links/code rather than guessing from raw text.
+    numbers = _issue_numbers(html)
     if len(numbers) > MAX_ISSUES:
         raise ValueError("Too many release references")
     issues = []
