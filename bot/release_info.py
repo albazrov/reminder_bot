@@ -40,12 +40,29 @@ def validate_release(value, sha: str, branch: str) -> dict | None:
     return {key: value[key] for key in ("repository", "sha", "branch", "pr", "issues")}
 
 
+def _markdown_title_end(text: str, index: int) -> int:
+    if index >= len(text) or text[index] not in ("\"", "'", "("):
+        raise ValueError("Invalid Markdown title")
+    delimiter = ")" if text[index] == "(" else text[index]
+    index += 1
+    while index < len(text) and text[index] != delimiter:
+        if text[index] == "\\" and index + 1 < len(text):
+            index += 1
+        index += 1
+    if index == len(text):
+        raise ValueError("Unterminated Markdown title")
+    return index + 1
+
+
 def _reference_text(body: str) -> str:
     """Linear Markdown-label filtering; malformed links remain retryable."""
     definitions = {}
-    definition = re.compile(r"(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(<[^>\n]*>|[^\s\n]+)[^\n]*$")
+    definition = re.compile(r"(?m)^[ \t]{0,3}\[([^\]\n]+)\]:[ \t]*(<[^>\n]*>|[^\s\n]+)([^\n]*)$")
 
     def reference_definition(match):
+        suffix = match[3].strip()
+        if suffix and _markdown_title_end(suffix, 0) != len(suffix):
+            raise ValueError("Invalid Markdown reference suffix")
         target = match[2].removeprefix("<").removesuffix(">")
         definitions[" ".join(match[1].casefold().split())] = target
         return " " + target + " "
@@ -71,9 +88,13 @@ def _reference_text(body: str) -> str:
 
     while index < length:
         start = index
+        if body[index] == "\\" and index + 1 < length:
+            chunks.append(body[index:index + 2])
+            index += 2
+            continue
         if body[index] != "[":
             index += 1
-            while index < length and body[index] != "[":
+            while index < length and body[index] not in "[\\":
                 index += 1
             chunks.append(body[start:index])
             continue
@@ -86,9 +107,12 @@ def _reference_text(body: str) -> str:
                 # Definition destinations already occur once in the text.
                 # Repeating a long URL per use would expand a bounded body.
                 chunks.append(" ")
+                index = end
             else:
-                chunks.append(body[start:end])
-            index = end
+                # Preserve the first literal/shortcut; the second label may
+                # start a valid link with the following label. At most two
+                # scans per label, without rewinding over the first one.
+                chunks.append(" " if label in definitions else body[start:index])
             continue
         if index == length or body[index] != "(":
             chunks.append(" " if label in definitions else body[start:index])
@@ -125,15 +149,7 @@ def _reference_text(body: str) -> str:
         while index < length and body[index].isspace():
             index += 1
         if index < length and body[index] in ("\"", "'", "("):
-            delimiter = ")" if body[index] == "(" else body[index]
-            index += 1
-            while index < length and body[index] != delimiter:
-                if body[index] == "\\" and index + 1 < length:
-                    index += 1
-                index += 1
-            if index == length:
-                raise ValueError("Unterminated Markdown title")
-            index += 1
+            index = _markdown_title_end(body, index)
             while index < length and body[index].isspace():
                 index += 1
         if index == length or body[index] != ")":

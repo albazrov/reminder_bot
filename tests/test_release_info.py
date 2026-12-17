@@ -118,6 +118,35 @@ class ReleaseInfoTest(unittest.TestCase):
         self.assertLessEqual(len(references), len(body))
         self.assertNotIn("#160", references)
 
+    def test_invalid_reference_suffix_is_rejected_without_caching_empty_tasks(self):
+        pull = self.pull()
+        pull["body"] = '[notes]: https://example.com Refs #160'
+        request = AsyncMock(return_value=[pull])
+        with self.assertRaisesRegex(ValueError, "Markdown title"):
+            asyncio.run(fetch_release(SHA, "test", request=request))
+        request.assert_awaited_once()
+
+    def test_literal_escaped_bracket_and_reference_chain_preserve_real_tasks_only(self):
+        pull = self.pull()
+        pull["body"] = (
+            r"Use \[ as a literal. Refs #162 "
+            "[unresolved][foreign #160][ref]\n\n"
+            '[ref]: https://example.com/foreign "title"\n'
+        )
+        async def request(path):
+            if "/commits/" in path:
+                return [pull]
+            return {"number": int(path.rsplit("/", 1)[1]), "repository_url": API_ROOT}
+        result = asyncio.run(fetch_release(SHA, "test", request=request))
+        self.assertEqual(result["issues"], [162])
+
+    def test_long_unresolved_reference_chain_is_bounded_and_excludes_foreign_labels(self):
+        from bot.release_info import _reference_text
+        body = '[unknown]' * 4000 + '[foreign #160][ref]\n[ref]: https://example.com/foreign'
+        result = _reference_text(body)
+        self.assertLessEqual(len(result), len(body))
+        self.assertNotIn('#160', result)
+
     def test_open_mismatched_foreign_or_ambiguous_pr_is_never_claimed(self):
         for edit in (
             {"merged_at": None}, {"merge_commit_sha": "b" * 40},
