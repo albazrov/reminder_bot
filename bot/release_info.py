@@ -14,6 +14,9 @@ API_ROOT = f"https://api.github.com/repos/{REPOSITORY}"
 WEB_ROOT = f"https://github.com/{REPOSITORY}"
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_ISSUES = 10
+# Tested public merge_commit_sha contract; supported until 2028-03-10.
+# https://docs.github.com/en/rest/about-the-rest-api/api-versions
+API_VERSION = "2022-11-28"
 
 
 def _merged_time(value) -> bool:
@@ -83,7 +86,7 @@ def _issue_numbers(html: str) -> set[int]:
                         and parsed.port in (None, 443))
         except ValueError:
             continue
-        issue = re.fullmatch(r"/" + re.escape(REPOSITORY) + r"/issues/([1-9][0-9]{0,8})/?", parsed.path)
+        issue = re.fullmatch(r"/" + re.escape(REPOSITORY) + r"/issues/([1-9][0-9]{0,8})/?", parsed.path, flags=re.IGNORECASE | re.ASCII)
         if own_host and issue:
             numbers.add(int(issue[1]))
     return numbers
@@ -97,7 +100,7 @@ async def fetch_release(sha: str, branch: str, *, request=None) -> dict:
             async def get(path):
                 async with session.get(
                     API_ROOT + path, allow_redirects=False,
-                    headers={"Accept": "application/vnd.github.full+json", "X-GitHub-Api-Version": "2026-03-10"},
+                    headers={"Accept": "application/vnd.github.full+json", "X-GitHub-Api-Version": API_VERSION},
                 ) as response:
                     response.raise_for_status()
                     if response.status != 200:

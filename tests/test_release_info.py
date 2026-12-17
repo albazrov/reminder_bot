@@ -85,7 +85,8 @@ class ReleaseInfoTest(unittest.TestCase):
         urls = ("https://example.com/albazrov/reminder_bot/issues/160",
                 "https://github.com/other/repo/issues/160", "javascript:#160",
                 "https://github.com/albazrov/reminder_bot/pull/160",
-                "https://github.com@other.example/albazrov/reminder_bot/issues/160")
+                "https://github.com@other.example/albazrov/reminder_bot/issues/160",
+                "https://github.com/albazrov/remınder_bot/issues/160")
         for url in urls:
             with self.subTest(url=url):
                 self.assertEqual(self.rendered(f'<a href="{url}">#160</a>')["issues"], [])
@@ -100,7 +101,8 @@ class ReleaseInfoTest(unittest.TestCase):
     def test_root_relative_and_entity_encoded_links_are_validated(self):
         for url in ("/albazrov/reminder_bot/issues/160?x=1&amp;y=2",
                     "//github.com/albazrov/reminder_bot/issues/160",
-                    "https://GITHUB.COM:443/albazrov/reminder_bot/issues/160"):
+                    "https://GITHUB.COM:443/albazrov/reminder_bot/issues/160",
+                    "https://github.com/ALBAZROV/REMINDER_BOT/issues/160"):
             with self.subTest(url=url):
                 self.assertEqual(self.rendered(f'<a href="{url}">task</a>')["issues"], [160])
 
@@ -184,6 +186,7 @@ class ReleaseInfoTest(unittest.TestCase):
             self.assertTrue(call.args[0].startswith(API_ROOT + "/"))
             self.assertFalse(call.kwargs["allow_redirects"])
             self.assertEqual(call.kwargs["headers"]["Accept"], "application/vnd.github.full+json")
+            self.assertEqual(call.kwargs["headers"]["X-GitHub-Api-Version"], "2022-11-28")
             self.assertNotIn("Authorization", call.kwargs["headers"])
             self.assertNotIn("auth", call.kwargs)
 
