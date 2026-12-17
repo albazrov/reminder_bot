@@ -148,6 +148,26 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             ))[:limit]
             plan.slots[slot] = [p for p in people if p in keep]
     plan.needed = data.needed
+    # Возвращаем прежние необязательные места, когда это по-прежнему допустимо.
+    for slot, people in baseline.slots.items():
+        if slot[1] in data.dependencies:
+            continue
+        duty_anchors = {person for duty, anchors in data.dependencies.items() if slot[1] in anchors
+                        for person in baseline.slots.get((slot[0], duty), ())}
+        # Preserve the duty holder before filling the remaining optional seat.
+        for person in sorted(people, key=lambda value: value not in duty_anchors):
+            if person in plan.slots[slot] or len(plan.slots[slot]) >= data.needed[slot[1]] + data.extra.get(slot[1], 0):
+                continue
+            if person in reservations and slot not in reservations[person]:
+                continue
+            high = data.limits.get(person, (0, None))[1]
+            if high is not None and plan.load().get(person, 0) >= high:
+                continue
+            plan.slots[slot].append(person)
+            if not _valid(plan, constrained):
+                plan.slots[slot].remove(person)
+    # A duty's eligible anchor may occupy an optional primary seat. Restore
+    # those seats before choosing duties; otherwise a feasible pair is rejected.
     for duty, anchors in data.dependencies.items():
         for week in data.dates:
             slot = (week, duty)
@@ -159,21 +179,6 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             plan.slots[slot] = sorted(candidates, key=lambda p: (
                 p not in preferred, data.last_duty.get(p, data.dates[0]), p,
             ))[:data.needed[duty]]
-    # Возвращаем прежние необязательные места, когда это по-прежнему допустимо.
-    for slot, people in baseline.slots.items():
-        if slot[1] in data.dependencies:
-            continue
-        for person in people:
-            if person in plan.slots[slot] or len(plan.slots[slot]) >= data.needed[slot[1]] + data.extra.get(slot[1], 0):
-                continue
-            if person in reservations and slot not in reservations[person]:
-                continue
-            high = data.limits.get(person, (0, None))[1]
-            if high is not None and plan.load().get(person, 0) >= high:
-                continue
-            plan.slots[slot].append(person)
-            if not _valid(plan, constrained):
-                plan.slots[slot].remove(person)
     if ((require_coverage and plan.covered_required() < baseline.covered_required())
             or not _valid(plan, constrained)
             or not _preserves_monthly_limits(plan, baseline, data)):

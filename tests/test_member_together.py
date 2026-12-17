@@ -462,6 +462,44 @@ class TogetherPlannerTest(unittest.TestCase):
         self.assertEqual(assigned_days(plans["S"], "A"), assigned_days(plans["S"], "B"))
         self.assertEqual(plans["S"].covered_required(), 4)
 
+    def test_optional_duty_anchors_survive_same_and_cross_service_pair_coordination(self):
+        from bot.schedule_planner import Plan, PlanInput, build_plan
+        from bot.member_together import coordinate, assigned_days, _valid
+        first, second = days = (date(2027, 1, 3), date(2027, 1, 10))
+        tasks = {"A": {"Team"}, "F": {"Team"}, "C": {"Team", "Duty"},
+                 "D": {"Team", "Duty"}, "B": {"Lead"}, "E": {"Lead"}}
+        data = PlanInput(
+            dates=days, needed={"Team": 1, "Lead": 1, "Duty": 1}, extra={"Team": 1},
+            dependencies={"Duty": ("Team", "Lead")},
+            tasks={p: frozenset(t) for p, t in tasks.items()},
+            free={p: frozenset(days) for p in tasks},
+        )
+        baseline = Plan({
+            (first, "Team"): ["A", "C"], (first, "Lead"): ["E"], (first, "Duty"): ["C"],
+            (second, "Team"): ["F", "D"], (second, "Lead"): ["B"], (second, "Duty"): ["D"],
+        }, data.needed)
+        for cross_service in (False, True):
+            with self.subTest(cross_service=cross_service):
+                inputs, plans = {"S": data}, {"S": baseline}
+                peer = ("S", "B")
+                if cross_service:
+                    other = PlanInput(dates=days, needed={"Role": 1},
+                                      tasks={"P": frozenset({"Role"})}, free={"P": frozenset(days)})
+                    inputs["Other"], plans["Other"] = other, build_plan(other)
+                    peer = ("Other", "P")
+                result, failures = coordinate(plans, inputs, [(("S", "A"), peer)])
+                self.assertEqual(failures, [])
+                self.assertTrue(assigned_days(result["S"], "A"))
+                self.assertEqual(assigned_days(result["S"], "A"), assigned_days(result[peer[0]], peer[1]))
+                self.assertEqual(result["S"].covered_required(), 6)
+                self.assertTrue(_valid(result["S"], data))
+                for day in days:
+                    self.assertTrue(result["S"].slots[(day, "Duty")])
+                    self.assertTrue(set(result["S"].slots[(day, "Duty")]) <= set(
+                        result["S"].slots[(day, "Team")] + result["S"].slots[(day, "Lead")],
+                    ))
+                self.assertEqual(baseline.slots[(first, "Duty")], ["C"])
+
     def test_all_pairs_can_revise_shared_day_choice(self):
         from dataclasses import replace
         from bot.schedule_planner import Plan
