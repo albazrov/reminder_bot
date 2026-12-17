@@ -62,6 +62,10 @@ LOADER_TIMEOUT = 30
 class PublishedNotSaved(RuntimeError):
     """График ушёл в чат, но отметка об утверждении не сохранилась."""
 
+    def __init__(self, message="", *, cleanup_pending=False):
+        super().__init__(message)
+        self.cleanup_pending = cleanup_pending
+
 
 def revision(plan: dict) -> str:
     """Версия графика для кнопок: правка или пересчёт меняют её, и
@@ -2989,6 +2993,33 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     )
 
 
+async def _remove_pending_publications(bot, registry, service_id, month, logger):
+    """Retry only recorded unapproved fragments; never touch approved references."""
+    remaining = []
+    for reference in registry.list_schedule_cleanup(service_id, month=month):
+        chat, message_id = reference["chat_id"], reference["message_id"]
+        try:
+            await bot.delete_message(chat, message_id)
+        except TelegramBadRequest as exc:
+            if "message to delete not found" not in str(exc).lower():
+                remaining.append(reference)
+                logger.warning("Не удалена часть неутверждённого графика: %s/%s", chat, message_id, exc_info=True)
+                continue
+        except Exception:
+            remaining.append(reference)
+            logger.warning("Не удалена часть неутверждённого графика: %s/%s", chat, message_id, exc_info=True)
+            continue
+        try:
+            registry.complete_schedule_cleanup(service_id, chat, message_id)
+        except Exception:
+            remaining.append(reference)
+            logger.warning("Не снята ссылка очистки графика: %s/%s", chat, message_id, exc_info=True)
+    if remaining:
+        raise PublishedNotSaved(
+            f"Не завершена очистка неутверждённых частей графика: {remaining!r}", cleanup_pending=True,
+        )
+
+
 async def publish(
     bot, registry, service: dict, plan: dict, actor_id: int,
     logger: logging.Logger, text_limit: int, *,
@@ -3007,6 +3038,8 @@ async def publish(
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
+    if chat_id is not None:
+        await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
     max_chat_id = service.get("max_chat_id")
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
@@ -3115,25 +3148,29 @@ async def publish(
         nonlocal edited_message
         edited_message = True
 
+    async def cleanup_new_messages():
+        # Persist every known ID before any cleanup await, including cancellation.
+        references = [message.message_id for message in sent]
+        if not references:
+            return
+        try:
+            registry.retain_schedule_cleanup(service["id"], plan["month"], chat_id, references)
+        except Exception as exc:
+            logger.exception("Не сохранены ссылки очистки графика %s/%s: %s", service["id"], chat_id, references)
+            raise PublishedNotSaved(
+                f"Не сохранены ссылки очистки {chat_id}/{references}", cleanup_pending=True,
+            ) from exc
+        await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
+
     async def undo_rejected_publication():
-        failed = False
-        for message in sent:
-            try:
-                await bot.delete_message(chat_id, message.message_id)
-            except TelegramBadRequest as exc:
-                if "message to delete not found" in str(exc).lower():
-                    continue
-                failed = True
-                logger.exception("Не удалось удалить отклонённую публикацию графика")
-            except Exception:
-                failed = True
-                logger.exception("Не удалось удалить отклонённую публикацию графика")
-        if failed:
+        try:
+            await cleanup_new_messages()
+        except PublishedNotSaved:
             try:
                 registry.mark_schedule_publication_stale(service["id"], plan)
             except Exception:
                 logger.exception("Не удалось отметить отклонённую публикацию графика")
-            raise PublishedNotSaved("Не удалось полностью отменить отклонённую публикацию графика")
+            raise
 
     async def send_chunk(chat, body, *, send=bot.send_message, **kwargs):
         message = await send_to_service_group(
@@ -3219,14 +3256,8 @@ async def publish(
                 stale_saved = registry.mark_schedule_publication_stale(service["id"], plan)
             except Exception:
                 logger.exception("Не удалось отметить частично обновлённый график")
-        remaining = []
-        for message in sent:
-            try:
-                await bot.delete_message(chat_id, message.message_id)
-            except Exception:
-                remaining.append(message)
-                logger.info("Часть графика не удалена", exc_info=True)
-        sent[:] = remaining
+        await cleanup_new_messages()
+        sent.clear()
         if max_chat_id and isinstance(exc, Exception):
             logger.warning("График не отправлен в Telegram", exc_info=True)
             telegram_failed = True

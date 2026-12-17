@@ -6780,9 +6780,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
         except (PermissionError, ValueError) as exc:
             notice = f"⚠️ {exc}"
-        except schedule_plan.PublishedNotSaved:
+        except schedule_plan.PublishedNotSaved as exc:
             debug.exception("Сведения о публикации графика не сохранены")
-            notice = "⚠️ График отправлен, но связь с сообщением не сохранилась. Обратитесь к суперадмину."
+            notice = ("⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
+                      if exc.cleanup_pending else
+                      "⚠️ График отправлен, но связь с сообщением не сохранилась. Обратитесь к суперадмину.")
         except Exception:
             if action == "send":
                 debug.exception("Не удалось опубликовать месячный график")
@@ -9713,7 +9715,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
-                    except schedule_plan.PublishedNotSaved:
+                    except schedule_plan.PublishedNotSaved as exc:
                         debug.exception("Утверждение графика не сохранено")
                         plan = registry.get_schedule_plan(service_id, key)
                         notice = (
@@ -9721,6 +9723,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             "утверждении не сохранилась — не публикуйте его "
                             "повторно, сообщите суперадмину"
                         )
+                        if exc.cleanup_pending:
+                            notice = "⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
                     except Exception:  # noqa: BLE001
                         debug.exception("Не удалось опубликовать график")
                         notice = "❌ Не удалось опубликовать график в чате"

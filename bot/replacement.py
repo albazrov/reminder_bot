@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta, timezone
 
 from .admin_report import refresh_admin_reports, report_recipients
@@ -319,9 +319,19 @@ async def finish_replacement(
     async def stop_poll():
         if was_open and poll["message_id"]:
             try:
-                await bot.stop_poll(poll["chat_id"], poll["message_id"])
+                await asyncio.wait_for(bot.stop_poll(poll["chat_id"], poll["message_id"]), timeout=10)
             except Exception:
                 logger.info("Опрос замены %s не остановлен", poll["poll_id"], exc_info=True)
+
+    async def committed_stop():
+        # The request is already committed. Finish the bounded stop even if
+        # shutdown cancels this update; the dispatcher drains the handler.
+        task = asyncio.create_task(stop_poll())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     if not guarded:
         await stop_poll()
@@ -344,7 +354,7 @@ async def finish_replacement(
     async def retire_stale_request():
         if registry.claim_replacement_request(poll["poll_id"]):
             if guarded:
-                await stop_poll()
+                await committed_stop()
             await notify_stale()
 
     try:
@@ -375,12 +385,11 @@ async def finish_replacement(
             substitute, source=source, actor_id=actor_id,
             admin_actor_id=admin_actor_id, logger=logger,
             report_limit=report_limit, request_id=poll["poll_id"],
-            **({"expected_together": expected_together, "claim_request": True} if guarded else {}),
+            **({"expected_together": expected_together, "claim_request": True,
+                "on_committed": committed_stop} if guarded else {}),
         )
         if not assigned:
             return False
-        if guarded:
-            await stop_poll()
     except StaleReplacementRequest:
         await retire_stale_request()
         return False
@@ -422,6 +431,7 @@ async def assign_replacement(
     request_id: str | None = None,
     expected_together: dict | None = None,
     claim_request: bool = False,
+    on_committed: Callable[[], Awaitable[None]] | None = None,
 ) -> bool:
     """Сохраняет замену и сообщает о ней чату, админам и заменяющему.
 
@@ -440,6 +450,8 @@ async def assign_replacement(
         **({"claim_request": True} if claim_request else {}),
     ):
         return False
+    if on_committed is not None:
+        await on_committed()
     try:
         failed = await _announce_replacement(
             bot, registry, service, event_date, task, old_name, substitute,

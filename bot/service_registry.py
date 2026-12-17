@@ -543,6 +543,15 @@ class ServiceRegistry:
                 -- График месяца по итогам опроса (этап 5.4–5.5): рабочая
                 -- копия (slots) и утверждённая (approved — опубликована
                 -- в чате). Отличаются — правки ещё не опубликованы.
+                CREATE TABLE IF NOT EXISTS pending_schedule_cleanup (
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    month TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (service_id, chat_id, message_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS schedule_plans (
                     service_id TEXT NOT NULL REFERENCES services(id)
                         ON DELETE CASCADE,
@@ -9821,6 +9830,38 @@ class ServiceRegistry:
         if not queued_max:
             result["max_queue_failed"] = True
         return result
+
+    def retain_schedule_cleanup(self, service_id: str, month: str, chat_id: int,
+                                message_ids: Sequence[int]) -> None:
+        date.fromisoformat(month + "-01")
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id == 0:
+            raise ValueError("Некорректный чат")
+        for message_id in message_ids:
+            _validate_positive_id(message_id, "message_id")
+        with self._connection(notify=False) as connection:
+            self._require_service(connection, service_id)
+            connection.executemany(
+                "INSERT OR IGNORE INTO pending_schedule_cleanup VALUES (?, ?, ?, ?, ?)",
+                [(service_id, month, chat_id, message_id, _utc_now()) for message_id in message_ids],
+            )
+
+    def list_schedule_cleanup(self, service_id: str, *, month: str | None = None) -> list[dict]:
+        if month is not None:
+            date.fromisoformat(month + "-01")
+        with self._connection(notify=False) as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT month, chat_id, message_id FROM pending_schedule_cleanup WHERE service_id=? "
+                + ("AND month=? " if month is not None else "")
+                + "ORDER BY created_at, message_id",
+                (service_id, month) if month is not None else (service_id,),
+            )]
+
+    def complete_schedule_cleanup(self, service_id: str, chat_id: int, message_id: int) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute(
+                "DELETE FROM pending_schedule_cleanup WHERE service_id=? AND chat_id=? AND message_id=?",
+                (service_id, chat_id, message_id),
+            )
 
     def mark_schedule_publication_stale(self, service_id: str, plan: dict) -> bool:
         """Flag a partially edited publication without changing the approved schedule."""

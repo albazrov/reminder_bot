@@ -3635,6 +3635,25 @@ async def _process_upcoming_sunday(
         raise
 
 
+async def _drain_update_handlers(dispatcher, logger, *, timeout=10):
+    """Keep the bot session alive until updates finish their commit cleanup.
+
+    Also supports aiogram releases used on Python 3.10, whose start_polling
+    has no tasks_shutdown_timeout parameter.
+    """
+    tasks = set(getattr(dispatcher, "_handle_update_tasks", ()))
+    tasks.discard(asyncio.current_task())
+    if not tasks:
+        return
+    _done, pending = await asyncio.wait(tasks, timeout=timeout)
+    if pending:
+        logger.info("Останавливаем незавершённые обработчики: %s", len(pending))
+        for task in pending:
+            task.cancel()
+    # Guarded replacements finish their bounded poll stop on cancellation.
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -3687,6 +3706,7 @@ async def _run_locked(args: CliArgs) -> None:
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None
+    dp = None
     scheduler = None
     max_resources = AsyncExitStack()
     max_delivery_task: asyncio.Task | None = None
@@ -4542,38 +4562,46 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
-        for background_task in (
-            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
-            max_delivery_task, max_reminder_retry_task,
-        ):
-            if background_task is not None:
-                background_task.cancel()
-                await asyncio.gather(background_task, return_exceptions=True)
         try:
             if scheduler is not None and scheduler.running:
-                scheduler.pause()
-                await asyncio.sleep(0)
-                if active_jobs:
-                    _done, pending = await asyncio.wait(
-                        tuple(active_jobs), timeout=30,
-                    )
-                    if pending:
-                        for task in pending:
-                            task.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                scheduler.shutdown(wait=False)
+                try:
+                    scheduler.pause()
+                except Exception:
+                    debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
+            await _drain_update_handlers(dp, debug_logger)
         finally:
+            for background_task in (
+                nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
+                max_delivery_task, max_reminder_retry_task,
+            ):
+                if background_task is not None:
+                    background_task.cancel()
+                    await asyncio.gather(background_task, return_exceptions=True)
             try:
-                await max_resources.aclose()
-                if backup_manager is not None:
-                    await backup_manager.close()
+                if scheduler is not None and scheduler.running:
+                    scheduler.pause()
+                    await asyncio.sleep(0)
+                    if active_jobs:
+                        _done, pending = await asyncio.wait(
+                            tuple(active_jobs), timeout=30,
+                        )
+                        if pending:
+                            for task in pending:
+                                task.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    scheduler.shutdown(wait=False)
             finally:
                 try:
-                    if bot is not None:
-                        await bot.session.close()
+                    await max_resources.aclose()
+                    if backup_manager is not None:
+                        await backup_manager.close()
                 finally:
-                    if pid_created:
-                        _remove_pid_if_owned(pid_file)
+                    try:
+                        if bot is not None:
+                            await bot.session.close()
+                    finally:
+                        if pid_created:
+                            _remove_pid_if_owned(pid_file)
 
 
 async def run(args: CliArgs) -> None:

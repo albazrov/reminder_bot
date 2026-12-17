@@ -528,7 +528,7 @@ class TogetherApprovalTest(unittest.TestCase):
                             bot, self.r, service, plan, 1001, logging.getLogger("test-together-approval"),
                             60, expected_together=check.revisions,
                         ))
-                self.assertEqual(bot.delete_message.await_count, 2 if missing else 1)
+                self.assertEqual(bot.delete_message.await_count, 1)
                 self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
     def test_failed_rollback_is_reported_as_unsaved_publication(self):
@@ -550,6 +550,140 @@ class TogetherApprovalTest(unittest.TestCase):
                     bot, self.r, self.r.get_service("sound"), plan, 1001,
                     logging.getLogger("test-together-approval"), 4096, expected_together=check.revisions,
                 ))
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+
+    def _guarded_poll_call(self, bot, name="cleanup"):
+        from bot.replacement import finish_replacement
+        from zoneinfo import ZoneInfo
+        self.save("sound", "2027-01-03", approved=True)
+        self.save("kitchen", "2027-01-03", approved=True)
+        self.r.create_replacement_poll(name, "sound", "2027-01-03", self.tasks["sound"],
+                                       "Ivan", 111, -10001, 201, 1001, "2027-01-02T00:00:00+00:00")
+        check = together_approval.check_replacement(self.r, "sound", date(2027, 1, 3),
+                                                   self.tasks["sound"], "Ivan", {"name": "Other", "telegram_id": 333})
+        return finish_replacement(
+            bot, self.r, self.r.get_replacement_poll(name), {"name": "Other", "telegram_id": 333},
+            source="admin", actor_id=1001, admin_actor_id=1001, tz=ZoneInfo("UTC"),
+            logger=logging.getLogger("test"), report_limit=4096, expected_together=check.revisions,
+        )
+
+    def test_committed_poll_is_stopped_before_cancellable_announcement(self):
+        bot = fake_bot()
+        async def run():
+            entered = asyncio.Event()
+            async def announce(*args, **kwargs):
+                bot.stop_poll.assert_awaited_once()
+                entered.set()
+                await asyncio.Event().wait()
+            with patch("bot.replacement._announce_replacement", side_effect=announce):
+                task = asyncio.create_task(self._guarded_poll_call(bot))
+                await asyncio.wait_for(entered.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertTrue(self.r.get_replacement_poll("cleanup")["filled"])
+            bot.stop_poll.assert_awaited_once()
+        asyncio.run(run())
+
+    def test_shutdown_drain_waits_for_committed_poll_stop_after_handler_cancellation(self):
+        from bot.app import _drain_update_handlers
+        bot = fake_bot()
+        async def run():
+            entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            async def stop(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                stopped.set()
+            bot.stop_poll.side_effect = stop
+            task = asyncio.create_task(self._guarded_poll_call(bot))
+            await asyncio.wait_for(entered.wait(), 2)
+            drain = asyncio.create_task(_drain_update_handlers(
+                SimpleNamespace(_handle_update_tasks={task}), logging.getLogger("test"), timeout=0))
+            await asyncio.sleep(0.01)
+            self.assertFalse(drain.done())
+            self.assertFalse(stopped.is_set())
+            release.set()
+            await asyncio.wait_for(drain, 2)
+            self.assertTrue(stopped.is_set())
+            self.assertTrue(task.cancelled())
+        asyncio.run(run())
+
+    def test_partial_send_failed_cleanup_is_durable_and_retried_before_new_send(self):
+        from itertools import count
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        calls = []
+        async def partial(*args, **kwargs):
+            calls.append(True)
+            if len(calls) > 1:
+                raise RuntimeError("second part failed")
+            return SimpleNamespace(message_id=55)
+        bot.send_message.side_effect = partial
+        bot.delete_message.side_effect = RuntimeError("delete failed")
+        with self.assertRaises(schedule_plan.PublishedNotSaved) as caught:
+            asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                               logging.getLogger("test"), 60, expected_together=check.revisions))
+        self.assertTrue(caught.exception.cleanup_pending)
+        reopened = ServiceRegistry(self.r.path)
+        self.assertEqual(reopened.list_schedule_cleanup("sound"), [
+            {"month": "2027-01", "chat_id": -100555, "message_id": 55}])
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+        events, ids = [], count(77)
+        async def deleted(chat, message_id):
+            events.append(("delete", message_id))
+        async def sent(*args, **kwargs):
+            message_id = next(ids)
+            events.append(("send", message_id))
+            return SimpleNamespace(message_id=message_id)
+        bot.delete_message.side_effect = deleted
+        bot.send_message.side_effect = sent
+        asyncio.run(schedule_plan.publish(bot, reopened, reopened.get_service("sound"), plan, 1001,
+                                           logging.getLogger("test"), 60, expected_together=check.revisions))
+        self.assertEqual(events[0], ("delete", 55))
+        self.assertTrue(any(kind == "send" for kind, _ in events))
+        self.assertEqual(reopened.list_schedule_cleanup("sound"), [])
+
+    def test_pending_cleanup_of_other_month_does_not_block_current_graph(self):
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.retain_schedule_cleanup("sound", "2026-12", -100555, [55])
+        bot = fake_bot()
+        asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                           logging.getLogger("test"), 4096))
+        bot.delete_message.assert_not_awaited()
+        bot.send_message.assert_awaited()
+        self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
+
+    def test_pending_cleanup_failure_blocks_new_publication(self):
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        bot = fake_bot()
+        bot.delete_message.side_effect = RuntimeError("still cannot delete")
+        with self.assertRaises(schedule_plan.PublishedNotSaved):
+            asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                               logging.getLogger("test"), 4096))
+        bot.send_message.assert_not_awaited()
+        self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
+
+    def test_cancelled_partial_cleanup_keeps_known_message_for_recovery(self):
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        calls = []
+        async def partial(*args, **kwargs):
+            calls.append(True)
+            if len(calls) > 1:
+                raise asyncio.CancelledError()
+            return SimpleNamespace(message_id=55)
+        bot.send_message.side_effect = partial
+        bot.delete_message.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                               logging.getLogger("test"), 60))
+        self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
         self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
     def test_stale_poll_request_is_retired_and_stopped_after_reapproval(self):
