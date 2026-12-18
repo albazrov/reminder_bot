@@ -1114,7 +1114,7 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [51])
         bot.send_message.assert_not_awaited()
 
-    def _max_after_failed_telegram_rollback(self, *, approved_only):
+    def _max_after_failed_telegram_rollback(self, *, approved_only, preparation_failed=False):
         from tests.test_max_api import mock_max
         plan = self._plan_with_publication() if approved_only else self.save("sound", "2027-01-03")
         self.r.set_group_chat(1001, "sound", -100555, enabled=True)
@@ -1129,28 +1129,108 @@ class TogetherApprovalTest(unittest.TestCase):
         bot.send_message.side_effect = [SimpleNamespace(message_id=55), RuntimeError("second part failed")]
         bot.delete_message.side_effect = RuntimeError("delete failed")
         service = self.r.get_service("sound")
-        result = asyncio.run(schedule_plan.publish(
-            bot, self.r, service, plan, 1001, logger, 32, approved_only=approved_only))
+        with patch.object(schedule_plan, "_max_publication", wraps=schedule_plan._max_publication,
+                          side_effect=RuntimeError("MAX unavailable") if preparation_failed else None):
+            result = asyncio.run(schedule_plan.publish(
+                bot, self.r, service, plan, 1001, logger, 32, approved_only=approved_only))
         self.assertTrue(result["telegram_failed"])
         self.assertTrue(result["fragment_cleanup_failed"])
         self.assertFalse(result["publication_cleanup_failed"])
-        self.assertTrue(result["max_sent"])
-        self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+        self.assertEqual(result["max_sent"], not preparation_failed)
+        if preparation_failed:
+            self.assertTrue(result["max_failed"])
+            self.assertTrue(self.r.max_schedule_delivery_failed("sound", "2027-01", -9001))
+            self.assertFalse(self.r.pending_max_messages("sound"))
+            session.request.assert_not_called()
+        else:
+            self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
         saved = self.r.get_schedule_plan("sound", "2027-01")
         self.assertEqual(saved["approved"], plan["slots"])
         self.assertEqual(saved["message_ids"], [41] if approved_only else [])
         self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
         bot.delete_message.assert_awaited_once_with(-100555, 55)
-        bot.send_message.reset_mock()
-        with self.assertRaises(schedule_plan.PublishedNotSaved):
-            asyncio.run(schedule_plan.publish(bot, self.r, service, saved, 1001, logger, 4096, approved_only=True))
+        bot.send_message.reset_mock(side_effect=True)
+        session.request.reset_mock()
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100777, [66])
+        retry = asyncio.run(schedule_plan.publish(
+            bot, self.r, service, saved, 1001, logger, 4096, approved_only=approved_only))
+        self.assertTrue(retry["fragment_cleanup_failed"])
+        self.assertTrue(retry["telegram_failed"])
+        self.assertFalse(retry["telegram_sent"])
+        self.assertFalse(retry["max_failed"])
+        self.assertEqual(retry["max_sent"], preparation_failed)
+        self.assertEqual(retry["max_unchanged"], not preparation_failed)
+        if preparation_failed:
+            session.request.assert_called_once()
+            self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+        else:
+            session.request.assert_not_called()
         bot.send_message.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
+        self.assertEqual(retry["message_ids"], saved["message_ids"])
+        self.assertEqual([call.args for call in bot.delete_message.await_args_list], [(-100555, 55)] * 2)
+        bot.delete_message.side_effect = None
+        self.assertTrue(asyncio.run(schedule_plan.cleanup_former_fragments(
+            bot, self.r, "sound", retry["former_fragments"], logger)))
+        bot.delete_message.assert_awaited_with(-100777, 66)
+        self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+        session.request.reset_mock()
+        recovered = asyncio.run(schedule_plan.publish(
+            bot, self.r, service, self.r.get_schedule_plan("sound", "2027-01"),
+            1001, logger, 4096, approved_only=True))
+        self.assertTrue(recovered["telegram_sent"])
+        self.assertFalse(recovered["fragment_cleanup_failed"])
+        self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+        session.request.assert_not_called()
 
     def test_approval_keeps_max_fallback_after_failed_telegram_rollback(self):
         self._max_after_failed_telegram_rollback(approved_only=False)
 
     def test_repost_keeps_max_fallback_after_failed_telegram_rollback(self):
         self._max_after_failed_telegram_rollback(approved_only=True)
+
+    def test_approval_retries_unqueued_max_while_telegram_cleanup_still_fails(self):
+        self._max_after_failed_telegram_rollback(approved_only=False, preparation_failed=True)
+
+    def test_repost_retries_unqueued_max_while_telegram_cleanup_still_fails(self):
+        self._max_after_failed_telegram_rollback(approved_only=True, preparation_failed=True)
+
+    def test_blocked_telegram_cleanup_rechecks_access_together_and_max_target(self):
+        self.r.add_service_admin(1001, "sound", 501)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(1001, "sound"), -9001, "Команда")
+        self.save("kitchen", "2027-01-03", approved=True)
+        plan = self.save("sound", "2027-01-03")
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        service = self.r.get_service("sound")
+        bot = fake_bot()
+
+        def rebind():
+            self.r.redeem_max_link_code(self.r.issue_max_link_code(1001, "sound"), -9002, "Новый чат")
+            token = self.r.pending_max_link(1001, "sound")["digest"][:12]
+            self.r.confirm_max_link(1001, "sound", token)
+
+        for actor, change, error in (
+            (501, lambda: self.r.remove_service_admin(1001, "sound", 501), PermissionError),
+            (1001, lambda: self.save("kitchen", "2027-01-10", approved=True), StaleTogetherConfirmation),
+            (1001, rebind, ValueError),
+        ):
+            async def delete(chat, message_id):
+                change()
+                raise RuntimeError("fragment remains")
+
+            bot.delete_message.side_effect = delete
+            check = together_approval.check_plan(self.r, plan)
+            with self.subTest(error=error), self.assertRaises(error):
+                asyncio.run(schedule_plan.publish(
+                    bot, self.r, service, plan, actor, logging.getLogger("test"), 4096,
+                    expected_together=check.revisions))
+            self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+            self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+        self.assertEqual(self.r.get_service("sound")["max_chat_id"], -9002)
+        bot.send_message.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
 
     def _failed_range_report_refresh(self):
         from bot.replacement import assign_replacement

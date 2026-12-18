@@ -10,6 +10,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from datetime import date, timedelta
+from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 from aiogram.types import LinkPreviewOptions
@@ -57,12 +58,14 @@ def _save_acknowledged_report(registry, key: tuple, admin_id: int) -> None:
         del _UNSAVED_REPORTS[key]
 
 
-def _reports_for_refresh(registry, service_id: str, event_iso: str) -> list[dict]:
+def _has_report_for_refresh(registry, service_id: str, event_iso: str) -> bool:
     # A failed first insert has no SQLite row to trigger the next refresh.
     key = str(registry.path.resolve()), service_id, event_iso
-    return list(_UNSAVED_REPORTS.get(key, {}).values()) or registry.list_admin_reports(
-        service_id, event_iso,
-    )
+    return bool(_UNSAVED_REPORTS.get(key) or registry.list_admin_reports(service_id, event_iso))
+
+
+def _report_snapshot(report: dict) -> tuple:
+    return report["assignments"], report.get("source_sunday"), bool(report.get("shared_ordinary"))
 
 
 def _is_range_assignments(assignments: dict) -> bool:
@@ -229,6 +232,25 @@ def _ordinary_sources_for_date(registry, service_id: str, event_date: date) -> l
     ]
 
 
+def _ordinary_approval_covers_date(registry, service_id: str, event_date: date) -> bool:
+    """Include approved empty days, but never count an overlapping range week."""
+    from .app import _bot_plan_events, _covered
+    from .schedule_plan import approved_range_window
+
+    sundays = {
+        event_date + timedelta(days=offset)
+        for offset in range(-6, 7) if (event_date.weekday() + offset) % 7 == 6
+    }
+    ordinary = {
+        day.isoformat() for day in sundays
+        if approved_range_window(registry, service_id, day) is None
+    }
+    _, covered = _bot_plan_events(
+        registry, event_date, event_date, service_id=service_id, source_sundays=ordinary,
+    )
+    return _covered(SimpleNamespace(service_id=service_id, event_date=event_date), covered)
+
+
 def _ordinary_assignments_for_date(
     registry, service_id: str, event_date: date, sources: list[str], *,
     with_replacements: bool,
@@ -377,14 +399,13 @@ async def send_admin_reports(
     source_sunday: str | None = None,
     shared_ordinary: bool = False,
     queued_replacement: dict | None = None,
-    refresh_approved_ordinary: bool = False,
+    refresh_ordinary_sources: frozenset[str] = frozenset(),
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
     Снятые с служения админы обновлений больше не получают.
-    assignments=None запрашивает обновление сохранённого недельного отчёта."""
-    if assignments is None and source_sunday is None:
-        raise ValueError("Для обновления недельного отчёта нужно воскресенье.")
+    assignments=None обновляет сохранённый отчёт за дату либо, если
+    указано source_sunday, за неделю."""
     if source_sunday is not None:
         from .event_notes import validate_event_sunday
 
@@ -414,7 +435,7 @@ async def send_admin_reports(
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
             logger, limit, key, source_sunday, shared_ordinary, queued_replacement,
-            refresh_approved_ordinary,
+            refresh_ordinary_sources,
         )
     finally:
         lock.release()
@@ -425,18 +446,31 @@ async def _send_admin_reports_locked(
     admin_actor_id: int, logger: logging.Logger, limit: int,
     report_key: tuple, source_sunday: str | None,
     shared_ordinary: bool, queued_replacement: dict | None,
-    refresh_approved_ordinary: bool,
+    refresh_ordinary_sources: frozenset[str],
 ) -> bool:
     event_iso = report_key[2]
     stored = {
         report["admin_id"]: report
-        for report in registry.list_admin_reports(service["id"], event_iso)
+        for report in registry.list_admin_reports(service["id"], event_iso, include_updated_at=True)
     }
-    if assignments is None:
+    if assignments is None and not stored:
+        return True
+    latest = max(stored.values(), key=lambda row: row["updated_at"], default=None)
+    refresh_date = assignments is None and source_sunday is None
+    # Legacy rows can predate monotonic timestamps. Never break a conflicting
+    # tie by admin ID when there is no approved snapshot to rebuild from.
+    ambiguous = any(
+        row["updated_at"] == latest["updated_at"] and _report_snapshot(row) != _report_snapshot(latest)
+        for row in stored.values()
+    )
+    if refresh_date:
+        # A scheduled delivery may have updated or retired the report while
+        # this refresh waited for the lock. Never replay a pre-lock snapshot.
+        assignments = latest["assignments"]
+        source_sunday = None if ambiguous else latest.get("source_sunday")
+    elif assignments is None:
         from .schedule_plan import approved_range_week, approved_range_window
 
-        if not stored:
-            return True
         snapshot = approved_range_week(registry, service["id"], event_date)
         if snapshot is None:
             # Reapproval can keep the Sunday but turn it into an ordinary week.
@@ -458,25 +492,25 @@ async def _send_admin_reports_locked(
             }
             for event_day, tasks in snapshot[2].items() if tasks
         }
+    shared_ordinary = event_iso == event_date.isoformat() and (
+        shared_ordinary or bool(latest and not ambiguous and latest.get("shared_ordinary"))
+    )
     rebuild = False
-    if (queued_replacement is not None or refresh_approved_ordinary) and event_iso == event_date.isoformat():
-        from .app import _has_approved_schedule_for_event
-
+    if refresh_date and (queued_replacement is not None or refresh_ordinary_sources or ambiguous):
         # A first approval can supersede Excel, even with no assignments.
         # A formerly approved shifted day can also disappear altogether.
-        rebuild = _has_approved_schedule_for_event(registry, service["id"], event_date)
-        if not rebuild and (refresh_approved_ordinary or (queued_replacement or {}).get("source_sunday")):
+        rebuild = _ordinary_approval_covers_date(registry, service["id"], event_date)
+        if not rebuild and ambiguous:
+            logger.warning("Не удалось определить актуальный отчёт служения %s за %s", service["id"], event_iso)
+            return False
+        if not rebuild and refresh_ordinary_sources and (
+            shared_ordinary or source_sunday in refresh_ordinary_sources
+        ):
             for admin_id in stored:
                 registry.delete_admin_report(service["id"], event_iso, admin_id)
             return True
-    shared_ordinary = event_iso == event_date.isoformat() and (
-        shared_ordinary or any(report.get("shared_ordinary") for report in stored.values())
-    )
     if rebuild or shared_ordinary:
         sources = _ordinary_sources_for_date(registry, service["id"], event_date)
-        if stored:
-            # Another refresh may have updated the owner while we waited.
-            source_sunday = next(iter(stored.values())).get("source_sunday")
         if shared_ordinary:
             source_sunday = None
         elif source_sunday in sources:
@@ -491,13 +525,12 @@ async def _send_admin_reports_locked(
         )
         if not assignments:
             source_sunday = None  # An empty ordinary report is not a range report.
-    if not rebuild and any(
-        report.get("source_sunday") != source_sunday
+    if not refresh_date and latest and (
+        latest.get("source_sunday") != source_sunday
         and not (
             event_iso == event_date.isoformat()
-            and (source_sunday is None or report.get("source_sunday") is None)
+            and (source_sunday is None or latest.get("source_sunday") is None)
         )
-        for report in stored.values()
     ):
         raise ValueError(
             "На эту дату уже есть отчёт другой недели; проверьте график."
@@ -559,6 +592,10 @@ async def _send_admin_reports_locked(
         return False
     complete = True
     delivered = False
+    snapshot = assignments, source_sunday, shared_ordinary
+    # On a partial A -> B -> A delivery the only successful recipient may
+    # still have A. Record that success so the newer B cannot win on retry.
+    changed = ambiguous or (latest is not None and _report_snapshot(latest) != snapshot)
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
@@ -594,11 +631,7 @@ async def _send_admin_reports_locked(
                     complete = False
                     continue
             if report is not None:
-                if (
-                    report["assignments"] != assignments
-                    or report.get("source_sunday") != source_sunday
-                    or bool(report.get("shared_ordinary")) != shared_ordinary
-                ):
+                if changed or _report_snapshot(report) != snapshot:
                     registry.save_admin_report(
                         service["id"], event_iso, admin_id,
                         report["message_id"], assignments,
@@ -639,18 +672,33 @@ async def refresh_admin_reports(
     if service is None:
         return True
     complete = True
-    sources = []
+    ordinary_sources = set()
     if task is not None:
         from .event_notes import _source_sundays_for_event
+        from .schedule_plan import approved_range_window
 
         sources = _source_sundays_for_event(registry, service_id, event_date, task)
         # Reapproval can move the task off the queued date. Its original
         # week may still have a report that needs the new date and names.
-        if queued_replacement and queued_replacement.get("source_sunday"):
-            sources.append(queued_replacement["source_sunday"])
-        for source_sunday in dict.fromkeys(sources):
-            if not _reports_for_refresh(registry, service_id, f"{source_sunday}#range"):
-                continue
+        queued_source = (queued_replacement or {}).get("source_sunday")
+        candidates = dict.fromkeys(sources)
+        if queued_source:
+            candidates[queued_source] = None
+        # Record ordinary approvals before the first await. A weekly report
+        # can lose its approval while the Telegram edit is in progress.
+        weekly_reports = [
+            source for source in candidates
+            if _has_report_for_refresh(registry, service_id, f"{source}#range")
+        ]
+        ordinary_sources = {
+            source for source in sources
+            if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+        }
+        # A retired weekly row is not evidence of ordinary ownership. Legacy
+        # notices without provenance need a currently matching approval.
+        if queued_source and queued_replacement.get("source_kind") == "ordinary":
+            ordinary_sources.add(queued_source)
+        for source_sunday in weekly_reports:
             refreshed = await send_admin_reports(
                 bot, registry, service, date.fromisoformat(source_sunday),
                 None, admin_actor_id, logger, limit,
@@ -658,18 +706,11 @@ async def refresh_admin_reports(
                 queued_replacement=queued_replacement,
             )
             complete = refreshed and complete
-    reports = _reports_for_refresh(registry, service_id, event_date.isoformat())
-    if not reports:
-        return complete
-    source = reports[0].get("source_sunday")
     refreshed = await send_admin_reports(
-        bot, registry, service, event_date, reports[0]["assignments"],
+        bot, registry, service, event_date, None,
         admin_actor_id, logger, limit,
-        source_sunday=source,
         queued_replacement=queued_replacement,
-        # A stored week alone can belong to a legacy report. A matching
-        # approved task proves this date was current before the lock wait.
-        refresh_approved_ordinary=queued_replacement is None and bool(sources),
+        refresh_ordinary_sources=frozenset(ordinary_sources),
     )
 
     return refreshed and complete

@@ -3043,13 +3043,11 @@ async def _remove_publication_references(bot, registry, service_id, references, 
         )
 
 
-async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False,
-                                       target_chat=None):
+def _pending_publication_references(registry, service_id, month, logger, *, superseded=False):
     try:
         references = registry.list_schedule_cleanup(service_id, month=month, superseded=superseded)
     except Exception as exc:
         raise PublishedNotSaved("Не удалось прочитать очередь очистки графика", cleanup_pending=True) from exc
-    former = []
     if not superseded:
         scope = (str(registry.path.resolve()), service_id, month)
         recorded = {(row["chat_id"], row["message_id"]) for row in references}
@@ -3065,15 +3063,14 @@ async def _remove_pending_publications(bot, registry, service_id, month, logger,
                     logger.warning("Не удалось восстановить журнал очистки графика", exc_info=True)
                     continue
             _unjournaled_fragments.discard(key)
-        if target_chat is not None:
-            # Gate the exact destination of this attempt, even if the binding
-            # changes and changes back between two Telegram requests.
-            former = [row for row in references if row["chat_id"] != target_chat]
-            references = [row for row in references if row["chat_id"] == target_chat]
+    return references
+
+
+async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False):
+    references = _pending_publication_references(registry, service_id, month, logger, superseded=superseded)
     await _remove_publication_references(
         bot, registry, service_id, references, logger, current_chat_only=superseded,
     )
-    return former
 
 
 async def cleanup_former_fragments(bot, registry, service_id, references, logger) -> bool:
@@ -3125,18 +3122,32 @@ async def publish(
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
+    max_chat_id = service.get("max_chat_id")
     retirement_pending = False
+    rollback_failure = None
     former_fragments = []
     if chat_id is not None:
-        former_fragments = await _remove_pending_publications(
-            bot, registry, service["id"], plan["month"], logger, target_chat=chat_id,
-        )
+        try:
+            references = _pending_publication_references(registry, service["id"], plan["month"], logger)
+            # Keep former fragments for later even if the target cleanup fails.
+            # Gate the original destination even if the binding changes and changes back.
+            former_fragments = [row for row in references if row["chat_id"] != chat_id]
+            await _remove_publication_references(
+                bot, registry, service["id"], [row for row in references if row["chat_id"] == chat_id], logger,
+            )
+        except PublishedNotSaved as exc:
+            if not max_chat_id:
+                raise
+            # MAX preparation may have failed before any message was queued.
+            # Block new Telegram posts while MAX builds its missing message.
+            rollback_failure = exc
+            logger.warning("Очистка Telegram не завершена, повторяем только MAX")
+    if chat_id is not None and rollback_failure is None:
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
         except PublishedNotSaved:
             retirement_pending = True
             logger.warning("Очистка прежней публикации остаётся в очереди; текущий график можно обновить")
-    max_chat_id = service.get("max_chat_id")
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
     modes = publication_modes(service, plan, mode, approved_only=approved_only)
@@ -3283,8 +3294,6 @@ async def publish(
         registry.retain_schedule_cleanup(service["id"], plan["month"], chat, [message.message_id])
         return message
 
-    telegram_failed = False
-    rollback_failure = None
     max_unchanged = bool(
         max_publication and max_publication.signature == max_publication.previous_signature
     )
@@ -3314,7 +3323,8 @@ async def publish(
         and not plan.get("publication_stale")
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
-    send_telegram = chat_id is not None and not telegram_already_sent
+    telegram_failed = rollback_failure is not None and not telegram_already_sent
+    send_telegram = chat_id is not None and not telegram_already_sent and not telegram_failed
     if not (registry.is_super_admin(actor_id) or registry.is_service_admin(actor_id, service["id"])):
         raise PermissionError("Нет доступа к служению.")
     registry.check_together_revision(service["id"], expected_together)
@@ -3323,6 +3333,8 @@ async def publish(
         (current_service.get(key) or None) != (service.get(key) or None)
         for key in ("group_chat_id", "group_thread_id", "enabled")
     ):
+        raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
+    if rollback_failure is not None and current_service.get("max_chat_id") != max_chat_id:
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
