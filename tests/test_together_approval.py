@@ -615,7 +615,7 @@ class TogetherApprovalTest(unittest.TestCase):
             with self.subTest(cleanup=cleanup):
                 async def run():
                     loop = asyncio.get_running_loop()
-                    start, elapsed, waits = loop.time(), [0], []
+                    start, elapsed, waits = 1000.0, [0], []
                     async def worker(extra=0):
                         try:
                             await asyncio.Event().wait()
