@@ -3635,7 +3635,16 @@ async def _process_upcoming_sunday(
         raise
 
 
-async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None):
+def _cancel_shutdown_tasks(tasks, cancelled):
+    for task in tuple(tasks):
+        if task is not asyncio.current_task() and not task.done() and task not in cancelled:
+            cancelled.add(task)
+            task.cancel()
+
+
+async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None, cancelled=None):
+    if cancelled is None:
+        cancelled = set()
     tasks = set(tasks)
     tasks.discard(asyncio.current_task())
     if not tasks:
@@ -3646,8 +3655,7 @@ async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None):
     _done, pending = await asyncio.wait(tasks, timeout=timeout)
     if pending:
         logger.info("Останавливаем незавершённые задачи: %s", len(pending))
-        for task in pending:
-            task.cancel()
+        _cancel_shutdown_tasks(pending, cancelled)
     if pending:
         # Bound cleanup too: HTTP requests may otherwise outlive manage.sh's
         # 35-second stop budget. Durable journals preserve unfinished effects.
@@ -3660,13 +3668,32 @@ async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None):
     await asyncio.gather(*(task for task in tasks if task.done()), return_exceptions=True)
 
 
-async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None):
+async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None, cancelled=None):
     """Drain older aiogram polling handlers within the shared shutdown budget."""
     if deadline is None:
         deadline = asyncio.get_running_loop().time() + timeout
     await _drain_shutdown_tasks(
-        getattr(dispatcher, "_handle_update_tasks", ()), logger, deadline=deadline, limit=timeout,
+        getattr(dispatcher, "_handle_update_tasks", ()), logger, deadline=deadline, limit=timeout, cancelled=cancelled,
     )
+
+
+async def _drain_shutdown_work(dispatcher, background, active_jobs, logger, *, deadline, handler_timeout=10):
+    cancelled = set()
+    _cancel_shutdown_tasks(background, cancelled)
+    loop = asyncio.get_running_loop()
+    cutoff = loop.call_at(deadline, _cancel_shutdown_tasks, active_jobs, cancelled)
+    try:
+        await asyncio.sleep(0)  # Let already submitted jobs enter the active set.
+        try:
+            await _drain_update_handlers(dispatcher, logger, timeout=handler_timeout,
+                                         deadline=deadline, cancelled=cancelled)
+        finally:
+            await asyncio.gather(
+                _drain_shutdown_tasks(background, logger, deadline=deadline, limit=0, cancelled=cancelled),
+                _drain_shutdown_tasks(active_jobs, logger, deadline=deadline, cancelled=cancelled),
+            )
+    finally:
+        cutoff.cancel()
 
 
 async def _run_locked(args: CliArgs) -> None:
@@ -3732,6 +3759,7 @@ async def _run_locked(args: CliArgs) -> None:
     commands_task: asyncio.Task | None = None
     pid_created = False
     active_jobs: set[asyncio.Task[None]] = set()
+    shutdown_started = False
     service_reminder_locks: dict[tuple[str, date], asyncio.Lock] = {}
     user_reminder_locks: dict[tuple[int, date], asyncio.Lock] = {}
 
@@ -4282,7 +4310,7 @@ async def _run_locked(args: CliArgs) -> None:
             def schedule_user_job_refresh() -> None:
                 if previous_registry_callback is not None:
                     previous_registry_callback()
-                if scheduler is None or not scheduler.running:
+                if shutdown_started or scheduler is None or not scheduler.running:
                     return
                 refresh_task = asyncio.create_task(
                     refresh_user_reminder_jobs(),
@@ -4608,7 +4636,12 @@ async def _run_locked(args: CliArgs) -> None:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;
         # backup close may still outlive manage.sh's external 35-second limit.
         shutdown_deadline = asyncio.get_running_loop().time() + 20
+        shutdown_started = True
         scheduler_paused = False
+        background_tasks = [task for task in (
+            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
+            max_delivery_task, max_reminder_retry_task,
+        ) if task is not None]
         try:
             if scheduler is not None and scheduler.running:
                 try:
@@ -4616,20 +4649,12 @@ async def _run_locked(args: CliArgs) -> None:
                     scheduler_paused = True
                 except Exception:
                     debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
-            await _drain_update_handlers(dp, debug_logger, deadline=shutdown_deadline)
+            await _drain_shutdown_work(dp, background_tasks, active_jobs, debug_logger, deadline=shutdown_deadline)
         finally:
-            background_tasks = [task for task in (
-                nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
-                max_delivery_task, max_reminder_retry_task,
-            ) if task is not None]
-            await _drain_shutdown_tasks(background_tasks, debug_logger,
-                                        deadline=shutdown_deadline, limit=0)
             try:
                 if scheduler is not None and scheduler.running:
                     if not scheduler_paused:
                         scheduler.pause()
-                    await asyncio.sleep(0)
-                    await _drain_shutdown_tasks(active_jobs, debug_logger, deadline=shutdown_deadline)
                     scheduler.shutdown(wait=False)
             finally:
                 try:

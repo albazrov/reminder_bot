@@ -3618,14 +3618,29 @@ class ServiceRegistry:
                 {"group_chat_id": group_chat_id, "thread_id": thread_id},
             )
 
-    def reset_group_thread(self, service_id: str, thread_id: int) -> None:
+    def reset_group_thread(self, service_id: str, thread_id: int, *, chat_id: int | None = None) -> None:
         """Системный сброс темы, которой больше нет в чате (тема удалена)."""
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service(connection, service_id)
+            # The caller observed a deleted topic in this specific chat.
+            row = connection.execute("SELECT group_chat_id, group_thread_id FROM services WHERE id=?",
+                                     (service_id,)).fetchone()
+            if row["group_thread_id"] != thread_id or (chat_id is not None and row["group_chat_id"] != chat_id):
+                return
             connection.execute(
                 "UPDATE services SET group_thread_id = NULL "
                 "WHERE id = ? AND group_thread_id = ?",
                 (service_id, thread_id),
             )
+            for pending in connection.execute(
+                "SELECT id, payload_json FROM pending_replacement_notices WHERE service_id=?", (service_id,),
+            ).fetchall():
+                notice = json.loads(pending["payload_json"])
+                if notice.get("group") and notice.get("chat_id") == row["group_chat_id"] and notice.get("thread_id") == thread_id:
+                    notice["thread_id"] = None
+                    connection.execute("UPDATE pending_replacement_notices SET payload_json=? WHERE id=?",
+                                       (json.dumps(notice, ensure_ascii=False), pending["id"]))
 
     def set_service_enabled(
         self, actor_id: int, service_id: str, enabled: bool
@@ -4439,7 +4454,7 @@ class ServiceRegistry:
         connection.execute(
             "INSERT OR IGNORE INTO pending_replacement_poll_stops (poll_id, chat_id, message_id) "
             "SELECT poll_id, chat_id, message_id FROM replacement_polls "
-            "WHERE poll_id=? AND message_id IS NOT NULL AND chat_id IS NOT NULL", (poll_id,),
+            "WHERE poll_id=? AND message_id > 0 AND chat_id <> 0", (poll_id,),
         )
 
     def pending_replacement_poll_stops(self, *, poll_id=None, due_only=False):

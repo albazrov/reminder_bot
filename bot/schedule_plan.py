@@ -2994,17 +2994,25 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     )
 
 
-async def _remove_publication_references(bot, registry, service_id, references, logger, *, verify_current=True):
+async def _remove_publication_references(bot, registry, service_id, references, logger, *, verify_current=True,
+                                         current_chat_only=False):
     """Retry recorded fragments/retired posts, never current references."""
     remaining = []
     for reference in references:
         chat, message_id = reference["chat_id"], reference["message_id"]
-        if verify_current:
-            current = registry.get_schedule_plan(service_id, reference["month"])
-            if any(ref["chat_id"] == chat and message_id in ref["message_ids"]
-                   for ref in schedule_publications(current or {}).values()):
-                registry.complete_schedule_cleanup(service_id, chat, message_id)
-                continue
+        try:
+            if current_chat_only and (registry.get_service(service_id) or {}).get("group_chat_id") != chat:
+                continue  # Formerly bound chats are archives, not cleanup targets.
+            if verify_current:
+                current = registry.get_schedule_plan(service_id, reference["month"])
+                if any(ref["chat_id"] == chat and message_id in ref["message_ids"]
+                       for ref in schedule_publications(current or {}).values()):
+                    registry.complete_schedule_cleanup(service_id, chat, message_id)
+                    continue
+        except Exception:
+            remaining.append(reference)
+            logger.warning("Не удалось проверить ссылку очистки графика", exc_info=True)
+            continue
         try:
             await bot.delete_message(chat, message_id)
         except TelegramBadRequest as exc:
@@ -3028,9 +3036,12 @@ async def _remove_publication_references(bot, registry, service_id, references, 
 
 
 async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False):
+    try:
+        references = registry.list_schedule_cleanup(service_id, month=month, superseded=superseded)
+    except Exception as exc:
+        raise PublishedNotSaved("Не удалось прочитать очередь очистки графика", cleanup_pending=True) from exc
     await _remove_publication_references(
-        bot, registry, service_id,
-        registry.list_schedule_cleanup(service_id, month=month, superseded=superseded), logger,
+        bot, registry, service_id, references, logger, current_chat_only=superseded,
     )
 
 
@@ -3255,7 +3266,15 @@ async def publish(
         and all(publication_in_current_chat(service, old_publications.get(fmt, {})) for fmt in modes)
     )
     send_telegram = chat_id is not None and not telegram_already_sent
+    if not (registry.is_super_admin(actor_id) or registry.is_service_admin(actor_id, service["id"])):
+        raise PermissionError("Нет доступа к служению.")
     registry.check_together_revision(service["id"], expected_together)
+    current_service = registry.get_service(service["id"])
+    if current_service is None or any(
+        (current_service.get(key) or None) != (service.get(key) or None)
+        for key in ("group_chat_id", "group_thread_id", "enabled")
+    ):
+        raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -3423,34 +3442,23 @@ async def publish(
             pinned = False
             logger.warning("График не закреплён", exc_info=True)
 
-    kept = {item for ref in publications.values() for item in ref["message_ids"]}
-    stale = {
-        message_id
-        for ref in old_publications.values() if ref["chat_id"] == chat_id
-        for message_id in ref["message_ids"] if message_id not in kept
-    }
     cleanup_failed = retirement_pending
-    for message_id in sorted(stale) if telegram_sent else ():
-        deleted = False
+    if telegram_sent:
         try:
-            await bot.delete_message(chat_id, message_id)
-            deleted = True
-        except Exception as exc:
-            if isinstance(exc, TelegramBadRequest) and "message to delete not found" in str(exc).lower():
-                deleted = True
-            else:
-                cleanup_failed = True
-                logger.info("Прежний график не удалён", exc_info=True)
-                try:
-                    await bot.unpin_chat_message(chat_id, message_id=message_id)
-                except Exception:
-                    logger.info("Прежний график не откреплён", exc_info=True)
-        if deleted:
+            await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
+            cleanup_failed = False
+        except PublishedNotSaved:
+            cleanup_failed = True
             try:
-                registry.complete_schedule_cleanup(service["id"], chat_id, message_id)
+                for reference in registry.list_schedule_cleanup(service["id"], month=plan["month"], superseded=True):
+                    current = registry.get_service(service["id"]) or {}
+                    if current.get("group_chat_id") == reference["chat_id"]:
+                        try:
+                            await bot.unpin_chat_message(reference["chat_id"], message_id=reference["message_id"])
+                        except Exception:
+                            logger.info("Прежний график не откреплён", exc_info=True)
             except Exception:
-                cleanup_failed = True
-                logger.warning("Не снята ссылка на удалённый прежний график", exc_info=True)
+                logger.warning("Не удалось прочитать очередь открепления прежних графиков", exc_info=True)
 
     unsent_notice = None
     if (telegram_sent and not approved_only and show_changes

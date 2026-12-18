@@ -650,7 +650,7 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                         if actual_thread is not None:
                             if current_thread != actual_thread:
                                 raise _SkipNotice
-                        elif current_thread not in (None, latest["thread_id"] or None):
+                        elif current_thread != (latest["thread_id"] or None):
                             # General-topic fallback is allowed only for the
                             # original closed/deleted topic, never another topic.
                             raise _SkipNotice
