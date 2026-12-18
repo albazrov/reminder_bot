@@ -1118,18 +1118,20 @@ class TogetherApprovalTest(unittest.TestCase):
                     cutoff.append((callback, args))
                     return Mock()
                 return call_at(when, callback, *args, **kwargs)
-            with patch.object(loop, "call_at", side_effect=hold_cutoff):
+            with patch.object(loop, "call_at", side_effect=hold_cutoff), \
+                    patch.object(j, "cancel", wraps=j.cancel) as cancel_job:
                 task = asyncio.create_task(_drain_shutdown_work(
                     SimpleNamespace(_handle_update_tasks={h}), [], {j}, logging.getLogger("test"),
                     deadline=deadline, handler_timeout=0.01))
                 try:
                     await asyncio.wait_for(cleaning.wait(), 2)
                     self.assertFalse(job_cancelled.is_set())
-                    self.assertFalse(j.cancelling())
+                    cancel_job.assert_not_called()
                     self.assertEqual(len(cutoff), 1)
                     callback, args = cutoff[0]
                     callback(*args)
                     await asyncio.wait_for(job_cancelled.wait(), 2)
+                    cancel_job.assert_called_once()
                     self.assertFalse(task.done())
                 finally:
                     release.set()
