@@ -12,6 +12,8 @@ import secrets
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta, timezone
 
+from aiogram.exceptions import TelegramBadRequest
+
 from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
 from .presentation import apply_replacements, is_replaced  # noqa: F401
@@ -317,11 +319,12 @@ async def finish_replacement(
     if not was_open and substitute is None:
         return False
     async def stop_poll():
-        if was_open and poll["message_id"]:
-            try:
-                await asyncio.wait_for(bot.stop_poll(poll["chat_id"], poll["message_id"]), timeout=10)
-            except Exception:
-                logger.info("Опрос замены %s не остановлен", poll["poll_id"], exc_info=True)
+        try:
+            await stop_pending_replacement_poll(bot, registry, poll["poll_id"], logger)
+        except Exception:
+            # The close/claim and its stop journal already committed. A failed
+            # cleanup acknowledgement must not report the assignment as failed.
+            logger.warning("Остановка опроса замены остаётся для повторной проверки", exc_info=True)
 
     async def committed_stop():
         # The request is already committed. Finish the bounded stop even if
@@ -447,7 +450,7 @@ async def assign_replacement(
         poll = registry.get_replacement_poll(request_id)
         if poll and poll.get("message_id"):
             for notice in notices:
-                notice["poll"] = {"chat_id": poll["chat_id"], "message_id": poll["message_id"]}
+                notice["poll"] = {"poll_id": poll["poll_id"], "chat_id": poll["chat_id"], "message_id": poll["message_id"]}
     if not registry.set_replacement(
         service["id"], event_iso, task, old_name, substitute["name"],
         substitute.get("telegram_id"), substitute.get("username") or "",
@@ -506,11 +509,13 @@ async def assign_replacement(
     return True
 
 
-def _notice(service_id, chat_id, text, label, *, group=False, thread_id=None, poll=None):
+def _notice(service_id, chat_id, text, label, *, group=False, thread_id=None, poll=None,
+            recipient_role="admin"):
     return {"id": secrets.token_urlsafe(18), "service_id": service_id,
             "chat_id": chat_id, "text": text, "label": label,
             "group": group, "thread_id": thread_id,
-            "poll": ({"chat_id": poll["chat_id"], "message_id": poll["message_id"]}
+            "recipient_role": "group" if group else recipient_role,
+            "poll": ({"poll_id": poll["poll_id"], "chat_id": poll["chat_id"], "message_id": poll["message_id"]}
                      if poll and poll.get("message_id") else None)}
 
 
@@ -541,65 +546,136 @@ def _replacement_notices(registry, service, event_date, task, old_name, substitu
     if substitute.get("telegram_id"):
         notices.append(_notice(service["id"], substitute["telegram_id"],
                                f"✅ Вы назначены: «{task}» · {service['name']} · {date_text} "
-                               f"вместо {old_name}. Спасибо!", "заменяющий"))
+                               f"вместо {old_name}. Спасибо!", "заменяющий", recipient_role="substitute"))
     return notices
+
+
+async def stop_pending_replacement_poll(bot, registry, poll_id, logger, *, due_only=False):
+    rows = registry.pending_replacement_poll_stops(poll_id=poll_id, due_only=due_only)
+    if not rows:
+        return
+    pending = rows[0]
+    try:
+        await asyncio.wait_for(bot.stop_poll(pending["chat_id"], pending["message_id"]), timeout=10)
+    except TelegramBadRequest as exc:
+        if not any(term in str(exc).lower() for term in ("poll has already been closed", "poll is already closed")):
+            registry.defer_replacement_poll_stop(poll_id)
+            logger.info("Остановка опроса замены сохранена для повтора", exc_info=True)
+            return
+    except Exception:
+        registry.defer_replacement_poll_stop(poll_id)
+        logger.info("Остановка опроса замены сохранена для повтора", exc_info=True)
+        return
+    registry.complete_replacement_poll_stop(poll_id)
+
+
+async def retry_replacement_poll_stops(bot, registry, logger):
+    deadline = asyncio.get_running_loop().time() + 20
+    for pending in registry.pending_replacement_poll_stops(due_only=True):
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await stop_pending_replacement_poll(bot, registry, pending["poll_id"], logger, due_only=True)
 
 
 _active_notices = set()
 
 
-async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_polls=True):
-    """Retry committed notices; acknowledge each recipient independently.
+class _SkipNotice(Exception):
+    pass
 
-    An interrupted send with no response can be repeated (at-least-once).
-    Known successful sends are removed before the next await.
+
+class _NoticeUnavailable(_SkipNotice):
+    pass
+
+
+def _fresh_notice(registry, notice_id):
+    rows = registry.pending_replacement_notices(ids=[notice_id], due_only=True)
+    if not rows:
+        raise _NoticeUnavailable
+    notice = rows[0]
+    service = registry.get_service(notice["service_id"])
+    if service is None or not registry.replacement_notice_current(notice):
+        raise _SkipNotice
+    role = notice.get("recipient_role") or ("group" if notice["group"] else "admin")
+    if role == "admin":
+        if not (registry.is_super_admin(notice["chat_id"])
+                or registry.is_service_admin(notice["chat_id"], notice["service_id"])):
+            raise _SkipNotice
+    elif role == "substitute":
+        if (notice.get("replacement") or {}).get("telegram_id") != notice["chat_id"]:
+            raise _SkipNotice
+    elif role != "group":
+        raise _SkipNotice
+    return notice, service
+
+
+async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_polls=True):
+    """Retry pending recipients, validating each actual send after every wait.
+
+    Unacknowledged network results are at-least-once; known successes are
+    removed synchronously. Poll stops have an independent durable journal.
     """
-    failed = []
-    stopped = set()
-    for notice in registry.pending_replacement_notices(ids=ids, due_only=True):
-        key = (str(registry.path.resolve()), notice["id"])
+    failed, stopped = [], set()
+    for cached in registry.pending_replacement_notices(ids=ids, due_only=True):
+        notice_id = cached["id"]
+        key = (str(registry.path.resolve()), notice_id)
         if key in _active_notices:
             continue
         _active_notices.add(key)
         try:
-            service = registry.get_service(notice["service_id"])
-            if service is None:
-                registry.complete_replacement_notice(notice["id"])
-                continue
-            if not registry.replacement_notice_current(notice):
-                # Another replacement or approval superseded this delayed send.
-                registry.complete_replacement_notice(notice["id"])
-                continue
-            poll = notice.get("poll")
-            if poll and stop_polls:
-                poll_key = (poll["chat_id"], poll["message_id"])
-                if poll_key not in stopped:
-                    try:
-                        await asyncio.wait_for(bot.stop_poll(*poll_key), timeout=10)
-                    except Exception:
-                        logger.info("Повторная остановка опроса замены не завершена", exc_info=True)
-                    stopped.add(poll_key)
-            if notice["group"]:
-                if (not service.get("enabled", True)
-                        or service.get("group_chat_id") != notice["chat_id"]
-                        or (service.get("group_thread_id") or None) != (notice["thread_id"] or None)):
-                    # Do not publish a delayed private roster into an obsolete chat/topic.
-                    logger.warning("Оповещение замены пропущено: чат служения изменился")
-                    registry.complete_replacement_notice(notice["id"])
-                    continue
-                await asyncio.wait_for(send_to_service_group(
-                    lambda target, text, **kwargs: send_telegram_screen(
-                        bot.send_message, target, text, limit=4096, **kwargs),
-                    notice["chat_id"], notice["text"], service, registry=registry, logger=logger,
-                ), timeout=10)
-            else:
-                await asyncio.wait_for(bot.send_message(notice["chat_id"], notice["text"], parse_mode=None),
-                                       timeout=10)
-            registry.complete_replacement_notice(notice["id"])
+            notice, _service = _fresh_notice(registry, notice_id)
+            poll_id = (notice.get("poll") or {}).get("poll_id")
+            if poll_id and stop_polls and poll_id not in stopped:
+                await stop_pending_replacement_poll(bot, registry, poll_id, logger, due_only=True)
+                stopped.add(poll_id)
+
+            async def send_notice():
+                # wait_for schedules this coroutine separately. Do not retain
+                # authorization or routing read before poll-stop / scheduling.
+                fresh, service = _fresh_notice(registry, notice_id)
+                if fresh["group"] and (
+                    not service.get("enabled", True)
+                    or service.get("group_chat_id") != fresh["chat_id"]
+                    or (service.get("group_thread_id") or None) != (fresh["thread_id"] or None)
+                ):
+                    raise _SkipNotice
+
+                async def checked_send(target, text, **kwargs):
+                    latest, current = _fresh_notice(registry, notice_id)
+                    if latest["group"]:
+                        if not current.get("enabled", True) or current.get("group_chat_id") != target:
+                            raise _SkipNotice
+                        actual_thread = kwargs.get("message_thread_id") or None
+                        current_thread = current.get("group_thread_id") or None
+                        if actual_thread is not None:
+                            if current_thread != actual_thread:
+                                raise _SkipNotice
+                        elif current_thread not in (None, latest["thread_id"] or None):
+                            # General-topic fallback is allowed only for the
+                            # original closed/deleted topic, never another topic.
+                            raise _SkipNotice
+                    return await bot.send_message(target, text, **kwargs)
+
+                if fresh["group"]:
+                    await send_to_service_group(
+                        lambda target, text, **kwargs: send_telegram_screen(
+                            checked_send, target, text, limit=4096, **kwargs),
+                        fresh["chat_id"], fresh["text"], service, registry=registry, logger=logger,
+                    )
+                else:
+                    await checked_send(fresh["chat_id"], fresh["text"], parse_mode=None)
+
+            await asyncio.wait_for(send_notice(), timeout=10)
+            registry.complete_replacement_notice(notice_id)
+        except _NoticeUnavailable:
+            # A deferred row can become due during this check. Do not delete it.
+            pass
+        except _SkipNotice:
+            registry.complete_replacement_notice(notice_id)
         except Exception:
-            failed.append(notice["label"])
+            failed.append(cached["label"])
             logger.warning("Оповещение замены сохранено для повторной доставки", exc_info=True)
-            registry.defer_replacement_notice(notice["id"])
+            registry.defer_replacement_notice(notice_id)
         finally:
             _active_notices.discard(key)
     return list(dict.fromkeys(failed))

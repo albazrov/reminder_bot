@@ -549,6 +549,7 @@ class ServiceRegistry:
                     chat_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL,
                     created_at TEXT NOT NULL,
+                    superseded INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (service_id, chat_id, message_id)
                 );
 
@@ -557,6 +558,13 @@ class ServiceRegistry:
                     service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    retry_after TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_replacement_poll_stops (
+                    poll_id TEXT PRIMARY KEY REFERENCES replacement_polls(poll_id) ON DELETE CASCADE,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
                     retry_after TEXT NOT NULL DEFAULT ''
                 );
 
@@ -1339,6 +1347,7 @@ class ServiceRegistry:
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
                 ("max_schedule_failures", "telegram_signature", "TEXT"),
+                ("pending_schedule_cleanup", "superseded", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 columns = {
                     row["name"]
@@ -4336,6 +4345,7 @@ class ServiceRegistry:
                 (poll_id,),
             )
             if cursor.rowcount:
+                self._retain_replacement_poll_stop(connection, poll_id)
                 self._record_replacement_notices(connection, notices)
         return cursor.rowcount > 0
 
@@ -4374,7 +4384,9 @@ class ServiceRegistry:
                     return []
                 rows = connection.execute(
                     "SELECT payload_json FROM pending_replacement_notices WHERE id IN ("
-                    + ",".join("?" for _ in ids) + ") ORDER BY created_at, rowid", tuple(ids),
+                    + ",".join("?" for _ in ids) + ") "
+                    + ("AND retry_after <= ? " if due_only else "")
+                    + "ORDER BY created_at, rowid", tuple(ids) + ((_utc_now(),) if due_only else ()),
                 ).fetchall()
             else:
                 rows = connection.execute(
@@ -4418,7 +4430,39 @@ class ServiceRegistry:
                 "WHERE poll_id = ? AND status = 'open'",
                 (poll_id,),
             )
+            if cursor.rowcount:
+                self._retain_replacement_poll_stop(connection, poll_id)
         return cursor.rowcount > 0
+
+    @staticmethod
+    def _retain_replacement_poll_stop(connection, poll_id):
+        connection.execute(
+            "INSERT OR IGNORE INTO pending_replacement_poll_stops (poll_id, chat_id, message_id) "
+            "SELECT poll_id, chat_id, message_id FROM replacement_polls "
+            "WHERE poll_id=? AND message_id IS NOT NULL AND chat_id IS NOT NULL", (poll_id,),
+        )
+
+    def pending_replacement_poll_stops(self, *, poll_id=None, due_only=False):
+        clauses, params = [], []
+        if poll_id is not None:
+            clauses.append("poll_id=?"); params.append(poll_id)
+        if due_only:
+            clauses.append("retry_after<=?"); params.append(_utc_now())
+        with self._connection(notify=False) as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM pending_replacement_poll_stops "
+                + ("WHERE " + " AND ".join(clauses) if clauses else "")
+                + " ORDER BY retry_after, rowid LIMIT 100", params,
+            )]
+
+    def complete_replacement_poll_stop(self, poll_id):
+        with self._connection(notify=False) as connection:
+            connection.execute("DELETE FROM pending_replacement_poll_stops WHERE poll_id=?", (poll_id,))
+
+    def defer_replacement_poll_stop(self, poll_id):
+        with self._connection(notify=False) as connection:
+            connection.execute("UPDATE pending_replacement_poll_stops SET retry_after=? WHERE poll_id=?",
+                               ((datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(), poll_id))
 
     def record_poll_answer(
         self,
@@ -4837,6 +4881,7 @@ class ServiceRegistry:
                 )
                 if not claimed.rowcount:
                     return False
+                self._retain_replacement_poll_stop(connection, request_id)
             max_source = None
             if on_max_error is not None and source_sunday in matching:
                 try:
@@ -9864,6 +9909,7 @@ class ServiceRegistry:
                 connection=connection, approved_slot_days=approved_slot_days,
                 acknowledged_warnings=acknowledged_warnings,
             )
+            previous = self.get_schedule_plan(service_id, month, connection=connection)
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
@@ -9909,6 +9955,7 @@ class ServiceRegistry:
                 {"month": month, "warnings": warnings},
             )
             result = self.get_schedule_plan(service_id, month, connection=connection)
+            self._retain_superseded_publications(connection, service_id, month, previous, result)
         self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True
@@ -9935,6 +9982,23 @@ class ServiceRegistry:
                 [(service_id, month, chat, message_id) for message_id in ids],
             )
 
+    @staticmethod
+    def _retain_superseded_publications(connection, service_id, month, previous, current):
+        new = schedule_publications(current or {})
+        kept = {(ref["chat_id"], message_id) for ref in new.values() for message_id in ref["message_ids"]}
+        targets = {ref["chat_id"] for ref in new.values()}
+        # Preserve the policy: replace posts in the target chats, leaving
+        # archived messages in a formerly bound chat untouched.
+        retired = {(ref["chat_id"], message_id)
+                   for ref in schedule_publications(previous or {}).values()
+                   if ref["chat_id"] in targets for message_id in ref["message_ids"]} - kept
+        connection.executemany(
+            "INSERT INTO pending_schedule_cleanup "
+            "(service_id, month, chat_id, message_id, created_at, superseded) VALUES (?, ?, ?, ?, ?, 1) "
+            "ON CONFLICT(service_id,chat_id,message_id) DO UPDATE SET superseded=1",
+            [(service_id, month, chat, message_id, _utc_now()) for chat, message_id in retired],
+        )
+
     def retain_schedule_cleanup(self, service_id: str, month: str, chat_id: int,
                                 message_ids: Sequence[int]) -> None:
         date.fromisoformat(month + "-01")
@@ -9945,19 +10009,20 @@ class ServiceRegistry:
         with self._connection(notify=False) as connection:
             self._require_service(connection, service_id)
             connection.executemany(
-                "INSERT OR IGNORE INTO pending_schedule_cleanup VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO pending_schedule_cleanup "
+                "(service_id, month, chat_id, message_id, created_at) VALUES (?, ?, ?, ?, ?)",
                 [(service_id, month, chat_id, message_id, _utc_now()) for message_id in message_ids],
             )
 
-    def list_schedule_cleanup(self, service_id: str, *, month: str | None = None) -> list[dict]:
+    def list_schedule_cleanup(self, service_id: str, *, month: str | None = None, superseded=False) -> list[dict]:
         if month is not None:
             date.fromisoformat(month + "-01")
         with self._connection(notify=False) as connection:
             return [dict(row) for row in connection.execute(
-                "SELECT month, chat_id, message_id FROM pending_schedule_cleanup WHERE service_id=? "
+                "SELECT month, chat_id, message_id FROM pending_schedule_cleanup WHERE service_id=? AND superseded=? "
                 + ("AND month=? " if month is not None else "")
                 + "ORDER BY created_at, message_id",
-                (service_id, month) if month is not None else (service_id,),
+                (service_id, superseded, month) if month is not None else (service_id, superseded),
             )]
 
     def complete_schedule_cleanup(self, service_id: str, chat_id: int, message_id: int) -> None:
@@ -10028,6 +10093,8 @@ class ServiceRegistry:
                 self._audit(connection, actor_id, "schedule_plan_published", service_id,
                             {"month": plan["month"]})
             result = self.get_schedule_plan(service_id, plan["month"], connection=connection)
+            if chat_id is not None:
+                self._retain_superseded_publications(connection, service_id, plan["month"], current, result)
         self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True

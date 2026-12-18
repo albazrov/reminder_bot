@@ -2994,11 +2994,17 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     )
 
 
-async def _remove_publication_references(bot, registry, service_id, references, logger):
-    """Retry only recorded unapproved fragments; never touch approved references."""
+async def _remove_publication_references(bot, registry, service_id, references, logger, *, verify_current=True):
+    """Retry recorded fragments/retired posts, never current references."""
     remaining = []
     for reference in references:
         chat, message_id = reference["chat_id"], reference["message_id"]
+        if verify_current:
+            current = registry.get_schedule_plan(service_id, reference["month"])
+            if any(ref["chat_id"] == chat and message_id in ref["message_ids"]
+                   for ref in schedule_publications(current or {}).values()):
+                registry.complete_schedule_cleanup(service_id, chat, message_id)
+                continue
         try:
             await bot.delete_message(chat, message_id)
         except TelegramBadRequest as exc:
@@ -3021,9 +3027,10 @@ async def _remove_publication_references(bot, registry, service_id, references, 
         )
 
 
-async def _remove_pending_publications(bot, registry, service_id, month, logger):
+async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False):
     await _remove_publication_references(
-        bot, registry, service_id, registry.list_schedule_cleanup(service_id, month=month), logger,
+        bot, registry, service_id,
+        registry.list_schedule_cleanup(service_id, month=month, superseded=superseded), logger,
     )
 
 
@@ -3066,8 +3073,14 @@ async def publish(
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
+    retirement_pending = False
     if chat_id is not None:
         await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
+        try:
+            await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
+        except PublishedNotSaved:
+            retirement_pending = True
+            logger.warning("Очистка прежней публикации остаётся в очереди; текущий график можно обновить")
     max_chat_id = service.get("max_chat_id")
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
@@ -3188,7 +3201,7 @@ async def publish(
             await _remove_publication_references(bot, registry, service["id"], [
                 {"month": plan["month"], "chat_id": chat_id, "message_id": message_id}
                 for message_id in references
-            ], logger)
+            ], logger, verify_current=False)
             return
         await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
 
@@ -3313,6 +3326,8 @@ async def publish(
     additional = next(
         ({**ref, "format": fmt} for fmt, ref in publications.items() if fmt != mode), None,
     )
+    if not telegram_sent:
+        additional = plan.get("additional_publication")
     # Изменения под графиком — от первой публикации месяца; смена дней
     # служения после неё помнится там же (republish сбросится).
     baseline = None
@@ -3414,19 +3429,28 @@ async def publish(
         for ref in old_publications.values() if ref["chat_id"] == chat_id
         for message_id in ref["message_ids"] if message_id not in kept
     }
-    cleanup_failed = False
+    cleanup_failed = retirement_pending
     for message_id in sorted(stale) if telegram_sent else ():
+        deleted = False
         try:
             await bot.delete_message(chat_id, message_id)
+            deleted = True
         except Exception as exc:
             if isinstance(exc, TelegramBadRequest) and "message to delete not found" in str(exc).lower():
-                continue
-            cleanup_failed = True
-            logger.info("Прежний график не удалён", exc_info=True)
+                deleted = True
+            else:
+                cleanup_failed = True
+                logger.info("Прежний график не удалён", exc_info=True)
+                try:
+                    await bot.unpin_chat_message(chat_id, message_id=message_id)
+                except Exception:
+                    logger.info("Прежний график не откреплён", exc_info=True)
+        if deleted:
             try:
-                await bot.unpin_chat_message(chat_id, message_id=message_id)
+                registry.complete_schedule_cleanup(service["id"], chat_id, message_id)
             except Exception:
-                logger.info("Прежний график не откреплён", exc_info=True)
+                cleanup_failed = True
+                logger.warning("Не снята ссылка на удалённый прежний график", exc_info=True)
 
     unsent_notice = None
     if (telegram_sent and not approved_only and show_changes

@@ -4346,6 +4346,20 @@ async def _run_locked(args: CliArgs) -> None:
             scheduler.add_job(retry_replacement_notices, "interval", seconds=30,
                               id="replacement-notices", max_instances=1, coalesce=True)
 
+            async def retry_poll_stops():
+                from .replacement import retry_replacement_poll_stops
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await retry_replacement_poll_stops(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить остановку опросов замены")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_poll_stops, "interval", seconds=30,
+                              id="replacement-poll-stops", max_instances=1, coalesce=True)
+
         try:
             _write_pid(pid_file)
             pid_created = True
@@ -4591,8 +4605,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
-        # manage.sh allows 35 seconds: 20 for work, 10 for cancellation,
-        # then 5 for closing resources and removing the PID.
+        # Bound work/cancellation to 20/30 seconds. Resource closure follows;
+        # backup close may still outlive manage.sh's external 35-second limit.
         shutdown_deadline = asyncio.get_running_loop().time() + 20
         scheduler_paused = False
         try:
