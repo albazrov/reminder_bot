@@ -355,6 +355,7 @@ async def send_admin_reports(
     source_sunday: str | None = None,
     shared_ordinary: bool = False,
     queued_replacement: dict | None = None,
+    refresh_approved_ordinary: bool = False,
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
@@ -381,6 +382,7 @@ async def send_admin_reports(
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
             logger, limit, key, source_sunday, shared_ordinary, queued_replacement,
+            refresh_approved_ordinary,
         )
     finally:
         lock.release()
@@ -391,6 +393,7 @@ async def _send_admin_reports_locked(
     admin_actor_id: int, logger: logging.Logger, limit: int,
     report_key: tuple, source_sunday: str | None,
     shared_ordinary: bool, queued_replacement: dict | None,
+    refresh_approved_ordinary: bool,
 ) -> bool:
     event_iso = report_key[2]
     stored = {
@@ -406,9 +409,7 @@ async def _send_admin_reports_locked(
         if snapshot is None:
             # Reapproval can keep the Sunday but turn it into an ordinary week.
             # Retire only if the approved window itself is gone.
-            if queued_replacement is not None and approved_range_window(
-                registry, service["id"], event_date,
-            ) is None:
+            if approved_range_window(registry, service["id"], event_date) is None:
                 for admin_id in stored:
                     registry.delete_admin_report(service["id"], event_iso, admin_id)
                 return True
@@ -426,13 +427,13 @@ async def _send_admin_reports_locked(
             for event_day, tasks in snapshot[2].items() if tasks
         }
     rebuild = False
-    if queued_replacement is not None and event_iso == event_date.isoformat():
+    if (queued_replacement is not None or refresh_approved_ordinary) and event_iso == event_date.isoformat():
         from .app import _has_approved_schedule_for_event
 
         # A first approval can supersede Excel, even with no assignments.
         # A formerly approved shifted day can also disappear altogether.
         rebuild = _has_approved_schedule_for_event(registry, service["id"], event_date)
-        if not rebuild and queued_replacement.get("source_sunday"):
+        if not rebuild and (refresh_approved_ordinary or (queued_replacement or {}).get("source_sunday")):
             for admin_id in stored:
                 registry.delete_admin_report(service["id"], event_iso, admin_id)
             return True
@@ -590,6 +591,7 @@ async def refresh_admin_reports(
     if service is None:
         return True
     complete = True
+    sources = []
     if task is not None:
         from .event_notes import _source_sundays_for_event
 
@@ -611,11 +613,15 @@ async def refresh_admin_reports(
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
     if not reports:
         return complete
+    source = reports[0].get("source_sunday")
     refreshed = await send_admin_reports(
         bot, registry, service, event_date, reports[0]["assignments"],
         admin_actor_id, logger, limit,
-        source_sunday=reports[0].get("source_sunday"),
+        source_sunday=source,
         queued_replacement=queued_replacement,
+        # A stored week alone can belong to a legacy report. A matching
+        # approved task proves this date was current before the lock wait.
+        refresh_approved_ordinary=queued_replacement is None and source in sources,
     )
 
     return refreshed and complete

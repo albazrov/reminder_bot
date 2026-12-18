@@ -1135,6 +1135,49 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(self.r.list_admin_reports("sound", key), [])
         self.assertEqual(self.r.pending_replacement_notices(), [])
 
+    def _overlap_direct_refreshes(self, change_approval):
+        from bot.admin_report import refresh_admin_reports
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+        bot = fake_bot()
+
+        async def run():
+            editing, release = asyncio.Event(), asyncio.Event()
+            async def edit(*args, **kwargs):
+                editing.set()
+                await release.wait()
+            bot.edit_message_text.side_effect = edit
+            async def refresh():
+                return await refresh_admin_reports(
+                    bot, self.r, "sound", date(2027, 1, 4), 1001, Mock(), 4096, task=self.tasks["sound"])
+            first = asyncio.create_task(refresh())
+            await asyncio.wait_for(editing.wait(), 2)
+            second = asyncio.create_task(refresh())
+            await asyncio.sleep(0)  # The second refresh found the week and now waits for the first.
+            self.assertFalse(second.done())
+            change_approval()
+            release.set()
+            self.assertTrue(await first)
+            self.assertTrue(await second)
+        asyncio.run(run())
+        bot.edit_message_text.assert_awaited_once()
+        bot.send_message.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+
+    def test_direct_range_refresh_retires_approval_cancelled_while_waiting_for_lock(self):
+        sunday, key, _ = self._failed_range_report_refresh()
+        self._retry_range_report()
+        self._overlap_direct_refreshes(lambda: self.r.cancel_schedule_approval("sound", sunday[:7]))
+        self.assertEqual(self.r.list_admin_reports("sound", key), [])
+
+    def test_direct_ordinary_refresh_retires_approved_day_moved_while_waiting_for_lock(self):
+        sunday, original = "2027-01-03", "2027-01-04"
+        task = self.tasks["sound"]
+        self.r.set_service_task_day(1001, "sound", task, 1)
+        self.save("sound", sunday, approved=True)
+        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}}, source_sunday=sunday)
+        self._overlap_direct_refreshes(lambda: self.r.set_service_task_day(1001, "sound", task, 2))
+        self.assertEqual(self.r.list_admin_reports("sound", original), [])
+
     def test_reapproval_as_ordinary_week_retires_only_the_range_report(self):
         sunday, key, _ = self._failed_range_report_refresh()
         plan = self.save("sound", sunday, approved=True)
