@@ -39,12 +39,30 @@ _CONFIRMATION_LABELS = {
 }
 _REPORT_LOCKS: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
 _REPORT_SENDS: dict[tuple, asyncio.Task] = {}
+# Retain acknowledged sends across retries, even if the registry is reopened.
+_UNSAVED_REPORTS: dict[tuple, dict[int, dict]] = {}
 _REPORT_OPERATION_TIMEOUT = 10
 
 
 def pending_report_sends() -> set[asyncio.Task]:
     """Include sends that outlived their callers in the shared shutdown budget."""
     return set(_REPORT_SENDS.values())
+
+
+def _save_acknowledged_report(registry, key: tuple, admin_id: int) -> None:
+    pending = _UNSAVED_REPORTS[key]
+    registry.save_admin_report(key[1], key[2], admin_id, **pending[admin_id])
+    del pending[admin_id]
+    if not pending:
+        del _UNSAVED_REPORTS[key]
+
+
+def _reports_for_refresh(registry, service_id: str, event_iso: str) -> list[dict]:
+    # A failed first insert has no SQLite row to trigger the next refresh.
+    key = str(registry.path.resolve()), service_id, event_iso
+    return list(_UNSAVED_REPORTS.get(key, {}).values()) or registry.list_admin_reports(
+        service_id, event_iso,
+    )
 
 
 def _is_range_assignments(assignments: dict) -> bool:
@@ -199,20 +217,24 @@ def report_recipients(registry, service_id: str, fallback_admin_id: int) -> list
     return registry.list_service_admins(service_id) or [fallback_admin_id]
 
 
-def _ordinary_assignments_for_date(
-    registry, service_id: str, event_date: date, *,
-    source_sunday: str | None = None, with_replacements: bool = True,
-) -> dict:
+def _ordinary_sources_for_date(registry, service_id: str, event_date: date) -> list[str]:
     from .event_notes import _source_sundays_for_event
-    from .schedule_plan import _effective_plan_assignments, approved_range_window
+    from .schedule_plan import approved_range_window
 
-    sources = [
+    return [
         source for source in dict.fromkeys(
             _source_sundays_for_event(registry, service_id, event_date),
         )
-        if (source_sunday is None or source == source_sunday)
-        and approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+        if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
     ]
+
+
+def _ordinary_assignments_for_date(
+    registry, service_id: str, event_date: date, sources: list[str], *,
+    with_replacements: bool,
+) -> dict:
+    from .schedule_plan import _effective_plan_assignments
+
     people = registry.readiness_people(service_id)
     combined = {}
     for source in sources:
@@ -379,6 +401,16 @@ async def send_admin_reports(
         # Defer both direct and queued refreshes until the snapshot is stable.
         if any(report_key == key for report_key, _ in _REPORT_SENDS):
             return False
+        # Never try editing the old ID while its replacement is still unsaved.
+        for admin_id in tuple(_UNSAVED_REPORTS.get(key, {})):
+            try:
+                _save_acknowledged_report(registry, key, admin_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Не удалось сохранить отправленный отчёт админу %s по служению %s: %s",
+                    admin_id, service["id"], type(exc).__name__,
+                )
+                return False
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
             logger, limit, key, source_sunday, shared_ordinary, queued_replacement,
@@ -437,20 +469,29 @@ async def _send_admin_reports_locked(
             for admin_id in stored:
                 registry.delete_admin_report(service["id"], event_iso, admin_id)
             return True
-    if event_iso == event_date.isoformat() and (
+    shared_ordinary = event_iso == event_date.isoformat() and (
         shared_ordinary or any(report.get("shared_ordinary") for report in stored.values())
-    ):
-        shared_ordinary = True
-        source_sunday = None
-        assignments = _ordinary_assignments_for_date(registry, service["id"], event_date)
-    elif rebuild:
+    )
+    if rebuild or shared_ordinary:
+        sources = _ordinary_sources_for_date(registry, service["id"], event_date)
+        if stored:
+            # Another refresh may have updated the owner while we waited.
+            source_sunday = next(iter(stored.values())).get("source_sunday")
+        if shared_ordinary:
+            source_sunday = None
+        elif source_sunday in sources:
+            sources = [source_sunday]
+        else:
+            # Reapproval can move the same date to a different Sunday.
+            source_sunday = sources[0] if len(sources) == 1 else None
+            shared_ordinary = len(sources) > 1
         assignments = _ordinary_assignments_for_date(
-            registry, service["id"], event_date, source_sunday=source_sunday,
-            with_replacements=False,  # report_text applies current replacements once.
+            registry, service["id"], event_date, sources,
+            with_replacements=shared_ordinary,  # report_text applies ordinary replacements once.
         )
         if not assignments:
             source_sunday = None  # An empty ordinary report is not a range report.
-    if any(
+    if not rebuild and any(
         report.get("source_sunday") != source_sunday
         and not (
             event_iso == event_date.isoformat()
@@ -485,10 +526,11 @@ async def _send_admin_reports_locked(
             message_id = getattr(sent, "message_id", None)
             if message_id is None:
                 return False
-            registry.save_admin_report(
-                service["id"], event_iso, target, message_id, assignments,
-                source_sunday=source_sunday, shared_ordinary=shared_ordinary,
-            )
+            _UNSAVED_REPORTS.setdefault(report_key, {})[target] = {
+                "message_id": message_id, "assignments": assignments,
+                "source_sunday": source_sunday, "shared_ordinary": shared_ordinary,
+            }
+            _save_acknowledged_report(registry, report_key, target)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -516,6 +558,7 @@ async def _send_admin_reports_locked(
     if not recipients:
         return False
     complete = True
+    delivered = False
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
@@ -562,15 +605,20 @@ async def _send_admin_reports_locked(
                         source_sunday=source_sunday,
                         shared_ordinary=shared_ordinary,
                     )
+                delivered = True
                 continue
-        if not await send_report(admin_id):
+        if await send_report(admin_id):
+            delivered = True
+        else:
             complete = False
-    if not complete or current_recipients() != recipients:
+    if current_recipients() != recipients:
         return False
-    # Keep a snapshot for retry if delivery to every new recipient failed.
-    for admin_id in set(stored) - set(recipients):
-        registry.delete_admin_report(service["id"], event_iso, admin_id)
-    return True
+    # A removed admin's older snapshot must not override a successful update
+    # on retry. Keep it only until a current recipient has a saved report.
+    if delivered:
+        for admin_id in set(stored) - set(recipients):
+            registry.delete_admin_report(service["id"], event_iso, admin_id)
+    return complete
 
 
 async def refresh_admin_reports(
@@ -601,7 +649,7 @@ async def refresh_admin_reports(
         if queued_replacement and queued_replacement.get("source_sunday"):
             sources.append(queued_replacement["source_sunday"])
         for source_sunday in dict.fromkeys(sources):
-            if not registry.list_admin_reports(service_id, f"{source_sunday}#range"):
+            if not _reports_for_refresh(registry, service_id, f"{source_sunday}#range"):
                 continue
             refreshed = await send_admin_reports(
                 bot, registry, service, date.fromisoformat(source_sunday),
@@ -610,7 +658,7 @@ async def refresh_admin_reports(
                 queued_replacement=queued_replacement,
             )
             complete = refreshed and complete
-    reports = registry.list_admin_reports(service_id, event_date.isoformat())
+    reports = _reports_for_refresh(registry, service_id, event_date.isoformat())
     if not reports:
         return complete
     source = reports[0].get("source_sunday")
@@ -621,7 +669,7 @@ async def refresh_admin_reports(
         queued_replacement=queued_replacement,
         # A stored week alone can belong to a legacy report. A matching
         # approved task proves this date was current before the lock wait.
-        refresh_approved_ordinary=queued_replacement is None and source in sources,
+        refresh_approved_ordinary=queued_replacement is None and bool(sources),
     )
 
     return refreshed and complete

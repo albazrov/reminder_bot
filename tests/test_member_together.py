@@ -135,6 +135,39 @@ class MemberTogetherRegistryTest(unittest.TestCase):
             deadline="2026-12-30T18:00:00+00:00",
         ) for service in ("sound", "kitchen")}
 
+    def test_rebound_self_pair_keeps_independent_plan_and_warns_once(self):
+        from bot import readiness
+        r = self.registry
+        task = r.list_service_tasks("sound")[0]["name"]
+        r.set_member_together(1001, "sound", "A", "sound", "B")
+        r.bind_service_member(1001, "sound", "B", 111, tasks=[task])
+        run = self.make_runs()["sound"]
+        independent = readiness.summarize(r, run, assume_free=True, with_together=False)
+        actual = readiness.summarize(r, run, assume_free=True)
+        self.assertEqual(actual.plan.slots, independent.plan.slots)
+        self.assertEqual(len(actual.together_notes), 1)
+        self.assertIn("одному аккаунту Telegram", actual.together_notes[0])
+
+    def test_frozen_peer_reads_replacements_for_its_source_week(self):
+        from unittest.mock import patch
+        from bot import readiness, schedule_plan
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        task = r.plan_tasks("sound")[0]
+        for service in ("sound", "kitchen"):
+            r.set_service_task_day(1001, service, r.plan_tasks(service)[0]["name"], 0)
+        slots = {"2027-01-10": {task["name"]: ["A"]}}
+        r.save_schedule_draft("sound", "2027-01", run_id=None, dates=list(slots),
+                              tasks=[{**task, "day": 0}], slots=slots, last_served={})
+        r.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        r.set_replacement("sound", "2027-01-10", task["name"], "A", "B", 222, "", "admin", 1001)
+        with patch.object(r, "list_replacements", wraps=r.list_replacements) as lookup:
+            result = readiness.summarize(r, schedule_plan.free_run("kitchen", 2027, 1), assume_free=True)
+        self.assertTrue(result.together_notes)
+        calls = [call for call in lookup.call_args_list if call.args[:2] == ("sound", "2027-01-10")]
+        self.assertTrue(calls)
+        self.assertTrue(all(call.kwargs.get("source_sunday") == "2027-01-10" for call in calls))
+
     def test_real_registry_silent_follows_and_rebuild_order_is_consistent(self):
         from bot import readiness
         from bot.member_together import assigned_days

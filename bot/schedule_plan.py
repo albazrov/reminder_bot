@@ -3043,12 +3043,13 @@ async def _remove_publication_references(bot, registry, service_id, references, 
         )
 
 
-async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False):
+async def _remove_pending_publications(bot, registry, service_id, month, logger, *, superseded=False,
+                                       target_chat=None):
     try:
         references = registry.list_schedule_cleanup(service_id, month=month, superseded=superseded)
     except Exception as exc:
         raise PublishedNotSaved("Не удалось прочитать очередь очистки графика", cleanup_pending=True) from exc
-    pending = False
+    former = []
     if not superseded:
         scope = (str(registry.path.resolve()), service_id, month)
         recorded = {(row["chat_id"], row["message_id"]) for row in references}
@@ -3064,18 +3065,25 @@ async def _remove_pending_publications(bot, registry, service_id, month, logger,
                     logger.warning("Не удалось восстановить журнал очистки графика", exc_info=True)
                     continue
             _unjournaled_fragments.discard(key)
-        current_chat = (registry.get_service(service_id) or {}).get("group_chat_id")
-        former = [row for row in references if row["chat_id"] != current_chat]
-        references = [row for row in references if row["chat_id"] == current_chat]
-        try:
-            await _remove_publication_references(bot, registry, service_id, former, logger)
-        except PublishedNotSaved:
-            pending = True
-            logger.warning("Не завершена очистка фрагментов в прежнем чате; новый чат доступен для публикации")
+        if target_chat is not None:
+            # Gate the exact destination of this attempt, even if the binding
+            # changes and changes back between two Telegram requests.
+            former = [row for row in references if row["chat_id"] != target_chat]
+            references = [row for row in references if row["chat_id"] == target_chat]
     await _remove_publication_references(
-        bot, registry, service_id, references, logger, current_chat_only=True,
+        bot, registry, service_id, references, logger, current_chat_only=superseded,
     )
-    return pending
+    return former
+
+
+async def cleanup_former_fragments(bot, registry, service_id, references, logger) -> bool:
+    """Clean only the rejected IDs captured before this publication, outside the service lock."""
+    try:
+        await _remove_publication_references(bot, registry, service_id, references, logger)
+    except PublishedNotSaved:
+        logger.warning("Не завершена очистка фрагментов в прежнем чате")
+        return False
+    return True
 
 
 _publication_serializers = {}
@@ -3118,9 +3126,11 @@ async def publish(
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
     retirement_pending = False
-    former_fragment_pending = False
+    former_fragments = []
     if chat_id is not None:
-        former_fragment_pending = await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
+        former_fragments = await _remove_pending_publications(
+            bot, registry, service["id"], plan["month"], logger, target_chat=chat_id,
+        )
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
         except PublishedNotSaved:
@@ -3274,6 +3284,7 @@ async def publish(
         return message
 
     telegram_failed = False
+    rollback_failure = None
     max_unchanged = bool(
         max_publication and max_publication.signature == max_publication.previous_signature
     )
@@ -3358,7 +3369,15 @@ async def publish(
                 stale_saved = registry.mark_schedule_publication_stale(service["id"], plan)
             except Exception:
                 logger.exception("Не удалось отметить частично обновлённый график")
-        await cleanup_new_messages()
+        try:
+            await cleanup_new_messages()
+        except PublishedNotSaved as cleanup_error:
+            if not max_chat_id or not isinstance(exc, Exception):
+                raise
+            # The journal gates the next Telegram attempt. MAX can still
+            # publish the approved schedule independently.
+            rollback_failure = cleanup_error
+            logger.warning("Не завершена очистка частей графика в Telegram", exc_info=True)
         sent.clear()
         if max_chat_id and isinstance(exc, Exception):
             logger.warning("График не отправлен в Telegram", exc_info=True)
@@ -3446,6 +3465,8 @@ async def publish(
             )
             break
         except StaleTogetherConfirmation:
+            if rollback_failure is not None:
+                raise rollback_failure
             try:
                 result = committed_publication()
             except Exception as exc:
@@ -3467,7 +3488,7 @@ async def publish(
             if attempt:
                 # Повторное «Утвердить» опубликовало бы график второй раз;
                 # прежняя публикация остаётся — в базе ещё её id.
-                raise PublishedNotSaved(str(exc)) from exc
+                raise PublishedNotSaved(str(exc), cleanup_pending=rollback_failure is not None) from exc
             logger.warning("Утверждение графика не сохранено, повтор",
                            exc_info=True)
     pinned = True
@@ -3480,11 +3501,11 @@ async def publish(
             pinned = False
             logger.warning("График не закреплён", exc_info=True)
 
-    cleanup_failed = retirement_pending or former_fragment_pending
+    cleanup_failed = retirement_pending
     if telegram_sent:
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
-            cleanup_failed = former_fragment_pending
+            cleanup_failed = False
         except PublishedNotSaved:
             cleanup_failed = True
             try:
@@ -3534,6 +3555,8 @@ async def publish(
     result = {
         **result, "pinned": pinned, "unsent_notice": unsent_notice,
         "publication_cleanup_failed": cleanup_failed,
+        "fragment_cleanup_failed": rollback_failure is not None,
+        "former_fragments": former_fragments,
         "max_failed": max_failed, "telegram_failed": telegram_failed,
         "max_unchanged": max_unchanged,
         "max_sent": max_publication is not None and not max_failed and not max_unchanged,
