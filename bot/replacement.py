@@ -342,20 +342,20 @@ async def finish_replacement(
     date_text = f"{event_date:%d.%m.%Y}"
     admins = report_recipients(registry, service["id"], admin_actor_id)
 
-    async def notify_stale() -> None:
-        await _notify(
-            bot, list(dict.fromkeys([*admins, *([actor_id] if actor_id else [])])),
-            f"⚠️ Запрос замены «{poll['task']}» · {service['name']} · "
-            f"{date_text} устарел после утверждения графика. Проверьте "
-            "назначение и при необходимости начните поиск замены заново.",
-            logger,
-        )
-
     async def retire_stale_request():
-        if registry.claim_replacement_request(poll["poll_id"]):
+        notices = [
+            _notice(service["id"], recipient,
+                    f"⚠️ Запрос замены «{poll['task']}» · {service['name']} · "
+                    f"{date_text} устарел после утверждения графика. Проверьте "
+                    "назначение и при необходимости начните поиск замены заново.",
+                    "админы", poll=poll if guarded else None)
+            for recipient in dict.fromkeys([*admins, *([actor_id] if actor_id else [])])
+        ]
+        if registry.claim_replacement_request(poll["poll_id"], notices=notices):
             if guarded:
                 await committed_stop()
-            await notify_stale()
+            await deliver_replacement_notices(bot, registry, logger,
+                                              ids=[notice["id"] for notice in notices], stop_polls=False)
 
     try:
         registry.validate_replacement_request(poll)
@@ -441,12 +441,19 @@ async def assign_replacement(
     event_iso = event_date.isoformat()
     max_errors: list[Exception] = []
     max_messages: list[int] = []
+    notices = _replacement_notices(registry, service, event_date, task, old_name, substitute,
+                                   source=source, admin_actor_id=admin_actor_id)
+    if on_committed is not None and request_id is not None:
+        poll = registry.get_replacement_poll(request_id)
+        if poll and poll.get("message_id"):
+            for notice in notices:
+                notice["poll"] = {"chat_id": poll["chat_id"], "message_id": poll["message_id"]}
     if not registry.set_replacement(
         service["id"], event_iso, task, old_name, substitute["name"],
         substitute.get("telegram_id"), substitute.get("username") or "",
         source, actor_id, expect_current=expect_current, request_id=request_id,
         on_max_error=max_errors.append, on_max_queued=max_messages.append,
-        confirm_substitute=True,
+        confirm_substitute=True, notices=notices,
         **({"expected_together": expected_together} if expected_together is not None else {}),
         **({"claim_request": True} if claim_request else {}),
     ):
@@ -457,7 +464,7 @@ async def assign_replacement(
         failed = await _announce_replacement(
             bot, registry, service, event_date, task, old_name, substitute,
             source=source, admin_actor_id=admin_actor_id, logger=logger,
-            report_limit=report_limit,
+            report_limit=report_limit, notice_ids=[notice["id"] for notice in notices],
         )
     except Exception:  # noqa: BLE001
         logger.exception("Замена сохранена, но оповещение о ней не завершено")
@@ -499,22 +506,16 @@ async def assign_replacement(
     return True
 
 
-async def _announce_replacement(
-    bot,
-    registry,
-    service: dict,
-    event_date: date,
-    task: str,
-    old_name: str,
-    substitute: dict,
-    *,
-    source: str,
-    admin_actor_id: int,
-    logger: logging.Logger,
-    report_limit: int,
-) -> list[str]:
-    """Оповещения о замене; возвращает, кому доставить не удалось."""
-    event_iso = event_date.isoformat()
+def _notice(service_id, chat_id, text, label, *, group=False, thread_id=None, poll=None):
+    return {"id": secrets.token_urlsafe(18), "service_id": service_id,
+            "chat_id": chat_id, "text": text, "label": label,
+            "group": group, "thread_id": thread_id,
+            "poll": ({"chat_id": poll["chat_id"], "message_id": poll["message_id"]}
+                     if poll and poll.get("message_id") else None)}
+
+
+def _replacement_notices(registry, service, event_date, task, old_name, substitute,
+                         *, source, admin_actor_id):
     date_text = f"{event_date:%d.%m.%Y}"
     old_contact = registry.get_responsible_contact(
         service["id"], task, old_name,
@@ -530,38 +531,87 @@ async def _announce_replacement(
         f"вместо {old_name}."
     )
     how = "по опросу" if source == "poll" else "назначил админ"
-    failed: list[str] = []
-    chat_id = service.get("group_chat_id")
-    if chat_id and service.get("enabled", True):
+    notices = []
+    if service.get("group_chat_id") and service.get("enabled", True):
+        notices.append(_notice(service["id"], service["group_chat_id"], group_text,
+                               "чат служения", group=True, thread_id=service.get("group_thread_id")))
+    for recipient in report_recipients(registry, service["id"], admin_actor_id):
+        notices.append(_notice(service["id"], recipient,
+                               f"{admin_text} ({service['name']}, {how})", "админы"))
+    if substitute.get("telegram_id"):
+        notices.append(_notice(service["id"], substitute["telegram_id"],
+                               f"✅ Вы назначены: «{task}» · {service['name']} · {date_text} "
+                               f"вместо {old_name}. Спасибо!", "заменяющий"))
+    return notices
+
+
+_active_notices = set()
+
+
+async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_polls=True):
+    """Retry committed notices; acknowledge each recipient independently.
+
+    An interrupted send with no response can be repeated (at-least-once).
+    Known successful sends are removed before the next await.
+    """
+    failed = []
+    stopped = set()
+    for notice in registry.pending_replacement_notices(ids=ids, due_only=True):
+        key = (str(registry.path.resolve()), notice["id"])
+        if key in _active_notices:
+            continue
+        _active_notices.add(key)
         try:
-            await send_to_service_group(
-                lambda target, text, **kwargs: send_telegram_screen(
-                    bot.send_message, target, text, limit=4096, **kwargs,
-                ),
-                chat_id, group_text, service,
-                registry=registry, logger=logger,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception("Не удалось объявить замену в чате служения")
-            failed.append("чат служения")
-    if await _notify(
-        bot, report_recipients(registry, service["id"], admin_actor_id),
-        f"{admin_text} ({service['name']}, {how})", logger,
-    ):
-        failed.append("админы")
-    if substitute.get("telegram_id") and await _notify(
-        bot, [substitute["telegram_id"]],
-        f"✅ Вы назначены: «{task}» · {service['name']} · {date_text} "
-        f"вместо {old_name}. Спасибо!",
-        logger,
-    ):
-        failed.append("заменяющий")
+            service = registry.get_service(notice["service_id"])
+            if service is None:
+                registry.complete_replacement_notice(notice["id"])
+                continue
+            poll = notice.get("poll")
+            if poll and stop_polls:
+                poll_key = (poll["chat_id"], poll["message_id"])
+                if poll_key not in stopped:
+                    try:
+                        await asyncio.wait_for(bot.stop_poll(*poll_key), timeout=10)
+                    except Exception:
+                        logger.info("Повторная остановка опроса замены не завершена", exc_info=True)
+                    stopped.add(poll_key)
+            if notice["group"]:
+                if (not service.get("enabled", True)
+                        or service.get("group_chat_id") != notice["chat_id"]
+                        or (service.get("group_thread_id") or None) != (notice["thread_id"] or None)):
+                    # Do not publish a delayed private roster into an obsolete chat/topic.
+                    logger.warning("Оповещение замены пропущено: чат служения изменился")
+                    registry.complete_replacement_notice(notice["id"])
+                    continue
+                await asyncio.wait_for(send_to_service_group(
+                    lambda target, text, **kwargs: send_telegram_screen(
+                        bot.send_message, target, text, limit=4096, **kwargs),
+                    notice["chat_id"], notice["text"], service, registry=registry, logger=logger,
+                ), timeout=10)
+            else:
+                await asyncio.wait_for(bot.send_message(notice["chat_id"], notice["text"], parse_mode=None),
+                                       timeout=10)
+            registry.complete_replacement_notice(notice["id"])
+        except Exception:
+            failed.append(notice["label"])
+            logger.warning("Оповещение замены сохранено для повторной доставки", exc_info=True)
+            registry.defer_replacement_notice(notice["id"])
+        finally:
+            _active_notices.discard(key)
+    return list(dict.fromkeys(failed))
+
+
+async def _announce_replacement(
+    bot, registry, service, event_date, task, old_name, substitute, *, source,
+    admin_actor_id, logger, report_limit, notice_ids,
+) -> list[str]:
+    failed = await deliver_replacement_notices(bot, registry, logger, ids=notice_ids, stop_polls=False)
     try:
         await refresh_admin_reports(
             bot, registry, service["id"], event_date, admin_actor_id, logger,
             report_limit, task=task,
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.exception("Не удалось обновить отчёт админам после замены")
     return failed
 

@@ -3648,8 +3648,16 @@ async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None):
         logger.info("Останавливаем незавершённые задачи: %s", len(pending))
         for task in pending:
             task.cancel()
-    # Critical commit cleanup is awaited even when its update is cancelled.
-    await asyncio.gather(*tasks, return_exceptions=True)
+    if pending:
+        # Bound cleanup too: HTTP requests may otherwise outlive manage.sh's
+        # 35-second stop budget. Durable journals preserve unfinished effects.
+        _done, pending = await asyncio.wait(
+            pending, timeout=max(0, deadline + 10 - asyncio.get_running_loop().time()),
+        )
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    await asyncio.gather(*(task for task in tasks if task.done()), return_exceptions=True)
 
 
 async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None):
@@ -4324,6 +4332,20 @@ async def _run_locked(args: CliArgs) -> None:
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
 
+            async def retry_replacement_notices():
+                from .replacement import deliver_replacement_notices
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await deliver_replacement_notices(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить оповещения о заменах")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_replacement_notices, "interval", seconds=30,
+                              id="replacement-notices", max_instances=1, coalesce=True)
+
         try:
             _write_pid(pid_file)
             pid_created = True
@@ -4569,7 +4591,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
-        # manage.sh allows 35 seconds. Reserve 15 for cancellation/resource cleanup.
+        # manage.sh allows 35 seconds: 20 for work, 10 for cancellation,
+        # then 5 for closing resources and removing the PID.
         shutdown_deadline = asyncio.get_running_loop().time() + 20
         scheduler_paused = False
         try:
@@ -4581,13 +4604,12 @@ async def _run_locked(args: CliArgs) -> None:
                     debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
             await _drain_update_handlers(dp, debug_logger, deadline=shutdown_deadline)
         finally:
-            for background_task in (
+            background_tasks = [task for task in (
                 nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
                 max_delivery_task, max_reminder_retry_task,
-            ):
-                if background_task is not None:
-                    background_task.cancel()
-                    await asyncio.gather(background_task, return_exceptions=True)
+            ) if task is not None]
+            await _drain_shutdown_tasks(background_tasks, debug_logger,
+                                        deadline=shutdown_deadline, limit=0)
             try:
                 if scheduler is not None and scheduler.running:
                     if not scheduler_paused:

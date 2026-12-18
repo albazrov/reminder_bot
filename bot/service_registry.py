@@ -552,6 +552,14 @@ class ServiceRegistry:
                     PRIMARY KEY (service_id, chat_id, message_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_replacement_notices (
+                    id TEXT PRIMARY KEY,
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    retry_after TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS schedule_plans (
                     service_id TEXT NOT NULL REFERENCES services(id)
                         ON DELETE CASCADE,
@@ -4319,7 +4327,7 @@ class ServiceRegistry:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def claim_replacement_request(self, poll_id: str) -> bool:
+    def claim_replacement_request(self, poll_id: str, *, notices=()) -> bool:
         """Отмечает запрос выполненным; False — замену уже назначили."""
         with self._connection(notify=False) as connection:
             cursor = connection.execute(
@@ -4327,7 +4335,44 @@ class ServiceRegistry:
                 "WHERE poll_id = ? AND filled = 0",
                 (poll_id,),
             )
+            if cursor.rowcount:
+                self._record_replacement_notices(connection, notices)
         return cursor.rowcount > 0
+
+    @staticmethod
+    def _record_replacement_notices(connection, notices):
+        connection.executemany(
+            "INSERT INTO pending_replacement_notices (id, service_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            [(notice["id"], notice["service_id"], json.dumps(notice, ensure_ascii=False), _utc_now())
+             for notice in notices],
+        )
+
+    def pending_replacement_notices(self, *, ids=None, due_only=False) -> list[dict]:
+        with self._connection(notify=False) as connection:
+            if ids is not None:
+                if not ids:
+                    return []
+                rows = connection.execute(
+                    "SELECT payload_json FROM pending_replacement_notices WHERE id IN ("
+                    + ",".join("?" for _ in ids) + ") ORDER BY created_at, rowid", tuple(ids),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT payload_json FROM pending_replacement_notices "
+                    + ("WHERE retry_after <= ? " if due_only else "")
+                    + "ORDER BY created_at, rowid LIMIT 100",
+                    (_utc_now(),) if due_only else (),
+                ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def complete_replacement_notice(self, notice_id: str) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute("DELETE FROM pending_replacement_notices WHERE id=?", (notice_id,))
+
+    def defer_replacement_notice(self, notice_id: str) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute("UPDATE pending_replacement_notices SET retry_after=? WHERE id=?",
+                               ((datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(), notice_id))
 
     def release_replacement_request(self, poll_id: str) -> None:
         """Назначение не удалось — запрос снова ждёт /change."""
@@ -4672,6 +4717,7 @@ class ServiceRegistry:
         expected_together: dict | None = None,
         claim_request: bool = False,
         confirm_substitute: bool = False,
+        notices=(),
     ) -> bool:
         """Замена на одну дату.
 
@@ -4849,6 +4895,7 @@ class ServiceRegistry:
                                           connection=connection)
                 except (PermissionError, ValueError):
                     pass  # A volunteer outside the roster has no personal confirmation.
+            self._record_replacement_notices(connection, notices)
             if max_source is not None and not same_assignment:
                 # Снимок MAX читает весь месяц. Ошибка на другой неделе
                 # не должна откатывать назначение или его привязку.
@@ -9166,17 +9213,19 @@ class ServiceRegistry:
         )
         return plan
 
-    def get_schedule_plan(self, service_id: str, month: str) -> dict | None:
+    def get_schedule_plan(self, service_id: str, month: str, *, connection=None) -> dict | None:
         """График месяца: slots — дата → задача → ключи людей
         (`readiness_people`), approved — опубликованная копия."""
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT p.*, s.group_chat_id AS service_chat, "
-                "s.group_thread_id AS service_thread "
-                "FROM schedule_plans p JOIN services s ON s.id = p.service_id "
-                "WHERE p.service_id = ? AND p.month = ?",
-                (service_id, month),
-            ).fetchone()
+        if connection is None:
+            with self._connection() as connection:
+                return self.get_schedule_plan(service_id, month, connection=connection)
+        row = connection.execute(
+            "SELECT p.*, s.group_chat_id AS service_chat, "
+            "s.group_thread_id AS service_thread "
+            "FROM schedule_plans p JOIN services s ON s.id = p.service_id "
+            "WHERE p.service_id = ? AND p.month = ?",
+            (service_id, month),
+        ).fetchone()
         return self._schedule_plan(row)
 
     def list_approved_schedule_plans(self, service_id: str, through_month: str) -> list[dict]:
@@ -9782,7 +9831,7 @@ class ServiceRegistry:
         _validate_positive_id(actor_id, "actor_id")
         if message_ids is None and message_id is not None:
             message_ids = [message_id]
-        with self._connection() as connection:
+        with self._connection(notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
@@ -9835,10 +9884,21 @@ class ServiceRegistry:
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},
             )
-        result = self.get_schedule_plan(service_id, month)
+            result = self.get_schedule_plan(service_id, month, connection=connection)
+        self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True
         return result
+
+    def _notify_schedule_saved(self):
+        # A committed publication must not look rejected if a callback fails.
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "График сохранён, но уведомление об изменении не обработано"
+                )
 
     @staticmethod
     def _consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids, additional):
@@ -9943,14 +10003,8 @@ class ServiceRegistry:
                                                message_ids, additional_publication)
                 self._audit(connection, actor_id, "schedule_plan_published", service_id,
                             {"month": plan["month"]})
-        if self.on_change is not None:
-            try:
-                self.on_change()
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "График сохранён, но уведомление об изменении не обработано"
-                )
-        result = self.get_schedule_plan(service_id, plan["month"])
+            result = self.get_schedule_plan(service_id, plan["month"], connection=connection)
+        self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True
         return result

@@ -3325,6 +3325,20 @@ async def publish(
         baseline = {
             **(baseline or plan["baseline"]), "days_changed": True,
         }
+
+    def committed_publication():
+        # A save may commit and then fail in postcommit code. Never treat its
+        # known approved Telegram IDs as rejected publication fragments.
+        if not sent:
+            return None
+        current = registry.get_schedule_plan(service["id"], plan["month"])
+        if current is None or current["approved"] != (plan["approved"] if approved_only else plan["slots"]):
+            return None
+        refs = {(ref["chat_id"], message_id)
+                for ref in schedule_publications(current).values()
+                for message_id in ref["message_ids"]}
+        return current if all((chat_id, message.message_id) in refs for message in sent) else None
+
     for attempt in range(2):
         try:
             if approved_only or same_approval:
@@ -3360,9 +3374,24 @@ async def publish(
             )
             break
         except StaleTogetherConfirmation:
+            try:
+                result = committed_publication()
+            except Exception as exc:
+                # Unknown commit outcome: keep the posts and their durable
+                # journal rather than risk deleting an approved publication.
+                raise PublishedNotSaved(str(exc)) from exc
+            if result is not None:
+                break
             await undo_rejected_publication()
             raise
         except Exception as exc:  # noqa: BLE001
+            try:
+                result = committed_publication()
+            except Exception:
+                logger.warning("Не удалось уточнить результат сохранения публикации", exc_info=True)
+                result = None
+            if result is not None:
+                break
             if attempt:
                 # Повторное «Утвердить» опубликовало бы график второй раз;
                 # прежняя публикация остаётся — в базе ещё её id.
