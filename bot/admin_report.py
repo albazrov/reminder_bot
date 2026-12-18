@@ -398,20 +398,20 @@ async def _send_admin_reports_locked(
         for report in registry.list_admin_reports(service["id"], event_iso)
     }
     if assignments is None:
-        from .schedule_plan import approved_range_week
+        from .schedule_plan import approved_range_week, approved_range_window
 
         if not stored:
             return True
         snapshot = approved_range_week(registry, service["id"], event_date)
         if snapshot is None:
-            # A missing snapshot alone does not prove that the approved week
-            # disappeared. Keep the report on read errors or ambiguous data.
-            if queued_replacement is not None:
-                plan = registry.get_schedule_plan(service["id"], source_sunday[:7])
-                if plan is None or source_sunday not in (plan["approved"] or {}):
-                    for admin_id in stored:
-                        registry.delete_admin_report(service["id"], event_iso, admin_id)
-                    return True
+            # Reapproval can keep the Sunday but turn it into an ordinary week.
+            # Retire only if the approved window itself is gone.
+            if queued_replacement is not None and approved_range_window(
+                registry, service["id"], event_date,
+            ) is None:
+                for admin_id in stored:
+                    registry.delete_admin_report(service["id"], event_iso, admin_id)
+                return True
             logger.warning(
                 "Не удалось обновить отчёт служения %s за неделю %s: "
                 "утверждённый диапазон больше не найден",

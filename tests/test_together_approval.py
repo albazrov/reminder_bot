@@ -1135,6 +1135,17 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(self.r.list_admin_reports("sound", key), [])
         self.assertEqual(self.r.pending_replacement_notices(), [])
 
+    def test_reapproval_as_ordinary_week_retires_only_the_range_report(self):
+        sunday, key, _ = self._failed_range_report_refresh()
+        plan = self.save("sound", sunday, approved=True)
+        self.assertIn(sunday, plan["approved"])
+        self.assertIsNone(schedule_plan.approved_range_window(self.r, "sound", date.fromisoformat(sunday)))
+        self.r.save_admin_report("sound", sunday, 1001, 8, {self.tasks["sound"]: {"names": ["Ivan"]}})
+        self._retry_range_report().edit_message_text.assert_not_awaited()
+        self.assertEqual(self.r.list_admin_reports("sound", key), [])
+        self.assertEqual(self.r.list_admin_reports("sound", sunday)[0]["message_id"], 8)
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
     def test_reapproval_without_original_week_retires_only_that_range(self):
         sunday, key, _ = self._failed_range_report_refresh()
         other = "2027-01-10"
