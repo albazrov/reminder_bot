@@ -56,7 +56,7 @@ def _is_range_assignments(assignments: dict) -> bool:
 
 
 def _report_storage_key(event_date: date, source_sunday: str | None,
-                        assignments: dict) -> str:
+                        assignments: dict | None) -> str:
     if source_sunday is not None and (not assignments or _is_range_assignments(assignments)):
         return f"{source_sunday}#range"
     return event_date.isoformat()
@@ -347,7 +347,7 @@ async def send_admin_reports(
     registry,
     service: dict,
     event_date: date,
-    assignments: dict,
+    assignments: dict | None,
     admin_actor_id: int,
     logger: logging.Logger,
     limit: int,
@@ -358,7 +358,10 @@ async def send_admin_reports(
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
-    Снятые с служения админы обновлений больше не получают."""
+    Снятые с служения админы обновлений больше не получают.
+    assignments=None запрашивает обновление сохранённого недельного отчёта."""
+    if assignments is None and source_sunday is None:
+        raise ValueError("Для обновления недельного отчёта нужно воскресенье.")
     if source_sunday is not None:
         from .event_notes import validate_event_sunday
 
@@ -384,7 +387,7 @@ async def send_admin_reports(
 
 
 async def _send_admin_reports_locked(
-    bot, registry, service: dict, event_date: date, assignments: dict,
+    bot, registry, service: dict, event_date: date, assignments: dict | None,
     admin_actor_id: int, logger: logging.Logger, limit: int,
     report_key: tuple, source_sunday: str | None,
     shared_ordinary: bool, queued_replacement: dict | None,
@@ -394,6 +397,34 @@ async def _send_admin_reports_locked(
         report["admin_id"]: report
         for report in registry.list_admin_reports(service["id"], event_iso)
     }
+    if assignments is None:
+        from .schedule_plan import approved_range_week
+
+        if not stored:
+            return True
+        snapshot = approved_range_week(registry, service["id"], event_date)
+        if snapshot is None:
+            # A missing snapshot alone does not prove that the approved week
+            # disappeared. Keep the report on read errors or ambiguous data.
+            if queued_replacement is not None:
+                plan = registry.get_schedule_plan(service["id"], source_sunday[:7])
+                if plan is None or source_sunday not in (plan["approved"] or {}):
+                    for admin_id in stored:
+                        registry.delete_admin_report(service["id"], event_iso, admin_id)
+                    return True
+            logger.warning(
+                "Не удалось обновить отчёт служения %s за неделю %s: "
+                "утверждённый диапазон больше не найден",
+                service["id"], source_sunday,
+            )
+            return False
+        assignments = {
+            event_day.isoformat(): {
+                task: {"names": names, "is_informational": False}
+                for task, names in tasks.items() if names
+            }
+            for event_day, tasks in snapshot[2].items() if tasks
+        }
     rebuild = False
     if queued_replacement is not None and event_iso == event_date.isoformat():
         from .app import _has_approved_schedule_for_event
@@ -568,41 +599,15 @@ async def refresh_admin_reports(
         if queued_replacement and queued_replacement.get("source_sunday"):
             sources.append(queued_replacement["source_sunday"])
         for source_sunday in dict.fromkeys(sources):
-            reports = registry.list_admin_reports(
-                service_id, f"{source_sunday}#range",
+            if not registry.list_admin_reports(service_id, f"{source_sunday}#range"):
+                continue
+            refreshed = await send_admin_reports(
+                bot, registry, service, date.fromisoformat(source_sunday),
+                None, admin_actor_id, logger, limit,
+                source_sunday=source_sunday,
+                queued_replacement=queued_replacement,
             )
-            if reports:
-                from .schedule_plan import approved_range_week
-
-                snapshot = approved_range_week(
-                    registry, service_id, date.fromisoformat(source_sunday),
-                )
-                if snapshot is None:
-                    logger.warning(
-                        "Не удалось обновить отчёт служения %s за неделю %s: "
-                        "утверждённый диапазон больше не найден",
-                        service_id, source_sunday,
-                    )
-                    complete = False
-                    continue
-                assignments = {
-                    event_day.isoformat(): {
-                        range_task: {
-                            "names": names,
-                            "is_informational": False,
-                        }
-                        for range_task, names in tasks.items() if names
-                    }
-                    for event_day, tasks in snapshot[2].items()
-                    if tasks
-                }
-                refreshed = await send_admin_reports(
-                    bot, registry, service, date.fromisoformat(source_sunday),
-                    assignments, admin_actor_id, logger, limit,
-                    source_sunday=source_sunday,
-                    queued_replacement=queued_replacement,
-                )
-                complete = refreshed and complete
+            complete = refreshed and complete
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
     if not reports:
         return complete

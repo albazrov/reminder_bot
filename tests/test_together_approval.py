@@ -1088,9 +1088,9 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound", superseded=False)], [66])
         bot.send_message.assert_awaited()
 
-    def test_queued_range_report_follows_reapproved_task_to_new_date(self):
-        from bot.replacement import assign_replacement, deliver_replacement_notices
-        sunday, original, moved = "2027-01-03", "2027-01-04", "2027-01-05"
+    def _failed_range_report_refresh(self):
+        from bot.replacement import assign_replacement
+        sunday, original = "2027-01-03", "2027-01-04"
         task = self.tasks["sound"]
         slots = {sunday: {task: ["Ivan"]}}
         self.r.save_schedule_draft(
@@ -1117,20 +1117,73 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(pending["replacement"]["source_sunday"], sunday)
         bot.edit_message_text.assert_awaited_once()
         self.assertIn("Other", bot.edit_message_text.await_args.args[0])
-        approve(2)
-        bot.edit_message_text.reset_mock(side_effect=True)
-        reopened = ServiceRegistry(self.r.path)
+        return sunday, report_key, approve
+
+    def _retry_range_report(self):
+        from bot.replacement import deliver_replacement_notices
+        bot = fake_bot()
         with patch("bot.service_registry._utc_now", return_value="2099-01-01T00:00:00+00:00"):
-            asyncio.run(deliver_replacement_notices(bot, reopened, Mock()))
+            asyncio.run(deliver_replacement_notices(bot, ServiceRegistry(self.r.path), Mock()))
+        bot.send_message.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+        return bot
+
+    def test_cancelled_approval_retires_range_tracking_and_completes_notice(self):
+        sunday, key, _ = self._failed_range_report_refresh()
+        self.r.cancel_schedule_approval("sound", sunday[:7])
+        self._retry_range_report().edit_message_text.assert_not_awaited()
+        self.assertEqual(self.r.list_admin_reports("sound", key), [])
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
+    def test_reapproval_without_original_week_retires_only_that_range(self):
+        sunday, key, _ = self._failed_range_report_refresh()
+        other = "2027-01-10"
+        slots = {other: {self.tasks["sound"]: ["Ivan"]}}
+        self.r.approve_schedule_plan(1001, "sound", sunday[:7], slots, chat_id=None, message_id=None)
+        self.r.save_admin_report("sound", other + "#range", 1001, 8, {}, source_sunday=other)
+        self._retry_range_report().edit_message_text.assert_not_awaited()
+        self.assertEqual(self.r.list_admin_reports("sound", key), [])
+        self.assertEqual(self.r.list_admin_reports("sound", other + "#range")[0]["message_id"], 8)
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
+    def test_empty_approved_range_edits_existing_week_report(self):
+        sunday, key, _ = self._failed_range_report_refresh()
+        self.r.approve_schedule_plan(1001, "sound", sunday[:7], {sunday: {self.tasks["sound"]: []}},
+                                     chat_id=None, message_id=None)
+        bot = self._retry_range_report()
+        bot.edit_message_text.assert_awaited_once()
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 5)
+        self.assertIn("нет назначений", bot.edit_message_text.await_args.args[0])
+        self.assertEqual(self.r.list_admin_reports("sound", key)[0]["message_id"], 5)
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
+    def test_missing_or_unreadable_snapshot_of_approved_week_keeps_report_for_retry(self):
+        import sqlite3
+        _, key, _ = self._failed_range_report_refresh()
+        for error in (None, sqlite3.OperationalError("locked")):
+            with self.subTest(error=error), patch.object(
+                schedule_plan, "approved_range_week", return_value=None, side_effect=error,
+            ):
+                self._retry_range_report().edit_message_text.assert_not_awaited()
+                self.assertEqual(self.r.list_admin_reports("sound", key)[0]["message_id"], 5)
+                self.assertEqual(len(self.r.pending_replacement_notices()), 1)
+        self._retry_range_report().edit_message_text.assert_awaited_once()
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
+    def test_queued_range_report_follows_reapproved_task_to_new_date(self):
+        _, report_key, approve = self._failed_range_report_refresh()
+        original, moved = "2027-01-04", "2027-01-05"
+        approve(2)
+        bot = self._retry_range_report()
         bot.edit_message_text.assert_awaited_once()
         text = bot.edit_message_text.await_args.args[0]
         self.assertIn("05.01", text)
         self.assertIn("Ivan", text)
         self.assertNotIn("Other", text)
-        saved = reopened.list_admin_reports("sound", report_key)[0]["assignments"]
-        self.assertEqual(saved[moved][task]["names"], ["Ivan"])
+        saved = self.r.list_admin_reports("sound", report_key)[0]["assignments"]
+        self.assertEqual(saved[moved][self.tasks["sound"]]["names"], ["Ivan"])
         self.assertNotIn(original, saved)
-        self.assertEqual(reopened.pending_replacement_notices(), [])
+        self.assertEqual(self.r.pending_replacement_notices(), [])
 
     def _retry_shifted_date_report(self, *, moved):
         from bot.replacement import assign_replacement, deliver_replacement_notices
