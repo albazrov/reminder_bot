@@ -63,7 +63,7 @@ if __package__:
         parse_service_rosters,
         resolve_assignments,
     )
-    from .admin_report import pending_report_sends, report_text, send_admin_reports
+    from .admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
@@ -144,7 +144,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         parse_service_rosters,
         resolve_assignments,
     )
-    from bot.admin_report import pending_report_sends, report_text, send_admin_reports
+    from bot.admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from bot.group_send import group_message_reference
     from bot.assignment_fields import (
@@ -2120,6 +2120,13 @@ async def _process_service_reminder(
     saved_notes = []
     schedule_issues: list[str] = []
     report_assignments: dict = {}
+    report_approval = None
+    if not range_week and _max_retry is None and service.get("group_chat_id") is not None:
+        try:
+            report_approval = ordinary_report_approval(registry, service_id, event_date)
+        except Exception:
+            # A report-only lookup must not block either group delivery.
+            debug_logger.exception("Не удалось проверить источник отчёта служения %s", service_id)
     try:
         if range_week:
             assignments = _range_group_assignments(range_snapshot)
@@ -2782,10 +2789,13 @@ async def _process_service_reminder(
                 credentials.admin_tg_id, debug_logger,
             )
             return
+        if report_approval is None:
+            return
         try:
             await send_admin_reports(
                 bot, registry, service, event_date, report_assignments or assignments,
                 credentials.admin_tg_id, debug_logger, TELEGRAM_TEXT_LIMIT,
+                prepared_approval=report_approval,
                 **({"source_sunday": report_source} if report_source else {}),
                 **({"shared_ordinary": True} if shared_ordinary_report else {}),
             )
