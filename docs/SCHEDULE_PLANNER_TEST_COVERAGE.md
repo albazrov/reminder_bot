@@ -55,9 +55,11 @@
 Для сценария пары дополнительно учитываются исходные планы, пары,
 время ответов, закрепления и предпочтительные даты.
 
+После активации существующего Python-окружения проекта:
+
 ```bash
 mkdir -p .tmp/tests
-TMPDIR="$PWD/.tmp/tests" "$PY" scripts/audit_schedule_planner_tests.py
+TMPDIR="$PWD/.tmp/tests" python scripts/audit_schedule_planner_tests.py
 ```
 
 Скрипт не запускает бота и не отправляет сообщения. Подробный результат:

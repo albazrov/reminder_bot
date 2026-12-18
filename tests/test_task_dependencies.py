@@ -608,10 +608,8 @@ class DependentRegistryTest(unittest.TestCase):
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)),
             pin_chat_message=AsyncMock(), delete_message=AsyncMock(),
         )
-        service = {
-            **self.registry.get_service("kitchen"),
-            "enabled": True, "group_chat_id": -123,
-        }
+        self.registry.set_group_chat(1001, "kitchen", -123, enabled=True)
+        service = self.registry.get_service("kitchen")
         with self.assertRaises(AssignmentWarnings):
             asyncio.run(schedule_plan.publish(
                 bot, self.registry, service, plan, 1001,

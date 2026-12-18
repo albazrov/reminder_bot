@@ -53,7 +53,7 @@ async def send_to_service_group(
     if registry is not None and "closed" not in error:
         try:
             registry.reset_group_thread(
-                service["id"], thread["message_thread_id"]
+                service["id"], thread["message_thread_id"], chat_id=chat_id,
             )
         except Exception:  # noqa: BLE001
             if logger is not None:

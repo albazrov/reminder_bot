@@ -3635,6 +3635,67 @@ async def _process_upcoming_sunday(
         raise
 
 
+def _cancel_shutdown_tasks(tasks, cancelled):
+    for task in tuple(tasks):
+        if task is not asyncio.current_task() and not task.done() and task not in cancelled:
+            cancelled.add(task)
+            task.cancel()
+
+
+async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None, cancelled=None):
+    if cancelled is None:
+        cancelled = set()
+    tasks = set(tasks)
+    tasks.discard(asyncio.current_task())
+    if not tasks:
+        return
+    timeout = max(0, deadline - asyncio.get_running_loop().time())
+    if limit is not None:
+        timeout = min(limit, timeout)
+    _done, pending = await asyncio.wait(tasks, timeout=timeout)
+    if pending:
+        logger.info("Останавливаем незавершённые задачи: %s", len(pending))
+        _cancel_shutdown_tasks(pending, cancelled)
+    if pending:
+        # Bound cleanup too: HTTP requests may otherwise outlive manage.sh's
+        # 35-second stop budget. Durable journals preserve unfinished effects.
+        _done, pending = await asyncio.wait(
+            pending, timeout=max(0, deadline + 10 - asyncio.get_running_loop().time()),
+        )
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    await asyncio.gather(*(task for task in tasks if task.done()), return_exceptions=True)
+
+
+async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None, cancelled=None):
+    """Drain older aiogram polling handlers within the shared shutdown budget."""
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + timeout
+    await _drain_shutdown_tasks(
+        getattr(dispatcher, "_handle_update_tasks", ()), logger, deadline=deadline, limit=timeout, cancelled=cancelled,
+    )
+
+
+async def _drain_shutdown_work(dispatcher, background, active_jobs, logger, *, deadline, handler_timeout=10):
+    cancelled = set()
+    _cancel_shutdown_tasks(background, cancelled)
+    loop = asyncio.get_running_loop()
+    cutoff = loop.call_at(deadline, _cancel_shutdown_tasks, active_jobs, cancelled)
+    try:
+        await asyncio.sleep(0)  # Let already submitted jobs enter the active set.
+        try:
+            await _drain_update_handlers(dispatcher, logger, timeout=handler_timeout,
+                                         deadline=deadline, cancelled=cancelled)
+        finally:
+            await asyncio.gather(
+                _drain_shutdown_tasks(background, logger, deadline=deadline, limit=0, cancelled=cancelled),
+                _drain_shutdown_tasks(active_jobs, logger, deadline=deadline, cancelled=cancelled),
+            )
+    finally:
+        cutoff.cancel()
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -3687,6 +3748,7 @@ async def _run_locked(args: CliArgs) -> None:
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None
+    dp = None
     scheduler = None
     max_resources = AsyncExitStack()
     max_delivery_task: asyncio.Task | None = None
@@ -3697,6 +3759,7 @@ async def _run_locked(args: CliArgs) -> None:
     commands_task: asyncio.Task | None = None
     pid_created = False
     active_jobs: set[asyncio.Task[None]] = set()
+    shutdown_started = False
     service_reminder_locks: dict[tuple[str, date], asyncio.Lock] = {}
     user_reminder_locks: dict[tuple[int, date], asyncio.Lock] = {}
 
@@ -4247,7 +4310,7 @@ async def _run_locked(args: CliArgs) -> None:
             def schedule_user_job_refresh() -> None:
                 if previous_registry_callback is not None:
                     previous_registry_callback()
-                if scheduler is None or not scheduler.running:
+                if shutdown_started or scheduler is None or not scheduler.running:
                     return
                 refresh_task = asyncio.create_task(
                     refresh_user_reminder_jobs(),
@@ -4296,6 +4359,34 @@ async def _run_locked(args: CliArgs) -> None:
 
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
+
+            async def retry_replacement_notices():
+                from .replacement import deliver_replacement_notices
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await deliver_replacement_notices(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить оповещения о заменах")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_replacement_notices, "interval", seconds=30,
+                              id="replacement-notices", max_instances=1, coalesce=True)
+
+            async def retry_poll_stops():
+                from .replacement import retry_replacement_poll_stops
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await retry_replacement_poll_stops(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить остановку опросов замены")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_poll_stops, "interval", seconds=30,
+                              id="replacement-poll-stops", max_instances=1, coalesce=True)
 
         try:
             _write_pid(pid_file)
@@ -4542,38 +4633,41 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
-        for background_task in (
+        # Bound work/cancellation to 20/30 seconds. Resource closure follows;
+        # backup close may still outlive manage.sh's external 35-second limit.
+        shutdown_deadline = asyncio.get_running_loop().time() + 20
+        shutdown_started = True
+        scheduler_paused = False
+        background_tasks = [task for task in (
             nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
             max_delivery_task, max_reminder_retry_task,
-        ):
-            if background_task is not None:
-                background_task.cancel()
-                await asyncio.gather(background_task, return_exceptions=True)
+        ) if task is not None]
         try:
             if scheduler is not None and scheduler.running:
-                scheduler.pause()
-                await asyncio.sleep(0)
-                if active_jobs:
-                    _done, pending = await asyncio.wait(
-                        tuple(active_jobs), timeout=30,
-                    )
-                    if pending:
-                        for task in pending:
-                            task.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                scheduler.shutdown(wait=False)
+                try:
+                    scheduler.pause()
+                    scheduler_paused = True
+                except Exception:
+                    debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
+            await _drain_shutdown_work(dp, background_tasks, active_jobs, debug_logger, deadline=shutdown_deadline)
         finally:
             try:
-                await max_resources.aclose()
-                if backup_manager is not None:
-                    await backup_manager.close()
+                if scheduler is not None and scheduler.running:
+                    if not scheduler_paused:
+                        scheduler.pause()
+                    scheduler.shutdown(wait=False)
             finally:
                 try:
-                    if bot is not None:
-                        await bot.session.close()
+                    await max_resources.aclose()
+                    if backup_manager is not None:
+                        await backup_manager.close()
                 finally:
-                    if pid_created:
-                        _remove_pid_if_owned(pid_file)
+                    try:
+                        if bot is not None:
+                            await bot.session.close()
+                    finally:
+                        if pid_created:
+                            _remove_pid_if_owned(pid_file)
 
 
 async def run(args: CliArgs) -> None:

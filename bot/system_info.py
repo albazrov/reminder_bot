@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import math
+import logging
 import os
 import platform
 import re
@@ -15,6 +16,8 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -209,6 +212,7 @@ class SystemInfo:
         try:
             registry.record_system_update(self.environment, self.host, installed_sha, installed_at)
         except (sqlite3.Error, OSError, ValueError):
+            logger.warning("Не удалось записать установленный релиз", exc_info=True)
             return False
         self._recorded = True
         return True
@@ -226,7 +230,7 @@ class SystemInfo:
                 for row in history:
                     row["release"] = registry.release_metadata(row.get("sha"), branch)
             except (sqlite3.Error, OSError):
-                pass
+                logger.warning("Не удалось прочитать историю релизов", exc_info=True)
         return {
             "environment": self.environment, "host": self.host,
             "operating_system": self.operating_system, "build_sha": self.build_sha,

@@ -2500,7 +2500,6 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 (str(os.getpid()), True),
             )
 
-    @NEEDS_PROC
     def test_shutdown_runs_once_after_polling_stops(self):
         from bot import app
 
@@ -2525,6 +2524,7 @@ class ReminderBotEntrypointTest(unittest.TestCase):
 
                 dispatcher.start_polling = AsyncMock(side_effect=start_polling)
                 with ExitStack() as stack:
+                    stack.enter_context(patch.object(app, "_current_process_starttime", return_value="test-start"))
                     stack.enter_context(
                         patch.object(
                             app,

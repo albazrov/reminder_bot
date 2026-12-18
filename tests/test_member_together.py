@@ -38,6 +38,47 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertEqual(r.member_together("sound", "A")["name"], "B")
         self.assertEqual(r.member_together("sound", "B")["name"], "A")
 
+    def test_aliases_share_pair_occupancy_change_and_removal(self):
+        r = self.registry
+        task = r.list_service_tasks("sound")[0]["name"]
+        r.bind_service_member(1001, "sound", "A2", 111, tasks=[task])
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        self.assertEqual(r.member_together("sound", "A2"), r.member_together("sound", "A"))
+        with self.assertRaises(ValueError):
+            r.set_member_together(1001, "kitchen", "D", "sound", "A2")
+        r.set_member_together(1001, "sound", "A2", "kitchen", "D")
+        self.assertIsNone(r.member_together("kitchen", "C"))
+        self.assertEqual(r.member_together("sound", "A")["name"], "D")
+        r.set_member_together(1001, "sound", "A")
+        self.assertIsNone(r.member_together("sound", "A2"))
+        self.assertIsNone(r.member_together("kitchen", "D"))
+
+    def test_rebound_alias_cannot_silently_remove_unconfirmed_second_pair(self):
+        r = self.registry
+        task = r.list_service_tasks("sound")[0]["name"]
+        r.bind_service_member(1001, "sound", "A2", 555, tasks=[task])
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        r.set_member_together(1001, "sound", "A2", "kitchen", "D")
+        expected = r.member_together("sound", "A")
+        r.bind_service_member(1001, "sound", "A2", 111, tasks=[task])
+        before = r.list_member_together("sound")
+        for peer, name in ((None, None), ("sound", "B")):
+            with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, "разные пары"):
+                r.set_member_together(1001, "sound", "A", peer, name, expected_peer=expected)
+            self.assertEqual(r.list_member_together("sound"), before)
+            self.assertEqual(r.member_together("kitchen", "D")["name"], "A2")
+
+    def test_peer_setting_restored_still_invalidates_revision(self):
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        task = r.list_service_tasks("kitchen")[0]["name"]
+        r.set_service_task_day(1001, "kitchen", task, 0)
+        before = r.together_revision("sound", "2027-01")
+        self.assertEqual(before, r.together_revision("sound", "2027-01"))
+        r.set_service_task_day(1001, "kitchen", task, 1)
+        r.set_service_task_day(1001, "kitchen", task, 0)
+        self.assertNotEqual(before, r.together_revision("sound", "2027-01"))
+
     def test_change_releases_previous_partner(self):
         r = self.registry
         r.set_member_together(1001, "sound", "A", "sound", "B")
@@ -246,7 +287,15 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         r.record_readiness_answer("poll-sound", 111, "member", "", ["2027-01-03"])
         before = r.list_readiness_answers(run["id"])
         with r._connection() as db:
-            db.execute("ALTER TABLE readiness_answers DROP COLUMN username_seen_at")
+            db.execute("CREATE TABLE readiness_answers_legacy ("
+                       "run_id INTEGER NOT NULL REFERENCES readiness_runs(id) ON DELETE CASCADE, "
+                       "telegram_id INTEGER NOT NULL CHECK(telegram_id>0), username TEXT NOT NULL DEFAULT '', "
+                       "full_name TEXT NOT NULL DEFAULT '', dates_json TEXT NOT NULL, answered_at TEXT NOT NULL, "
+                       "PRIMARY KEY(run_id,telegram_id))")
+            db.execute("INSERT INTO readiness_answers_legacy SELECT run_id, telegram_id, username, "
+                       "full_name, dates_json, answered_at FROM readiness_answers")
+            db.execute("DROP TABLE readiness_answers")
+            db.execute("ALTER TABLE readiness_answers_legacy RENAME TO readiness_answers")
         r.initialize(1001, -10001)
         self.assertEqual(r.list_readiness_answers(run["id"]), before)
         self.assertEqual(r.known_telegram_id("member"), 111)
@@ -461,6 +510,54 @@ class TogetherPlannerTest(unittest.TestCase):
         self.assertTrue(assigned_days(plans["S"], "A"))
         self.assertEqual(assigned_days(plans["S"], "A"), assigned_days(plans["S"], "B"))
         self.assertEqual(plans["S"].covered_required(), 4)
+
+    def test_pair_can_keep_primary_bundle_but_not_ordinary_double_assignment(self):
+        from bot.schedule_planner import PlanInput, Plan
+        from bot.member_together import coordinate
+        day = date(2027, 1, 3)
+        for bundled in (True, False):
+            with self.subTest(bundled=bundled):
+                data = PlanInput(dates=(day,), needed={"One": 1, "Two": 1, "Three": 1},
+                                 tasks={"A": frozenset({"One", "Two"}), "B": frozenset({"Three"}),
+                                        "C": frozenset({"Two"})},
+                                 free={p: frozenset({day}) for p in "ABC"},
+                                 bundles={"A": frozenset({"One", "Two"})} if bundled else {})
+                baseline = Plan({(day, "One"): ["A"], (day, "Two"): ["A" if bundled else "C"],
+                                 (day, "Three"): ["B"]}, data.needed)
+                result, failures = coordinate({"S": baseline}, {"S": data}, [(("S", "A"), ("S", "B"))])
+                self.assertEqual(failures, [])
+                self.assertEqual(result["S"].covered_required(), 3)
+                self.assertEqual(result["S"].slots[(day, "Two")], ["A" if bundled else "C"])
+
+    def test_pair_displaces_duty_holder_to_another_full_primary_role(self):
+        from bot.schedule_planner import PlanInput, Plan
+        from bot.member_together import coordinate, _valid
+        day = date(2027, 1, 3)
+        data = PlanInput(dates=(day,), needed={"Team": 1, "Lead": 1, "Duty": 1},
+                         extra={"Team": 1}, dependencies={"Duty": ("Team", "Lead")},
+                         tasks={"A": frozenset({"Team"}), "B": frozenset({"Team"}),
+                                "D": frozenset({"Team", "Lead", "Duty"}), "E": frozenset({"Lead"})},
+                         free={p: frozenset({day}) for p in "ABDE"})
+        baseline = Plan({(day, "Team"): ["D"], (day, "Lead"): ["E"], (day, "Duty"): ["D"]}, data.needed)
+        result, failures = coordinate({"S": baseline}, {"S": data}, [(("S", "A"), ("S", "B"))])
+        self.assertEqual(failures, [])
+        self.assertEqual(set(result["S"].slots[(day, "Team")]), {"A", "B"})
+        self.assertEqual(result["S"].slots[(day, "Lead")], ["D"])
+        self.assertEqual(result["S"].slots[(day, "Duty")], ["D"])
+        self.assertTrue(_valid(result["S"], data))
+
+    def test_frozen_peer_dates_override_changed_live_personal_day(self):
+        from bot.schedule_planner import Plan
+        from bot.member_together import coordinate, assigned_days
+        day = date(2027, 1, 3)
+        own = self.data({"A": [0], "B": [1]})
+        peer = self.data({"C": [0, 1]}, offsets={(day, "Task", "C"): date(2027, 1, 4)})
+        frozen = Plan({(day, "Task"): ["C"]}, peer.needed)
+        from bot.schedule_planner import build_plan
+        result, failures = coordinate({"S": build_plan(own), "T": build_plan(peer)},
+                                     {"S": own, "T": peer}, [(("S", "A"), ("T", "C"))], frozen={"T": frozen})
+        self.assertEqual(failures, [])
+        self.assertEqual(assigned_days(result["S"], "A"), {day})
 
     def test_optional_duty_anchors_survive_same_and_cross_service_pair_coordination(self):
         from bot.schedule_planner import Plan, PlanInput, build_plan

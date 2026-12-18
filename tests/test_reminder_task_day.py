@@ -276,6 +276,26 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn("сборка\n• A", changed[cursor])
         self.assertEqual(prepare(new), (changed, cursor, generation))
 
+    def test_cancellation_after_partial_grouped_correction_does_not_repeat_snapshot_lines(self):
+        reminder = self.reminder(None)
+        key = reminder, SUNDAY.isoformat(), -9001
+        def prepare(parts, cancellation=False):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=SUNDAY, ordinary_only=False,
+                grouped_text=True, cancellation=cancellation)
+        _, _, generation = prepare(["Team\n• A", "Pending"])
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+        corrected, cursor, generation = prepare(["Team\n• B", "x" * 5000])
+        self.assertGreater(len(corrected), cursor + 1)
+        self.registry.advance_max_group_reminder(*key, cursor, generation=generation, complete=False)
+        cancelled, cursor, generation = prepare([], True)
+        self.assertEqual(len(cancelled[cursor:]), 1)
+        self.assertIn("отменены", cancelled[cursor])
+        self.assertNotIn("Актуальный текст", cancelled[cursor])
+        self.assertNotIn("Team", cancelled[cursor])
+        self.registry.advance_max_group_reminder(*key, cursor, generation=generation, complete=True, cancellation=True)
+        self.assertFalse(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
+
     def test_transient_ack_failure_retries_database_without_reposting(self):
         import sqlite3
         from tests.test_max_api import mock_max
@@ -870,7 +890,7 @@ class TaskDayProcessingTest(unittest.TestCase):
         bot.send_message.assert_not_called()
         session.request.assert_called_once()
         text = session.request.call_args.kwargs["json"]["text"]
-        self.assertIn("Больше не актуально:\nAccepted message", text)
+        self.assertIn("ранее отправленные части этого напоминания отменены", text)
         self.assertNotIn("Pending message", text)
         self.assertNotIn("Продолжайте диалог", text)
         self.assertFalse(self.registry.pending_max_group_reminders())

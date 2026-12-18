@@ -174,6 +174,11 @@ Deployed environments:
   («ЗВУК › 📅 График › Замены»); «back» is named and behaves the same
   everywhere; same-meaning buttons have the same label; ≤ 6 buttons per screen
   without paging, 2–3 per row; dangerous actions in a separate bottom row.
+- The user-approved member-card sketch (16.12.2026) is an explicit exception:
+  keep its nine buttons and the Together viewer row
+  `[Изменить участника] [Удалить связь]`; deletion still needs its separate
+  confirmation. Do not redesign those approved screens to satisfy the generic
+  button-count/danger-row guidance above.
 - Check `UI_SKETCHES.md` (and `UI_SKETCHES_V2.md` once approved) and update
   the sketches and `docs/ADMIN_GUIDE.md` / `docs/VOLUNTEER_GUIDE.md` in the
   same PR.
