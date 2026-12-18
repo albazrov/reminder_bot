@@ -974,6 +974,35 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(bot.stop_poll.await_count, 2)
         self.assertEqual(self.r.pending_replacement_poll_stops(), [])
 
+    def test_closed_poll_claim_preserves_stop_ack_and_failed_retry(self):
+        from bot.replacement import stop_pending_replacement_poll, retry_replacement_poll_stops
+        for guarded in (False, True):
+            for failed in (False, True):
+                with self.subTest(guarded=guarded, failed=failed):
+                    poll_id = f"closed-{guarded}-{failed}"
+                    bot = fake_bot()
+                    call = self._guarded_poll_call(bot, name=poll_id)
+                    if not guarded:
+                        call.close()
+                    self.assertTrue(self.r.close_replacement_poll(poll_id))
+                    if failed:
+                        bot.stop_poll.side_effect = RuntimeError("temporary error")
+                    asyncio.run(stop_pending_replacement_poll(bot, self.r, poll_id, logging.getLogger("test")))
+                    if guarded:
+                        with patch("bot.replacement.refresh_admin_reports", new=AsyncMock()):
+                            self.assertTrue(asyncio.run(call))
+                    else:
+                        self.assertTrue(self.r.claim_replacement_request(poll_id))
+                    pending = self.r.pending_replacement_poll_stops(poll_id=poll_id)
+                    self.assertEqual(len(pending), int(failed))
+                    attempts = 1 + int(guarded and failed)
+                    self.assertEqual(bot.stop_poll.await_count, attempts)
+                    bot.stop_poll.side_effect = None
+                    with patch("bot.service_registry._utc_now", return_value="2099-01-01T00:00:00+00:00"):
+                        asyncio.run(retry_replacement_poll_stops(bot, self.r, logging.getLogger("test")))
+                    self.assertEqual(bot.stop_poll.await_count, attempts + int(failed))
+                    self.assertEqual(self.r.pending_replacement_poll_stops(poll_id=poll_id), [])
+
     def test_poll_stop_ack_failure_does_not_report_committed_assignment_as_failed(self):
         import sqlite3
         bot = fake_bot()
@@ -1080,16 +1109,31 @@ class TogetherApprovalTest(unittest.TestCase):
                     job_cancelled.set()
                     await release.wait()
             h, j = asyncio.create_task(handler()), asyncio.create_task(job())
-            task = asyncio.create_task(_drain_shutdown_work(
-                SimpleNamespace(_handle_update_tasks={h}), [], {j}, logging.getLogger("test"),
-                deadline=asyncio.get_running_loop().time() + 0.05, handler_timeout=0.01))
-            try:
-                await asyncio.wait_for(job_cancelled.wait(), 2)
-                self.assertTrue(cleaning.is_set())
-                self.assertFalse(task.done())
-            finally:
-                release.set()
-                await asyncio.wait_for(task, 2)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 100
+            call_at = loop.call_at
+            cutoff = []
+            def hold_cutoff(when, callback, *args, **kwargs):
+                if when == deadline:
+                    cutoff.append((callback, args))
+                    return Mock()
+                return call_at(when, callback, *args, **kwargs)
+            with patch.object(loop, "call_at", side_effect=hold_cutoff):
+                task = asyncio.create_task(_drain_shutdown_work(
+                    SimpleNamespace(_handle_update_tasks={h}), [], {j}, logging.getLogger("test"),
+                    deadline=deadline, handler_timeout=0.01))
+                try:
+                    await asyncio.wait_for(cleaning.wait(), 2)
+                    self.assertFalse(job_cancelled.is_set())
+                    self.assertFalse(j.cancelling())
+                    self.assertEqual(len(cutoff), 1)
+                    callback, args = cutoff[0]
+                    callback(*args)
+                    await asyncio.wait_for(job_cancelled.wait(), 2)
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                    await asyncio.wait_for(task, 2)
         asyncio.run(run())
 
     def test_bot_topic_reset_preserves_general_retry_and_not_admin_rebindings(self):

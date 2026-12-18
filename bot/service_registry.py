@@ -4354,13 +4354,13 @@ class ServiceRegistry:
     def claim_replacement_request(self, poll_id: str, *, notices=()) -> bool:
         """Отмечает запрос выполненным; False — замену уже назначили."""
         with self._connection(notify=False) as connection:
+            self._retain_replacement_poll_stop(connection, poll_id)
             cursor = connection.execute(
                 "UPDATE replacement_polls SET filled = 1, status = 'closed' "
                 "WHERE poll_id = ? AND filled = 0",
                 (poll_id,),
             )
             if cursor.rowcount:
-                self._retain_replacement_poll_stop(connection, poll_id)
                 self._record_replacement_notices(connection, notices)
         return cursor.rowcount > 0
 
@@ -4440,21 +4440,23 @@ class ServiceRegistry:
     def close_replacement_poll(self, poll_id: str) -> bool:
         """True — опрос закрыт этим вызовом (защита от двойного итога)."""
         with self._connection() as connection:
+            self._retain_replacement_poll_stop(connection, poll_id)
             cursor = connection.execute(
                 "UPDATE replacement_polls SET status = 'closed' "
                 "WHERE poll_id = ? AND status = 'open'",
                 (poll_id,),
             )
-            if cursor.rowcount:
-                self._retain_replacement_poll_stop(connection, poll_id)
         return cursor.rowcount > 0
 
     @staticmethod
     def _retain_replacement_poll_stop(connection, poll_id):
+        # Called before the open -> closed transition in the same transaction.
+        # A later claim must not recreate an already acknowledged stop.
         connection.execute(
             "INSERT OR IGNORE INTO pending_replacement_poll_stops (poll_id, chat_id, message_id) "
             "SELECT poll_id, chat_id, message_id FROM replacement_polls "
-            "WHERE poll_id=? AND message_id > 0 AND chat_id <> 0", (poll_id,),
+            "WHERE poll_id=? AND status='open' AND filled=0 "
+            "AND message_id > 0 AND chat_id <> 0", (poll_id,),
         )
 
     def pending_replacement_poll_stops(self, *, poll_id=None, due_only=False):
@@ -4890,13 +4892,13 @@ class ServiceRegistry:
             if claim_request:
                 if request_id is None:
                     raise ValueError("Не указан запрос замены")
+                self._retain_replacement_poll_stop(connection, request_id)
                 claimed = connection.execute(
                     "UPDATE replacement_polls SET filled=1, status='closed' "
                     "WHERE poll_id=? AND filled=0", (request_id,),
                 )
                 if not claimed.rowcount:
                     return False
-                self._retain_replacement_poll_stop(connection, request_id)
             max_source = None
             if on_max_error is not None and source_sunday in matching:
                 try:
