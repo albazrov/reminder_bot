@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from functools import wraps
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
 from io import BytesIO
@@ -2993,10 +2994,10 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     )
 
 
-async def _remove_pending_publications(bot, registry, service_id, month, logger):
+async def _remove_publication_references(bot, registry, service_id, references, logger):
     """Retry only recorded unapproved fragments; never touch approved references."""
     remaining = []
-    for reference in registry.list_schedule_cleanup(service_id, month=month):
+    for reference in references:
         chat, message_id = reference["chat_id"], reference["message_id"]
         try:
             await bot.delete_message(chat, message_id)
@@ -3020,6 +3021,33 @@ async def _remove_pending_publications(bot, registry, service_id, month, logger)
         )
 
 
+async def _remove_pending_publications(bot, registry, service_id, month, logger):
+    await _remove_publication_references(
+        bot, registry, service_id, registry.list_schedule_cleanup(service_id, month=month), logger,
+    )
+
+
+_publication_serializers = {}
+
+
+def _serialize_publications(function):
+    @wraps(function)
+    async def serialized(bot, registry, service, plan, *args, **kwargs):
+        # An active attempt's journal must not be mistaken for crash recovery.
+        key = (asyncio.get_running_loop(), str(registry.path.resolve()), service["id"], plan["month"])
+        state = _publication_serializers.setdefault(key, {"lock": asyncio.Lock(), "users": 0})
+        state["users"] += 1
+        try:
+            async with state["lock"]:
+                return await function(bot, registry, service, plan, *args, **kwargs)
+        finally:
+            state["users"] -= 1
+            if not state["users"]:
+                _publication_serializers.pop(key, None)
+    return serialized
+
+
+@_serialize_publications
 async def publish(
     bot, registry, service: dict, plan: dict, actor_id: int,
     logger: logging.Logger, text_limit: int, *,
@@ -3149,17 +3177,19 @@ async def publish(
         edited_message = True
 
     async def cleanup_new_messages():
-        # Persist every known ID before any cleanup await, including cancellation.
         references = [message.message_id for message in sent]
         if not references:
             return
         try:
             registry.retain_schedule_cleanup(service["id"], plan["month"], chat_id, references)
-        except Exception as exc:
+        except Exception:
             logger.exception("Не сохранены ссылки очистки графика %s/%s: %s", service["id"], chat_id, references)
-            raise PublishedNotSaved(
-                f"Не сохранены ссылки очистки {chat_id}/{references}", cleanup_pending=True,
-            ) from exc
+            # SQLite failure must not prevent best-effort Telegram deletion.
+            await _remove_publication_references(bot, registry, service["id"], [
+                {"month": plan["month"], "chat_id": chat_id, "message_id": message_id}
+                for message_id in references
+            ], logger)
+            return
         await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
 
     async def undo_rejected_publication():
@@ -3177,6 +3207,8 @@ async def publish(
             send, chat, body, service, registry=registry, logger=logger, **kwargs,
         )
         sent.append(message)
+        # No await between receiving an ID and retaining it for crash recovery.
+        registry.retain_schedule_cleanup(service["id"], plan["month"], chat, [message.message_id])
         return message
 
     telegram_failed = False

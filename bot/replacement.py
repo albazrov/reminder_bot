@@ -446,6 +446,7 @@ async def assign_replacement(
         substitute.get("telegram_id"), substitute.get("username") or "",
         source, actor_id, expect_current=expect_current, request_id=request_id,
         on_max_error=max_errors.append, on_max_queued=max_messages.append,
+        confirm_substitute=True,
         **({"expected_together": expected_together} if expected_together is not None else {}),
         **({"claim_request": True} if claim_request else {}),
     ):
@@ -514,14 +515,6 @@ async def _announce_replacement(
 ) -> list[str]:
     """Оповещения о замене; возвращает, кому доставить не удалось."""
     event_iso = event_date.isoformat()
-    if substitute.get("telegram_id"):
-        try:
-            registry.set_confirmation(
-                service["id"], event_iso, task, substitute["telegram_id"],
-                "confirmed",
-            )
-        except (PermissionError, ValueError):
-            pass
     date_text = f"{event_date:%d.%m.%Y}"
     old_contact = registry.get_responsible_contact(
         service["id"], task, old_name,

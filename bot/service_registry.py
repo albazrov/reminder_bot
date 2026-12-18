@@ -4671,6 +4671,7 @@ class ServiceRegistry:
         on_max_queued: Callable[[int], None] | None = None,
         expected_together: dict | None = None,
         claim_request: bool = False,
+        confirm_substitute: bool = False,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4842,6 +4843,12 @@ class ServiceRegistry:
                         actor, now,
                     ),
                 )
+            if confirm_substitute and telegram_id is not None:
+                try:
+                    self.set_confirmation(service_id, event_date, task, telegram_id, "confirmed",
+                                          connection=connection)
+                except (PermissionError, ValueError):
+                    pass  # A volunteer outside the roster has no personal confirmation.
             if max_source is not None and not same_assignment:
                 # Снимок MAX читает весь месяц. Ошибка на другой неделе
                 # не должна откатывать назначение или его привязку.
@@ -9822,6 +9829,8 @@ class ServiceRegistry:
                 preparation_failed_chat=max_preparation_failed_chat,
                 telegram_signature=telegram_signature,
             )
+            self._consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids,
+                                           additional_publication)
             self._audit(
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},
@@ -9830,6 +9839,17 @@ class ServiceRegistry:
         if not queued_max:
             result["max_queue_failed"] = True
         return result
+
+    @staticmethod
+    def _consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids, additional):
+        references = [(chat_id, message_ids or [])]
+        if additional:
+            references.append((additional.get("chat_id"), additional.get("message_ids") or []))
+        for chat, ids in references:
+            connection.executemany(
+                "DELETE FROM pending_schedule_cleanup WHERE service_id=? AND month=? AND chat_id=? AND message_id=?",
+                [(service_id, month, chat, message_id) for message_id in ids],
+            )
 
     def retain_schedule_cleanup(self, service_id: str, month: str, chat_id: int,
                                 message_ids: Sequence[int]) -> None:
@@ -9919,6 +9939,8 @@ class ServiceRegistry:
                      telegram_signature, json.dumps(baseline, ensure_ascii=False),
                      plan["updated_at"], service_id, plan["month"]),
                 )
+                self._consume_schedule_cleanup(connection, service_id, plan["month"], chat_id,
+                                               message_ids, additional_publication)
                 self._audit(connection, actor_id, "schedule_plan_published", service_id,
                             {"month": plan["month"]})
         if self.on_change is not None:

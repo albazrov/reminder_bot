@@ -591,6 +591,7 @@ class TogetherApprovalTest(unittest.TestCase):
         async def run():
             entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
             async def stop(*args, **kwargs):
+                self.assertEqual(self.r.get_confirmation("sound", "2027-01-03", self.tasks["sound"], 333), "confirmed")
                 entered.set()
                 await release.wait()
                 stopped.set()
@@ -608,6 +609,146 @@ class TogetherApprovalTest(unittest.TestCase):
             self.assertTrue(task.cancelled())
         asyncio.run(run())
 
+    def test_shutdown_handler_and_jobs_share_one_deadline(self):
+        from bot.app import _drain_shutdown_tasks, _drain_update_handlers
+        for cleanup in (0, 10):
+            with self.subTest(cleanup=cleanup):
+                async def run():
+                    loop = asyncio.get_running_loop()
+                    start, elapsed, waits = loop.time(), [0], []
+                    async def worker(extra=0):
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            elapsed[0] += extra
+                    async def wait(tasks, *, timeout):
+                        waits.append(timeout)
+                        elapsed[0] += timeout
+                        await asyncio.sleep(0)
+                        return set(), set(tasks)
+                    with patch.object(loop, "time", side_effect=lambda: start + elapsed[0]), \
+                            patch("bot.app.asyncio.wait", side_effect=wait):
+                        deadline = loop.time() + 20
+                        handler = asyncio.create_task(worker(cleanup))
+                        await _drain_update_handlers(SimpleNamespace(_handle_update_tasks={handler}),
+                                                     logging.getLogger("test"), deadline=deadline)
+                        job = asyncio.create_task(worker())
+                        await _drain_shutdown_tasks({job}, logging.getLogger("test"), deadline=deadline)
+                    self.assertEqual(waits, [10, 10 - cleanup])
+                    self.assertEqual(elapsed[0], 20)
+                asyncio.run(run())
+
+    def test_confirmation_failure_rolls_back_replacement_and_poll_claim(self):
+        import sqlite3
+        bot = fake_bot()
+        call = self._guarded_poll_call(bot)
+        with patch.object(self.r, "set_confirmation", side_effect=sqlite3.OperationalError("confirmation failed")), \
+                self.assertRaises(sqlite3.OperationalError):
+            asyncio.run(call)
+        self.assertFalse(self.r.get_replacement_poll("cleanup")["filled"])
+        self.assertEqual(self.r.get_replacement_poll("cleanup")["status"], "open")
+        self.assertEqual(self.r.list_replacements("sound", "2027-01-03"), [])
+        bot.stop_poll.assert_not_awaited()
+
+    def test_cleanup_journal_is_consumed_atomically_by_approval_and_publication(self):
+        plan = self.save("sound", "2027-01-03")
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        def approve():
+            return self.r.approve_schedule_plan(1001, "sound", "2027-01", plan["slots"],
+                                                chat_id=-100555, message_id=55)
+        with patch.object(self.r, "_audit", side_effect=RuntimeError("transaction failed")), self.assertRaises(RuntimeError):
+            approve()
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+        self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
+        plan = approve()
+        self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [56, 57])
+        def publish():
+            return self.r.save_schedule_publication(1001, "sound", plan, chat_id=-100555,
+                                                   message_ids=[56], thread_id=None, target_thread_id=None,
+                                                   baseline=schedule_plan.published_baseline(plan),
+                                                   additional_publication={"format": "png", "chat_id": -100555,
+                                                                           "message_ids": [57]})
+        with patch.object(self.r, "_audit", side_effect=RuntimeError("transaction failed")), self.assertRaises(RuntimeError):
+            publish()
+        self.assertEqual([r["message_id"] for r in self.r.list_schedule_cleanup("sound")], [56, 57])
+        self.assertEqual(self.r.get_schedule_plan("sound", "2027-01")["message_ids"], [55])
+        publish()
+        self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+
+    def test_both_approval_write_failures_leave_sent_ids_for_recovery(self):
+        import sqlite3
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        with patch.object(self.r, "approve_schedule_plan", side_effect=sqlite3.OperationalError("write failed")), \
+                self.assertRaises(schedule_plan.PublishedNotSaved):
+            asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                               logging.getLogger("test"), 4096, expected_together=check.revisions))
+        self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 11)
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+        bot.delete_message.assert_not_awaited()
+
+    def test_retention_failure_still_deletes_known_messages(self):
+        import sqlite3
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                plan = self.save("sound", "2027-01-03")
+                self.save("kitchen", "2027-01-03", approved=True)
+                check = together_approval.check_plan(self.r, plan)
+                self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+                bot = fake_bot()
+                async def sent(*args, **kwargs):
+                    if rejected:
+                        self.save("kitchen", "2027-01-10", approved=True)
+                    return SimpleNamespace(message_id=55)
+                bot.send_message.side_effect = sent
+                retain, calls = self.r.retain_schedule_cleanup, []
+                def failing(*args, **kwargs):
+                    calls.append(True)
+                    if rejected and len(calls) == 1:
+                        return retain(*args, **kwargs)
+                    raise sqlite3.OperationalError("cannot retain")
+                with patch.object(self.r, "retain_schedule_cleanup", side_effect=failing), \
+                        self.assertRaises(StaleTogetherConfirmation if rejected else sqlite3.OperationalError):
+                    asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
+                                                       logging.getLogger("test"), 4096, expected_together=check.revisions))
+                bot.delete_message.assert_awaited_once_with(-100555, 55)
+                self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+
+    def test_concurrent_publication_does_not_clean_an_active_attempt(self):
+        plan = self.save("sound", "2027-01-03")
+        check = together_approval.check_plan(self.r, plan)
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        async def run():
+            first, second = fake_bot(), fake_bot()
+            entered, release, calls = asyncio.Event(), asyncio.Event(), []
+            async def sent(*args, **kwargs):
+                calls.append(True)
+                if len(calls) > 1:
+                    entered.set()
+                    await release.wait()
+                    raise RuntimeError("partial send")
+                return SimpleNamespace(message_id=55)
+            first.send_message.side_effect = sent
+            second.send_message.return_value = SimpleNamespace(message_id=99)
+            task = asyncio.create_task(schedule_plan.publish(first, self.r, self.r.get_service("sound"), plan,
+                                       1001, logging.getLogger("test"), 60, expected_together=check.revisions))
+            await asyncio.wait_for(entered.wait(), 2)
+            reopened = ServiceRegistry(self.r.path)
+            other = asyncio.create_task(schedule_plan.publish(second, reopened, reopened.get_service("sound"), plan,
+                                        1001, logging.getLogger("test"), 4096, expected_together=check.revisions))
+            await asyncio.sleep(0.01)
+            second.delete_message.assert_not_awaited()
+            second.send_message.assert_not_awaited()
+            release.set()
+            results = await asyncio.gather(task, other, return_exceptions=True)
+            self.assertIsInstance(results[0], RuntimeError)
+            self.assertIsInstance(results[1], dict)
+            self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+        asyncio.run(run())
+
     def test_partial_send_failed_cleanup_is_durable_and_retried_before_new_send(self):
         from itertools import count
         plan = self.save("sound", "2027-01-03")
@@ -618,6 +759,7 @@ class TogetherApprovalTest(unittest.TestCase):
         async def partial(*args, **kwargs):
             calls.append(True)
             if len(calls) > 1:
+                self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
                 raise RuntimeError("second part failed")
             return SimpleNamespace(message_id=55)
         bot.send_message.side_effect = partial

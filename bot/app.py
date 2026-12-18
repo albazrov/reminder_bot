@@ -3635,23 +3635,30 @@ async def _process_upcoming_sunday(
         raise
 
 
-async def _drain_update_handlers(dispatcher, logger, *, timeout=10):
-    """Keep the bot session alive until updates finish their commit cleanup.
-
-    Also supports aiogram releases used on Python 3.10, whose start_polling
-    has no tasks_shutdown_timeout parameter.
-    """
-    tasks = set(getattr(dispatcher, "_handle_update_tasks", ()))
+async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None):
+    tasks = set(tasks)
     tasks.discard(asyncio.current_task())
     if not tasks:
         return
+    timeout = max(0, deadline - asyncio.get_running_loop().time())
+    if limit is not None:
+        timeout = min(limit, timeout)
     _done, pending = await asyncio.wait(tasks, timeout=timeout)
     if pending:
-        logger.info("Останавливаем незавершённые обработчики: %s", len(pending))
+        logger.info("Останавливаем незавершённые задачи: %s", len(pending))
         for task in pending:
             task.cancel()
-    # Guarded replacements finish their bounded poll stop on cancellation.
+    # Critical commit cleanup is awaited even when its update is cancelled.
     await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None):
+    """Drain older aiogram polling handlers within the shared shutdown budget."""
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + timeout
+    await _drain_shutdown_tasks(
+        getattr(dispatcher, "_handle_update_tasks", ()), logger, deadline=deadline, limit=timeout,
+    )
 
 
 async def _run_locked(args: CliArgs) -> None:
@@ -4562,6 +4569,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
+        # manage.sh allows 35 seconds. Reserve 15 for cancellation/resource cleanup.
+        shutdown_deadline = asyncio.get_running_loop().time() + 20
         scheduler_paused = False
         try:
             if scheduler is not None and scheduler.running:
@@ -4570,7 +4579,7 @@ async def _run_locked(args: CliArgs) -> None:
                     scheduler_paused = True
                 except Exception:
                     debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
-            await _drain_update_handlers(dp, debug_logger)
+            await _drain_update_handlers(dp, debug_logger, deadline=shutdown_deadline)
         finally:
             for background_task in (
                 nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
@@ -4584,14 +4593,7 @@ async def _run_locked(args: CliArgs) -> None:
                     if not scheduler_paused:
                         scheduler.pause()
                     await asyncio.sleep(0)
-                    if active_jobs:
-                        _done, pending = await asyncio.wait(
-                            tuple(active_jobs), timeout=30,
-                        )
-                        if pending:
-                            for task in pending:
-                                task.cancel()
-                            await asyncio.gather(*pending, return_exceptions=True)
+                    await _drain_shutdown_tasks(active_jobs, debug_logger, deadline=shutdown_deadline)
                     scheduler.shutdown(wait=False)
             finally:
                 try:
