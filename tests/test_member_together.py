@@ -60,7 +60,9 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         r.set_member_together(1001, "sound", "A", "kitchen", "C")
         r.set_member_together(1001, "sound", "A2", "kitchen", "D")
         expected = r.member_together("sound", "A")
-        r.bind_service_member(1001, "sound", "A2", 111, tasks=[task])
+        # A legacy binding could merge aliases that already had different partners.
+        with r._connection() as db:
+            db.execute("UPDATE service_members SET telegram_id=111 WHERE service_id='sound' AND name='A2'")
         before = r.list_member_together("sound")
         for peer, name in ((None, None), ("sound", "B")):
             with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, "разные пары"):
@@ -71,6 +73,40 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         for service, name in (("sound", "A"), ("sound", "A2"), ("kitchen", "C"), ("kitchen", "D")):
             with self.subTest(service=service, name=name), self.assertRaisesRegex(ValueError, "разные пары"):
                 r.member_together(service, name)
+
+        r.bind_service_member(1001, "sound", "A2", 555, tasks=[task])
+        for name, peer in (("A", "C"), ("A2", "D")):
+            self.assertEqual(r.member_together("sound", name)["name"], peer)
+            self.assertEqual(r.member_together("kitchen", peer)["name"], name)
+
+    def test_conflicting_bind_keeps_both_pairs_and_task_contacts(self):
+        r = self.registry
+        task = r.list_service_tasks("sound")[0]["name"]
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        r.set_member_together(1001, "sound", "B", "kitchen", "D")
+        before = r.list_responsible_contacts(1001, "sound")
+        self.assertEqual({(item["name"], item["telegram_id"]) for item in before}, {("A", 111), ("B", 222)})
+        for method in ("bind_service_member", "set_responsible_contact"):
+            with self.subTest(method=method):
+                with self.assertRaisesRegex(ValueError, "разные пары"):
+                    if method == "bind_service_member":
+                        r.bind_service_member(1001, "sound", "B", 111, tasks=[task])
+                    else:
+                        r.set_responsible_contact(1001, "sound", task, "B", 111)
+                self.assertEqual(r.list_responsible_contacts(1001, "sound"), before)
+                self.assertEqual({p["name"]: p["telegram_id"] for p in r.list_service_members("sound")},
+                                 {"A": 111, "B": 222})
+                for name, peer in (("A", "C"), ("B", "D")):
+                    self.assertEqual(r.member_together("sound", name)["name"], peer)
+                    self.assertEqual(r.member_together("kitchen", peer)["name"], name)
+
+    def test_unpaired_alias_can_join_an_identity_with_one_pair(self):
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        r.bind_service_member(1001, "sound", "A2", 111)
+        r.set_responsible_contact(1001, "sound", "другая задача", "A3", 111)
+        for alias in ("A2", "A3"):
+            self.assertEqual(r.member_together("sound", alias), {"service_id": "kitchen", "name": "C"})
 
     def test_rebinding_pair_to_one_account_is_reported_at_both_ends(self):
         r = self.registry

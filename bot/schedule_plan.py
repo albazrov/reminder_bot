@@ -3336,6 +3336,8 @@ async def publish(
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
     if rollback_failure is not None and current_service.get("max_chat_id") != max_chat_id:
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
+    if max_chat_id and not approved_only:
+        registry.check_schedule_draft(registry.get_schedule_plan(service["id"], plan["month"]), plan)
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -3404,6 +3406,9 @@ async def publish(
             raise
 
     telegram_sent = send_telegram and not telegram_failed
+    # A MAX-only approval has no new Telegram post to reconcile. The draft
+    # must still match at commit, even without any cross-service pairs.
+    expected_draft = plan if max_chat_id and not approved_only and not telegram_sent else None
     primary = publications.get(mode) if telegram_sent else old_publications.get(plan.get("publication_format"))
     primary = primary or {}
     message_ids = primary.get("message_ids", [])
@@ -3453,6 +3458,7 @@ async def publish(
                     max_publication=max_publication,
                     max_preparation_failed_chat=max_chat_id if max_failed else None,
                     telegram_signature=telegram_signature,
+                    expected_draft=expected_draft,
                 )
                 break
             result = registry.approve_schedule_plan(
@@ -3474,8 +3480,11 @@ async def publish(
                 # Explicit publication can still recover an edited post that was removed.
                 telegram_signature=telegram_signature if telegram_sent else None,
                 expected_together=expected_together,
+                expected_draft=expected_draft,
             )
             break
+        except StaleDraftRefresh:
+            raise
         except StaleTogetherConfirmation:
             if rollback_failure is not None:
                 raise rollback_failure

@@ -960,6 +960,7 @@ class ServiceRegistry:
                     assignments_json TEXT NOT NULL,
                     source_sunday TEXT,
                     shared_ordinary INTEGER NOT NULL DEFAULT 0,
+                    approved_ordinary INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (service_id, event_date, admin_id)
                 );
@@ -1320,6 +1321,7 @@ class ServiceRegistry:
                 ("schedule_plans", "target_thread_id", "INTEGER"),
                 ("admin_report_messages", "source_sunday", "TEXT"),
                 ("admin_report_messages", "shared_ordinary", "INTEGER NOT NULL DEFAULT 0"),
+                ("admin_report_messages", "approved_ordinary", "INTEGER NOT NULL DEFAULT 0"),
                 ("service_members", "tasks_manual",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "poll_stopped", "INTEGER NOT NULL DEFAULT 0"),
@@ -4208,6 +4210,7 @@ class ServiceRegistry:
         *,
         source_sunday: str | None = None,
         shared_ordinary: bool = False,
+        approved_ordinary: bool = False,
     ) -> None:
         if source_sunday is not None:
             source_sunday = self._event_note_sunday(source_sunday)
@@ -4226,13 +4229,14 @@ class ServiceRegistry:
                 """
                 INSERT INTO admin_report_messages (
                     service_id, event_date, admin_id, message_id,
-                    assignments_json, source_sunday, shared_ordinary, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    assignments_json, source_sunday, shared_ordinary, approved_ordinary, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service_id, event_date, admin_id) DO UPDATE SET
                     message_id = excluded.message_id,
                     assignments_json = excluded.assignments_json,
                     source_sunday = excluded.source_sunday,
                     shared_ordinary = excluded.shared_ordinary,
+                    approved_ordinary = excluded.approved_ordinary,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -4240,6 +4244,7 @@ class ServiceRegistry:
                     json.dumps(assignments, ensure_ascii=False, sort_keys=True),
                     source_sunday,
                     int(shared_ordinary),
+                    int(approved_ordinary),
                     updated_at,
                 ),
             )
@@ -4256,10 +4261,12 @@ class ServiceRegistry:
 
     def list_admin_reports(
         self, service_id: str, event_date: str, *, include_updated_at: bool = False,
+        include_provenance: bool = False,
     ) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary, updated_at "
+                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary, "
+                "approved_ordinary, updated_at "
                 "FROM admin_report_messages "
                 "WHERE service_id = ? AND event_date = ? ORDER BY admin_id",
                 (service_id, event_date),
@@ -4270,6 +4277,7 @@ class ServiceRegistry:
                 "message_id": row["message_id"],
                 "assignments": json.loads(row["assignments_json"]),
                 **({"updated_at": row["updated_at"]} if include_updated_at else {}),
+                **({"approved_ordinary": bool(row["approved_ordinary"])} if include_provenance else {}),
                 **({"source_sunday": row["source_sunday"]}
                    if row["source_sunday"] is not None else {}),
                 **({"shared_ordinary": True} if row["shared_ordinary"] else {}),
@@ -6530,6 +6538,25 @@ class ServiceRegistry:
                 (service_id, *sorted(removed_ids)),
             )
 
+    def _check_binding_pairs(self, connection, service_id: str, telegram_id: int) -> None:
+        # Inspect the resulting aliases in the binding transaction. Moving a
+        # name away from a legacy conflict must remain possible.
+        peers = {
+            (row["peer_service_id"], self._member_aliases(
+                connection, row["peer_service_id"], row["peer_name"],
+            )[0])
+            for row in connection.execute(
+                "SELECT p.peer_service_id, p.peer_name FROM member_together p "
+                "JOIN service_members m ON m.service_id=p.service_id AND m.name=p.name "
+                "WHERE m.service_id=? AND m.telegram_id=?", (service_id, telegram_id),
+            )
+        }
+        if len(peers) > 1:
+            raise ValueError(
+                "У записей одного Telegram-аккаунта настроены разные пары. "
+                "Сначала проверьте привязки Telegram этих записей в составе."
+            )
+
     def set_responsible_contact(
         self,
         actor_id: int,
@@ -6551,6 +6578,7 @@ class ServiceRegistry:
         if not task or not name:
             raise ValueError("Название задачи и имя ответственного обязательны")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             other_tasks = [
@@ -6561,11 +6589,6 @@ class ServiceRegistry:
                     (service_id, name, task),
                 )
             ]
-            for contact_task in (task, *other_tasks):
-                self._write_contact(
-                    connection, actor_id, service_id, contact_task, name,
-                    telegram_id, username.strip().lstrip("@"),
-                )
             connection.execute(
                 """
                 INSERT INTO service_members (
@@ -6582,6 +6605,12 @@ class ServiceRegistry:
                     username.strip().lstrip("@"), _utc_now(),
                 ),
             )
+            self._check_binding_pairs(connection, service_id, telegram_id)
+            for contact_task in (task, *other_tasks):
+                self._write_contact(
+                    connection, actor_id, service_id, contact_task, name,
+                    telegram_id, username.strip().lstrip("@"),
+                )
             self._clear_member_exclusion(connection, service_id, name)
             self._drop_username_binding(connection, service_id, name)
             self._cleanup_unbound_user_data(connection, service_id)
@@ -6802,6 +6831,7 @@ class ServiceRegistry:
             raise ValueError("Имя участника обязательно.")
         username = username.strip().lstrip("@")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
@@ -6851,6 +6881,7 @@ class ServiceRegistry:
                     ),
                 )
                 roster_tasks = json.loads(member["tasks_json"])
+            self._check_binding_pairs(connection, service_id, telegram_id)
             bound_tasks = [
                 row["task"]
                 for row in connection.execute(
@@ -9926,6 +9957,16 @@ class ServiceRegistry:
             previous["additional_publication"] = json.loads(row["additional_publication_json"])
         return previous
 
+    @staticmethod
+    def check_schedule_draft(current: dict | None, expected_draft: dict | None) -> None:
+        # Compare the draft itself even on a clock tie. A failed Telegram
+        # edit can independently change publication_stale during this attempt.
+        if expected_draft is not None and (current is None or any(
+            current.get(key) != expected_draft.get(key)
+            for key in ("updated_at", "run_id", "dates", "tasks", "slots", "days", "approved_at", "approved")
+        )):
+            raise StaleDraftRefresh("График изменился. Откройте предпросмотр заново.")
+
     def approve_schedule_plan(
         self,
         actor_id: int,
@@ -9952,6 +9993,7 @@ class ServiceRegistry:
         telegram_pending: bool = False,
         telegram_signature: str | None = None,
         expected_together: dict | None = None,
+        expected_draft: dict | None = None,
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -9965,12 +10007,13 @@ class ServiceRegistry:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
+            previous = self.get_schedule_plan(service_id, month, connection=connection)
+            self.check_schedule_draft(previous, expected_draft)
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
                 acknowledged_warnings=acknowledged_warnings,
             )
-            previous = self.get_schedule_plan(service_id, month, connection=connection)
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
@@ -10111,6 +10154,7 @@ class ServiceRegistry:
         max_publication: MaxSchedulePublication | None = None,
         max_preparation_failed_chat: int | None = None,
         telegram_signature: str | None = None,
+        expected_draft: dict | None = None,
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
         publication_fields = (
@@ -10127,6 +10171,7 @@ class ServiceRegistry:
                 (service_id, plan["month"]),
             ).fetchone()
             current = self._schedule_plan(row)
+            self.check_schedule_draft(current, expected_draft)
             if (current is None or current["approved"] is None
                     or any(current.get(key) != plan.get(key) for key in publication_fields)):
                 raise ValueError("График изменился. Откройте предпросмотр заново.")

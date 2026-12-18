@@ -196,6 +196,131 @@ class FitOneScreenTest(unittest.TestCase):
 
 
 class ReportDeliveryTest(RegistryTestCase):
+    def _approve_report_day(self, names):
+        sunday = FUTURE.isoformat()
+        slots = {sunday: {"звук": names}}
+        self.registry.save_schedule_draft(
+            "sound", sunday[:7], run_id=None, dates=[sunday],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "day": 0}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            SUPER, "sound", sunday[:7], slots, chat_id=None, message_id=None,
+        )
+
+    def test_initial_delivery_rechecks_approval_after_lock_wait(self):
+        from bot.admin_report import _REPORT_LOCKS
+
+        day = FUTURE.isoformat()
+        key = str(self.registry.path.resolve()), "sound", day
+
+        async def run(approved, after):
+            if approved:
+                self._approve_report_day(["Алексей"])
+            bot = SimpleNamespace(
+                send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)), edit_message_text=AsyncMock(),
+            )
+            lock = _REPORT_LOCKS[key] = asyncio.Lock()
+            async with lock:
+                delivery = asyncio.create_task(send_admin_reports(
+                    bot, self.registry, self.registry.get_service("sound"), FUTURE,
+                    {"звук": {"names": ["Алексей"]}}, SUPER, MagicMock(), 4096,
+                ))
+                await asyncio.sleep(0)
+                self.assertFalse(delivery.done())
+                if after is None:
+                    self.registry.cancel_schedule_approval("sound", day[:7])
+                else:
+                    self._approve_report_day(after)
+            if after is None:
+                self.assertFalse(await delivery)
+                bot.send_message.assert_not_awaited()
+                self.assertEqual(self.registry.list_admin_reports("sound", day), [])
+            else:
+                self.assertTrue(await delivery)
+                bot.send_message.assert_awaited_once()
+                text = bot.send_message.await_args.args[1]
+                self.assertIn("Виктор" if after else "нет назначений", text)
+                self.assertNotIn("Алексей", text)
+                report, = self.registry.list_admin_reports("sound", day, include_provenance=True)
+                self.assertTrue(report["approved_ordinary"])
+                self.registry.delete_admin_report("sound", day, SUPER)
+                self.registry.cancel_schedule_approval("sound", day[:7])
+            bot.edit_message_text.assert_not_awaited()
+
+        for approved, after in ((True, None), (True, ["Виктор"]), (False, ["Виктор"]), (True, [])):
+            with self.subTest(approved=approved, after=after):
+                asyncio.run(run(approved, after))
+
+    def test_group_send_cannot_replace_legacy_report_with_cancelled_or_stale_approval(self):
+        from bot import app
+
+        day = FUTURE.isoformat()
+        self.registry.set_group_chat(SUPER, "sound", -20002, enabled=True)
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                self._approve_report_day(["Алексей"])
+                self.registry.save_admin_report("sound", day, SUPER, 5, ASSIGNMENTS)
+                reminder_id = self.registry.add_group_reminder(
+                    SUPER, "sound", 0, "10:00", "{task_assignments}", allow_duplicate=True,
+                )
+
+                async def send(target, *args, **kwargs):
+                    if target == -20002:
+                        if cancel:
+                            self.registry.cancel_schedule_approval("sound", day[:7])
+                        else:
+                            self._approve_report_day(["Виктор"])
+                    return SimpleNamespace(message_id=7)
+
+                bot = SimpleNamespace(send_message=AsyncMock(side_effect=send), edit_message_text=AsyncMock())
+                logger = MagicMock()
+                asyncio.run(app._process_service_reminder(
+                    bot, SimpleNamespace(admin_tg_id=SUPER, yandex_public_url=""), self.registry.path.parent,
+                    ZoneInfo("UTC"), self.registry, "sound", reminder_id, logger, logger, run_date=FUTURE,
+                    state_cache=SimpleNamespace(state={}, save=MagicMock()),
+                ))
+                self.assertIn(-20002, [call.args[0] for call in bot.send_message.await_args_list])
+                saved, = self.registry.list_admin_reports("sound", day, include_provenance=True)
+                self.assertEqual(saved["message_id"], 5)
+                if cancel:
+                    bot.edit_message_text.assert_not_awaited()
+                    self.assertFalse(saved["approved_ordinary"])
+                    self.assertEqual(saved["assignments"], ASSIGNMENTS)
+                else:
+                    bot.edit_message_text.assert_awaited_once()
+                    self.assertTrue(saved["approved_ordinary"])
+                    self.assertIn("Виктор", bot.edit_message_text.await_args.args[0])
+                    self.assertEqual(saved["assignments"]["звук"]["names"], ["Виктор"])
+                logger.exception.assert_not_called()
+
+    def test_report_approval_read_failure_preserves_group_delivery_and_retry(self):
+        from bot import app
+
+        self.registry.set_group_chat(SUPER, "sound", -20002, enabled=True)
+        self._approve_report_day(["Алексей"])
+        reminder_id = self.registry.add_group_reminder(
+            SUPER, "sound", 0, "10:00", "{task_assignments}", allow_duplicate=True,
+        )
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)))
+        logger = MagicMock()
+
+        def deliver():
+            asyncio.run(app._process_service_reminder(
+                bot, SimpleNamespace(admin_tg_id=SUPER, yandex_public_url=""), self.registry.path.parent,
+                ZoneInfo("UTC"), self.registry, "sound", reminder_id, logger, logger, run_date=FUTURE,
+                state_cache=SimpleNamespace(state={}, save=MagicMock()),
+            ))
+
+        with patch.object(app, "ordinary_report_approval", side_effect=RuntimeError("busy")):
+            deliver()
+        self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [-20002])
+        self.assertEqual(self.registry.list_admin_reports("sound", FUTURE.isoformat()), [])
+        logger.exception.assert_called_once()
+        deliver()
+        self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [-20002, SUPER])
+        self.assertEqual(self.registry.list_admin_reports("sound", FUTURE.isoformat())[0]["message_id"], 7)
+
     def test_conflicting_legacy_timestamps_wait_for_known_snapshot(self):
         day = FUTURE.isoformat()
         for admin, names in ((ADMIN, ["Алексей"]), (ADMIN + 1, ["Виктор"])):
@@ -203,13 +328,14 @@ class ReportDeliveryTest(RegistryTestCase):
             self.registry.save_admin_report("sound", day, admin, admin + 1, {"звук": {"names": names}})
         with self.registry._connection() as db:
             db.execute("UPDATE admin_report_messages SET updated_at=?", ("2027-01-01T00:00:00+00:00",))
-        before = self.registry.list_admin_reports("sound", day)
+        before = self.registry.list_admin_reports("sound", day, include_updated_at=True)
         bot = SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock())
-        self.assertFalse(asyncio.run(refresh_admin_reports(
-            bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
-        )))
-        bot.edit_message_text.assert_not_awaited()
-        self.assertEqual(self.registry.list_admin_reports("sound", day), before)
+        for _ in range(2):
+            self.assertFalse(asyncio.run(refresh_admin_reports(
+                bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+            )))
+            bot.edit_message_text.assert_not_awaited()
+            self.assertEqual(self.registry.list_admin_reports("sound", day, include_updated_at=True), before)
         self.assertTrue(asyncio.run(send_admin_reports(
             bot, self.registry, self.registry.get_service("sound"), FUTURE, ASSIGNMENTS,
             SUPER, MagicMock(), 4096,
@@ -246,8 +372,14 @@ class ReportDeliveryTest(RegistryTestCase):
                     for admin in admins:
                         self.registry.save_admin_report("sound", day, admin, admin + 1, ASSIGNMENTS)
                     partial_update(changed, ADMIN)
+                    partial = self.registry.list_admin_reports("sound", day)
+                    self.assertEqual({row["admin_id"]: row["assignments"] for row in partial},
+                                     {ADMIN: ASSIGNMENTS, ADMIN + 1: changed})
                     if revert:
                         partial_update(ASSIGNMENTS, ADMIN + 1)
+                        partial = self.registry.list_admin_reports("sound", day)
+                        self.assertEqual({row["admin_id"]: row["assignments"] for row in partial},
+                                         {ADMIN: ASSIGNMENTS, ADMIN + 1: changed})
                     expected = ASSIGNMENTS if revert else changed
                     bot = SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock())
                     self.assertTrue(asyncio.run(refresh_admin_reports(
@@ -388,6 +520,109 @@ class ReportDeliveryTest(RegistryTestCase):
                 self.assertEqual(saved["assignments"], ASSIGNMENTS)
                 self.assertEqual(saved.get("source_sunday"), legacy_source)
                 bot.send_message.assert_not_awaited()
+
+    def test_weekly_edit_rechecks_date_report_after_reapproval_as_ordinary(self):
+        sunday, day = "2027-01-03", date(2027, 1, 4)
+
+        def approve(names, **timing):
+            slots = {sunday: {"звук": names}}
+            self.registry.save_schedule_draft(
+                "sound", sunday[:7], run_id=None, dates=[sunday],
+                tasks=[{"name": "звук", "needed": 1, "max": 1, **timing}],
+                slots=slots, last_served={},
+            )
+            self.registry.approve_schedule_plan(
+                SUPER, "sound", sunday[:7], slots, chat_id=None, message_id=None,
+            )
+
+        for names in (["Павел"], []):
+            with self.subTest(names=names):
+                approve(["Виктор"], window=[1, 2], default_day=1)
+                self.registry.save_admin_report("sound", sunday + "#range", SUPER, 7, {}, source_sunday=sunday)
+                self.registry.save_admin_report("sound", day.isoformat(), SUPER, 5, ASSIGNMENTS)
+
+                async def edit(*args, **kwargs):
+                    if kwargs["message_id"] == 7:
+                        approve(names, day=1)
+
+                bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=edit), send_message=AsyncMock())
+                self.assertTrue(asyncio.run(refresh_admin_reports(
+                    bot, self.registry, "sound", day, SUPER, MagicMock(), 4096, task="звук",
+                )))
+                self.assertEqual([call.kwargs["message_id"] for call in bot.edit_message_text.await_args_list],
+                                 [7, 5])
+                text = bot.edit_message_text.await_args.args[0]
+                self.assertNotIn("Алексей", text)
+                self.assertIn("Павел" if names else "нет назначений", text)
+                self.registry.cancel_schedule_approval("sound", sunday[:7])
+                bot.edit_message_text.reset_mock()
+                self.assertTrue(asyncio.run(refresh_admin_reports(
+                    bot, self.registry, "sound", day, SUPER, MagicMock(), 4096, task="звук",
+                )))
+                self.assertEqual(self.registry.list_admin_reports("sound", day.isoformat()), [])
+                bot.edit_message_text.assert_not_awaited()
+                bot.send_message.assert_not_awaited()
+
+    def test_unfiltered_approved_report_retires_but_migrated_excel_rows_survive(self):
+        sunday, day = "2027-01-03", date(2027, 1, 4)
+        slots = {sunday: {"звук": ["Алексей"]}}
+        self.registry.save_schedule_draft(
+            "sound", sunday[:7], run_id=None, dates=[sunday],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "day": 1}],
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(
+            SUPER, "sound", sunday[:7], slots, chat_id=None, message_id=None,
+        )
+        bot = SimpleNamespace(edit_message_text=AsyncMock(),
+                              send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)))
+        self.assertTrue(asyncio.run(send_admin_reports(
+            bot, self.registry, self.registry.get_service("sound"), day,
+            {"звук": {"names": ["Алексей"]}}, SUPER, MagicMock(), 4096,
+        )))
+        saved, = self.registry.list_admin_reports("sound", day.isoformat())
+        self.assertNotIn("source_sunday", saved)
+        self.assertNotIn("shared_ordinary", saved)
+        self.registry.cancel_schedule_approval("sound", sunday[:7])
+        reopened = ServiceRegistry(self.registry.path)
+        reopened.initialize(SUPER, -100)
+
+        def retry():
+            return asyncio.run(refresh_admin_reports(
+                bot, reopened, "sound", day, SUPER, MagicMock(), 4096, task="звук",
+                queued_replacement={"source_sunday": sunday, "source_kind": "ordinary"},
+            ))
+
+        self.assertTrue(retry())
+        self.assertEqual(reopened.list_admin_reports("sound", day.isoformat()), [])
+        bot.edit_message_text.assert_not_awaited()
+        for legacy_source in (None, sunday):
+            with self.subTest(legacy_source=legacy_source):
+                reopened.save_admin_report("sound", day.isoformat(), SUPER, 5, ASSIGNMENTS,
+                                           source_sunday=legacy_source)
+                with reopened._connection() as db:
+                    db.execute("ALTER TABLE admin_report_messages DROP COLUMN approved_ordinary")
+                reopened.initialize(SUPER, -100)
+                reopened.initialize(SUPER, -100)
+                self.assertTrue(retry())
+                self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 5)
+                self.assertEqual(reopened.list_admin_reports("sound", day.isoformat())[0]["assignments"],
+                                 ASSIGNMENTS)
+        # A later approval replaces the migrated Excel snapshot only after
+        # its edit succeeds, even when the previous row had a Sunday filter.
+        reopened.approve_schedule_plan(SUPER, "sound", sunday[:7], slots, chat_id=None, message_id=None)
+        bot.edit_message_text.side_effect = RuntimeError("network")
+        self.assertFalse(retry())
+        self.assertFalse(reopened.list_admin_reports(
+            "sound", day.isoformat(), include_provenance=True,
+        )[0]["approved_ordinary"])
+        bot.edit_message_text.side_effect = None
+        self.assertTrue(retry())
+        updated, = reopened.list_admin_reports("sound", day.isoformat(), include_provenance=True)
+        self.assertTrue(updated["approved_ordinary"])
+        self.assertEqual(updated["message_id"], 5)
+        self.assertNotIn("сборка", updated["assignments"])
+        bot.send_message.assert_awaited_once()
 
     def test_date_report_follows_current_source_week_across_months(self):
         day = date(2027, 2, 1)

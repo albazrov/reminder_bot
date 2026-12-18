@@ -1143,6 +1143,8 @@ class TogetherApprovalTest(unittest.TestCase):
             self.assertFalse(self.r.pending_max_messages("sound"))
             session.request.assert_not_called()
         else:
+            session.request.assert_called_once()
+            self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9001")
             self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
         saved = self.r.get_schedule_plan("sound", "2027-01")
         self.assertEqual(saved["approved"], plan["slots"])
@@ -1162,6 +1164,7 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertEqual(retry["max_unchanged"], not preparation_failed)
         if preparation_failed:
             session.request.assert_called_once()
+            self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9001")
             self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
         else:
             session.request.assert_not_called()
@@ -1194,6 +1197,92 @@ class TogetherApprovalTest(unittest.TestCase):
 
     def test_repost_retries_unqueued_max_while_telegram_cleanup_still_fails(self):
         self._max_after_failed_telegram_rollback(approved_only=True, preparation_failed=True)
+
+    def _blocked_max_approval(self, *, change_at_commit=False, already_approved=False, repost=False):
+        from tests.test_max_api import mock_max
+
+        self.r.set_member_together(1001, "sound", "Ivan")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(1001, "sound"), -9001, "Команда")
+        client, session, _ = mock_max()
+        self.r.max_client = client
+        logger = logging.getLogger("test")
+        asyncio.run(client.deliver(self.r, logger))
+        session.request.reset_mock()
+        plan = self.save("sound", "2027-01-03")
+        if already_approved:
+            people = self.r.readiness_people("sound")
+            plan = self.r.approve_schedule_plan(
+                1001, "sound", "2027-01", plan["slots"], chat_id=None, message_id=None,
+                approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+                approved_fixed_days=schedule_plan.approved_fixed_days(plan, people))
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        check = together_approval.check_plan(self.r, plan)
+        self.assertIsNone(check.revisions["2027-01"])
+        bot = fake_bot()
+        task = self.tasks["sound"]
+
+        def change():
+            if already_approved:
+                self.r.set_schedule_slots(1001, "sound", "2027-01", {"2027-01-03": {task: ["Other"]}})
+            else:
+                # The task changed even if both writes share a timestamp.
+                with patch("bot.service_registry._utc_now", return_value=plan["updated_at"]):
+                    self.r.set_service_task_day(1001, "sound", task, 1)
+
+        async def delete(chat, message_id):
+            if not change_at_commit:
+                change()
+            raise RuntimeError("fragment remains")
+
+        bot.delete_message.side_effect = delete
+        method = "save_schedule_publication" if already_approved else "approve_schedule_plan"
+        save = getattr(self.r, method)
+
+        def commit(*args, **kwargs):
+            if change_at_commit:
+                change()
+            return save(*args, **kwargs)
+
+        with patch.object(self.r, method, side_effect=commit) as write:
+            attempt = schedule_plan.publish(
+                bot, self.r, self.r.get_service("sound"), plan, 1001, logger, 4096,
+                approved_only=repost, expected_together=None if repost else check.revisions)
+            if repost:
+                self.assertTrue(asyncio.run(attempt)["max_sent"])
+                session.request.assert_called_once()
+                self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9001")
+                self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+                self.assertNotIn("Other", session.request.call_args.kwargs["json"]["text"])
+            else:
+                with self.assertRaisesRegex(ValueError, "предпросмотр"):
+                    asyncio.run(attempt)
+                self.assertEqual(write.call_count, int(change_at_commit))
+                session.request.assert_not_called()
+                self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
+                self.assertFalse(self.r.pending_max_messages("sound"))
+        current = self.r.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(current["approved"], plan["approved"])
+        if already_approved:
+            self.assertEqual(current["slots"]["2027-01-03"][task], ["Other"])
+        else:
+            self.assertEqual(current["tasks"][0]["day"], 1)
+            self.assertEqual(current["updated_at"], plan["updated_at"])
+        self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+        bot.send_message.assert_not_awaited()
+        bot.edit_message_text.assert_not_awaited()
+
+    def test_max_approval_rejects_task_day_change_during_cleanup_without_pairs(self):
+        self._blocked_max_approval()
+
+    def test_max_approval_rechecks_task_day_under_write_lock_without_pairs(self):
+        self._blocked_max_approval(change_at_commit=True)
+
+    def test_max_same_approval_rechecks_draft_under_write_lock(self):
+        self._blocked_max_approval(change_at_commit=True, already_approved=True)
+
+    def test_max_repost_uses_approved_snapshot_when_working_copy_changes(self):
+        self._blocked_max_approval(already_approved=True, repost=True)
 
     def test_blocked_telegram_cleanup_rechecks_access_together_and_max_target(self):
         self.r.add_service_admin(1001, "sound", 501)
@@ -1318,7 +1407,8 @@ class TogetherApprovalTest(unittest.TestCase):
         task = self.tasks["sound"]
         self.r.set_service_task_day(1001, "sound", task, 1)
         self.save("sound", sunday, approved=True)
-        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}}, source_sunday=sunday)
+        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}},
+                                 source_sunday=sunday, approved_ordinary=True)
         self._overlap_direct_refreshes(lambda: self.r.set_service_task_day(1001, "sound", task, 2))
         self.assertEqual(self.r.list_admin_reports("sound", original), [])
 
@@ -1389,7 +1479,8 @@ class TogetherApprovalTest(unittest.TestCase):
         task = self.tasks["sound"]
         self.r.set_service_task_day(1001, "sound", task, 1)
         self.save("sound", sunday, approved=True)
-        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}}, source_sunday=sunday)
+        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}},
+                                 source_sunday=sunday, approved_ordinary=True)
         bot = fake_bot()
         bot.edit_message_text.side_effect = RuntimeError("network")
         asyncio.run(assign_replacement(
