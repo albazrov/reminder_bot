@@ -861,6 +861,21 @@ class TogetherApprovalTest(unittest.TestCase):
                     self.r.complete_replacement_notice(notices[1]["id"])
                 asyncio.run(run())
 
+    def test_known_notice_success_is_acked_before_waiter_cancellation(self):
+        from bot.replacement import deliver_replacement_notices, _notice
+        notice = _notice("sound", 1001, "delivered", "админы")
+        with self.r._connection(notify=False) as connection:
+            self.r._record_replacement_notices(connection, [notice])
+        async def cancel_after_result(awaitable, *, timeout):
+            await awaitable
+            raise asyncio.CancelledError()
+        bot = fake_bot()
+        with patch("bot.replacement.asyncio.wait_for", side_effect=cancel_after_result), \
+                self.assertRaises(asyncio.CancelledError):
+            asyncio.run(deliver_replacement_notices(bot, self.r, logging.getLogger("test")))
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(self.r.pending_replacement_notices(), [])
+
     def test_deferred_notice_becoming_due_is_not_discarded(self):
         from bot.replacement import deliver_replacement_notices, _notice
         from bot.service_registry import _utc_now

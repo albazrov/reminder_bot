@@ -664,9 +664,11 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                     )
                 else:
                     await checked_send(fresh["chat_id"], fresh["text"], parse_mode=None)
+                # Persist success in this coroutine before wait_for yields the
+                # result back to its caller, which can be cancelled meanwhile.
+                registry.complete_replacement_notice(notice_id)
 
             await asyncio.wait_for(send_notice(), timeout=10)
-            registry.complete_replacement_notice(notice_id)
         except _NoticeUnavailable:
             # A deferred row can become due during this check. Do not delete it.
             pass
