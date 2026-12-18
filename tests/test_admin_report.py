@@ -196,6 +196,91 @@ class FitOneScreenTest(unittest.TestCase):
 
 
 class ReportDeliveryTest(RegistryTestCase):
+    def test_date_report_follows_current_source_week_across_months(self):
+        day = date(2027, 2, 1)
+        old, new = "2027-01-31", "2027-02-07"
+        self.registry.save_admin_report(
+            "sound", day.isoformat(), SUPER, 5, ASSIGNMENTS, source_sunday=old,
+        )
+        for sunday, offset, name in ((old, 1, "Алексей"), (new, -6, "Борис")):
+            slots = {sunday: {"звук": [name]}}
+            self.registry.save_schedule_draft(
+                "sound", sunday[:7], run_id=None, dates=[sunday],
+                tasks=[{"name": "звук", "needed": 1, "max": 1, "day": offset}],
+                slots=slots, last_served={},
+            )
+            self.registry.approve_schedule_plan(
+                SUPER, "sound", sunday[:7], slots, chat_id=None, message_id=None,
+            )
+        bot = SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock())
+
+        def refresh():
+            return asyncio.run(refresh_admin_reports(
+                bot, self.registry, "sound", day, SUPER, MagicMock(), 4096,
+                task="звук", queued_replacement={"source_sunday": old},
+            ))
+
+        self.assertTrue(refresh())
+        self.assertIn("Алексей", bot.edit_message_text.await_args.args[0])
+        self.assertNotIn("Борис", bot.edit_message_text.await_args.args[0])
+        self.registry.cancel_schedule_approval("sound", old[:7])
+        self.assertTrue(refresh())
+        edited = bot.edit_message_text.await_args
+        self.assertEqual(edited.kwargs["message_id"], 5)
+        self.assertIn("Борис", edited.args[0])
+        self.assertNotIn("Алексей", edited.args[0])
+        saved, = self.registry.list_admin_reports("sound", day.isoformat())
+        self.assertEqual(saved["source_sunday"], new)
+        self.assertEqual(saved["assignments"]["звук"]["names"], ["Борис"])
+        bot.send_message.assert_not_awaited()
+
+    def test_failed_save_after_resend_retries_acknowledged_id(self):
+        iso = FUTURE.isoformat()
+        self.registry.save_admin_report("sound", iso, SUPER, 5, ASSIGNMENTS)
+
+        async def edit(*args, **kwargs):
+            if kwargs["message_id"] == 5:
+                raise RuntimeError("message to edit not found")
+
+        bot = SimpleNamespace(
+            edit_message_text=AsyncMock(side_effect=edit),
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)),
+        )
+
+        def refresh(registry):
+            return asyncio.run(refresh_admin_reports(
+                bot, registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+                queued_replacement={"source_sunday": None},
+            ))
+
+        with patch.object(self.registry, "save_admin_report", side_effect=RuntimeError("busy")):
+            self.assertFalse(refresh(self.registry))
+            self.assertFalse(refresh(self.registry))
+        self.assertTrue(refresh(ServiceRegistry(self.registry.path)))
+        bot.send_message.assert_awaited_once()
+        self.assertEqual([call.kwargs["message_id"] for call in bot.edit_message_text.await_args_list],
+                         [5, 7])
+        self.assertEqual(self.registry.list_admin_reports("sound", iso)[0]["message_id"], 7)
+
+    def test_initial_unsaved_report_is_recovered_without_sending_to_removed_admin(self):
+        bot = SimpleNamespace(
+            edit_message_text=AsyncMock(),
+            send_message=AsyncMock(return_value=SimpleNamespace(message_id=7)),
+        )
+        with patch.object(self.registry, "save_admin_report", side_effect=RuntimeError("busy")):
+            self.assertFalse(asyncio.run(send_admin_reports(
+                bot, self.registry, self.registry.get_service("sound"), FUTURE, ASSIGNMENTS,
+                SUPER, MagicMock(), 4096,
+            )))
+        self.registry.add_service_admin(SUPER, "sound", ADMIN)
+        self.assertTrue(asyncio.run(refresh_admin_reports(
+            bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+        )))
+        self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [SUPER, ADMIN])
+        bot.edit_message_text.assert_not_awaited()
+        saved, = self.registry.list_admin_reports("sound", FUTURE.isoformat())
+        self.assertEqual(saved["admin_id"], ADMIN)
+
     def test_cancelled_refresh_rechecks_access_before_late_second_chunk(self):
         from bot.admin_report import pending_report_sends
         iso = FUTURE.isoformat()
@@ -309,6 +394,31 @@ class ReportDeliveryTest(RegistryTestCase):
         self.assertEqual(self.registry.list_admin_reports("sound", iso), [
             {"admin_id": ADMIN, "message_id": 7, "assignments": ASSIGNMENTS},
         ])
+
+    def test_partial_delivery_retries_from_current_admin_instead_of_removed_admin(self):
+        iso = FUTURE.isoformat()
+        self.registry.save_admin_report("sound", iso, ADMIN, 5, ASSIGNMENTS)
+        for admin_id in (ADMIN + 1, ADMIN + 2):
+            self.registry.add_service_admin(SUPER, "sound", admin_id)
+        bot = SimpleNamespace(
+            edit_message_text=AsyncMock(),
+            send_message=AsyncMock(side_effect=[
+                SimpleNamespace(message_id=7), RuntimeError("network"), SimpleNamespace(message_id=8),
+            ]),
+        )
+        current = {"звук": {"names": ["Виктор"]}}
+        self.assertFalse(asyncio.run(send_admin_reports(
+            bot, self.registry, self.registry.get_service("sound"), FUTURE, current,
+            SUPER, MagicMock(), 4096,
+        )))
+        self.assertTrue(asyncio.run(refresh_admin_reports(
+            bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+        )))
+        self.assertIn("Виктор", bot.send_message.await_args.args[1])
+        self.assertEqual(
+            [(row["admin_id"], row["assignments"]) for row in self.registry.list_admin_reports("sound", iso)],
+            [(ADMIN + 1, current), (ADMIN + 2, current)],
+        )
 
     def test_revocation_during_edit_blocks_next_edit_and_resend(self):
         other = ADMIN + 1

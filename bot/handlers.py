@@ -6811,6 +6811,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
             if result.get("publication_cleanup_failed"):
                 notice += "\n⚠️ Telegram не позволил удалить прежний график."
+            notice += await publication_fragment_notice(registry, service_id, result)
             if actor_id in pending_inputs or not publication_screen_is_current():
                 await message.answer(notice, parse_mode=None)
                 return
@@ -9609,6 +9610,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
+            published = None
             async with readiness.service_lock(service_id):
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
@@ -9739,6 +9741,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         debug.exception("Не удалось опубликовать график")
                         notice = "❌ Не удалось опубликовать график в чате"
                     else:
+                        published = plan
                         notice = publication_delivery_notice(plan, approval=True)
                         if plan.get("approval_warnings"):
                             notice += "\n⚠️ Предупреждения сохранены вместе с графиком."
@@ -9762,6 +9765,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         except Exception:  # noqa: BLE001
                             debug.exception("Не удалось отправить блок для Excel")
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
+            if published is not None:
+                notice += await publication_fragment_notice(registry, service_id, published)
             if not owns_screen():
                 await callback.message.answer(notice, parse_mode=None)
                 return
@@ -13593,6 +13598,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if service.get("max_chat_id"):
             targets.append(f"MAX · «{service['max_chat_title']}»")
         return "\n".join(targets) or "Чат служения не привязан."
+
+    async def publication_fragment_notice(registry, service_id, result):
+        former = result.get("former_fragments")
+        if former:
+            result["former_fragment_cleanup_failed"] = not await schedule_plan.cleanup_former_fragments(
+                context.bot, registry, service_id, former, debug,
+            )
+        if result.get("fragment_cleanup_failed") or result.get("former_fragment_cleanup_failed"):
+            return "\n⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
+        return ""
 
     def publication_delivery_notice(result, *, approval=False):
         if result.get("telegram_sent", True):

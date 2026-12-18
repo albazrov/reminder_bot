@@ -371,12 +371,29 @@ def _prior_service_days(registry, service, month, people):
     previous = registry.get_schedule_plan(service, f"{previous_year:04d}-{previous_month:02d}")
     served = {}
     if previous and previous.get("approved") is not None:
-        effective = schedule_plan._effective_plan_assignments(registry, previous, people, keyed=True)
+        effective = _pair_assignments(registry, previous, people, draft=False)
         for day, tasks in effective.items():
             for names in tasks.values():
                 for person in names:
                     served[person] = max(served.get(person, date.min), day)
     return served
+
+
+def _pair_assignments(registry, plan, people, *, draft):
+    # Approval warnings and planning must apply the same week-specific changes.
+    from .together_approval import _assignments, _member_keys
+
+    keys = _member_keys(registry, plan["service_id"], people)
+    return _assignments(registry, plan, people, keys, draft=draft)
+
+
+def _invalid_pair_note(registry, service, link):
+    try:
+        registry.member_together(service, link["name"])
+    except ValueError as exc:
+        return (f"ℹ️ Совместное назначение не подтверждено: {link['name']} и "
+                f"{link['peer_name']}. {exc}")
+    return None
 
 
 def reconcile(registry, run, primary):
@@ -392,6 +409,7 @@ def reconcile(registry, run, primary):
     service_rows = registry.list_services()
     enabled = {s["id"] for s in service_rows if s["enabled"]}
     unavailable_notes = []
+    invalid = set()
     links, queue = [], [run["service_id"]]
     while queue:
         service = queue.pop(0)
@@ -403,6 +421,13 @@ def reconcile(registry, run, primary):
                         f"ℹ️ Совместное назначение не подтверждено: {link['name']} и "
                         f"{link['peer_name']} — связанное служение недоступно."
                     )
+                continue
+            note = _invalid_pair_note(registry, service, link)
+            if note:
+                endpoints = frozenset(((service, link["name"]), (peer_service, link["peer_name"])))
+                if service == run["service_id"] and endpoints not in invalid:
+                    unavailable_notes.append(note)
+                    invalid.add(endpoints)
                 continue
             links.append(((service, link["name"]), (peer_service, link["peer_name"])))
             if peer_service in summaries:
@@ -433,8 +458,8 @@ def reconcile(registry, run, primary):
     for service, summary in summaries.items():
         saved = registry.get_schedule_plan(service, month)
         if service != run["service_id"] and saved and (saved.get("approved") is not None or saved.get("edited")):
-            effective = schedule_plan._effective_plan_assignments(
-                registry, saved, summary.people, keyed=True, draft=saved.get("approved") is None,
+            effective = _pair_assignments(
+                registry, saved, summary.people, draft=saved.get("approved") is None,
             )
             frozen[service] = Plan({(day, task): list(assigned)
                                     for day, tasks in effective.items() for task, assigned in tasks.items()},
@@ -467,15 +492,11 @@ def reconcile(registry, run, primary):
 
 def saved_pair_notes(registry, plan, summary, *, draft: bool):
     """Проверка уже сохранённого черновика, ручных изменений и замен."""
-    from . import schedule_plan
-
     links = registry.list_member_together(plan["service_id"])
     if not links:
         return []
-    effective = schedule_plan._effective_plan_assignments(
-        registry, plan, summary.people,
-        draft=draft,
-        keyed=True,
+    effective = _pair_assignments(
+        registry, plan, summary.people, draft=draft,
     )
     own = {}
     for day, tasks in effective.items():
@@ -496,6 +517,10 @@ def saved_pair_notes(registry, plan, summary, *, draft: bool):
         if pair in seen or left[1] not in by_name:
             continue
         seen.add(pair)
+        note = _invalid_pair_note(registry, left[0], link)
+        if note:
+            notes.append(note)
+            continue
         own_days = own.get(by_name[left[1]], set())
         if right[0] == left[0]:
             peer_days = own.get(by_name.get(right[1]), set())
@@ -511,8 +536,8 @@ def saved_pair_notes(registry, plan, summary, *, draft: bool):
                     member and member["telegram_id"] and p["telegram_id"] == member["telegram_id"]
                 )), None)
                 if person:
-                    effective = schedule_plan._effective_plan_assignments(
-                        registry, peer, people, draft=peer.get("approved") is None, keyed=True,
+                    effective = _pair_assignments(
+                        registry, peer, people, draft=peer.get("approved") is None,
                     )
                     peer_days = {day for day, tasks in effective.items()
                                  if any(person["key"] in assigned for assigned in tasks.values())}

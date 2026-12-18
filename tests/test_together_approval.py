@@ -1084,9 +1084,73 @@ class TogetherApprovalTest(unittest.TestCase):
             bot, self.r, self.r.get_service("sound"), plan, 1001, logging.getLogger("test"),
             4096, expected_together=check.revisions))
         self.assertEqual(result["message_ids"], [55])
-        self.assertTrue(result["publication_cleanup_failed"])
+        self.assertFalse(result["publication_cleanup_failed"])
+        self.assertNotIn((-100777, 66), [call.args for call in bot.delete_message.await_args_list])
+        self.assertFalse(asyncio.run(schedule_plan.cleanup_former_fragments(
+            bot, self.r, "sound", result["former_fragments"], logging.getLogger("test"))))
+        bot.delete_message.assert_awaited_with(-100777, 66)
         self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound", superseded=False)], [66])
         bot.send_message.assert_awaited()
+
+    def test_rebinding_back_does_not_bypass_rejected_fragment_in_target_chat(self):
+        plan = self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [50, 51])
+        with self.r._connection(notify=False) as connection:
+            connection.execute("INSERT INTO pending_schedule_cleanup "
+                               "(service_id,month,chat_id,message_id,created_at,superseded) VALUES (?,?,?,?,?,1)",
+                               ("sound", "2027-01", -100777, 60, "2027-01-01"))
+        bot = fake_bot()
+        async def delete(chat, message_id):
+            self.r.set_group_chat(1001, "sound", -100777 if message_id == 50 else -100555, enabled=True)
+            if message_id == 51:
+                raise RuntimeError("fragment remains")
+        bot.delete_message.side_effect = delete
+        with self.assertRaises(schedule_plan.PublishedNotSaved) as caught:
+            asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan,
+                                               1001, logging.getLogger("test"), 4096))
+        self.assertTrue(caught.exception.cleanup_pending)
+        self.assertEqual(self.r.get_service("sound")["group_chat_id"], -100555)
+        self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [51])
+        bot.send_message.assert_not_awaited()
+
+    def _max_after_failed_telegram_rollback(self, *, approved_only):
+        from tests.test_max_api import mock_max
+        plan = self._plan_with_publication() if approved_only else self.save("sound", "2027-01-03")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        client, session, _ = mock_max()
+        self.r.max_client = client
+        code = self.r.issue_max_link_code(1001, "sound")
+        self.r.redeem_max_link_code(code, -9001, "Команда")
+        logger = logging.getLogger("test")
+        asyncio.run(client.deliver(self.r, logger))
+        session.request.reset_mock()
+        bot = fake_bot()
+        bot.send_message.side_effect = [SimpleNamespace(message_id=55), RuntimeError("second part failed")]
+        bot.delete_message.side_effect = RuntimeError("delete failed")
+        service = self.r.get_service("sound")
+        result = asyncio.run(schedule_plan.publish(
+            bot, self.r, service, plan, 1001, logger, 32, approved_only=approved_only))
+        self.assertTrue(result["telegram_failed"])
+        self.assertTrue(result["fragment_cleanup_failed"])
+        self.assertFalse(result["publication_cleanup_failed"])
+        self.assertTrue(result["max_sent"])
+        self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+        saved = self.r.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(saved["approved"], plan["slots"])
+        self.assertEqual(saved["message_ids"], [41] if approved_only else [])
+        self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+        bot.delete_message.assert_awaited_once_with(-100555, 55)
+        bot.send_message.reset_mock()
+        with self.assertRaises(schedule_plan.PublishedNotSaved):
+            asyncio.run(schedule_plan.publish(bot, self.r, service, saved, 1001, logger, 4096, approved_only=True))
+        bot.send_message.assert_not_awaited()
+
+    def test_approval_keeps_max_fallback_after_failed_telegram_rollback(self):
+        self._max_after_failed_telegram_rollback(approved_only=False)
+
+    def test_repost_keeps_max_fallback_after_failed_telegram_rollback(self):
+        self._max_after_failed_telegram_rollback(approved_only=True)
 
     def _failed_range_report_refresh(self):
         from bot.replacement import assign_replacement
@@ -1905,11 +1969,11 @@ class TogetherApprovalTest(unittest.TestCase):
         check = together_approval.check_plan(self.r, plan)
         self.r.set_group_chat(1001, "sound", -100555, enabled=True)
         bot = fake_bot()
-        calls = []
+        calls, journal_at_second_send = [], []
         async def partial(*args, **kwargs):
             calls.append(True)
             if len(calls) > 1:
-                self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
+                journal_at_second_send.extend(self.r.list_schedule_cleanup("sound"))
                 raise RuntimeError("second part failed")
             return SimpleNamespace(message_id=55)
         bot.send_message.side_effect = partial
@@ -1918,6 +1982,8 @@ class TogetherApprovalTest(unittest.TestCase):
             asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
                                                logging.getLogger("test"), 60, expected_together=check.revisions))
         self.assertTrue(caught.exception.cleanup_pending)
+        self.assertEqual(journal_at_second_send, [
+            {"month": "2027-01", "chat_id": -100555, "message_id": 55}])
         reopened = ServiceRegistry(self.r.path)
         self.assertEqual(reopened.list_schedule_cleanup("sound"), [
             {"month": "2027-01", "chat_id": -100555, "message_id": 55}])
@@ -2116,6 +2182,64 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
     def button(self, cb, prefix):
         return next(data for data in self.h.callback_data_list(cb.message) if data.startswith(prefix))
+
+    def _check_former_chat_cleanup_after_publication(self, *, approved_only):
+        from bot import readiness
+        from tests.test_max_api import mock_max
+        self.save("kitchen", self.days[0], True)
+        plan = self.save("sound", self.days[0])
+        if approved_only:
+            self.r.approve_schedule_plan(67890, "sound", self.month, plan["slots"],
+                                         chat_id=-100777, message_id=41)
+        self.r.retain_schedule_cleanup("sound", self.month, -100777, [66])
+        client, session, _ = mock_max()
+        self.r.max_client = client
+        code = self.r.issue_max_link_code(67890, "sound")
+        self.r.redeem_max_link_code(code, -9001, "Команда")
+        bot = self.h.context.bot
+        bot.pin_chat_message = AsyncMock()
+        month = self.month.replace("-", "")
+
+        async def run():
+            await client.deliver(self.r, Mock())
+            session.request.reset_mock()
+            started, release = asyncio.Event(), asyncio.Event()
+            async def delete(chat, message_id):
+                if chat == -100777:
+                    started.set()
+                    await release.wait()
+                    raise RuntimeError("no former-chat access")
+            bot.delete_message.side_effect = delete
+            if approved_only:
+                preview = await self.press(f"spub:open:sound:{month}", "on_schedule_publication")
+                send = self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
+            else:
+                opened = await self.press(f"rdy:plan:sound:{month}")
+                ask = await self.press(self.button(opened, "rdy:pok:"))
+                preview = await self.press(self.button(ask, "rdy:pformat:"))
+                send = self.press(self.button(preview, "rdy:pokok:"))
+            publishing = asyncio.create_task(send)
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertFalse(readiness.service_lock("sound").locked())
+                self.assertEqual(self.r.get_schedule_plan("sound", self.month)["message_ids"], [99])
+                self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+            finally:
+                release.set()
+                sent = await publishing
+            text = "\n".join(call.args[0] for call in sent.message.answer.await_args_list)
+            self.assertIn("Не удалось убрать части неутверждённого графика", text)
+            self.assertNotIn("удалить прежний график", text)
+            self.assertEqual([call.args for call in bot.delete_message.await_args_list
+                              if call.args and call.args[0] == -100777], [(-100777, 66)])
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
+        asyncio.run(run())
+
+    def test_approval_cleans_former_fragments_after_commit_and_max_outside_lock(self):
+        self._check_former_chat_cleanup_after_publication(approved_only=False)
+
+    def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
+        self._check_former_chat_cleanup_after_publication(approved_only=True)
 
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment
