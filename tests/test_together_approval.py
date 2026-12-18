@@ -686,6 +686,26 @@ class TogetherApprovalTest(unittest.TestCase):
             self.assertTrue(any("Вы назначены" in call.args[1] for call in bot.send_message.await_args_list))
         asyncio.run(run())
 
+    def test_delayed_replacement_notice_is_skipped_when_superseded(self):
+        from bot.replacement import deliver_replacement_notices
+        for change in ("overwrite", "chain", "approval"):
+            with self.subTest(change=change):
+                bot = fake_bot()
+                self.r.bind_service_member(1001, "sound", "Later", 444, tasks=[self.tasks["sound"]])
+                with patch("bot.replacement._announce_replacement", new=AsyncMock(return_value=[])):
+                    asyncio.run(self._guarded_poll_call(bot, name="delayed-" + change))
+                self.assertTrue(self.r.pending_replacement_notices())
+                if change == "approval":
+                    self.save("sound", "2027-01-03", approved=True, name="Other")
+                else:
+                    self.r.set_replacement("sound", "2027-01-03", self.tasks["sound"],
+                                           "Other" if change == "chain" else "Ivan", "Later", 444,
+                                           "", "admin", 1001)
+                bot.send_message.reset_mock()
+                asyncio.run(deliver_replacement_notices(bot, ServiceRegistry(self.r.path), logging.getLogger("test")))
+                bot.send_message.assert_not_awaited()
+                self.assertEqual(self.r.pending_replacement_notices(), [])
+
     def test_cancelled_stale_notice_survives_reopen(self):
         from bot.replacement import deliver_replacement_notices
         from bot.service_registry import StaleReplacementRequest

@@ -4340,12 +4340,32 @@ class ServiceRegistry:
         return cursor.rowcount > 0
 
     @staticmethod
-    def _record_replacement_notices(connection, notices):
+    def _record_replacement_notices(connection, notices, *, replacement=None):
         connection.executemany(
             "INSERT INTO pending_replacement_notices (id, service_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
-            [(notice["id"], notice["service_id"], json.dumps(notice, ensure_ascii=False), _utc_now())
+            [(notice["id"], notice["service_id"],
+              json.dumps({**notice, "replacement": replacement}, ensure_ascii=False), _utc_now())
              for notice in notices],
         )
+
+    def replacement_notice_current(self, notice: dict) -> bool:
+        expected = notice.get("replacement")
+        if expected is None:
+            return True  # A stale-request notice describes the closed request.
+        service_id = notice["service_id"]
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT created_at FROM service_replacements "
+                "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
+                (service_id, expected["event_date"], expected["task"], expected["old_name"]),
+            ).fetchone()
+            if row is None or row["created_at"] != expected["created_at"]:
+                return False
+            active = self.list_replacements(service_id, expected["event_date"], connection=connection,
+                                            source_sunday=expected["source_sunday"])
+        return (any(all(row[key] == expected[key] for key in ("task", "old_name", "new_name", "telegram_id"))
+                    for row in active)
+                and not is_replaced(active, expected["task"], expected["new_name"]))
 
     def pending_replacement_notices(self, *, ids=None, due_only=False) -> list[dict]:
         with self._connection(notify=False) as connection:
@@ -4895,7 +4915,11 @@ class ServiceRegistry:
                                           connection=connection)
                 except (PermissionError, ValueError):
                     pass  # A volunteer outside the roster has no personal confirmation.
-            self._record_replacement_notices(connection, notices)
+            self._record_replacement_notices(connection, notices, replacement={
+                "event_date": event_date, "task": task, "old_name": old_name,
+                "new_name": new_name, "telegram_id": telegram_id,
+                "created_at": now, "source_sunday": source_sunday,
+            })
             if max_source is not None and not same_assignment:
                 # Снимок MAX читает весь месяц. Ошибка на другой неделе
                 # не должна откатывать назначение или его привязку.

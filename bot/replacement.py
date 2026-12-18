@@ -566,6 +566,10 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
             if service is None:
                 registry.complete_replacement_notice(notice["id"])
                 continue
+            if not registry.replacement_notice_current(notice):
+                # Another replacement or approval superseded this delayed send.
+                registry.complete_replacement_notice(notice["id"])
+                continue
             poll = notice.get("poll")
             if poll and stop_polls:
                 poll_key = (poll["chat_id"], poll["message_id"])
