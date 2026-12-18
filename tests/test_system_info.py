@@ -230,7 +230,21 @@ class SystemInfoTest(unittest.TestCase):
         with patch.object(self.registry, "list_system_updates", side_effect=OSError):
             data = self.runtime.snapshot(self.registry)
         self.assertEqual(data["build_sha"], B)
-        self.assertEqual(data["history"], [])
+        self.assertIsNone(data["history"])
+        text = plain_text(render_system_info(data, ZoneInfo("Europe/Moscow")))
+        self.assertIn("Нет данных.", text)
+        self.assertNotIn("Нет сохранённых сведений", text)
+
+    def test_metadata_failure_keeps_installation_dates(self):
+        self.registry.record_system_update("test", "host", A, "2026-12-15T10:00:00+00:00")
+        self.registry.record_system_update("test", "host", B, "2026-12-16T10:01:00+00:00")
+        with patch.object(self.registry, "release_metadata", side_effect=OSError):
+            data = self.runtime.snapshot(self.registry)
+        self.assertEqual([row["sha"] for row in data["history"]], [B, A])
+        text = plain_text(render_system_info(data, ZoneInfo("Europe/Moscow")))
+        self.assertIn("16.12.2026 13:01:00 · нет данных", text)
+        self.assertIn("15.12.2026 13:00:00 · нет данных", text)
+        self.assertNotIn("Нет данных.", text)
 
     def test_invalid_stored_history_sha_is_unknown_without_breaking_screen(self):
         with self.registry._connection(notify=False) as db:

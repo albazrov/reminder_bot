@@ -38,6 +38,13 @@ _CONFIRMATION_LABELS = {
     "declined": "🚫 не сможет",
 }
 _REPORT_LOCKS: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+_REPORT_SENDS: dict[tuple, asyncio.Task] = {}
+_REPORT_OPERATION_TIMEOUT = 10
+
+
+def pending_report_sends() -> set[asyncio.Task]:
+    """Include sends that outlived their callers in the shared shutdown budget."""
+    return set(_REPORT_SENDS.values())
 
 
 def _is_range_assignments(assignments: dict) -> bool:
@@ -49,7 +56,7 @@ def _is_range_assignments(assignments: dict) -> bool:
 
 
 def _report_storage_key(event_date: date, source_sunday: str | None,
-                        assignments: dict) -> str:
+                        assignments: dict | None) -> str:
     if source_sunday is not None and (not assignments or _is_range_assignments(assignments)):
         return f"{source_sunday}#range"
     return event_date.isoformat()
@@ -192,8 +199,9 @@ def report_recipients(registry, service_id: str, fallback_admin_id: int) -> list
     return registry.list_service_admins(service_id) or [fallback_admin_id]
 
 
-def _ordinary_assignments_for_shared_date(
-    registry, service_id: str, event_date: date,
+def _ordinary_assignments_for_date(
+    registry, service_id: str, event_date: date, *,
+    source_sunday: str | None = None, with_replacements: bool = True,
 ) -> dict:
     from .event_notes import _source_sundays_for_event
     from .schedule_plan import _effective_plan_assignments, approved_range_window
@@ -202,7 +210,8 @@ def _ordinary_assignments_for_shared_date(
         source for source in dict.fromkeys(
             _source_sundays_for_event(registry, service_id, event_date),
         )
-        if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+        if (source_sunday is None or source == source_sunday)
+        and approved_range_window(registry, service_id, date.fromisoformat(source)) is None
     ]
     people = registry.readiness_people(service_id)
     combined = {}
@@ -211,7 +220,7 @@ def _ordinary_assignments_for_shared_date(
         if plan is None or source not in (plan.get("approved") or {}):
             continue
         tasks = _effective_plan_assignments(
-            registry, plan, people, source_sunday=source,
+            registry, plan, people, source_sunday=source, with_replacements=with_replacements,
         ).get(event_date, {})
         for task, names in tasks.items():
             item = combined.setdefault(task, {"names": [], "is_informational": False})
@@ -338,47 +347,109 @@ async def send_admin_reports(
     registry,
     service: dict,
     event_date: date,
-    assignments: dict,
+    assignments: dict | None,
     admin_actor_id: int,
     logger: logging.Logger,
     limit: int,
     *,
     source_sunday: str | None = None,
     shared_ordinary: bool = False,
+    queued_replacement: dict | None = None,
+    refresh_approved_ordinary: bool = False,
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
-    Снятые с служения админы обновлений больше не получают."""
+    Снятые с служения админы обновлений больше не получают.
+    assignments=None запрашивает обновление сохранённого недельного отчёта."""
+    if assignments is None and source_sunday is None:
+        raise ValueError("Для обновления недельного отчёта нужно воскресенье.")
     if source_sunday is not None:
         from .event_notes import validate_event_sunday
 
         source_sunday = validate_event_sunday(source_sunday).isoformat()
     event_iso = _report_storage_key(event_date, source_sunday, assignments)
-    key = registry, service["id"], event_iso
+    key = str(registry.path.resolve()), service["id"], event_iso
     lock = _REPORT_LOCKS.setdefault(key, asyncio.Lock())
-    async with lock:
+    if queued_replacement is not None:
+        await asyncio.wait_for(lock.acquire(), timeout=_REPORT_OPERATION_TIMEOUT)
+    else:
+        await lock.acquire()
+    try:
+        # A previous queued send can still replace the stored message ID.
+        # Defer both direct and queued refreshes until the snapshot is stable.
+        if any(report_key == key for report_key, _ in _REPORT_SENDS):
+            return False
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
-            logger, limit, event_iso, source_sunday, shared_ordinary,
+            logger, limit, key, source_sunday, shared_ordinary, queued_replacement,
+            refresh_approved_ordinary,
         )
+    finally:
+        lock.release()
 
 
 async def _send_admin_reports_locked(
-    bot, registry, service: dict, event_date: date, assignments: dict,
+    bot, registry, service: dict, event_date: date, assignments: dict | None,
     admin_actor_id: int, logger: logging.Logger, limit: int,
-    event_iso: str, source_sunday: str | None,
-    shared_ordinary: bool,
+    report_key: tuple, source_sunday: str | None,
+    shared_ordinary: bool, queued_replacement: dict | None,
+    refresh_approved_ordinary: bool,
 ) -> bool:
+    event_iso = report_key[2]
     stored = {
         report["admin_id"]: report
         for report in registry.list_admin_reports(service["id"], event_iso)
     }
+    if assignments is None:
+        from .schedule_plan import approved_range_week, approved_range_window
+
+        if not stored:
+            return True
+        snapshot = approved_range_week(registry, service["id"], event_date)
+        if snapshot is None:
+            # Reapproval can keep the Sunday but turn it into an ordinary week.
+            # Retire only if the approved window itself is gone.
+            if approved_range_window(registry, service["id"], event_date) is None:
+                for admin_id in stored:
+                    registry.delete_admin_report(service["id"], event_iso, admin_id)
+                return True
+            logger.warning(
+                "Не удалось обновить отчёт служения %s за неделю %s: "
+                "утверждённый диапазон больше не найден",
+                service["id"], source_sunday,
+            )
+            return False
+        assignments = {
+            event_day.isoformat(): {
+                task: {"names": names, "is_informational": False}
+                for task, names in tasks.items() if names
+            }
+            for event_day, tasks in snapshot[2].items() if tasks
+        }
+    rebuild = False
+    if (queued_replacement is not None or refresh_approved_ordinary) and event_iso == event_date.isoformat():
+        from .app import _has_approved_schedule_for_event
+
+        # A first approval can supersede Excel, even with no assignments.
+        # A formerly approved shifted day can also disappear altogether.
+        rebuild = _has_approved_schedule_for_event(registry, service["id"], event_date)
+        if not rebuild and (refresh_approved_ordinary or (queued_replacement or {}).get("source_sunday")):
+            for admin_id in stored:
+                registry.delete_admin_report(service["id"], event_iso, admin_id)
+            return True
     if event_iso == event_date.isoformat() and (
         shared_ordinary or any(report.get("shared_ordinary") for report in stored.values())
     ):
         shared_ordinary = True
         source_sunday = None
-        assignments = _ordinary_assignments_for_shared_date(registry, service["id"], event_date)
+        assignments = _ordinary_assignments_for_date(registry, service["id"], event_date)
+    elif rebuild:
+        assignments = _ordinary_assignments_for_date(
+            registry, service["id"], event_date, source_sunday=source_sunday,
+            with_replacements=False,  # report_text applies current replacements once.
+        )
+        if not assignments:
+            source_sunday = None  # An empty ordinary report is not a range report.
     if any(
         report.get("source_sunday") != source_sunday
         and not (
@@ -395,21 +466,72 @@ async def _send_admin_reports_locked(
         service.get("admin_report_template"), source_sunday=source_sunday,
         shared_ordinary=shared_ordinary,
     )
-    recipients = report_recipients(registry, service["id"], admin_actor_id)
+
+    def current_recipients():
+        admins = registry.list_service_admins(service["id"])
+        return admins or ([admin_actor_id] if registry.is_super_admin(admin_actor_id) else [])
+
+    async def checked_request(target, operation, *args, **kwargs):
+        if target not in current_recipients():
+            raise PermissionError("Получатель отчёта изменился")
+        return await operation(*args, **kwargs)
+
+    def checked_send(target, body, **kwargs):
+        return checked_request(target, bot.send_message, target, body, **kwargs)
+
+    async def send_and_save(target):
+        try:
+            sent = await send_telegram_screen(checked_send, target, text, limit=limit)
+            message_id = getattr(sent, "message_id", None)
+            if message_id is None:
+                return False
+            registry.save_admin_report(
+                service["id"], event_iso, target, message_id, assignments,
+                source_sunday=source_sunday, shared_ordinary=shared_ordinary,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Не удалось отправить или сохранить отчёт админу %s по служению %s: %s",
+                target, service["id"], type(exc).__name__,
+            )
+            return False
+
+    async def send_report(target):
+        if queued_replacement is None:
+            return await send_and_save(target)
+        # Telegram may already have accepted the send. Bound the caller's
+        # wait, but let the response reach SQLite even after timeout/cancel.
+        key = report_key, target
+        task = asyncio.create_task(send_and_save(target))
+        _REPORT_SENDS[key] = task
+        task.add_done_callback(lambda _: _REPORT_SENDS.pop(key, None))
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=_REPORT_OPERATION_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("Ожидается ответ Telegram об отправке отчёта админу %s", target)
+            return False
+
+    recipients = current_recipients()
+    if not recipients:
+        return False
     complete = True
-    for admin_id in set(stored) - set(recipients):
-        registry.delete_admin_report(service["id"], event_iso, admin_id)
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
             try:
-                await bot.edit_message_text(
+                edit = checked_request(
+                    admin_id, bot.edit_message_text,
                     render_edit_screen(text, limit=limit),
                     chat_id=admin_id,
                     message_id=report["message_id"],
                     parse_mode="HTML",
                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                 )
+                if queued_replacement is None:
+                    await edit
+                else:
+                    await asyncio.wait_for(edit, timeout=_REPORT_OPERATION_TIMEOUT)
             except Exception as exc:  # noqa: BLE001
                 error = str(exc).lower()
                 if any(mark in error for mark in _GONE_MESSAGE_ERRORS):
@@ -441,27 +563,14 @@ async def _send_admin_reports_locked(
                         shared_ordinary=shared_ordinary,
                     )
                 continue
-        try:
-            sent = await send_telegram_screen(
-                bot.send_message, admin_id, text, limit=limit
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Не удалось отправить отчёт админу %s по служению %s: %s",
-                admin_id, service["id"], type(exc).__name__,
-            )
+        if not await send_report(admin_id):
             complete = False
-            continue
-        message_id = getattr(sent, "message_id", None)
-        if message_id is not None:
-            registry.save_admin_report(
-                service["id"], event_iso, admin_id, message_id, assignments,
-                source_sunday=source_sunday,
-                shared_ordinary=shared_ordinary,
-            )
-        else:
-            complete = False
-    return complete
+    if not complete or current_recipients() != recipients:
+        return False
+    # Keep a snapshot for retry if delivery to every new recipient failed.
+    for admin_id in set(stored) - set(recipients):
+        registry.delete_admin_report(service["id"], event_iso, admin_id)
+    return True
 
 
 async def refresh_admin_reports(
@@ -474,58 +583,48 @@ async def refresh_admin_reports(
     limit: int,
     *,
     task: str | None = None,
-) -> None:
+    queued_replacement: dict | None = None,
+) -> bool:
     """Перестраивает отчёты после ответа участника (если отчёт на эту дату
     уже отправлялся — до группового напоминания отчёта нет)."""
     service = registry.get_service(service_id)
     if service is None:
-        return
+        return True
+    complete = True
+    sources = []
     if task is not None:
         from .event_notes import _source_sundays_for_event
 
-        for source_sunday in dict.fromkeys(
-            _source_sundays_for_event(registry, service_id, event_date, task),
-        ):
-            reports = registry.list_admin_reports(
-                service_id, f"{source_sunday}#range",
+        sources = _source_sundays_for_event(registry, service_id, event_date, task)
+        # Reapproval can move the task off the queued date. Its original
+        # week may still have a report that needs the new date and names.
+        if queued_replacement and queued_replacement.get("source_sunday"):
+            sources.append(queued_replacement["source_sunday"])
+        for source_sunday in dict.fromkeys(sources):
+            if not registry.list_admin_reports(service_id, f"{source_sunday}#range"):
+                continue
+            refreshed = await send_admin_reports(
+                bot, registry, service, date.fromisoformat(source_sunday),
+                None, admin_actor_id, logger, limit,
+                source_sunday=source_sunday,
+                queued_replacement=queued_replacement,
             )
-            if reports:
-                from .schedule_plan import approved_range_week
-
-                snapshot = approved_range_week(
-                    registry, service_id, date.fromisoformat(source_sunday),
-                )
-                if snapshot is None:
-                    logger.warning(
-                        "Не удалось обновить отчёт служения %s за неделю %s: "
-                        "утверждённый диапазон больше не найден",
-                        service_id, source_sunday,
-                    )
-                    continue
-                assignments = {
-                    event_day.isoformat(): {
-                        range_task: {
-                            "names": names,
-                            "is_informational": False,
-                        }
-                        for range_task, names in tasks.items() if names
-                    }
-                    for event_day, tasks in snapshot[2].items()
-                    if tasks
-                }
-                await send_admin_reports(
-                    bot, registry, service, date.fromisoformat(source_sunday),
-                    assignments, admin_actor_id, logger, limit,
-                    source_sunday=source_sunday,
-                )
+            complete = refreshed and complete
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
     if not reports:
-        return
-    await send_admin_reports(
+        return complete
+    source = reports[0].get("source_sunday")
+    refreshed = await send_admin_reports(
         bot, registry, service, event_date, reports[0]["assignments"],
         admin_actor_id, logger, limit,
-        source_sunday=reports[0].get("source_sunday"),
+        source_sunday=source,
+        queued_replacement=queued_replacement,
+        # A stored week alone can belong to a legacy report. A matching
+        # approved task proves this date was current before the lock wait.
+        refresh_approved_ordinary=queued_replacement is None and source in sources,
     )
+
+    return refreshed and complete
 
 
 async def notify_admins_declined(

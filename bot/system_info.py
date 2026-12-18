@@ -219,18 +219,21 @@ class SystemInfo:
 
     def snapshot(self, registry) -> dict:
         installed_sha, installed_at = read_install_marker(self.marker)
-        history = []
+        history = None
         release = installed_release = None
         branch = {"test": "test", "prod": "main"}.get(self.environment)
         if registry is not None:
             try:
                 history = registry.list_system_updates(self.environment, self.host, limit=5)
-                release = registry.release_metadata(self.build_sha, branch)
-                installed_release = registry.release_metadata(installed_sha, branch)
-                for row in history:
-                    row["release"] = registry.release_metadata(row.get("sha"), branch)
             except (sqlite3.Error, OSError):
                 logger.warning("Не удалось прочитать историю релизов", exc_info=True)
+            try:
+                release = registry.release_metadata(self.build_sha, branch)
+                installed_release = registry.release_metadata(installed_sha, branch)
+                for row in history or []:
+                    row["release"] = registry.release_metadata(row.get("sha"), branch)
+            except (sqlite3.Error, OSError):
+                logger.warning("Не удалось прочитать сведения о PR релизов", exc_info=True)
         return {
             "environment": self.environment, "host": self.host,
             "operating_system": self.operating_system, "build_sha": self.build_sha,
@@ -316,7 +319,9 @@ def render_system_info(data: dict, tz) -> str:
         f"Часовой пояс: {tz}", "", "Последние обновления бота:",
     ]
     history = data.get("history") or []
-    if not history:
+    if data.get("history") is None:
+        lines.append("Нет данных.")
+    elif not history:
         lines.append("Нет сохранённых сведений об успешных установках.")
     for row in history[:5]:
         metadata = validate_release(row.get("release"), row.get("sha"), branch)

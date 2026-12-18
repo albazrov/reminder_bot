@@ -445,7 +445,7 @@ async def assign_replacement(
     max_errors: list[Exception] = []
     max_messages: list[int] = []
     notices = _replacement_notices(registry, service, event_date, task, old_name, substitute,
-                                   source=source, admin_actor_id=admin_actor_id)
+                                   source=source, admin_actor_id=admin_actor_id, report_limit=report_limit)
     if on_committed is not None and request_id is not None:
         poll = registry.get_replacement_poll(request_id)
         if poll and poll.get("message_id"):
@@ -520,7 +520,7 @@ def _notice(service_id, chat_id, text, label, *, group=False, thread_id=None, po
 
 
 def _replacement_notices(registry, service, event_date, task, old_name, substitute,
-                         *, source, admin_actor_id):
+                         *, source, admin_actor_id, report_limit=4096):
     date_text = f"{event_date:%d.%m.%Y}"
     old_contact = registry.get_responsible_contact(
         service["id"], task, old_name,
@@ -547,6 +547,8 @@ def _replacement_notices(registry, service, event_date, task, old_name, substitu
         notices.append(_notice(service["id"], substitute["telegram_id"],
                                f"✅ Вы назначены: «{task}» · {service['name']} · {date_text} "
                                f"вместо {old_name}. Спасибо!", "заменяющий", recipient_role="substitute"))
+    notices.append({**_notice(service["id"], 0, "", "отчёт админам", recipient_role="report_refresh"),
+                    "report": {"event_date": event_date.isoformat(), "task": task, "limit": report_limit}})
     return notices
 
 
@@ -594,9 +596,13 @@ def _fresh_notice(registry, notice_id):
         raise _NoticeUnavailable
     notice = rows[0]
     service = registry.get_service(notice["service_id"])
-    if service is None or not registry.replacement_notice_current(notice):
+    if service is None:
         raise _SkipNotice
     role = notice.get("recipient_role") or ("group" if notice["group"] else "admin")
+    if role == "report_refresh":
+        return notice, service  # Rebuild from current assignments, including later changes.
+    if not registry.replacement_notice_current(notice):
+        raise _SkipNotice
     if role == "admin":
         if not (registry.is_super_admin(notice["chat_id"])
                 or registry.is_service_admin(notice["chat_id"], notice["service_id"])):
@@ -633,6 +639,21 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                 # wait_for schedules this coroutine separately. Do not retain
                 # authorization or routing read before poll-stop / scheduling.
                 fresh, service = _fresh_notice(registry, notice_id)
+                if fresh.get("recipient_role") == "report_refresh":
+                    admins = registry.list_admin_ids()
+                    fallback = next((admin for admin, is_super in admins.items() if is_super), None)
+                    if fallback is None:
+                        raise RuntimeError("Нет текущего суперадминистратора для обновления отчёта")
+                    report = fresh["report"]
+                    complete = await refresh_admin_reports(
+                        bot, registry, service["id"], date.fromisoformat(report["event_date"]), fallback,
+                        logger, report["limit"], task=report["task"],
+                        queued_replacement=fresh["replacement"],
+                    )
+                    if complete is not True:
+                        raise RuntimeError("Обновление отчёта админам не завершено")
+                    registry.complete_replacement_notice(notice_id)
+                    return
                 if fresh["group"] and (
                     not service.get("enabled", True)
                     or service.get("group_chat_id") != fresh["chat_id"]
@@ -668,7 +689,11 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                 # result back to its caller, which can be cancelled meanwhile.
                 registry.complete_replacement_notice(notice_id)
 
-            await asyncio.wait_for(send_notice(), timeout=10)
+            if notice.get("recipient_role") == "report_refresh":
+                # Each report edit/send has its own deadline, including retries.
+                await send_notice()
+            else:
+                await asyncio.wait_for(send_notice(), timeout=10)
         except _NoticeUnavailable:
             # A deferred row can become due during this check. Do not delete it.
             pass
@@ -687,15 +712,7 @@ async def _announce_replacement(
     bot, registry, service, event_date, task, old_name, substitute, *, source,
     admin_actor_id, logger, report_limit, notice_ids,
 ) -> list[str]:
-    failed = await deliver_replacement_notices(bot, registry, logger, ids=notice_ids, stop_polls=False)
-    try:
-        await refresh_admin_reports(
-            bot, registry, service["id"], event_date, admin_actor_id, logger,
-            report_limit, task=task,
-        )
-    except Exception:
-        logger.exception("Не удалось обновить отчёт админам после замены")
-    return failed
+    return await deliver_replacement_notices(bot, registry, logger, ids=notice_ids, stop_polls=False)
 
 
 def poll_answer_choice(option_ids) -> bool | None:

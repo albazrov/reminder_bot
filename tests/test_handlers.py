@@ -10877,6 +10877,22 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_member_pair_conflict_keeps_card_accessible_for_telegram_repair(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            with patch.object(self.registry, "member_together", side_effect=ValueError(
+                    "У записей одного Telegram-аккаунта настроены разные пары. Проверьте привязки Telegram.")):
+                card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+                self.assertIn("разные пары", card.message.answer.await_args.args[0])
+                labels = [button.text for row in card.message.answer.await_args.kwargs["reply_markup"].inline_keyboard for button in row]
+                self.assertIn("🔄 Telegram", labels)
+                pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+                self.assertIn("разные пары", pair.message.answer.await_args.args[0])
+                self.assertNotIn("не настроено", pair.message.answer.await_args.args[0])
+                self.assertEqual(self.registry.list_member_together("sound"), [])
+        asyncio.run(run())
+
     def test_member_together_layout_choose_confirm_remove_and_stale(self):
         async def run():
             self.registry.set_service_enabled(67890, "sound", True)

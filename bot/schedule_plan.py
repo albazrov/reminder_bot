@@ -2994,12 +2994,18 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     )
 
 
+# Last resort when both SQLite and Telegram are unavailable. A retry in
+# this process can move the IDs into the normal durable cleanup journal.
+_unjournaled_fragments: set[tuple[str, str, str, int, int]] = set()
+
+
 async def _remove_publication_references(bot, registry, service_id, references, logger, *, verify_current=True,
                                          current_chat_only=False):
     """Retry recorded fragments/retired posts, never current references."""
     remaining = []
     for reference in references:
         chat, message_id = reference["chat_id"], reference["message_id"]
+        key = (str(registry.path.resolve()), service_id, reference["month"], chat, message_id)
         try:
             if current_chat_only and (registry.get_service(service_id) or {}).get("group_chat_id") != chat:
                 continue  # Formerly bound chats are archives, not cleanup targets.
@@ -3007,6 +3013,7 @@ async def _remove_publication_references(bot, registry, service_id, references, 
                 current = registry.get_schedule_plan(service_id, reference["month"])
                 if any(ref["chat_id"] == chat and message_id in ref["message_ids"]
                        for ref in schedule_publications(current or {}).values()):
+                    _unjournaled_fragments.discard(key)
                     registry.complete_schedule_cleanup(service_id, chat, message_id)
                     continue
         except Exception:
@@ -3024,6 +3031,7 @@ async def _remove_publication_references(bot, registry, service_id, references, 
             remaining.append(reference)
             logger.warning("Не удалена часть неутверждённого графика: %s/%s", chat, message_id, exc_info=True)
             continue
+        _unjournaled_fragments.discard(key)
         try:
             registry.complete_schedule_cleanup(service_id, chat, message_id)
         except Exception:
@@ -3040,9 +3048,34 @@ async def _remove_pending_publications(bot, registry, service_id, month, logger,
         references = registry.list_schedule_cleanup(service_id, month=month, superseded=superseded)
     except Exception as exc:
         raise PublishedNotSaved("Не удалось прочитать очередь очистки графика", cleanup_pending=True) from exc
+    pending = False
+    if not superseded:
+        scope = (str(registry.path.resolve()), service_id, month)
+        recorded = {(row["chat_id"], row["message_id"]) for row in references}
+        for key in sorted(_unjournaled_fragments):
+            if key[:3] != scope:
+                continue
+            chat, message_id = key[3:]
+            if (chat, message_id) not in recorded:
+                references.append({"month": month, "chat_id": chat, "message_id": message_id})
+                try:
+                    registry.retain_schedule_cleanup(service_id, month, chat, [message_id])
+                except Exception:
+                    logger.warning("Не удалось восстановить журнал очистки графика", exc_info=True)
+                    continue
+            _unjournaled_fragments.discard(key)
+        current_chat = (registry.get_service(service_id) or {}).get("group_chat_id")
+        former = [row for row in references if row["chat_id"] != current_chat]
+        references = [row for row in references if row["chat_id"] == current_chat]
+        try:
+            await _remove_publication_references(bot, registry, service_id, former, logger)
+        except PublishedNotSaved:
+            pending = True
+            logger.warning("Не завершена очистка фрагментов в прежнем чате; новый чат доступен для публикации")
     await _remove_publication_references(
-        bot, registry, service_id, references, logger, current_chat_only=superseded,
+        bot, registry, service_id, references, logger, current_chat_only=True,
     )
+    return pending
 
 
 _publication_serializers = {}
@@ -3085,8 +3118,9 @@ async def publish(
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
     retirement_pending = False
+    former_fragment_pending = False
     if chat_id is not None:
-        await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
+        former_fragment_pending = await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
         except PublishedNotSaved:
@@ -3204,17 +3238,21 @@ async def publish(
         references = [message.message_id for message in sent]
         if not references:
             return
+        retained = True
         try:
             registry.retain_schedule_cleanup(service["id"], plan["month"], chat_id, references)
         except Exception:
             logger.exception("Не сохранены ссылки очистки графика %s/%s: %s", service["id"], chat_id, references)
-            # SQLite failure must not prevent best-effort Telegram deletion.
-            await _remove_publication_references(bot, registry, service["id"], [
-                {"month": plan["month"], "chat_id": chat_id, "message_id": message_id}
+            retained = False
+            _unjournaled_fragments.update(
+                (str(registry.path.resolve()), service["id"], plan["month"], chat_id, message_id)
                 for message_id in references
-            ], logger, verify_current=False)
-            return
-        await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger)
+            )
+        # A rebind during send must not hide a failed rollback of this attempt.
+        await _remove_publication_references(bot, registry, service["id"], [
+            {"month": plan["month"], "chat_id": chat_id, "message_id": message_id}
+            for message_id in references
+        ], logger, verify_current=retained)
 
     async def undo_rejected_publication():
         try:
@@ -3442,11 +3480,11 @@ async def publish(
             pinned = False
             logger.warning("График не закреплён", exc_info=True)
 
-    cleanup_failed = retirement_pending
+    cleanup_failed = retirement_pending or former_fragment_pending
     if telegram_sent:
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
-            cleanup_failed = False
+            cleanup_failed = former_fragment_pending
         except PublishedNotSaved:
             cleanup_failed = True
             try:

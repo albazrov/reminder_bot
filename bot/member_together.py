@@ -98,6 +98,9 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
     """Зафиксировать пару и восстановить остальные обязательные места потоком."""
     fixed = {slot: set(people) for slot, people in (_anchors or {}).items()}
     reservation_slots = {person: set(chosen) for person, chosen in reservations.items()}
+    for person, chosen in reservations.items():
+        for slot in chosen:
+            fixed.setdefault(slot, set()).add(person)
     availability = dict(data.availability)
     free = dict(data.free)
     for person, chosen in reservations.items():
@@ -112,7 +115,9 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
                             and data.slot_dates.get((*slot, person), week) == actual):
                         allowed.add((actual, companion))
                         reservation_slots[person].add(slot)
-                        if person in baseline.slots.get(slot, ()):
+                        if (person in baseline.slots.get(slot, ())
+                                and (person in fixed.get(slot, ())
+                                     or len(fixed.get(slot, ())) < data.needed[companion] + data.extra.get(companion, 0))):
                             fixed.setdefault(slot, set()).add(person)
             for duty, anchors in data.dependencies.items():
                 if (task in anchors and _can_serve(data, person, week, duty)

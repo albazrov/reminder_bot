@@ -7160,17 +7160,39 @@ class ServiceRegistry:
         )]
 
     def member_together(self, service_id: str, name: str) -> dict | None:
-        """Одна пара на человека, включая имена одного Telegram-аккаунта."""
+        """Одна согласованная пара на Telegram-идентичность внутри служения."""
         with self._connection() as connection:
-            aliases = self._member_aliases(connection, service_id, name)
-            for alias in aliases:
-                row = connection.execute(
+            def targets(service, aliases):
+                rows = [row for alias in aliases for row in connection.execute(
                     "SELECT peer_service_id AS service_id, peer_name AS name "
-                    "FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
-                ).fetchone()
-                if row:
-                    return dict(row)
-        return None
+                    "FROM member_together WHERE service_id=? AND name=?", (service, alias),
+                )]
+                identities = {(row["service_id"], self._member_aliases(
+                    connection, row["service_id"], row["name"],
+                )[0]) for row in rows}
+                return rows, identities
+            aliases = self._member_aliases(connection, service_id, name)
+            rows, identities = targets(service_id, aliases)
+            if not rows:
+                return None
+            peer = dict(rows[0])
+            peer_aliases = self._member_aliases(connection, peer["service_id"], peer["name"])
+            _, reverse = targets(peer["service_id"], peer_aliases)
+            if connection.execute(
+                "SELECT 1 FROM service_members a JOIN service_members b ON a.telegram_id=b.telegram_id "
+                "WHERE a.service_id=? AND a.name=? AND b.service_id=? AND b.name=?",
+                (service_id, name, peer["service_id"], peer["name"]),
+            ).fetchone():
+                raise ValueError(
+                    "Оба участника пары привязаны к одному аккаунту Telegram. "
+                    "Проверьте привязки Telegram этих записей в составе."
+                )
+            if len(identities) != 1 or reverse != {(service_id, aliases[0])}:
+                raise ValueError(
+                    "У записей одного Telegram-аккаунта настроены разные пары. "
+                    "Сначала проверьте привязки Telegram этих записей в составе."
+                )
+            return peer
 
     def list_member_together(self, service_id: str) -> list[dict]:
         with self._connection() as connection:
