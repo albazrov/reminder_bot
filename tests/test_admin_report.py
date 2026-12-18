@@ -196,6 +196,41 @@ class FitOneScreenTest(unittest.TestCase):
 
 
 class ReportDeliveryTest(RegistryTestCase):
+    def test_cancelled_refresh_rechecks_access_before_late_second_chunk(self):
+        from bot.admin_report import pending_report_sends
+        iso = FUTURE.isoformat()
+        self.registry.save_admin_report("sound", iso, SUPER, 5, ASSIGNMENTS)
+        self.registry.add_service_admin(SUPER, "sound", ADMIN)
+        self.registry.set_admin_report_template(SUPER, "sound", "A" * 100)
+
+        async def run():
+            started, release = asyncio.Event(), asyncio.Event()
+            async def accepted(*args, **kwargs):
+                started.set()
+                await release.wait()
+                return SimpleNamespace(message_id=7)
+            bot = SimpleNamespace(send_message=AsyncMock(side_effect=accepted), edit_message_text=AsyncMock())
+            refresh = asyncio.create_task(refresh_admin_reports(
+                bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 32,
+                queued_replacement={"source_sunday": None},
+            ))
+            await asyncio.wait_for(started.wait(), 2)
+            refresh.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await refresh
+            pending, = pending_report_sends()
+            self.registry.remove_service_admin(SUPER, "sound", ADMIN)
+            release.set()
+            self.assertFalse(await pending)
+            bot.send_message.assert_awaited_once()
+            self.assertEqual([row["admin_id"] for row in self.registry.list_admin_reports("sound", iso)], [SUPER])
+            self.assertTrue(await refresh_admin_reports(
+                bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+                queued_replacement={"source_sunday": None},
+            ))
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["chat_id"], SUPER)
+        asyncio.run(run())
+
     def test_queued_report_timeout_keeps_retry_and_reaches_next_recipient(self):
         admins = (ADMIN, ADMIN + 1)
         for admin in admins:

@@ -1132,6 +1132,134 @@ class TogetherApprovalTest(unittest.TestCase):
         self.assertNotIn(original, saved)
         self.assertEqual(reopened.pending_replacement_notices(), [])
 
+    def _retry_shifted_date_report(self, *, moved):
+        from bot.replacement import assign_replacement, deliver_replacement_notices
+        sunday, original = "2027-01-03", "2027-01-04"
+        task = self.tasks["sound"]
+        self.r.set_service_task_day(1001, "sound", task, 1)
+        self.save("sound", sunday, approved=True)
+        self.r.save_admin_report("sound", original, 1001, 5, {task: {"names": ["Ivan"]}}, source_sunday=sunday)
+        bot = fake_bot()
+        bot.edit_message_text.side_effect = RuntimeError("network")
+        asyncio.run(assign_replacement(
+            bot, self.r, self.r.get_service("sound"), date.fromisoformat(original), task, "Ivan",
+            {"name": "Other", "telegram_id": 333}, source="admin", actor_id=1001,
+            admin_actor_id=1001, logger=Mock(), report_limit=4096, expect_current=True,
+        ))
+        pending, = self.r.pending_replacement_notices()
+        self.assertEqual(pending["replacement"]["source_sunday"], sunday)
+        self.assertIn("Other", bot.edit_message_text.await_args.args[0])
+        if moved:
+            self.r.set_service_task_day(1001, "sound", task, 2)
+        else:
+            self.r.approve_schedule_plan(1001, "sound", sunday[:7], {sunday: {task: []}},
+                                         chat_id=None, message_id=None)
+        bot = fake_bot()
+        reopened = ServiceRegistry(self.r.path)
+        with patch("bot.service_registry._utc_now", return_value="2099-01-01T00:00:00+00:00"):
+            asyncio.run(deliver_replacement_notices(bot, reopened, Mock()))
+        self.assertEqual(reopened.pending_replacement_notices(), [])
+        bot.send_message.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+        return bot, reopened.list_admin_reports("sound", original)
+
+    def test_moved_date_report_is_retired_without_sending_an_empty_schedule(self):
+        bot, reports = self._retry_shifted_date_report(moved=True)
+        bot.edit_message_text.assert_not_awaited()
+        self.assertEqual(reports, [])
+
+    def test_still_approved_empty_shifted_date_keeps_report_and_clears_old_names(self):
+        bot, reports = self._retry_shifted_date_report(moved=False)
+        bot.edit_message_text.assert_awaited_once()
+        self.assertIn("нет назначений", bot.edit_message_text.await_args.args[0])
+        self.assertEqual(reports, [{"admin_id": 1001, "message_id": 5, "assignments": {}}])
+
+    def _pending_report_id(self):
+        self.r.save_admin_report("sound", "2027-01-03", 1001, 5, {self.tasks["sound"]: {"names": ["Ivan"]}})
+        bot = fake_bot()
+        bot.stop_poll.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(self._guarded_poll_call(bot))
+        return next(row["id"] for row in self.r.pending_replacement_notices() if row["recipient_role"] == "report_refresh")
+
+    def test_slow_report_resend_persists_id_before_retry_and_shutdown(self):
+        from bot.admin_report import pending_report_sends, refresh_admin_reports
+        from bot.app import _drain_shutdown_work
+        from bot.replacement import deliver_replacement_notices
+        notice_id = self._pending_report_id()
+        reopened = ServiceRegistry(self.r.path)
+        bot = fake_bot()
+        bot.edit_message_text.side_effect = RuntimeError("message to edit not found")
+
+        async def run():
+            release = asyncio.Event()
+            async def accepted(*args, **kwargs):
+                await release.wait()
+                return SimpleNamespace(message_id=91)
+            bot.send_message.side_effect = accepted
+            async def retry():
+                return await deliver_replacement_notices(bot, reopened, Mock(), ids=[notice_id], stop_polls=False)
+            with patch("bot.admin_report._REPORT_OPERATION_TIMEOUT", 0.05):
+                self.assertTrue(await asyncio.wait_for(retry(), 2))
+            self.assertTrue(pending_report_sends())
+            self.assertFalse(await refresh_admin_reports(
+                bot, self.r, "sound", date(2027, 1, 3), 1001, Mock(), 4096))
+            self.assertTrue(await retry())
+            bot.edit_message_text.assert_awaited_once()
+            bot.send_message.assert_awaited_once()
+            shutdown = asyncio.create_task(_drain_shutdown_work(
+                SimpleNamespace(), [], set(), Mock(), deadline=asyncio.get_running_loop().time() + 2))
+            await asyncio.sleep(0.01)
+            self.assertFalse(shutdown.done())
+            release.set()
+            await shutdown
+            self.assertFalse(pending_report_sends())
+            self.assertEqual(self.r.list_admin_reports("sound", "2027-01-03")[0]["message_id"], 91)
+            self.assertTrue(self.r.pending_replacement_notices(ids=[notice_id]))
+            bot.edit_message_text.reset_mock(side_effect=True)
+            self.assertEqual(await retry(), [])
+            bot.edit_message_text.assert_awaited_once()
+            self.assertEqual(bot.edit_message_text.await_args.kwargs["message_id"], 91)
+            bot.send_message.assert_awaited_once()
+            self.assertFalse(self.r.pending_replacement_notices(ids=[notice_id]))
+
+        with patch("bot.service_registry._utc_now", return_value="2099-01-01T00:00:00+00:00"):
+            asyncio.run(run())
+
+    def test_queued_report_lock_timeout_defers_only_that_notice(self):
+        from bot.admin_report import refresh_admin_reports
+        from bot.replacement import _notice, deliver_replacement_notices
+        notice_id = self._pending_report_id()
+        later = _notice("sound", 1001, "later", "admin")
+        with self.r._connection(notify=False) as connection:
+            self.r._record_replacement_notices(connection, [later])
+        ids = [notice_id, later["id"]]
+        bot = fake_bot()
+
+        async def run():
+            editing, release = asyncio.Event(), asyncio.Event()
+            async def edit(*args, **kwargs):
+                editing.set()
+                await release.wait()
+            bot.edit_message_text.side_effect = edit
+            direct = asyncio.create_task(refresh_admin_reports(
+                bot, self.r, "sound", date(2027, 1, 3), 1001, Mock(), 4096))
+            await asyncio.wait_for(editing.wait(), 2)
+            try:
+                with patch("bot.admin_report._REPORT_OPERATION_TIMEOUT", 0.05):
+                    self.assertTrue(await asyncio.wait_for(deliver_replacement_notices(
+                        bot, self.r, Mock(), ids=ids, stop_polls=False), 2))
+                bot.send_message.assert_awaited_once_with(1001, "later", parse_mode=None)
+                self.assertEqual([row["id"] for row in self.r.pending_replacement_notices(ids=ids)], [notice_id])
+                self.assertFalse(self.r.pending_replacement_notices(ids=ids, due_only=True))
+            finally:
+                release.set()
+                self.assertTrue(await direct)
+            with patch("bot.service_registry._utc_now", return_value="2099-01-01T00:00:00+00:00"):
+                self.assertEqual(await deliver_replacement_notices(bot, self.r, Mock(), ids=ids, stop_polls=False), [])
+            self.assertFalse(self.r.pending_replacement_notices(ids=ids))
+        asyncio.run(run())
+
     def test_queued_report_uses_independent_deadlines_per_telegram_operation(self):
         from bot.replacement import deliver_replacement_notices
         for admin in (501, 502):
@@ -1166,7 +1294,7 @@ class TogetherApprovalTest(unittest.TestCase):
             failed = asyncio.run(deliver_replacement_notices(
                 bot, self.r, Mock(), ids=[notice["id"]], stop_polls=False))
         self.assertEqual(failed, [])
-        self.assertEqual(deadlines, [(10, 6), (10, 6), (10, 6)])
+        self.assertEqual(deadlines, [(10, 0), (10, 6), (10, 6), (10, 6)])  # Lock, two edits, resend.
         self.assertEqual([call.kwargs["chat_id"] for call in bot.edit_message_text.await_args_list], [501, 502])
         self.assertEqual(bot.send_message.await_args.args[0], 502)
         self.assertEqual(self.r.pending_replacement_notices(ids=[notice["id"]]), [])

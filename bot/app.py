@@ -63,7 +63,7 @@ if __package__:
         parse_service_rosters,
         resolve_assignments,
     )
-    from .admin_report import report_text, send_admin_reports
+    from .admin_report import pending_report_sends, report_text, send_admin_reports
     from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
@@ -144,7 +144,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         parse_service_rosters,
         resolve_assignments,
     )
-    from bot.admin_report import report_text, send_admin_reports
+    from bot.admin_report import pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from bot.group_send import group_message_reference
     from bot.assignment_fields import (
@@ -3687,6 +3687,7 @@ async def _drain_shutdown_work(dispatcher, background, active_jobs, logger, *, d
                 _drain_shutdown_tasks(background, logger, deadline=deadline, limit=0, cancelled=cancelled),
                 _drain_shutdown_tasks(active_jobs, logger, deadline=deadline, cancelled=cancelled),
             )
+            await _drain_shutdown_tasks(pending_report_sends(), logger, deadline=deadline, cancelled=cancelled)
     finally:
         cutoff.cancel()
 
