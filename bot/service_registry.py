@@ -4212,6 +4212,16 @@ class ServiceRegistry:
         if source_sunday is not None:
             source_sunday = self._event_note_sunday(source_sunday)
         with self._connection() as connection:
+            # A partial delivery leaves different snapshots per recipient.
+            # Keep their update order even on a clock tie or a backward step.
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute(
+                "SELECT MAX(updated_at) FROM admin_report_messages "
+                "WHERE service_id=? AND event_date=?", (service_id, event_date),
+            ).fetchone()[0]
+            updated_at = _utc_now()
+            if previous and updated_at <= previous:
+                updated_at = (datetime.fromisoformat(previous) + timedelta(microseconds=1)).isoformat()
             connection.execute(
                 """
                 INSERT INTO admin_report_messages (
@@ -4230,7 +4240,7 @@ class ServiceRegistry:
                     json.dumps(assignments, ensure_ascii=False, sort_keys=True),
                     source_sunday,
                     int(shared_ordinary),
-                    _utc_now(),
+                    updated_at,
                 ),
             )
 
@@ -4244,10 +4254,12 @@ class ServiceRegistry:
                 (service_id, event_date, admin_id),
             )
 
-    def list_admin_reports(self, service_id: str, event_date: str) -> list[dict]:
+    def list_admin_reports(
+        self, service_id: str, event_date: str, *, include_updated_at: bool = False,
+    ) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary "
+                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary, updated_at "
                 "FROM admin_report_messages "
                 "WHERE service_id = ? AND event_date = ? ORDER BY admin_id",
                 (service_id, event_date),
@@ -4257,6 +4269,7 @@ class ServiceRegistry:
                 "admin_id": row["admin_id"],
                 "message_id": row["message_id"],
                 "assignments": json.loads(row["assignments_json"]),
+                **({"updated_at": row["updated_at"]} if include_updated_at else {}),
                 **({"source_sunday": row["source_sunday"]}
                    if row["source_sunday"] is not None else {}),
                 **({"shared_ordinary": True} if row["shared_ordinary"] else {}),
@@ -4977,10 +4990,19 @@ class ServiceRegistry:
                                           connection=connection)
                 except (PermissionError, ValueError):
                     pass  # A volunteer outside the roster has no personal confirmation.
+            source_kind = None
+            if notices and source_sunday:
+                from .schedule_plan import _approved_range_window
+
+                # Save provenance in the notice transaction. The approval and
+                # weekly report may both have disappeared by delivery time.
+                plan = self.get_schedule_plan(service_id, source_sunday[:7], connection=connection)
+                window = _approved_range_window(plan, date.fromisoformat(source_sunday))
+                source_kind = "range" if window is not None else "ordinary"
             self._record_replacement_notices(connection, notices, replacement={
                 "event_date": event_date, "task": task, "old_name": old_name,
                 "new_name": new_name, "telegram_id": telegram_id,
-                "created_at": now, "source_sunday": source_sunday,
+                "created_at": now, "source_sunday": source_sunday, "source_kind": source_kind,
             })
             if max_source is not None and not same_assignment:
                 # Снимок MAX читает весь месяц. Ошибка на другой неделе

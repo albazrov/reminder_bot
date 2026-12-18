@@ -64,6 +64,10 @@ def _has_report_for_refresh(registry, service_id: str, event_iso: str) -> bool:
     return bool(_UNSAVED_REPORTS.get(key) or registry.list_admin_reports(service_id, event_iso))
 
 
+def _report_snapshot(report: dict) -> tuple:
+    return report["assignments"], report.get("source_sunday"), bool(report.get("shared_ordinary"))
+
+
 def _is_range_assignments(assignments: dict) -> bool:
     return bool(assignments) and all(
         isinstance(day, str) and len(day) == 10 and day[4] == "-"
@@ -447,16 +451,23 @@ async def _send_admin_reports_locked(
     event_iso = report_key[2]
     stored = {
         report["admin_id"]: report
-        for report in registry.list_admin_reports(service["id"], event_iso)
+        for report in registry.list_admin_reports(service["id"], event_iso, include_updated_at=True)
     }
     if assignments is None and not stored:
         return True
-    if assignments is None and source_sunday is None:
+    latest = max(stored.values(), key=lambda row: row["updated_at"], default=None)
+    refresh_date = assignments is None and source_sunday is None
+    # Legacy rows can predate monotonic timestamps. Never break a conflicting
+    # tie by admin ID when there is no approved snapshot to rebuild from.
+    ambiguous = any(
+        row["updated_at"] == latest["updated_at"] and _report_snapshot(row) != _report_snapshot(latest)
+        for row in stored.values()
+    )
+    if refresh_date:
         # A scheduled delivery may have updated or retired the report while
         # this refresh waited for the lock. Never replay a pre-lock snapshot.
-        latest = next(iter(stored.values()))
         assignments = latest["assignments"]
-        source_sunday = latest.get("source_sunday")
+        source_sunday = None if ambiguous else latest.get("source_sunday")
     elif assignments is None:
         from .schedule_plan import approved_range_week, approved_range_window
 
@@ -482,13 +493,16 @@ async def _send_admin_reports_locked(
             for event_day, tasks in snapshot[2].items() if tasks
         }
     shared_ordinary = event_iso == event_date.isoformat() and (
-        shared_ordinary or any(report.get("shared_ordinary") for report in stored.values())
+        shared_ordinary or bool(latest and not ambiguous and latest.get("shared_ordinary"))
     )
     rebuild = False
-    if (queued_replacement is not None or refresh_ordinary_sources) and event_iso == event_date.isoformat():
+    if refresh_date and (queued_replacement is not None or refresh_ordinary_sources or ambiguous):
         # A first approval can supersede Excel, even with no assignments.
         # A formerly approved shifted day can also disappear altogether.
         rebuild = _ordinary_approval_covers_date(registry, service["id"], event_date)
+        if not rebuild and ambiguous:
+            logger.warning("Не удалось определить актуальный отчёт служения %s за %s", service["id"], event_iso)
+            return False
         if not rebuild and refresh_ordinary_sources and (
             shared_ordinary or source_sunday in refresh_ordinary_sources
         ):
@@ -511,13 +525,12 @@ async def _send_admin_reports_locked(
         )
         if not assignments:
             source_sunday = None  # An empty ordinary report is not a range report.
-    if not rebuild and any(
-        report.get("source_sunday") != source_sunday
+    if not refresh_date and latest and (
+        latest.get("source_sunday") != source_sunday
         and not (
             event_iso == event_date.isoformat()
-            and (source_sunday is None or report.get("source_sunday") is None)
+            and (source_sunday is None or latest.get("source_sunday") is None)
         )
-        for report in stored.values()
     ):
         raise ValueError(
             "На эту дату уже есть отчёт другой недели; проверьте график."
@@ -579,6 +592,10 @@ async def _send_admin_reports_locked(
         return False
     complete = True
     delivered = False
+    snapshot = assignments, source_sunday, shared_ordinary
+    # On a partial A -> B -> A delivery the only successful recipient may
+    # still have A. Record that success so the newer B cannot win on retry.
+    changed = ambiguous or (latest is not None and _report_snapshot(latest) != snapshot)
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
@@ -614,11 +631,7 @@ async def _send_admin_reports_locked(
                     complete = False
                     continue
             if report is not None:
-                if (
-                    report["assignments"] != assignments
-                    or report.get("source_sunday") != source_sunday
-                    or bool(report.get("shared_ordinary")) != shared_ordinary
-                ):
+                if changed or _report_snapshot(report) != snapshot:
                     registry.save_admin_report(
                         service["id"], event_iso, admin_id,
                         report["message_id"], assignments,
@@ -678,10 +691,13 @@ async def refresh_admin_reports(
             if _has_report_for_refresh(registry, service_id, f"{source}#range")
         ]
         ordinary_sources = {
-            source for source in candidates
-            if (source in sources or source not in weekly_reports)
-            and approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+            source for source in sources
+            if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
         }
+        # A retired weekly row is not evidence of ordinary ownership. Legacy
+        # notices without provenance need a currently matching approval.
+        if queued_source and queued_replacement.get("source_kind") == "ordinary":
+            ordinary_sources.add(queued_source)
         for source_sunday in weekly_reports:
             refreshed = await send_admin_reports(
                 bot, registry, service, date.fromisoformat(source_sunday),
