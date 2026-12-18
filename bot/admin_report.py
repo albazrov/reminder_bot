@@ -192,8 +192,9 @@ def report_recipients(registry, service_id: str, fallback_admin_id: int) -> list
     return registry.list_service_admins(service_id) or [fallback_admin_id]
 
 
-def _ordinary_assignments_for_shared_date(
-    registry, service_id: str, event_date: date,
+def _ordinary_assignments_for_date(
+    registry, service_id: str, event_date: date, *,
+    source_sunday: str | None = None, with_replacements: bool = True,
 ) -> dict:
     from .event_notes import _source_sundays_for_event
     from .schedule_plan import _effective_plan_assignments, approved_range_window
@@ -202,7 +203,8 @@ def _ordinary_assignments_for_shared_date(
         source for source in dict.fromkeys(
             _source_sundays_for_event(registry, service_id, event_date),
         )
-        if approved_range_window(registry, service_id, date.fromisoformat(source)) is None
+        if (source_sunday is None or source == source_sunday)
+        and approved_range_window(registry, service_id, date.fromisoformat(source)) is None
     ]
     people = registry.readiness_people(service_id)
     combined = {}
@@ -211,7 +213,7 @@ def _ordinary_assignments_for_shared_date(
         if plan is None or source not in (plan.get("approved") or {}):
             continue
         tasks = _effective_plan_assignments(
-            registry, plan, people, source_sunday=source,
+            registry, plan, people, source_sunday=source, with_replacements=with_replacements,
         ).get(event_date, {})
         for task, names in tasks.items():
             item = combined.setdefault(task, {"names": [], "is_informational": False})
@@ -345,6 +347,7 @@ async def send_admin_reports(
     *,
     source_sunday: str | None = None,
     shared_ordinary: bool = False,
+    rebuild_ordinary: bool = False,
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
@@ -359,7 +362,7 @@ async def send_admin_reports(
     async with lock:
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
-            logger, limit, event_iso, source_sunday, shared_ordinary,
+            logger, limit, event_iso, source_sunday, shared_ordinary, rebuild_ordinary,
         )
 
 
@@ -367,7 +370,7 @@ async def _send_admin_reports_locked(
     bot, registry, service: dict, event_date: date, assignments: dict,
     admin_actor_id: int, logger: logging.Logger, limit: int,
     event_iso: str, source_sunday: str | None,
-    shared_ordinary: bool,
+    shared_ordinary: bool, rebuild_ordinary: bool,
 ) -> bool:
     stored = {
         report["admin_id"]: report
@@ -378,7 +381,16 @@ async def _send_admin_reports_locked(
     ):
         shared_ordinary = True
         source_sunday = None
-        assignments = _ordinary_assignments_for_shared_date(registry, service["id"], event_date)
+        assignments = _ordinary_assignments_for_date(registry, service["id"], event_date)
+    elif rebuild_ordinary:
+        # A newer approval may have superseded the queued replacement. Keep
+        # the raw snapshot here: report_text applies current replacements once.
+        assignments = _ordinary_assignments_for_date(
+            registry, service["id"], event_date, source_sunday=source_sunday,
+            with_replacements=False,
+        )
+        if not assignments:
+            source_sunday = None  # An empty ordinary report is not a range report.
     if any(
         report.get("source_sunday") != source_sunday
         and not (
@@ -395,13 +407,25 @@ async def _send_admin_reports_locked(
         service.get("admin_report_template"), source_sunday=source_sunday,
         shared_ordinary=shared_ordinary,
     )
-    recipients = report_recipients(registry, service["id"], admin_actor_id)
+
+    def current_recipients():
+        admins = registry.list_service_admins(service["id"])
+        return admins or ([admin_actor_id] if registry.is_super_admin(admin_actor_id) else [])
+
+    async def checked_send(target, body, **kwargs):
+        if target not in current_recipients():
+            raise PermissionError("Получатель отчёта изменился")
+        return await bot.send_message(target, body, **kwargs)
+
+    recipients = current_recipients()
+    if not recipients:
+        return False
     complete = True
-    for admin_id in set(stored) - set(recipients):
-        registry.delete_admin_report(service["id"], event_iso, admin_id)
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
+            if admin_id not in current_recipients():
+                return False
             try:
                 await bot.edit_message_text(
                     render_edit_screen(text, limit=limit),
@@ -443,7 +467,7 @@ async def _send_admin_reports_locked(
                 continue
         try:
             sent = await send_telegram_screen(
-                bot.send_message, admin_id, text, limit=limit
+                checked_send, admin_id, text, limit=limit
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -461,7 +485,12 @@ async def _send_admin_reports_locked(
             )
         else:
             complete = False
-    return complete
+    if not complete or current_recipients() != recipients:
+        return False
+    # Keep a snapshot for retry if delivery to every new recipient failed.
+    for admin_id in set(stored) - set(recipients):
+        registry.delete_admin_report(service["id"], event_iso, admin_id)
+    return True
 
 
 async def refresh_admin_reports(
@@ -474,12 +503,14 @@ async def refresh_admin_reports(
     limit: int,
     *,
     task: str | None = None,
-) -> None:
+    rebuild_ordinary: bool = False,
+) -> bool:
     """Перестраивает отчёты после ответа участника (если отчёт на эту дату
     уже отправлялся — до группового напоминания отчёта нет)."""
     service = registry.get_service(service_id)
     if service is None:
-        return
+        return True
+    complete = True
     if task is not None:
         from .event_notes import _source_sundays_for_event
 
@@ -501,6 +532,7 @@ async def refresh_admin_reports(
                         "утверждённый диапазон больше не найден",
                         service_id, source_sunday,
                     )
+                    complete = False
                     continue
                 assignments = {
                     event_day.isoformat(): {
@@ -513,19 +545,23 @@ async def refresh_admin_reports(
                     for event_day, tasks in snapshot[2].items()
                     if tasks
                 }
-                await send_admin_reports(
+                refreshed = await send_admin_reports(
                     bot, registry, service, date.fromisoformat(source_sunday),
                     assignments, admin_actor_id, logger, limit,
                     source_sunday=source_sunday,
                 )
+                complete = refreshed and complete
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
     if not reports:
-        return
-    await send_admin_reports(
+        return complete
+    refreshed = await send_admin_reports(
         bot, registry, service, event_date, reports[0]["assignments"],
         admin_actor_id, logger, limit,
         source_sunday=reports[0].get("source_sunday"),
+        rebuild_ordinary=rebuild_ordinary,
     )
+
+    return refreshed and complete
 
 
 async def notify_admins_declined(

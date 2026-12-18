@@ -2665,18 +2665,13 @@ async def _process_service_reminder(
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = message_parts(max_text)
             elif layout == 1:
-                from .services import normalized_name
-
                 max_date = date_text
                 task = reminder.get("task")
                 if legacy_range:
                     start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
                     max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
                     range_task = range_snapshot[1]
-                    range_prefix = (
-                        f"• {range_task}: "
-                        if normalized_name(range_task) in render_options["visible_task_labels"] else "• "
-                    )
+                    range_prefix = f"• {range_task}: "
                     max_assignments = "\n".join(
                         range_prefix + line.removeprefix("• ")
                         for line in legacy_range.splitlines()
@@ -2686,7 +2681,7 @@ async def _process_service_reminder(
                     max_assignments = format_task_assignments(
                         scoped, contacts_by_name,
                         display_names=display_names, service_id=service["id"],
-                        assignment_date=max_date, visible_task_labels=render_options["visible_task_labels"],
+                        assignment_date=max_date,
                     )
                 max_text = _render_group_reminder(
                     group_template, reminder, service, assignments, contacts_by_name,
@@ -2716,7 +2711,7 @@ async def _process_service_reminder(
                                 missing[name] = absent
                         max_assignments = format_task_assignments(
                             missing, contacts_by_name, display_names=display_names,
-                            service_id=service_id, assignment_date=max_date, visible_task_labels=render_options["visible_task_labels"],
+                            service_id=service_id, assignment_date=max_date,
                         ) if missing else ""
                     if max_assignments:
                         max_text += "\n\n" + max_assignments

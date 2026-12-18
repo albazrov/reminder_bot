@@ -843,9 +843,12 @@ class TaskDayProcessingTest(unittest.TestCase):
                 self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", False)
                 self.process(reminder, None, assignments)
                 texts = [c.kwargs["json"]["text"] for c in session.request.call_args_list]
-                self.assertIn("Больше не актуально", "\n".join(texts))
+                if contextual:
+                    self.assertEqual(texts, [parts[1]])
+                else:
+                    self.assertIn("Больше не актуально", "\n".join(texts))
+                    self.assertFalse(any("спевка" in text for text in texts if "Больше не актуально" not in text))
                 self.assertTrue(any("Participant 19" in text for text in texts))
-                self.assertFalse(any("спевка" in text for text in texts if "Больше не актуально" not in text))
                 self.assertFalse(self.registry.pending_max_group_reminders())
                 self.registry.update_group_reminder(SUPER, reminder, enabled=False)
 

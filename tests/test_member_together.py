@@ -66,7 +66,24 @@ class MemberTogetherRegistryTest(unittest.TestCase):
             with self.subTest(peer=peer), self.assertRaisesRegex(ValueError, "разные пары"):
                 r.set_member_together(1001, "sound", "A", peer, name, expected_peer=expected)
             self.assertEqual(r.list_member_together("sound"), before)
-            self.assertEqual(r.member_together("kitchen", "D")["name"], "A2")
+            self.assertIn({"name": "D", "peer_service_id": "sound", "peer_name": "A2"},
+                          r.list_member_together("kitchen"))
+        for service, name in (("sound", "A"), ("sound", "A2"), ("kitchen", "C"), ("kitchen", "D")):
+            with self.subTest(service=service, name=name), self.assertRaisesRegex(ValueError, "разные пары"):
+                r.member_together(service, name)
+
+    def test_rebinding_pair_to_one_account_is_reported_at_both_ends(self):
+        r = self.registry
+        for service, name, original in (("sound", "B", 222), ("kitchen", "C", 333)):
+            with self.subTest(service=service):
+                task = r.list_service_tasks(service)[0]["name"]
+                r.set_member_together(1001, "sound", "A", service, name)
+                r.bind_service_member(1001, service, name, 111, tasks=[task])
+                for endpoint in (("sound", "A"), (service, name)):
+                    with self.assertRaisesRegex(ValueError, "одному аккаунту Telegram"):
+                        r.member_together(*endpoint)
+                r.bind_service_member(1001, service, name, original, tasks=[task])
+                self.assertEqual(r.member_together("sound", "A"), {"service_id": service, "name": name})
 
     def test_peer_setting_restored_still_invalidates_revision(self):
         r = self.registry
@@ -135,6 +152,25 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertEqual(assigned_days(kitchen.plan, c), frozenset({date(2027, 1, 10)}))
         self.assertNotIn(c, kitchen.answered)
         self.assertEqual(r.list_readiness_answers(runs["kitchen"]["id"]), [])
+
+    def test_auto_uses_manual_unapproved_peer_date_without_rewriting_peer(self):
+        from bot import readiness, schedule_plan
+        from bot.member_together import assigned_days
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        task = r.plan_tasks("sound")[0]
+        r.set_service_task_day(1001, "sound", task["name"], 0)
+        r.set_service_task_day(1001, "kitchen", r.plan_tasks("kitchen")[0]["name"], 0)
+        r.save_schedule_draft("sound", "2027-01", run_id=None, dates=["2027-01-03", "2027-01-10"],
+                              tasks=[{**task, "day": 0}], slots={"2027-01-03": {task["name"]: ["A"]}}, last_served={})
+        r.set_schedule_slots(1001, "sound", "2027-01", {"2027-01-10": {task["name"]: ["A"]}})
+        before = r.get_schedule_plan("sound", "2027-01")
+        self.assertTrue(before["edited"])
+        self.assertIsNone(before["approved"])
+        summary = readiness.summarize(r, schedule_plan.free_run("kitchen", 2027, 1), assume_free=True)
+        self.assertEqual(assigned_days(summary.plan, "C"), frozenset({date(2027, 1, 10)}))
+        self.assertEqual(summary.together_notes, [])
+        self.assertEqual(r.get_schedule_plan("sound", "2027-01"), before)
 
     def test_real_registry_disjoint_answers_warn_without_mutating_votes(self):
         from bot import readiness
@@ -528,6 +564,20 @@ class TogetherPlannerTest(unittest.TestCase):
                 self.assertEqual(failures, [])
                 self.assertEqual(result["S"].covered_required(), 3)
                 self.assertEqual(result["S"].slots[(day, "Two")], ["A" if bundled else "C"])
+
+    def test_pair_can_split_conflicting_baseline_bundle_without_losing_coverage(self):
+        from bot.schedule_planner import PlanInput, Plan
+        from bot.member_together import coordinate
+        day = date(2027, 1, 3)
+        data = PlanInput(dates=(day,), needed={"One": 1, "Two": 1},
+                         tasks={"A": frozenset({"One", "Two"}), "B": frozenset({"Two"})},
+                         free={p: frozenset({day}) for p in "AB"},
+                         bundles={"A": frozenset({"One", "Two"})})
+        baseline = Plan({(day, "One"): ["A"], (day, "Two"): ["A"]}, data.needed)
+        result, failures = coordinate({"S": baseline}, {"S": data}, [(("S", "A"), ("S", "B"))])
+        self.assertEqual(failures, [])
+        self.assertEqual(result["S"].slots, {(day, "One"): ["A"], (day, "Two"): ["B"]})
+        self.assertEqual(result["S"].covered_required(), 2)
 
     def test_pair_displaces_duty_holder_to_another_full_primary_role(self):
         from bot.schedule_planner import PlanInput, Plan

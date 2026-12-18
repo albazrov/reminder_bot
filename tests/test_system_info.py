@@ -230,7 +230,10 @@ class SystemInfoTest(unittest.TestCase):
         with patch.object(self.registry, "list_system_updates", side_effect=OSError):
             data = self.runtime.snapshot(self.registry)
         self.assertEqual(data["build_sha"], B)
-        self.assertEqual(data["history"], [])
+        self.assertIsNone(data["history"])
+        text = plain_text(render_system_info(data, ZoneInfo("Europe/Moscow")))
+        self.assertIn("Нет данных.", text)
+        self.assertNotIn("Нет сохранённых сведений", text)
 
     def test_invalid_stored_history_sha_is_unknown_without_breaking_screen(self):
         with self.registry._connection(notify=False) as db:

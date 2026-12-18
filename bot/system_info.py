@@ -219,7 +219,7 @@ class SystemInfo:
 
     def snapshot(self, registry) -> dict:
         installed_sha, installed_at = read_install_marker(self.marker)
-        history = []
+        history = None
         release = installed_release = None
         branch = {"test": "test", "prod": "main"}.get(self.environment)
         if registry is not None:
@@ -230,6 +230,7 @@ class SystemInfo:
                 for row in history:
                     row["release"] = registry.release_metadata(row.get("sha"), branch)
             except (sqlite3.Error, OSError):
+                history = None
                 logger.warning("Не удалось прочитать историю релизов", exc_info=True)
         return {
             "environment": self.environment, "host": self.host,
@@ -316,7 +317,9 @@ def render_system_info(data: dict, tz) -> str:
         f"Часовой пояс: {tz}", "", "Последние обновления бота:",
     ]
     history = data.get("history") or []
-    if not history:
+    if data.get("history") is None:
+        lines.append("Нет данных.")
+    elif not history:
         lines.append("Нет сохранённых сведений об успешных установках.")
     for row in history[:5]:
         metadata = validate_release(row.get("release"), row.get("sha"), branch)

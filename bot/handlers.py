@@ -2937,7 +2937,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         token, name = card["token"], card["name"]
         service = service_by_id(registry, service_id)
         path = f"🤝 {service_label(service)} › Состав › {name} › Вместе"
-        peer = registry.member_together(service_id, name)
+        pair_problem = None
+        try:
+            peer = registry.member_together(service_id, name)
+        except ValueError as exc:
+            peer, pair_problem, selection = None, str(exc), None
         rows = []
         lines = [path]
         if notice:
@@ -2985,6 +2989,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     member_button("Изменить участника", "pairservices", service_id, token),
                     member_button("Удалить связь", "pairdelete", service_id, token),
                 ])
+            elif pair_problem:
+                lines += [pair_problem]
             else:
                 lines += ["Совместное служение не настроено.",
                           "Выберите участника своего или другого служения."]
@@ -3062,11 +3068,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             ),
         ]
-        peer = registry.member_together(service_id, name)
-        lines.append("🤝 Вместе: " + (
+        pair_problem = None
+        try:
+            peer = registry.member_together(service_id, name)
+        except ValueError as exc:
+            peer, pair_problem = None, str(exc)
+        lines.append("🤝 Вместе: " + (pair_problem or (
             f"{peer['name']} — {next((service_label(s) for s in registry.list_services() if s['id'] == peer['service_id']), 'служение недоступно')}"
             if peer else "не настроено"
-        ))
+        )))
         if len(tasks) > 1:
             lines.append("🔗 В одну неделю: " + member_week_label(
                 registry, service_id, (member or {}).get("week_tasks"), tasks,
