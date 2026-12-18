@@ -38,6 +38,7 @@ _CONFIRMATION_LABELS = {
     "declined": "🚫 не сможет",
 }
 _REPORT_LOCKS: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+_REPORT_OPERATION_TIMEOUT = 10
 
 
 def _is_range_assignments(assignments: dict) -> bool:
@@ -347,7 +348,7 @@ async def send_admin_reports(
     *,
     source_sunday: str | None = None,
     shared_ordinary: bool = False,
-    rebuild_ordinary: bool = False,
+    queued_replacement: dict | None = None,
 ) -> bool:
     """Отчёт текущим админам служения: отправленный за дату или неделю
     редактируется, недоставленный или удалённый — отправляется заново.
@@ -362,7 +363,7 @@ async def send_admin_reports(
     async with lock:
         return await _send_admin_reports_locked(
             bot, registry, service, event_date, assignments, admin_actor_id,
-            logger, limit, event_iso, source_sunday, shared_ordinary, rebuild_ordinary,
+            logger, limit, event_iso, source_sunday, shared_ordinary, queued_replacement,
         )
 
 
@@ -370,7 +371,7 @@ async def _send_admin_reports_locked(
     bot, registry, service: dict, event_date: date, assignments: dict,
     admin_actor_id: int, logger: logging.Logger, limit: int,
     event_iso: str, source_sunday: str | None,
-    shared_ordinary: bool, rebuild_ordinary: bool,
+    shared_ordinary: bool, queued_replacement: dict | None,
 ) -> bool:
     stored = {
         report["admin_id"]: report
@@ -382,15 +383,20 @@ async def _send_admin_reports_locked(
         shared_ordinary = True
         source_sunday = None
         assignments = _ordinary_assignments_for_date(registry, service["id"], event_date)
-    elif rebuild_ordinary:
-        # A newer approval may have superseded the queued replacement. Keep
-        # the raw snapshot here: report_text applies current replacements once.
-        assignments = _ordinary_assignments_for_date(
-            registry, service["id"], event_date, source_sunday=source_sunday,
-            with_replacements=False,
-        )
-        if not assignments:
-            source_sunday = None  # An empty ordinary report is not a range report.
+    elif queued_replacement is not None and event_iso == event_date.isoformat():
+        from .app import _has_approved_schedule_for_event
+
+        # A first approval can supersede an Excel report while the job waits.
+        # Even an empty approved date owns the event and clears its old names.
+        if queued_replacement.get("source_sunday") or _has_approved_schedule_for_event(
+            registry, service["id"], event_date,
+        ):
+            assignments = _ordinary_assignments_for_date(
+                registry, service["id"], event_date, source_sunday=source_sunday,
+                with_replacements=False,  # report_text applies current replacements once.
+            )
+            if not assignments:
+                source_sunday = None  # An empty ordinary report is not a range report.
     if any(
         report.get("source_sunday") != source_sunday
         and not (
@@ -412,10 +418,19 @@ async def _send_admin_reports_locked(
         admins = registry.list_service_admins(service["id"])
         return admins or ([admin_actor_id] if registry.is_super_admin(admin_actor_id) else [])
 
-    async def checked_send(target, body, **kwargs):
-        if target not in current_recipients():
-            raise PermissionError("Получатель отчёта изменился")
-        return await bot.send_message(target, body, **kwargs)
+    async def report_request(target, operation, *args, **kwargs):
+        async def checked():
+            # wait_for may schedule a separate task. Check access inside it.
+            if target not in current_recipients():
+                raise PermissionError("Получатель отчёта изменился")
+            return await operation(*args, **kwargs)
+
+        if queued_replacement is None:
+            return await checked()
+        return await asyncio.wait_for(checked(), timeout=_REPORT_OPERATION_TIMEOUT)
+
+    def checked_send(target, body, **kwargs):
+        return report_request(target, bot.send_message, target, body, **kwargs)
 
     recipients = current_recipients()
     if not recipients:
@@ -424,10 +439,9 @@ async def _send_admin_reports_locked(
     for admin_id in recipients:
         report = stored.get(admin_id)
         if report is not None:
-            if admin_id not in current_recipients():
-                return False
             try:
-                await bot.edit_message_text(
+                await report_request(
+                    admin_id, bot.edit_message_text,
                     render_edit_screen(text, limit=limit),
                     chat_id=admin_id,
                     message_id=report["message_id"],
@@ -503,7 +517,7 @@ async def refresh_admin_reports(
     limit: int,
     *,
     task: str | None = None,
-    rebuild_ordinary: bool = False,
+    queued_replacement: dict | None = None,
 ) -> bool:
     """Перестраивает отчёты после ответа участника (если отчёт на эту дату
     уже отправлялся — до группового напоминания отчёта нет)."""
@@ -514,9 +528,12 @@ async def refresh_admin_reports(
     if task is not None:
         from .event_notes import _source_sundays_for_event
 
-        for source_sunday in dict.fromkeys(
-            _source_sundays_for_event(registry, service_id, event_date, task),
-        ):
+        sources = _source_sundays_for_event(registry, service_id, event_date, task)
+        # Reapproval can move the task off the queued date. Its original
+        # week may still have a report that needs the new date and names.
+        if queued_replacement and queued_replacement.get("source_sunday"):
+            sources.append(queued_replacement["source_sunday"])
+        for source_sunday in dict.fromkeys(sources):
             reports = registry.list_admin_reports(
                 service_id, f"{source_sunday}#range",
             )
@@ -549,6 +566,7 @@ async def refresh_admin_reports(
                     bot, registry, service, date.fromisoformat(source_sunday),
                     assignments, admin_actor_id, logger, limit,
                     source_sunday=source_sunday,
+                    queued_replacement=queued_replacement,
                 )
                 complete = refreshed and complete
     reports = registry.list_admin_reports(service_id, event_date.isoformat())
@@ -558,7 +576,7 @@ async def refresh_admin_reports(
         bot, registry, service, event_date, reports[0]["assignments"],
         admin_actor_id, logger, limit,
         source_sunday=reports[0].get("source_sunday"),
-        rebuild_ordinary=rebuild_ordinary,
+        queued_replacement=queued_replacement,
     )
 
     return refreshed and complete

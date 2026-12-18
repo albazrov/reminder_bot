@@ -196,6 +196,27 @@ class FitOneScreenTest(unittest.TestCase):
 
 
 class ReportDeliveryTest(RegistryTestCase):
+    def test_queued_report_timeout_keeps_retry_and_reaches_next_recipient(self):
+        admins = (ADMIN, ADMIN + 1)
+        for admin in admins:
+            self.registry.add_service_admin(SUPER, "sound", admin)
+            self.registry.save_admin_report("sound", FUTURE.isoformat(), admin, 5, ASSIGNMENTS)
+
+        async def edit(*args, **kwargs):
+            if kwargs["chat_id"] == ADMIN:
+                await asyncio.Event().wait()
+
+        bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=edit), send_message=AsyncMock())
+        async def run():
+            return await asyncio.wait_for(refresh_admin_reports(
+                bot, self.registry, "sound", FUTURE, SUPER, MagicMock(), 4096,
+                queued_replacement={"source_sunday": None},
+            ), timeout=2)
+        with patch("bot.admin_report._REPORT_OPERATION_TIMEOUT", 0.1):
+            self.assertFalse(asyncio.run(run()))
+        self.assertEqual([call.kwargs["chat_id"] for call in bot.edit_message_text.await_args_list], list(admins))
+        bot.send_message.assert_not_awaited()
+
     def test_role_change_between_chunks_stops_send_and_preserves_retry(self):
         iso = FUTURE.isoformat()
         self.registry.save_admin_report("sound", iso, SUPER, 5, ASSIGNMENTS)

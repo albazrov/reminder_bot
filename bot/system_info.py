@@ -225,13 +225,15 @@ class SystemInfo:
         if registry is not None:
             try:
                 history = registry.list_system_updates(self.environment, self.host, limit=5)
+            except (sqlite3.Error, OSError):
+                logger.warning("Не удалось прочитать историю релизов", exc_info=True)
+            try:
                 release = registry.release_metadata(self.build_sha, branch)
                 installed_release = registry.release_metadata(installed_sha, branch)
-                for row in history:
+                for row in history or []:
                     row["release"] = registry.release_metadata(row.get("sha"), branch)
             except (sqlite3.Error, OSError):
-                history = None
-                logger.warning("Не удалось прочитать историю релизов", exc_info=True)
+                logger.warning("Не удалось прочитать сведения о PR релизов", exc_info=True)
         return {
             "environment": self.environment, "host": self.host,
             "operating_system": self.operating_system, "build_sha": self.build_sha,

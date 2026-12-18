@@ -648,7 +648,7 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                     complete = await refresh_admin_reports(
                         bot, registry, service["id"], date.fromisoformat(report["event_date"]), fallback,
                         logger, report["limit"], task=report["task"],
-                        rebuild_ordinary=bool((fresh.get("replacement") or {}).get("source_sunday")),
+                        queued_replacement=fresh["replacement"],
                     )
                     if complete is not True:
                         raise RuntimeError("Обновление отчёта админам не завершено")
@@ -689,7 +689,11 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
                 # result back to its caller, which can be cancelled meanwhile.
                 registry.complete_replacement_notice(notice_id)
 
-            await asyncio.wait_for(send_notice(), timeout=10)
+            if notice.get("recipient_role") == "report_refresh":
+                # Each report edit/send has its own deadline, including retries.
+                await send_notice()
+            else:
+                await asyncio.wait_for(send_notice(), timeout=10)
         except _NoticeUnavailable:
             # A deferred row can become due during this check. Do not delete it.
             pass
