@@ -2454,9 +2454,9 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.r.approve_schedule_plan(67890, service, self.month, slots, chat_id=None, message_id=None)
         return self.r.get_schedule_plan(service, self.month)
 
-    async def press(self, data, handler="on_readiness"):
-        cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=67890),
-                             message=self.h.message(67890, ""), answer=AsyncMock())
+    async def press(self, data, handler="on_readiness", *, actor_id=67890):
+        cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=actor_id),
+                             message=self.h.message(actor_id, ""), answer=AsyncMock())
         await self.h.callback_handler(handler)(cb)
         return cb
 
@@ -2549,12 +2549,72 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
             self.assertIn("Откройте предпросмотр заново", text)
             self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.", text)
-            self.assertEqual(self.r.get_schedule_plan("sound", self.month)["message_ids"], [41])
+            current = self.r.get_schedule_plan("sound", self.month)
+            self.assertEqual(current["message_ids"], [41])
+            self.assertNotEqual(self.button(result, "rdy:pok:"), self.button(opened, "rdy:pok:"))
+            self.assertTrue(self.button(result, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
             self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
             self.assertEqual([call.args for call in bot.delete_message.await_args_list
                               if call.args and call.args[0] == -100555], [(-100555, 55)])
 
         asyncio.run(run())
+
+    def _reject_together_approval(self, change, *, actor_id=67890):
+        self.save("kitchen", self.days[0], True)
+        self.save("sound", self.days[0])
+
+        async def reject(*args, **kwargs):
+            change()
+            raise StaleTogetherConfirmation()
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
+            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
+            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
+            with patch.object(schedule_plan, "publish", side_effect=reject) as publish:
+                result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=actor_id)
+                publish.assert_awaited_once()
+            return ("\n".join(call.args[0] for call in result.message.answer.await_args_list),
+                    self.h.callback_data_list(result.message))
+
+        return asyncio.run(run())
+
+    def test_rejected_together_approval_shows_current_assignments(self):
+        text, buttons = self._reject_together_approval(lambda: self.r.set_schedule_slots(
+            67890, "sound", self.month, {self.days[0]: {self.tasks["sound"]: ["Other"]}},
+        ))
+        self.assertIn("связанные даты изменились", text)
+        self.assertIn("• Other", text)
+        self.assertNotIn("• Ivan", text)
+        self.assertTrue(any(data.startswith("rdy:pok:") for data in buttons))
+
+    def test_rejected_approval_returns_to_readiness_if_draft_disappeared(self):
+        def remove():
+            with self.r._connection() as connection:
+                connection.execute("DELETE FROM schedule_plans WHERE service_id = 'sound'")
+
+        text, buttons = self._reject_together_approval(remove)
+        self.assertIn("связанные даты изменились", text)
+        self.assertNotIn("Ivan", text)
+        self.assertFalse(any(data.startswith("rdy:pok:") for data in buttons))
+        self.assertIsNone(self.r.get_schedule_plan("sound", self.month))
+
+    def test_rejected_approval_returns_to_new_poll(self):
+        text, buttons = self._reject_together_approval(lambda: self.r.create_readiness_run(
+            "sound", self.month, status="open", dates=self.days, deadline=f"{self.month}-01T00:00:00+00:00",
+        ))
+        self.assertIn("🟢 идёт до", text)
+        self.assertNotIn("Ivan", text)
+        self.assertFalse(any(data.startswith("rdy:pok:") for data in buttons))
+
+    def test_rejected_approval_does_not_show_plan_after_admin_revocation(self):
+        self.r.add_service_admin(67890, "sound", 777)
+        text, buttons = self._reject_together_approval(
+            lambda: self.r.remove_service_admin(67890, "sound", 777), actor_id=777,
+        )
+        self.assertIn("Недостаточно прав", text)
+        self.assertNotIn("Ivan", text)
+        self.assertEqual(buttons, [])
 
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment

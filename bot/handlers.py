@@ -9729,7 +9729,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         notice = f"⚠️ {exc}"
                     except schedule_plan.PublishedNotSaved as exc:
                         debug.exception("Утверждение графика не сохранено")
-                        plan = registry.get_schedule_plan(service_id, key)
                         notice = (
                             "⚠️ График опубликован в чате, но отметка об "
                             "утверждении не сохранилась — не публикуйте его "
@@ -9767,13 +9766,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
             if published is not None:
                 notice += await publication_fragment_notice(registry, service_id, published)
+            if not is_service_admin(actor_id, service_id):
+                await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
+                return
             if not owns_screen():
                 await callback.message.answer(notice, parse_mode=None)
                 return
-            if not plan_current(run, plan):
-                await show_readiness(callback.message, service_id, notice, owns_screen=owns_screen)
+            if published is None:
+                # Во время отправки или очистки могли измениться опрос и черновик.
+                # Для возврата на экран не создаём новый график.
+                service = registry.get_service(service_id)
+                run = registry.get_readiness_run(service_id, key)
+                plan = registry.get_schedule_plan(service_id, key)
+
+            def can_show_result():
+                return owns_screen() and is_service_admin(actor_id, service_id)
+
+            if service is None or not plan_current(run, plan):
+                await show_readiness(callback.message, service_id, notice, owns_screen=can_show_result)
             else:
-                await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_screen)
+                await show_plan(callback.message, service, run, plan, notice, owns_screen=can_show_result)
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")
