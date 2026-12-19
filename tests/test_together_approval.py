@@ -2530,6 +2530,40 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
     def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
         self._check_former_chat_cleanup_after_publication(approved_only=True)
 
+    def _check_guarded_text_update(self, *, removed):
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        task = self.tasks["sound"]
+        before = {self.days[0]: {task: ["Ivan"] if removed else []}}
+        self.r.set_schedule_slots(67890, "sound", self.month, before)
+        self.r.approve_schedule_plan(67890, "sound", self.month, before, chat_id=-100555, message_id=41)
+        self.r.set_schedule_slots(67890, "sound", self.month, {self.days[0]: {task: ["Other"]}})
+        bot = self.h.context.bot
+        bot.pin_chat_message = AsyncMock()
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            self.assertEqual("Участники получат текстовое уведомление" in ask.message.answer.await_args.args[0], removed)
+            self.assertEqual("Текстовое уведомление об изменениях" in preview.message.answer.await_args.args[0], removed)
+            await self.press(self.button(preview, "rdy:pokok:"))
+            posts = [call for call in bot.send_message.await_args_list if call.args[0] == -100555]
+            self.assertEqual(len(posts), 2 if removed else 1)
+            self.assertIn('href="tg://user?id=333"', posts[0].args[1])
+            self.assertIn("→ Other", posts[0].args[1])
+            if removed:
+                self.assertIn('href="tg://user?id=111"', posts[1].args[1])
+                self.assertEqual(posts[1].kwargs["reply_parameters"].message_id, 99)
+
+        asyncio.run(run())
+
+    def test_guarded_text_skips_reply_already_in_new_post(self):
+        self._check_guarded_text_update(removed=False)
+
+    def test_guarded_text_keeps_reply_mentioning_removed_member(self):
+        self._check_guarded_text_update(removed=True)
+
     def _check_edit_during_approval_summary(self, *, repeated):
         from bot import readiness
 
@@ -2688,6 +2722,53 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertIsNone(fallback.kwargs.get("reply_markup"))
             self.assertIsNotNone(self.r.get_schedule_plan("sound", self.month)["approved"])
         asyncio.run(run())
+
+    def _check_long_result_fallback(self, *, revoke):
+        from bot.ui import visible_units
+
+        self.r.add_service_admin(67890, "sound", 777)
+        changes = "\n".join(f"Строка {i:04d} · Ivan → Other" for i in range(400))
+
+        async def run():
+            cb = await self._prepare_result_callback(777)
+            plan = self.r.get_schedule_plan("sound", self.month)
+            sent = []
+
+            async def answer(text, **kwargs):
+                sent.append(text)
+                if revoke and len(sent) == 1:
+                    self.r.remove_service_admin(67890, "sound", 777)
+                return SimpleNamespace(message_id=len(sent))
+
+            cb.message.answer.side_effect = answer
+            with (
+                patch.object(schedule_plan, "publish", return_value={**plan, "unsent_notice": changes}),
+                patch.object(schedule_plan, "plan_summary", side_effect=RuntimeError("screen failed")),
+                patch("bot.handlers._notify_admin", new_callable=AsyncMock) as notify,
+            ):
+                await self.h.callback_handler("on_readiness")(cb)
+            self.assertIn("График утверждён и опубликован", sent[0])
+            self.assertTrue(all(visible_units(part.replace("<b>", "").replace("</b>", "")) <= 4096 for part in sent))
+            if revoke:
+                self.assertEqual(sent[1:], ["❌ Недостаточно прав."])
+                self.assertNotIn("Строка 0399", sent[0])
+                notify.assert_awaited_once()
+                self.assertEqual(notify.await_args.args[1], self.h.context.admin_id)
+                self.assertIn(changes, notify.await_args.args[2])
+            else:
+                self.assertGreater(len(sent), 1)
+                text = "\n".join(sent).replace("<b>", "").replace("</b>", "")
+                self.assertIn(changes, text)
+                self.assertEqual(text.count("Ivan → Other"), 400)
+                notify.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_long_result_fallback_delivers_all_changes_in_telegram_parts(self):
+        self._check_long_result_fallback(revoke=False)
+
+    def test_long_result_fallback_rechecks_access_between_parts(self):
+        self._check_long_result_fallback(revoke=True)
 
     def test_result_failed_fallback_is_logged_once_without_generic_screen(self):
         async def run():

@@ -2324,7 +2324,8 @@ async def _process_service_reminder(
         )
         return
 
-    if not cancel_pending and not plain_text(group_text).strip():
+    empty_group_text = not cancel_pending and not plain_text(group_text).strip()
+    if empty_group_text:
         recipient = "admin:empty-group-text"
         if not registry.is_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient):
             if await notify_admin(
@@ -2332,13 +2333,13 @@ async def _process_service_reminder(
                 "после подстановки полей текст пуст. Проверьте текст напоминания.",
             ):
                 registry.mark_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient)
-        if max_chat_id is None or not registry.max_group_reminder_pending(
+        # Empty text can only retract earlier MAX parts. A delivered Telegram
+        # reminder may still need its independent ordinary report below.
+        cancel_pending = max_chat_id is not None and registry.max_group_reminder_pending(
             reminder_id, event_date.isoformat(), max_chat_id,
-        ):
+        )
+        if not cancel_pending and report_approval is None:
             return
-        # Retract accepted parts of an older version rather than sending an
-        # unrelated screen formatter fallback or leaving stale pending parts.
-        cancel_pending = True
 
     group_chat_id = service["group_chat_id"]
     group_recipient = f"group:{group_chat_id}"
@@ -2352,11 +2353,13 @@ async def _process_service_reminder(
             reminder_id,
         )
         return
-    telegram_due = not cancel_pending and _max_retry is None and group_chat_id is not None and not registry.is_group_reminder_delivered(
-        reminder["id"], event_iso, group_recipient,
+    telegram_due = (
+        not empty_group_text and not cancel_pending and _max_retry is None and group_chat_id is not None
+        and not registry.is_group_reminder_delivered(reminder["id"], event_iso, group_recipient)
     )
-    max_due = max_chat_id is not None and not registry.is_group_reminder_delivered(
-        reminder["id"], event_iso, max_recipient,
+    max_due = (
+        max_chat_id is not None and (not empty_group_text or cancel_pending)
+        and not registry.is_group_reminder_delivered(reminder["id"], event_iso, max_recipient)
     )
     telegram_fits = not telegram_due or visible_units(group_text) <= TELEGRAM_TEXT_LIMIT
 
@@ -2381,6 +2384,27 @@ async def _process_service_reminder(
             and current_max_render()
         )
 
+    def current_max_names() -> bool:
+        if not rendered_content:
+            return True
+        names = registry.service_display_names(service_id)
+        if names == display_names:
+            return True
+        if layout < 2:
+            # Historical layouts may also append names outside the template.
+            return False
+        # A cleared short name must not fall back to the old contact snapshot.
+        names.update({name: name for name in display_names.keys() - names.keys()})
+        options = render_options
+        if range_week:
+            options = {**options, "task_assignments_text": _range_group_assignment_text(
+                registry, service_id, event_date, range_snapshot, contacts_by_name, names,
+            )}
+        return group_text == _render_group_reminder(
+            group_template, reminder, service, assignments, contacts_by_name,
+            reminder_date_text, names, **options,
+        )
+
     def current_max_render() -> bool:
         # An accepted POST still counts when only eligibility was disabled.
         # Changed visible content must instead stay pending for reconciliation.
@@ -2391,6 +2415,7 @@ async def _process_service_reminder(
             and all(current.get(field) == reminder.get(field) for field in ("task", "task_day"))
             and registry.resolve_group_text(current, current_service) == rule_template
             and all(current_approval())
+            and current_max_names()
             and (
                 not rendered_content or "{informational_notes" not in group_template
                 or _range_informational_notes(
@@ -2645,12 +2670,15 @@ async def _process_service_reminder(
             if cancel_pending:
                 desired_parts = []
             elif layout == 0:
-                # Preserve the old label layout while an old cursor is unfinished.
+                # Format 0 always showed task headings, regardless of the live label flag.
+                legacy_options = {
+                    **render_options, "assignment_fields": legacy_fields,
+                    "task_assignments_text": legacy_range, "visible_task_labels": None,
+                }
                 max_text = _render_group_reminder(
                     group_template, reminder, service, assignments, contacts_by_name,
                     date_text, display_names,
-                    **{**render_options, "assignment_fields": legacy_fields,
-                       "task_assignments_text": legacy_range},
+                    **legacy_options,
                 )
                 max_date = date_text
                 if legacy_range:
@@ -2659,8 +2687,7 @@ async def _process_service_reminder(
                     max_text = _render_group_reminder(
                         group_template, reminder, service, assignments, contacts_by_name,
                         max_date, display_names,
-                        **{**render_options, "assignment_fields": legacy_fields,
-                           "task_assignments_text": legacy_range},
+                        **legacy_options,
                     )
                     if legacy_range not in max_text:
                         max_text += "\n\n" + legacy_range
@@ -2670,7 +2697,6 @@ async def _process_service_reminder(
                     max_text += "\n\n" + _render_group_reminder(
                         "{task_assignments}", reminder, service, assignments, contacts_by_name,
                         date_text, display_names,
-                        visible_task_labels=render_options["visible_task_labels"],
                     )
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
@@ -2780,7 +2806,7 @@ async def _process_service_reminder(
         except Exception:
             debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
             await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
-    if _max_retry is not None or cancel_pending:
+    if _max_retry is not None or (cancel_pending and (not empty_group_text or range_week)):
         return
     if group_chat_id is not None and registry.is_group_reminder_delivered(
         reminder["id"], event_date.isoformat(), group_recipient
