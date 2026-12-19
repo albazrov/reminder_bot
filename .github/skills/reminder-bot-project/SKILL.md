@@ -174,6 +174,11 @@ Deployed environments:
   («ЗВУК › 📅 График › Замены»); «back» is named and behaves the same
   everywhere; same-meaning buttons have the same label; ≤ 6 buttons per screen
   without paging, 2–3 per row; dangerous actions in a separate bottom row.
+- The user-approved member-card sketch (16.12.2026) is an explicit exception:
+  keep its nine buttons and the Together viewer row
+  `[Изменить участника] [Удалить связь]`; deletion still needs its separate
+  confirmation. Do not redesign those approved screens to satisfy the generic
+  button-count/danger-row guidance above.
 - Check `UI_SKETCHES.md` (and `UI_SKETCHES_V2.md` once approved) and update
   the sketches and `docs/ADMIN_GUIDE.md` / `docs/VOLUNTEER_GUIDE.md` in the
   same PR.
@@ -334,6 +339,17 @@ Deployed environments:
   original workbook.
 
 ### Group and personal reminders
+
+- Group reminders share one semantic render for Telegram/MAX, including previews
+  and manual sends. MAX strips Telegram links, never injects task/date prefixes,
+  hidden assignments or fields missing from an administrator's template.
+  Live «Обозначать» applies to all dynamic group assignment fields, scoped to
+  each source service; preserve manually written text, individual dates and
+  periods. Group multiple people by task/date with a single optional heading.
+  Include visibility in stale-preview/delivery checks. Unchanged MAX retries
+  resume accepted cursors; a changed grouped message after partial delivery
+  sends a complete current clarification, because a Counter of bare names
+  cannot detect moves between tasks/days. Retain legacy queue compatibility.
 
 - Group reminders are independent records with their own `reminder_days`,
   `reminder_time`, enabled state, and optional body. `body = NULL` resolves
@@ -622,6 +638,20 @@ Deployed environments:
   switch. Approval enforcement for group/personal reminders and monthly
   summaries is released in production as part of PR #84. Safe Excel refresh
   remains in `BACKLOG.md`.
+- Participant pairs («🤝 Вместе», issue #160): `member_together` stores
+  symmetric service/member endpoints with one pair per record. Mutation
+  requires editor rights on both services; member deletion cascades both
+  endpoints without removing the partner. The shared planner reconciles
+  actual dates within or across services, including flexible windows. Latest
+  changed response has priority where a joint assignment is valid; a silent
+  partner follows the respondent, explicit refusal never counts as silence.
+  Incompatible replies leave independent assignments and an informational
+  notice, with no administrator decision or extra approval gate. Preserve
+  published or manually edited peer plans. Never change poll votes; duplicate
+  answer deliveries must not advance answer time. Before saving, compare the
+  complete related-input revision in the same transaction. Recheck manual
+  changes/replacements when showing the graph. The member card uses the
+  approved Telegram/Name, Tasks/Together, Day/Monthly, Delete, Back/Help rows.
 - Week bundles: `service_tasks.same_week` (`set_service_task_same_week`,
   UI `svc_tasks:week|wtog`) and `service_members.week_tasks_json`
   (`set_service_member_week_tasks`, None = as service, [] = never,
@@ -891,6 +921,22 @@ Deployed environments:
   not raw rich-text markers or hand-built HTML.
 
 ### Roles, /start, and command menus
+
+- «ℹ️ О системе» is private-chat, super-admin-only, including forged callbacks.
+  Use the cached running build SHA internally, not a mutable on-disk checkout. Release
+  archives use git export-subst metadata; never guess a SHA from an ancestor
+  repository or a dirty dev tree. Display confirmed local installation times
+  and bounded host/environment-specific history, with explicit unknown values
+  for unavailable metadata. Display merged PR and declared issue references as
+  safe inline links instead of hex identifiers, plus disk/RAM available/total
+  and node uptime (days/hours/minutes). Match metadata to the exact active SHA;
+  never substitute the repository's latest PR. Public GitHub metadata may be
+  fetched by a bounded background job without tokens and cached locally. UI
+  snapshots/refreshes remain local and never trigger network queries or sudo.
+  Missing/invalid metadata and unsupported statistics stay explicitly unknown.
+  Never display tokens or credentials.
+  Refresh is informational and never triggers deployment/restart. Recheck
+  permissions and screen ownership after asynchronous reads.
 
 - Roles: super admin (registry `super_admins`), service admin, participant;
   the configured main admin (`ADMIN_TG_ID`) additionally gets `/test_notify`

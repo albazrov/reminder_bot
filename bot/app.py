@@ -63,7 +63,7 @@ if __package__:
         parse_service_rosters,
         resolve_assignments,
     )
-    from .admin_report import report_text, send_admin_reports
+    from .admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
@@ -82,6 +82,8 @@ if __package__:
         display_name,
         format_informational_notes,
         format_task_assignments,
+        format_assignment_group,
+        group_task_labels,
         format_task_responsibles,
         person_label,
         personal_reminder_header,
@@ -89,7 +91,7 @@ if __package__:
         task_assignment_names,
         task_is_informational,
     )
-    from .ui import send_telegram_screen, visible_units
+    from .ui import plain_text, send_telegram_screen, visible_units
     from .secure_fs import open_private_directory
     from .month_summary import send_due_month_summaries
     from .personal_reminders import personal_reminder_block_reason
@@ -142,7 +144,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         parse_service_rosters,
         resolve_assignments,
     )
-    from bot.admin_report import report_text, send_admin_reports
+    from bot.admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
     from bot.group_send import group_message_reference
     from bot.assignment_fields import (
@@ -164,6 +166,8 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         display_name,
         format_informational_notes,
         format_task_assignments,
+        format_assignment_group,
+        group_task_labels,
         format_task_responsibles,
         person_label,
         personal_reminder_header,
@@ -686,7 +690,11 @@ async def _refresh_schedule_reference_data(
 
 
 def _saved_note_events(registry, public_url: str, first: date, last: date) -> list:
-    notes = registry.get_schedule_notes(hashlib.sha256(public_url.encode()).hexdigest())
+    return _saved_note_events_by_key(registry, hashlib.sha256(public_url.encode()).hexdigest(), first, last)
+
+
+def _saved_note_events_by_key(registry, source_key: str, first: date, last: date) -> list:
+    notes = registry.get_schedule_notes(source_key)
     return [
         ServiceEvent(service, date.fromisoformat(day), (
             ServiceAssignment(task, name, is_informational=True),
@@ -1355,7 +1363,7 @@ def _range_group_assignments(snapshot: tuple) -> dict:
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
-    *, covered=frozenset(),
+    *, covered=frozenset(), legacy_layout=False,
 ) -> str:
     task = snapshot[1]
     roles = range_assignment_roles(registry, service_id, sunday, snapshot)
@@ -1365,6 +1373,7 @@ def _range_group_assignment_text(
         f"{start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
         f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
     )
+    groups = {}
     lines = []
     seen = set(covered)
     for event_date, tasks in sorted(snapshot[2].items()):
@@ -1388,7 +1397,19 @@ def _range_group_assignment_text(
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
-    return "\n".join(lines) or ("" if covered else "⚪ Ответственные не указаны")
+                groups.setdefault((first, last, day_label), []).append(label)
+    if not lines:
+        return "" if covered else "⚪ Ответственные не указаны"
+    from .services import normalized_name
+    if legacy_layout:
+        return "\n".join(lines)
+    return "\n\n".join(
+        format_assignment_group(
+            task, labels, date_label=f" — {day_label}",
+            show_label=normalized_name(task) in group_task_labels(registry, service_id),
+        )
+        for (_, _, day_label), labels in groups.items()
+    )
 
 
 def _range_report_assignments(registry, service_id: str, sunday: date) -> dict:
@@ -1412,10 +1433,12 @@ def _group_preview_state(registry, public_url: str, service_id: str,
                          event_date: date,
                          source_sunday: date | None = None) -> list | tuple:
     if source_sunday is not None:
-        return approved_range_week(registry, service_id, source_sunday)
-    return _approved_service_events(
-        registry, public_url, event_date, event_date, service_ids={service_id},
-    )
+        state = approved_range_week(registry, service_id, source_sunday)
+    else:
+        state = _approved_service_events(
+            registry, public_url, event_date, event_date, service_ids={service_id},
+        )
+    return state, tuple(sorted(group_task_labels(registry, service_id)))
 
 
 async def get_group_reminder_preview(
@@ -1470,7 +1493,7 @@ async def get_group_reminder_preview(
         )
         display_date = period_label
         event_date = sunday
-        date_text = sunday.strftime("%d.%m.%Y")
+        date_text = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
     else:
         date_text = event_date.strftime("%d.%m.%Y")
     result = {
@@ -1590,6 +1613,7 @@ async def get_group_reminder_preview(
             template, reminder, service, assignments, contacts_by_name,
             date_text, registry.service_display_names(service["id"]),
             assignment_fields=field_values,
+            visible_task_labels=group_task_labels(registry, service["id"]),
             informational_notes=(
                 _range_informational_notes(
                     registry, credentials.yandex_public_url, service["id"], anchor,
@@ -1627,6 +1651,9 @@ async def get_group_reminder_preview(
     except (AttributeError, IndexError, ValueError):
         debug_logger.exception("Не удалось подготовить поля группового шаблона")
         result["error"] = "Ошибка в синтаксисе шаблона."
+        return result
+    if not plain_text(result["text"]).strip():
+        result["error"] = "После подстановки полей текст пуст. Проверьте текст напоминания."
         return result
     result["has_data"] = True
     return result
@@ -1709,6 +1736,7 @@ async def get_template_preview(
                 date_text,
                 registry.service_display_names(service_id),
                 assignment_fields=field_values,
+                visible_task_labels=group_task_labels(registry, service["id"]),
                 event_notes=resolve_event_note(
                     registry, service_id, event_date,
                     template=template or DEFAULT_GROUP_TEMPLATE,
@@ -1768,6 +1796,7 @@ def _render_group_reminder(
     assignment_fields: AssignmentFields | None = None,
     task_assignments_text: str | None = None,
     informational_notes: str | None = None,
+    visible_task_labels: set[str] | None = None,
 ) -> str:
     """Текст группового напоминания; для задачи — только её ответственные."""
     task = reminder.get("task") or ""
@@ -1785,7 +1814,7 @@ def _render_group_reminder(
                 else format_task_assignments(
                     scoped, contacts_by_name,
                     display_names=display_names,
-                    service_id=service["id"],
+                    service_id=service["id"], visible_task_labels=visible_task_labels,
                 )
             ),
             informational_notes=(
@@ -2095,6 +2124,13 @@ async def _process_service_reminder(
     saved_notes = []
     schedule_issues: list[str] = []
     report_assignments: dict = {}
+    report_approval = None
+    if not range_week and _max_retry is None and service.get("group_chat_id") is not None:
+        try:
+            report_approval = ordinary_report_approval(registry, service_id, event_date)
+        except Exception:
+            # A report-only lookup must not block either group delivery.
+            debug_logger.exception("Не удалось проверить источник отчёта служения %s", service_id)
     try:
         if range_week:
             assignments = _range_group_assignments(range_snapshot)
@@ -2215,7 +2251,8 @@ async def _process_service_reminder(
     try:
         field_values = AssignmentFields()
         group_text = ""
-        if not cancel_pending:
+        rendered_content = not cancel_pending
+        if rendered_content:
             field_values = resolve_assignment_fields(
                 registry, service_id, event_date, group_template,
                 datetime.now(tz).date(), reminder.get("task"),
@@ -2239,6 +2276,7 @@ async def _process_service_reminder(
 
             render_options = dict(
                 assignment_fields=field_values,
+                visible_task_labels=group_task_labels(registry, service["id"]),
                 informational_notes=(
                     _range_informational_notes(
                         registry, credentials.yandex_public_url, service_id, anchor,
@@ -2248,9 +2286,13 @@ async def _process_service_reminder(
                 task_assignments_text=range_text,
                 event_notes=current_event_note(),
             )
+            reminder_date_text = date_text
+            if range_week:
+                start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
+                reminder_date_text = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
             group_text = _render_group_reminder(
                 group_template, reminder, service, assignments, contacts_by_name,
-                date_text, display_names, **render_options,
+                reminder_date_text, display_names, **render_options,
             )
     except (AttributeError, IndexError, KeyError, ValueError, sqlite3.Error) as exc:
         debug_logger.exception("Не удалось подготовить групповое напоминание")
@@ -2282,6 +2324,23 @@ async def _process_service_reminder(
         )
         return
 
+    empty_group_text = not cancel_pending and not plain_text(group_text).strip()
+    if empty_group_text:
+        recipient = "admin:empty-group-text"
+        if not registry.is_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient):
+            if await notify_admin(
+                f"Напоминание «{service['name']}» на {date_text} не отправлено: "
+                "после подстановки полей текст пуст. Проверьте текст напоминания.",
+            ):
+                registry.mark_group_reminder_delivered(reminder_id, event_date.isoformat(), recipient)
+        # Empty text can only retract earlier MAX parts. A delivered Telegram
+        # reminder may still need its independent ordinary report below.
+        cancel_pending = max_chat_id is not None and registry.max_group_reminder_pending(
+            reminder_id, event_date.isoformat(), max_chat_id,
+        )
+        if not cancel_pending and report_approval is None:
+            return
+
     group_chat_id = service["group_chat_id"]
     group_recipient = f"group:{group_chat_id}"
     event_iso = event_date.isoformat()
@@ -2294,11 +2353,13 @@ async def _process_service_reminder(
             reminder_id,
         )
         return
-    telegram_due = not cancel_pending and _max_retry is None and group_chat_id is not None and not registry.is_group_reminder_delivered(
-        reminder["id"], event_iso, group_recipient,
+    telegram_due = (
+        not empty_group_text and not cancel_pending and _max_retry is None and group_chat_id is not None
+        and not registry.is_group_reminder_delivered(reminder["id"], event_iso, group_recipient)
     )
-    max_due = max_chat_id is not None and not registry.is_group_reminder_delivered(
-        reminder["id"], event_iso, max_recipient,
+    max_due = (
+        max_chat_id is not None and (not empty_group_text or cancel_pending)
+        and not registry.is_group_reminder_delivered(reminder["id"], event_iso, max_recipient)
     )
     telegram_fits = not telegram_due or visible_units(group_text) <= TELEGRAM_TEXT_LIMIT
 
@@ -2320,9 +2381,43 @@ async def _process_service_reminder(
         return (
             current_group("max_chat_id", max_chat_id)
             and datetime.now(tz).date() <= last_max_day
+            and current_max_render()
+        )
+
+    def current_max_names() -> bool:
+        if not rendered_content:
+            return True
+        names = registry.service_display_names(service_id)
+        if names == display_names:
+            return True
+        if layout < 2:
+            # Historical layouts may also append names outside the template.
+            return False
+        # A cleared short name must not fall back to the old contact snapshot.
+        names.update({name: name for name in display_names.keys() - names.keys()})
+        options = render_options
+        if range_week:
+            options = {**options, "task_assignments_text": _range_group_assignment_text(
+                registry, service_id, event_date, range_snapshot, contacts_by_name, names,
+            )}
+        return group_text == _render_group_reminder(
+            group_template, reminder, service, assignments, contacts_by_name,
+            reminder_date_text, names, **options,
+        )
+
+    def current_max_render() -> bool:
+        # An accepted POST still counts when only eligibility was disabled.
+        # Changed visible content must instead stay pending for reconciliation.
+        current = registry.get_group_reminder(reminder_id)
+        current_service = registry.get_service(service_id)
+        return bool(
+            current and current_service
+            and all(current.get(field) == reminder.get(field) for field in ("task", "task_day"))
+            and registry.resolve_group_text(current, current_service) == rule_template
             and all(current_approval())
+            and current_max_names()
             and (
-                cancel_pending or "{informational_notes" not in group_template
+                not rendered_content or "{informational_notes" not in group_template
                 or _range_informational_notes(
                     registry, credentials.yandex_public_url, service_id, anchor if range_week else event_date,
                 ) == (
@@ -2339,8 +2434,9 @@ async def _process_service_reminder(
             approved_range_week(registry, service_id, event_date)
             if range_week else _approved_assignments_state(registry, service_id, event_date)
         )
-        if same_assignments and not cancel_pending:
-            if "{event_notes" in group_template:
+        if same_assignments and rendered_content:
+            same_assignments = render_options["visible_task_labels"] == group_task_labels(registry, service_id)
+            if same_assignments and "{event_notes" in group_template:
                 same_assignments = current_event_note() == render_options["event_notes"]
             if same_assignments and range_week:
                 same_assignments = range_text == _range_group_assignment_text(
@@ -2557,20 +2653,44 @@ async def _process_service_reminder(
             client = registry.max_client
             if max_preparation_failed:
                 raise MaxAPIError("Не удалось проверить замены для MAX")
+            layout = registry.max_group_reminder_layout(reminder_id, event_iso, max_chat_id)
+            legacy_range = (
+                _range_group_assignment_text(
+                    registry, service_id, event_date, range_snapshot, contacts_by_name,
+                    display_names, legacy_layout=True,
+                ) if layout < 2 and range_week and not cancel_pending else None
+            )
+            legacy_fields = (
+                resolve_assignment_fields(
+                    registry, service_id, event_date, group_template,
+                    datetime.now(tz).date(), reminder.get("task"),
+                    legacy_layout=True, **source_context,
+                ) if layout < 2 and not cancel_pending else field_values
+            )
             if cancel_pending:
                 desired_parts = []
-            elif registry.max_reminder_uses_legacy_text(reminder_id, event_iso, max_chat_id):
-                max_text = group_text
+            elif layout == 0:
+                # Format 0 always showed task headings, regardless of the live label flag.
+                legacy_options = {
+                    **render_options, "assignment_fields": legacy_fields,
+                    "task_assignments_text": legacy_range, "visible_task_labels": None,
+                }
+                max_text = _render_group_reminder(
+                    group_template, reminder, service, assignments, contacts_by_name,
+                    date_text, display_names,
+                    **legacy_options,
+                )
                 max_date = date_text
-                if range_text:
+                if legacy_range:
                     start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
                     max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
                     max_text = _render_group_reminder(
                         group_template, reminder, service, assignments, contacts_by_name,
-                        max_date, display_names, **render_options,
+                        max_date, display_names,
+                        **legacy_options,
                     )
-                    if range_text not in max_text:
-                        max_text += "\n\n" + range_text
+                    if legacy_range not in max_text:
+                        max_text += "\n\n" + legacy_range
                 elif "{task_assignments" not in group_template and not (
                     reminder.get("task") and "{task_responsibles" in group_template
                 ):
@@ -2581,16 +2701,17 @@ async def _process_service_reminder(
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = message_parts(max_text)
-            else:
+            elif layout == 1:
                 max_date = date_text
                 task = reminder.get("task")
-                if range_text:
+                if legacy_range:
                     start, end = (event_date + timedelta(days=offset) for offset in range_snapshot[0])
                     max_date = f"{start:%d.%m.%Y} – {end:%d.%m.%Y}"
                     range_task = range_snapshot[1]
+                    range_prefix = f"• {range_task}: "
                     max_assignments = "\n".join(
-                        f"• {range_task}: {line.removeprefix('• ')}"
-                        for line in range_text.splitlines()
+                        range_prefix + line.removeprefix("• ")
+                        for line in legacy_range.splitlines()
                     )
                 else:
                     scoped = {task: assignments[task]} if _reminder_task_names(reminder, assignments) else assignments
@@ -2603,25 +2724,26 @@ async def _process_service_reminder(
                     group_template, reminder, service, assignments, contacts_by_name,
                     max_date, display_names,
                     **{**render_options, "task_assignments_text": max_assignments,
-                       "assignment_fields": AssignmentFields(week=field_values.dated_week, services=field_values.dated_services)},
+                       "visible_task_labels": render_options["visible_task_labels"],
+                       "assignment_fields": AssignmentFields(week=legacy_fields.dated_week, services=legacy_fields.dated_services)},
                 )
                 if max_assignments not in max_text:
-                    if field_values.coverage and range_text:
+                    if legacy_fields.coverage and legacy_range:
                         missing = _range_group_assignment_text(
                             registry, service_id, event_date, range_snapshot, contacts_by_name,
-                            display_names, covered=field_values.coverage,
+                            display_names, covered=legacy_fields.coverage, legacy_layout=True,
                         )
                         max_assignments = "\n".join(
-                            f"• {range_task}: {line.removeprefix('• ')}" for line in missing.splitlines()
+                            range_prefix + line.removeprefix("• ") for line in missing.splitlines()
                         )
-                    elif field_values.coverage:
+                    elif legacy_fields.coverage:
                         missing = {}
                         for name, info in scoped.items():
                             if task_is_informational(info):
                                 continue
                             people = task_assignment_names(info)
                             absent = [person for person in people if
-                                      (service_id, name, person, event_date, event_date) not in field_values.coverage]
+                                      (service_id, name, person, event_date, event_date) not in legacy_fields.coverage]
                             if absent or not people:
                                 missing[name] = absent
                         max_assignments = format_task_assignments(
@@ -2633,14 +2755,25 @@ async def _process_service_reminder(
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
                 desired_parts = reminder_message_parts(max_text)
+            else:
+                desired_parts = reminder_message_parts(group_text)
             if current_max_reminder():
                 parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
+                    grouped_text=layout == 2,
+                    cancellation=cancel_pending,
                 )
                 if client is None:
                     raise MaxAPIError("Доставка в MAX не настроена")
                 if generation is not None:
+                    if next_part == len(parts) and current_max_reminder():
+                        # The last accepted POST was retained for fresh rendering.
+                        # Its version is still current: finish without reposting it.
+                        registry.advance_max_group_reminder(
+                            reminder_id, event_iso, max_chat_id, next_part,
+                            generation=generation, complete=True, cancellation=cancel_pending,
+                        )
                     for index in range(next_part, len(parts)):
                         if not await client.send_message(
                             max_chat_id, parts[index],
@@ -2652,9 +2785,16 @@ async def _process_service_reminder(
                         # MAX мог принять сообщение, пока правило редактировали.
                         for attempt in range(3):
                             try:
+                                complete = index == len(parts) - 1
+                                if complete:
+                                    try:
+                                        complete = current_max_render()
+                                    except Exception:
+                                        debug_logger.exception("Не удалось подтвердить актуальность принятой части MAX")
+                                        complete = False
                                 advanced = registry.advance_max_group_reminder(
                                     reminder_id, event_iso, max_chat_id, index,
-                                    generation=generation, complete=index == len(parts) - 1,
+                                    generation=generation, complete=complete, cancellation=cancel_pending,
                                 )
                                 break
                             except sqlite3.OperationalError:
@@ -2666,7 +2806,7 @@ async def _process_service_reminder(
         except Exception:
             debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
             await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
-    if _max_retry is not None or cancel_pending:
+    if _max_retry is not None or (cancel_pending and (not empty_group_text or range_week)):
         return
     if group_chat_id is not None and registry.is_group_reminder_delivered(
         reminder["id"], event_date.isoformat(), group_recipient
@@ -2679,10 +2819,13 @@ async def _process_service_reminder(
                 credentials.admin_tg_id, debug_logger,
             )
             return
+        if report_approval is None:
+            return
         try:
             await send_admin_reports(
                 bot, registry, service, event_date, report_assignments or assignments,
                 credentials.admin_tg_id, debug_logger, TELEGRAM_TEXT_LIMIT,
+                prepared_approval=report_approval,
                 **({"source_sunday": report_source} if report_source else {}),
                 **({"shared_ordinary": True} if shared_ordinary_report else {}),
             )
@@ -3303,7 +3446,7 @@ async def _prepare_service_test_previews(
         rendered_assignment_names,
         contacts_by_name,
         display_names=registry.service_display_names(service["id"]),
-        service_id=service["id"],
+        service_id=service["id"], visible_task_labels=group_task_labels(registry, service["id"]),
     )
     effective_group_template = (
         service["group_template"]
@@ -3527,6 +3670,68 @@ async def _process_upcoming_sunday(
         raise
 
 
+def _cancel_shutdown_tasks(tasks, cancelled):
+    for task in tuple(tasks):
+        if task is not asyncio.current_task() and not task.done() and task not in cancelled:
+            cancelled.add(task)
+            task.cancel()
+
+
+async def _drain_shutdown_tasks(tasks, logger, *, deadline, limit=None, cancelled=None):
+    if cancelled is None:
+        cancelled = set()
+    tasks = set(tasks)
+    tasks.discard(asyncio.current_task())
+    if not tasks:
+        return
+    timeout = max(0, deadline - asyncio.get_running_loop().time())
+    if limit is not None:
+        timeout = min(limit, timeout)
+    _done, pending = await asyncio.wait(tasks, timeout=timeout)
+    if pending:
+        logger.info("Останавливаем незавершённые задачи: %s", len(pending))
+        _cancel_shutdown_tasks(pending, cancelled)
+    if pending:
+        # Bound cleanup too: HTTP requests may otherwise outlive manage.sh's
+        # 35-second stop budget. Durable journals preserve unfinished effects.
+        _done, pending = await asyncio.wait(
+            pending, timeout=max(0, deadline + 10 - asyncio.get_running_loop().time()),
+        )
+        for task in pending:
+            task.cancel()
+            task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    await asyncio.gather(*(task for task in tasks if task.done()), return_exceptions=True)
+
+
+async def _drain_update_handlers(dispatcher, logger, *, timeout=10, deadline=None, cancelled=None):
+    """Drain older aiogram polling handlers within the shared shutdown budget."""
+    if deadline is None:
+        deadline = asyncio.get_running_loop().time() + timeout
+    await _drain_shutdown_tasks(
+        getattr(dispatcher, "_handle_update_tasks", ()), logger, deadline=deadline, limit=timeout, cancelled=cancelled,
+    )
+
+
+async def _drain_shutdown_work(dispatcher, background, active_jobs, logger, *, deadline, handler_timeout=10):
+    cancelled = set()
+    _cancel_shutdown_tasks(background, cancelled)
+    loop = asyncio.get_running_loop()
+    cutoff = loop.call_at(deadline, _cancel_shutdown_tasks, active_jobs, cancelled)
+    try:
+        await asyncio.sleep(0)  # Let already submitted jobs enter the active set.
+        try:
+            await _drain_update_handlers(dispatcher, logger, timeout=handler_timeout,
+                                         deadline=deadline, cancelled=cancelled)
+        finally:
+            await asyncio.gather(
+                _drain_shutdown_tasks(background, logger, deadline=deadline, limit=0, cancelled=cancelled),
+                _drain_shutdown_tasks(active_jobs, logger, deadline=deadline, cancelled=cancelled),
+            )
+            await _drain_shutdown_tasks(pending_report_sends(), logger, deadline=deadline, cancelled=cancelled)
+    finally:
+        cutoff.cancel()
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -3541,6 +3746,8 @@ async def _run_locked(args: CliArgs) -> None:
         debug_logger.info("Отслеживание навигации (TRACE) включено")
     credentials = load_credentials()
     templates = load_templates()
+    from .system_info import SystemInfo
+    system_info = SystemInfo.create(PROJECT_DIR)
     tz = get_tz(credentials.timezone)
     try:
         backup_manager = BackupManager(
@@ -3577,6 +3784,7 @@ async def _run_locked(args: CliArgs) -> None:
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None
+    dp = None
     scheduler = None
     max_resources = AsyncExitStack()
     max_delivery_task: asyncio.Task | None = None
@@ -3587,6 +3795,7 @@ async def _run_locked(args: CliArgs) -> None:
     commands_task: asyncio.Task | None = None
     pid_created = False
     active_jobs: set[asyncio.Task[None]] = set()
+    shutdown_started = False
     service_reminder_locks: dict[tuple[str, date], asyncio.Lock] = {}
     user_reminder_locks: dict[tuple[int, date], asyncio.Lock] = {}
 
@@ -3610,8 +3819,11 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger=debug_logger,
             confirmation_locks={},
             service_registry=service_registry,
+            system_info=system_info,
             schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
+        if service_registry is not None:
+            service_registry.schedule_source_key = context.schedule_source_key
 
         async def prepare_test_previews() -> dict:
             return await _prepare_test_notification_previews(
@@ -3900,6 +4112,29 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger=debug_logger,
         )
         if service_registry is not None:
+            async def record_release_info():
+                if await asyncio.to_thread(system_info.record_confirmed_install, service_registry):
+                    scheduler.remove_job("system-release-info")
+
+            scheduler.add_job(
+                record_release_info, "interval", seconds=10, id="system-release-info",
+                replace_existing=True, coalesce=True, max_instances=1,
+                next_run_time=datetime.now(tz),
+            )
+
+            async def refresh_public_release_metadata():
+                try:
+                    await system_info.refresh_release_metadata(service_registry)
+                except Exception:
+                    # Missing public metadata must not delay bot startup/delivery.
+                    debug_logger.debug("Сведения GitHub о релизе пока недоступны", exc_info=True)
+
+            scheduler.add_job(
+                refresh_public_release_metadata, "interval", seconds=600,
+                id="system-public-release-metadata", replace_existing=True,
+                coalesce=True, max_instances=1, next_run_time=datetime.now(tz),
+            )
+
             async def scheduled_service_reminder(
                 service_id: str,
                 reminder_id: int,
@@ -4113,7 +4348,7 @@ async def _run_locked(args: CliArgs) -> None:
             def schedule_user_job_refresh() -> None:
                 if previous_registry_callback is not None:
                     previous_registry_callback()
-                if scheduler is None or not scheduler.running:
+                if shutdown_started or scheduler is None or not scheduler.running:
                     return
                 refresh_task = asyncio.create_task(
                     refresh_user_reminder_jobs(),
@@ -4162,6 +4397,34 @@ async def _run_locked(args: CliArgs) -> None:
 
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
+
+            async def retry_replacement_notices():
+                from .replacement import deliver_replacement_notices
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await deliver_replacement_notices(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить оповещения о заменах")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_replacement_notices, "interval", seconds=30,
+                              id="replacement-notices", max_instances=1, coalesce=True)
+
+            async def retry_poll_stops():
+                from .replacement import retry_replacement_poll_stops
+                task = asyncio.current_task()
+                active_jobs.add(task)
+                try:
+                    await retry_replacement_poll_stops(bot, service_registry, debug_logger)
+                except Exception:
+                    debug_logger.exception("Не удалось повторить остановку опросов замены")
+                finally:
+                    active_jobs.discard(task)
+
+            scheduler.add_job(retry_poll_stops, "interval", seconds=30,
+                              id="replacement-poll-stops", max_instances=1, coalesce=True)
 
         try:
             _write_pid(pid_file)
@@ -4408,38 +4671,41 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         await dp.start_polling(bot, close_bot_session=False)
     finally:
-        for background_task in (
+        # Bound work/cancellation to 20/30 seconds. Resource closure follows;
+        # backup close may still outlive manage.sh's external 35-second limit.
+        shutdown_deadline = asyncio.get_running_loop().time() + 20
+        shutdown_started = True
+        scheduler_paused = False
+        background_tasks = [task for task in (
             nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
             max_delivery_task, max_reminder_retry_task,
-        ):
-            if background_task is not None:
-                background_task.cancel()
-                await asyncio.gather(background_task, return_exceptions=True)
+        ) if task is not None]
         try:
             if scheduler is not None and scheduler.running:
-                scheduler.pause()
-                await asyncio.sleep(0)
-                if active_jobs:
-                    _done, pending = await asyncio.wait(
-                        tuple(active_jobs), timeout=30,
-                    )
-                    if pending:
-                        for task in pending:
-                            task.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                scheduler.shutdown(wait=False)
+                try:
+                    scheduler.pause()
+                    scheduler_paused = True
+                except Exception:
+                    debug_logger.exception("Не удалось приостановить планировщик перед остановкой обработчиков")
+            await _drain_shutdown_work(dp, background_tasks, active_jobs, debug_logger, deadline=shutdown_deadline)
         finally:
             try:
-                await max_resources.aclose()
-                if backup_manager is not None:
-                    await backup_manager.close()
+                if scheduler is not None and scheduler.running:
+                    if not scheduler_paused:
+                        scheduler.pause()
+                    scheduler.shutdown(wait=False)
             finally:
                 try:
-                    if bot is not None:
-                        await bot.session.close()
+                    await max_resources.aclose()
+                    if backup_manager is not None:
+                        await backup_manager.close()
                 finally:
-                    if pid_created:
-                        _remove_pid_if_owned(pid_file)
+                    try:
+                        if bot is not None:
+                            await bot.session.close()
+                    finally:
+                        if pid_created:
+                            _remove_pid_if_owned(pid_file)
 
 
 async def run(args: CliArgs) -> None:

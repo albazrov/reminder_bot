@@ -294,15 +294,16 @@ class EventNotesTest(unittest.TestCase):
                     self.registry, service_id, date(2026, 12, 20), snapshot, {},
                 )
                 if window is None:
-                    self.assertEqual(text.splitlines(), ["• B — 20.12 (вс)"])
+                    self.assertEqual(text.splitlines(), ["20.12 (вс)", "• B"])
                     self.assertEqual(app._range_group_assignment_text(
                         self.registry, service_id, date(2026, 12, 20), snapshot, {},
                         covered={(service_id, task, "B", actual_day, actual_day)},
                     ), "")
                 else:
-                    self.assertEqual(len(text.splitlines()), 2)
-                    self.assertIn("• B — 19.12 (сб)", text)
-                    self.assertIn("• B — 19.12 (сб) – 21.12 (пн)", text)
+                    self.assertEqual(text.splitlines(), [
+                        "19.12 (сб)", "• B", "",
+                        "19.12 (сб) – 21.12 (пн)", "• B",
+                    ])
 
     def test_personal_reminders_resolve_overlapping_ranges_per_participant(self):
         self.registry.set_responsible_contact(

@@ -48,6 +48,9 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.plan("sound", {"звук": ["A"], "сборка": ["B"], "спевка": ["C"]},
                   {"спевка": -3})
         self.plan("order", {"старший": ["D"], "в смене": ["E"]})
+        for service in ("sound", "order"):
+            for task in self.registry.list_service_tasks(service):
+                self.registry.set_service_task_schedule_label(1001, service, task["name"], True)
         self.credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused")
 
     def plan(self, service, slots, offsets=None, *, sunday=SUNDAY, approve=True):
@@ -90,6 +93,59 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertEqual(self.resolve(cutoff=date(2027, 1, 4)).week, "")
         self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01"), before)
 
+    def test_grouped_fields_honor_source_visibility_and_keep_other_day(self):
+        self.plan("sound", {"звук": ["A", "Guest"], "спевка": ["C"]}, {"спевка": -3})
+        template = "{week_task_assignments} " + assignment_field("sound") + assignment_field("order", "старший")
+        visible = self.resolve(template)
+        self.assertEqual(plain_text(visible.week).count("звук"), 1)
+        self.assertIn("звук\n• A\n• Guest", plain_text(visible.week))
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)
+        self.registry.set_service_task_schedule_label(1001, "order", "старший", False)
+        hidden = self.resolve(template)
+        self.assertNotIn("звук", plain_text(hidden.week))
+        self.assertIn("• A\n• Guest", plain_text(hidden.week))
+        self.assertIn("31.12", plain_text(hidden.week))
+        self.assertNotIn("звук", hidden.services["sound"])
+        self.assertEqual(next(v for k, v in hidden.services.items() if k.startswith("order:")), "D")
+        self.assertNotEqual(visible.state, hidden.state)
+
+    def test_grouping_keeps_distinct_people_with_the_same_display_name(self):
+        self.registry.set_responsible_contact(1001, "sound", "звук", "Guest", 999)
+        for name in ("A", "Guest"):
+            self.registry.set_service_member_short_name(1001, "sound", name, "Same")
+        self.plan("sound", {"звук": ["A", "Guest"]})
+        fields = self.resolve(assignment_field("sound"))
+        self.assertEqual(fields.services["sound"].count("Same"), 2)
+        self.assertEqual(fields.services["sound"].count("звук"), 1)
+
+    def test_legacy_fields_keep_original_person_rows_and_headings(self):
+        self.plan("sound", {"звук": ["A", "Guest"]})
+        def render():
+            return resolve_assignment_fields(
+                self.registry, "sound", SUNDAY,
+                "{week_task_assignments} {service_assignments[sound]}",
+                date(2026, 12, 31), legacy_layout=True,
+            )
+        fields = render()
+        for value in (fields.dated_week, fields.dated_services["sound"]):
+            self.assertEqual(plain_text(value).splitlines(), [
+                "🎚️ звук — 03.01.2027 — A", "🎚️ звук — 03.01.2027 — Guest",
+            ])
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)
+        hidden = render()
+        self.assertEqual(hidden.week, fields.week)
+        self.assertEqual(hidden.services, fields.services)
+        self.assertEqual(hidden.dated_week, fields.dated_week)
+        self.assertEqual(hidden.dated_services, fields.dated_services)
+
+    def test_manual_preview_is_invalidated_by_visibility_change(self):
+        before = self.preview("{task_assignments}", manual=True)
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)
+        after = self.preview("{task_assignments}", manual=True)
+        self.assertNotEqual(before["schedule_state"], after["schedule_state"])
+        self.assertIn("звук", before["text"])
+        self.assertNotIn("звук", after["text"])
+
     def test_max_dates_weekly_and_referenced_assignments(self):
         fields = self.resolve("{week_task_assignments} {service_assignments[sound]}")
         for text in (fields.dated_week, fields.dated_services["sound"]):
@@ -107,7 +163,7 @@ class AssignmentFieldsTest(unittest.TestCase):
             "{week_task_assignments}", date(2026, 12, 30),
             source_sunday=SUNDAY.isoformat(),
         )
-        self.assertIn("звук — A", plain_text(result.week))
+        self.assertIn("звук — 03.01 — A", plain_text(result.week))
         self.assertIn("спевка — 31.12 — C", plain_text(result.week))
 
     def test_range_window_remains_visible_after_start_and_fixed_dates_keep_cutoff(self):
@@ -141,7 +197,7 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertIn("A", text)
         self.assertNotIn("B", text)
         self.assertIn("29.10 (чт) – 02.11 (пн) — A", plain_text(result.dated_services["sound"]))
-        self.assertEqual(result.services["sound"], "")
+        self.assertIn("29.10 (чт) – 02.11 (пн) — A", plain_text(result.services["sound"]))
 
     def test_flexible_replacement_does_not_become_a_fixed_assignment(self):
         self.registry.set_responsible_contact(
@@ -177,11 +233,11 @@ class AssignmentFieldsTest(unittest.TestCase):
         )
         text = plain_text(result.week)
 
-        self.assertIn("звук — 29.10 — A", text)
+        self.assertIn("звук — A", text)
         self.assertIn("звук — 29.10 (чт) – 02.11 (пн) — C", text)
         self.assertIn("звук — 29.10 (чт) – 02.11 (пн) — C", plain_text(result.dated_services["sound"]))
         self.assertIn("звук — 29.10.2026 — A", plain_text(result.dated_services["sound"]))
-        self.assertNotIn("29.10", plain_text(result.services["sound"]))
+        self.assertIn("29.10 (чт) – 02.11 (пн) — C", plain_text(result.services["sound"]))
 
     def test_referenced_external_substitute_keeps_only_the_fixed_date(self):
         sunday = "2026-11-01"
@@ -236,9 +292,9 @@ class AssignmentFieldsTest(unittest.TestCase):
             "{week_task_assignments} {service_assignments[sound]}", date(2026, 10, 29),
             source_sunday=sunday,
         )
-        self.assertEqual(plain_text(before_cutoff.services["sound"]).count("звук — B"), 1)
+        self.assertEqual(plain_text(before_cutoff.services["sound"]).count(" — B"), 2)
         self.assertEqual(before_cutoff.dated_services["sound"].count(" — B"), 2)
-        self.assertIn("звук — 29.10 — B", plain_text(before_cutoff.week))
+        self.assertIn("звук — B", plain_text(before_cutoff.week))
         self.assertIn(
             "звук — 29.10 (чт) – 02.11 (пн) — B", plain_text(before_cutoff.week),
         )
@@ -277,14 +333,14 @@ class AssignmentFieldsTest(unittest.TestCase):
         self.assertEqual(self.resolve(assignment_field("kitchen")).services, {"kitchen": ""})
         self.assertIn("нет утверждённого", self.resolve(assignment_field("kitchen")).warnings[0])
 
-    def test_hidden_cross_service_date_still_changes_state(self):
+    def test_cross_service_date_and_state_change_together(self):
         template = assignment_field("order", "старший")
         before = self.resolve(template)
         self.plan("order", {"старший": ["D"]}, {"старший": 2})
         after = self.resolve(template)
-        self.assertEqual(before.services, after.services)
+        self.assertNotEqual(before.services, after.services)
         self.assertNotEqual(before.state, after.state)
-        self.assertEqual(next(iter(after.services.values())), "⭐ старший — D")
+        self.assertEqual(next(iter(after.services.values())), "⭐ старший — 05.01 — D")
 
     def test_week_link_and_non_sunday_date_format(self):
         value = self.resolve().week
@@ -492,9 +548,9 @@ class AssignmentFieldsTest(unittest.TestCase):
         value = self.resolve(cutoff=date(2027, 1, 4))
         self.assertNotIn("звук", value.week)
         self.assertIn("05.01", value.week)
-        self.assertEqual(value.week, self.resolve(
-            event=date(2027, 1, 5), task="спевка", cutoff=date(2027, 1, 4),
-        ).week)
+        on_day = self.resolve(event=date(2027, 1, 5), task="спевка", cutoff=date(2027, 1, 4))
+        self.assertIn("спевка — C", plain_text(on_day.week))
+        self.assertNotIn("05.01", on_day.week)
 
     def test_unapproved_source_appearing_changes_state_but_unrelated_source_does_not(self):
         template = assignment_field("kitchen")
@@ -542,7 +598,7 @@ class AssignmentFieldsTest(unittest.TestCase):
                 username="", source="admin", created_by=1001,
             )
         value = next(iter(self.resolve(assignment_field("order")).services.values()))
-        self.assertIn("старший — Final", plain_text(value))
+        self.assertIn("старший — 05.01 — Final", plain_text(value))
         self.assertNotIn("Other", value)
         self.assertNotIn("Substitute", value)
         self.assertNotIn("E —", plain_text(value))
@@ -756,7 +812,7 @@ class AssignmentFieldsTest(unittest.TestCase):
                 username="", source="admin", created_by=1001,
             )
         value = next(iter(self.resolve(assignment_field("order")).services.values()))
-        self.assertIn("старший — D", plain_text(value))
+        self.assertIn("старший — 31.12 — D", plain_text(value))
         self.assertNotIn("Other", value)
 
     def test_overlapping_month_events_apply_replacement_only_to_its_block(self):
@@ -999,7 +1055,7 @@ class AssignmentFieldsTest(unittest.TestCase):
             )
         self.assertEqual(state, result["schedule_state"])
         self.assertTrue(state)
-        self.assertTrue(all(event.service_id == "sound" for event in state))
+        self.assertTrue(all(event.service_id == "sound" for event in state[0]))
 
     def test_template_preview_uses_same_fields_and_exposes_warnings(self):
         template = "{week_task_assignments}\n" + assignment_field("kitchen")

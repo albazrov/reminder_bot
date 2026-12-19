@@ -71,7 +71,7 @@ from .replacement import (
     start_replacement_search,
 )
 from .notifier import CONFIRM_PREFIX, TELEGRAM_TEXT_LIMIT, _notify_admin
-from . import readiness, schedule_plan
+from . import readiness, schedule_plan, together_approval
 from .personal_reminders import personal_reminder_forecast
 from .month_summary import (
     linked_assignments,
@@ -101,6 +101,7 @@ from .service_registry import (
     READINESS_PHRASES,
     ServiceRegistry,
     StaleDraftRefresh,
+    StaleTogetherConfirmation,
     USER_REMINDER_BODY_LIMIT,
     USER_REMINDERS_PER_SERVICE,
     SHORT_NAME_LIMIT,
@@ -428,6 +429,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # Клавиатура навигации: shown, helpers (подсказки), back и screen
     # (кнопка «⬅️ …» и ID последнего экрана).
     nav_state: dict[int, dict[str, Any]] = {}
+    system_info_requests: dict[int, object] = {}
     nav_locks: dict[int, asyncio.Lock] = {}
 
     async def track_reply_keyboards(make_request, bot, method):
@@ -815,7 +817,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         async def dialog_is_stale() -> bool:
             if guard is None or guard():
                 return False
-            if fallback:
+            if callable(fallback):
+                await fallback()
+            elif fallback:
                 await target.answer(fallback, parse_mode=None)
             return True
 
@@ -1176,6 +1180,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return registry.next_share_request_id()
 
     def clear_pending_actor(actor_id: int) -> None:
+        system_info_requests.pop(actor_id, None)
         pending_inputs.pop(actor_id, None)
         for token, action in list(pending_personal_actions.items()):
             if action[0] == actor_id:
@@ -2927,6 +2932,78 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
+    async def show_member_together(message, actor_id, service_id, *,
+                                   selection=None, page=0, notice=None):
+        registry = service_registry()
+        card = pending_inputs[actor_id]["member_card"]
+        token, name = card["token"], card["name"]
+        service = service_by_id(registry, service_id)
+        path = f"🤝 {service_label(service)} › Состав › {name} › Вместе"
+        pair_problem = None
+        try:
+            peer = registry.member_together(service_id, name)
+        except ValueError as exc:
+            peer, pair_problem, selection = None, str(exc), None
+        rows = []
+        lines = [path]
+        if notice:
+            lines += [notice]
+        if selection is not None:
+            if selection == "services":
+                choices = [(item["id"], service_label(item))
+                           for item in registry.list_services()
+                           if item["enabled"] and is_service_admin(actor_id, item["id"])]
+                lines += ["Выберите служение."]
+            else:
+                if not is_service_admin(actor_id, selection):
+                    raise PermissionError("Нет прав на выбранное служение.")
+                choices = [(item["name"], item["name"])
+                           for item in registry.list_service_members(selection)
+                           if (selection, item["name"]) != (service_id, name)]
+                lines += [f"Выберите участника: {service_label(service_by_id(registry, selection))}."]
+            page = max(0, min(page, max(0, (len(choices) - 1) // 5)))
+            nonce = secrets.token_hex(2)
+            card["pair_choices"] = (nonce, selection, choices)
+            card.pop("pair_confirm", None)
+            for i in range(page * 5, min(len(choices), page * 5 + 5)):
+                rows.append([member_button(choices[i][1], "pairchoose", service_id,
+                                           token, f"{nonce}.{i}")])
+            nav = []
+            if page:
+                nav.append(member_button("⬅️ Назад", "pairpage", service_id,
+                                         token, f"{nonce}.{page - 1}"))
+            if (page + 1) * 5 < len(choices):
+                nav.append(member_button("Далее ➡️", "pairpage", service_id,
+                                         token, f"{nonce}.{page + 1}"))
+            if nav:
+                rows.append(nav)
+            if not choices:
+                lines += ["Нет доступных участников."]
+            rows.append([member_button("⬅️ К настройке пары", "pair", service_id, token)])
+        else:
+            card.pop("pair_choices", None)
+            card.pop("pair_confirm", None)
+            if peer:
+                peer_service = service_by_id(registry, peer["service_id"])
+                peer_label = service_label(peer_service) if peer_service else "служение недоступно"
+                lines += [f"В один день: {peer['name']} — {peer_label}."]
+                rows.append([
+                    member_button("Изменить участника", "pairservices", service_id, token),
+                    member_button("Удалить связь", "pairdelete", service_id, token),
+                ])
+            elif pair_problem:
+                lines += [pair_problem]
+            else:
+                lines += ["Совместное служение не настроено.",
+                          "Выберите участника своего или другого служения."]
+                rows.append([member_button("Выбрать служение", "pairservices", service_id, token)])
+            rows.append([member_button("⬅️ К участнику", "card", service_id, token),
+                         member_button("? Справка", "pairhelp", service_id, token)])
+        await _send_dialog(message, "\n".join(lines),
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                           _dialog_keep_rows=True,
+                           _dialog_keyboard_limit=sum(len(row) for row in rows), _dialog_add_button_icons=False, parse_mode=None)
+
     async def show_member_card(
         message: Message, actor_id: int, service_id: str, name: str,
         notice: str | None = None,
@@ -2965,7 +3042,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         else:
             origin = "⚠️ нет в «Списках»"
         lines = [
-            f"👤 {name} · {service_label(service)}",
+            f"👤 {service_label(service)} › Состав › {name}",
             "",
             "Telegram: " + (
                 (f"@{username}" if username else f"ID {telegram_id}")
@@ -2993,6 +3070,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             ),
         ]
+        pair_problem = None
+        try:
+            peer = registry.member_together(service_id, name)
+        except ValueError as exc:
+            peer, pair_problem = None, str(exc)
+        lines.append("🤝 Вместе: " + (pair_problem or (
+            f"{peer['name']} — {next((service_label(s) for s in registry.list_services() if s['id'] == peer['service_id']), 'служение недоступно')}"
+            if peer else "не настроено"
+        )))
         if len(tasks) > 1:
             lines.append("🔗 В одну неделю: " + member_week_label(
                 registry, service_id, (member or {}).get("week_tasks"), tasks,
@@ -3008,15 +3094,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         rows = [
-            [member_button(
-                "🔄 Изменить Telegram" if telegram_id else "🔗 Привязать Telegram",
-                "bind", service_id, token,
-            )],
-            [member_button("✏️ Короткое имя", "short", service_id, token)],
+            [member_button("🔄 Telegram", "bind", service_id, token),
+             member_button("✏️ Имя", "short", service_id, token)],
         ]
+        actions = []
         if registry.list_service_tasks(service_id):
-            # У служения без задач все в нём — выбирать нечего.
-            rows.append([member_button("📝 Задачи", "tasks", service_id, token)])
+            actions.append(member_button("📝 Задачи", "tasks", service_id, token))
+        if member is not None:
+            actions.append(member_button("🤝 Вместе", "pair", service_id, token))
+        if actions:
+            rows.append(actions)
         if member is not None:
             rows.append([
                 member_button("📅 Свой день", "day", service_id, token),
@@ -3031,11 +3118,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             rows.append([
                 member_button("🗑 Удалить из состава", "del", service_id, token)
             ])
-        rows.append([member_button("⬅️ К составу", "back", service_id, token)])
+        rows.append([member_button("⬅️ К составу", "back", service_id, token),
+                     member_button("? Справка", "help", service_id, token)])
         await _send_dialog(
             message, "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
+            _dialog_keyboard_limit=sum(len(row) for row in rows), _dialog_add_button_icons=False,
             parse_mode=None,
         )
 
@@ -3124,9 +3213,86 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         name = card["name"]
         message = callback.message
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+        source = getattr(message, "message_id", None)
+        if (isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
         try:
             await clean_previous_menu(message, debug)
-            if action == "card":
+            if (member_card_state(actor_id, service_id, token) is not card
+                    or (nav_state.get(actor_id) or {}).get("screen") != screen):
+                await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+                return
+            if action in ("pair", "pairservices"):
+                await show_member_together(message, actor_id, service_id,
+                                           selection="services" if action == "pairservices" else None)
+            elif action in ("help", "pairhelp"):
+                await _send_dialog(
+                    message, f"ℹ️ {service_label(service_by_id(registry, service_id))} › Состав › {name} › Справка\n\n"
+                    "«Имя» меняет короткое имя участника. «Telegram» меняет привязку аккаунта. "
+                    "«Вместе» связывает назначения двух участников в один день. "
+                    "Неответивший следует датам второго. При несовместимых ответах "
+                    "пара для графика не подтверждается: показывается уведомление, "
+                    "ответ администратора не требуется. «Свой день» и месячный лимит сохраняются.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        member_button("⬅️ К участнику", "card", service_id, token),
+                    ]]), parse_mode=None,
+                )
+            elif action in ("pairchoose", "pairpage"):
+                choices = card.get("pair_choices")
+                nonce, _, index = (arg or "").partition(".")
+                if not choices or choices[0] != nonce or not index.isdigit():
+                    raise ValueError("Этот выбор уже устарел. Откройте настройку пары заново.")
+                _, selection, values = choices
+                if action == "pairpage":
+                    await show_member_together(message, actor_id, service_id,
+                                               selection=selection, page=int(index))
+                elif int(index) >= len(values):
+                    raise ValueError("Этот выбор уже устарел.")
+                elif selection == "services":
+                    await show_member_together(message, actor_id, service_id,
+                                               selection=values[int(index)][0])
+                else:
+                    if not is_service_admin(actor_id, selection):
+                        raise PermissionError("Нет прав на выбранное служение.")
+                    peer_name = values[int(index)][0]
+                    confirm = secrets.token_hex(2)
+                    card["pair_confirm"] = (confirm, selection, peer_name,
+                                               registry.member_together(service_id, name))
+                    await _send_dialog(
+                        message, f"🤝 {service_label(service_by_id(registry, service_id))} › Состав › {name} › Вместе\n"
+                        f"Связать назначения в один день?\n\n{name} — {service_label(service_by_id(registry, service_id))}\n"
+                        f"{peer_name} — {service_label(service_by_id(registry, selection))}",
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                            [member_button("✅ Связать", "pairset", service_id, token, confirm)],
+                            [member_button("⬅️ К выбору участника", "pairpage", service_id, token,
+                                           f"{nonce}.{int(index) // 5}")],
+                        ]), parse_mode=None,
+                    )
+            elif action == "pairdelete":
+                peer = registry.member_together(service_id, name)
+                if not peer:
+                    raise ValueError("Связь уже удалена.")
+                confirm = secrets.token_hex(2)
+                card["pair_confirm"] = (confirm, None, None, peer)
+                await _send_dialog(
+                    message, f"🤝 {service_label(service_by_id(registry, service_id))} › Состав › {name} › Вместе\nУдалить связь? Сохранённые назначения останутся.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [member_button("✅ Удалить связь", "pairset", service_id, token, confirm)],
+                        [member_button("⬅️ К настройке пары", "pair", service_id, token)],
+                    ]), parse_mode=None,
+                )
+            elif action == "pairset":
+                confirm = card.get("pair_confirm")
+                if not confirm or confirm[0] != arg or confirm[3] != registry.member_together(service_id, name):
+                    raise ValueError("Настройка изменилась. Откройте пару заново.")
+                registry.set_member_together(
+                    actor_id, service_id, name, confirm[1], confirm[2], expected_peer=confirm[3],
+                )
+                await show_member_card(message, actor_id, service_id, name, "✅ Настройка пары сохранена.")
+            elif action == "card":
                 await show_member_card(message, actor_id, service_id, name)
             elif action == "back":
                 pending_inputs[actor_id].pop("member_card", None)
@@ -4412,6 +4578,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif not result or not result.get("has_data"):
             reason = (result or {}).get("error") or "Не удалось загрузить график."
             text, rows = f"⚠️ Сейчас отправить нельзя: {reason}", [[back]]
+        elif not plain_text(result.get("text") or "").strip():
+            text, rows = "⚠️ После подстановки полей текст пуст. Проверьте текст напоминания.", [[back]]
         elif service.get("group_chat_id") and visible_units(result["text"]) > TELEGRAM_TEXT_LIMIT:
             text, rows = (
                 "⚠️ Сообщение длиннее лимита Telegram и не будет отправлено.",
@@ -6624,9 +6792,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
         except (PermissionError, ValueError) as exc:
             notice = f"⚠️ {exc}"
-        except schedule_plan.PublishedNotSaved:
+        except schedule_plan.PublishedNotSaved as exc:
             debug.exception("Сведения о публикации графика не сохранены")
-            notice = "⚠️ График отправлен, но связь с сообщением не сохранилась. Обратитесь к суперадмину."
+            notice = ("⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
+                      if exc.cleanup_pending else
+                      "⚠️ График отправлен, но связь с сообщением не сохранилась. Обратитесь к суперадмину.")
         except Exception:
             if action == "send":
                 debug.exception("Не удалось опубликовать месячный график")
@@ -6643,6 +6813,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 notice += "\n⚠️ Закрепить сообщение не удалось. Проверьте права бота."
             if result.get("publication_cleanup_failed"):
                 notice += "\n⚠️ Telegram не позволил удалить прежний график."
+            notice += await publication_fragment_notice(registry, service_id, result)
             if actor_id in pending_inputs or not publication_screen_is_current():
                 await message.answer(notice, parse_mode=None)
                 return
@@ -6683,7 +6854,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback)
 
     async def show_readiness(
-        message: Message, service_id: str, notice: str | None = None, *, owns_screen=None
+        message: Message, service_id: str, notice: str | None = None, *, owns_screen=None, on_stale=None,
     ) -> None:
         """Карточка служения → «📅 График»: опрос готовности и график месяца
         (этап 5)."""
@@ -6692,7 +6863,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if service is None:
             await _send_dialog(
                 message, "Служение не найдено.", parse_mode=None,
-                _dialog_guard=owns_screen, _dialog_fallback=notice,
+                _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             )
             return
         tz = context.timezone
@@ -7014,7 +7185,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await _send_dialog(
             message,
             "\n".join(lines),
-            _dialog_guard=owns_screen, _dialog_fallback=notice,
+            _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keyboard_limit=sum(len(row) for row in rows),
             _dialog_keep_rows=True,
@@ -7471,15 +7642,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         return run, plan
 
+    async def plan_screen_summary(registry, plan, run):
+        return await asyncio.to_thread(
+            schedule_plan.plan_summary, registry, plan, run,
+            draft=plan.get("approved") is None or bool(plan.get("dirty")),
+        )
+
     async def show_plan(
         message: Message, service: dict, run: dict, plan: dict,
-        notice: str | None = None, *, owns_screen=None,
+        notice: str | None = None, *, owns_screen=None, on_stale=None, summary=None,
     ) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
         registry = service_registry()
-        summary = await asyncio.to_thread(
-            schedule_plan.plan_summary, registry, plan, run
-        )
+        if summary is None:
+            summary = await plan_screen_summary(registry, plan, run)
         text = schedule_plan.plan_text(
             service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
             context.timezone, schedule_plan.window_of(registry, service["id"]),
@@ -7533,7 +7709,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             service_id,
         )])
         await _send_dialog(
-            message, text, _dialog_guard=owns_screen, _dialog_fallback=notice,
+            message, text, _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -8093,15 +8269,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> None:
         """Админу — утверждённый график для переноса в Excel: текст и
         .xlsx с колонками служения."""
+        async def send_part(*args, **kwargs):
+            if is_service_admin(actor_id, service["id"]):
+                return await context.bot.send_message(*args, **kwargs)
+
         registry = service_registry()
         people = registry.readiness_people(service["id"])
         await send_telegram_screen(
-            context.bot.send_message, actor_id,
+            send_part, actor_id,
             schedule_plan.excel_text(registry, service, plan, people),
             limit=TELEGRAM_TEXT_LIMIT,
         )
         if (
-            not schedule_plan.has_sheet_columns(registry, service["id"])
+            not is_service_admin(actor_id, service["id"])
+            or not schedule_plan.has_sheet_columns(registry, service["id"])
             or schedule_plan.has_unresolved_range(plan, people)
         ):
             # У служения нет колонки на листе графика — файл не нужен.
@@ -8109,6 +8290,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         data = await asyncio.to_thread(
             schedule_plan.excel_file, registry, service, plan, people
         )
+        if not is_service_admin(actor_id, service["id"]):
+            return
         await context.bot.send_document(
             actor_id,
             BufferedInputFile(data, filename=f"{service['id']}-{plan['month']}.xlsx"),
@@ -9290,10 +9473,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if current_mode:
                 lines.append("Бот обновит график в чате служения.")
                 if service.get("schedule_publication_show_changes", True):
+                    display_plan = schedule_plan.visible_schedule(registry, plan)
+                    people = registry.readiness_people(service_id)
+                    settings = registry.get_readiness_settings(service_id)
+                    modes = schedule_plan.publication_modes(service, plan, current_mode, approved_only=False)
                     notice = schedule_plan.update_notice(
-                        service, schedule_plan.visible_schedule(registry, plan),
-                        registry.readiness_people(service_id),
-                        registry.get_readiness_settings(service_id),
+                        service, display_plan, people, settings,
+                        replacement_text=schedule_plan.publication_text(
+                            service, display_plan, people, schedule_plan.window_of(registry, service_id), settings,
+                        ) if "text" in modes else None,
                     )
                     if notice:
                         lines.append("Участники получат текстовое уведомление об изменениях.")
@@ -9412,11 +9600,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service, schedule_plan.visible_schedule(registry, plan),
                     registry.readiness_people(service_id),
                     registry.get_readiness_settings(service_id),
+                    replacement_text=preview.get("text"),
                 )
                 if notice:
                     body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
             update = schedule_plan.publication_edit_source(service, plan, mode) is not None
-            publication_action = schedule_plan.publication_preview_action(service, plan, modes)
+            publication_action = schedule_plan.publication_preview_action(service, plan, modes, guarded=True)
             if publication_action:
                 header += f"\n{publication_action}"
             rows = [
@@ -9440,6 +9629,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
+            published = None
+            attempted = False
             async with readiness.service_lock(service_id):
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
@@ -9479,42 +9670,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
                         if schedule_plan.publication_policy(service) != preview["policy"]:
                             raise ValueError("Настройки изменились. Откройте предпросмотр заново.")
-                        warnings = registry.task_assignment_warnings(
-                            service_id, plan["slots"], complete=True, month=key,
-                            days=plan.get("days"),
-                        )
-                        acknowledged = warnings if pending.get("warnings") == warnings else None
-                        if warnings and acknowledged is None:
-                            token = secrets.token_hex(4)
-                            publication_owner.pending = {
-                                "operation": "plan_warning", "service_id": service_id,
-                                "month": key, "revision": rev, "token": token,
-                                "warnings": warnings,
-                                "publication": preview,
-                            }
-                            pending_inputs[actor_id] = publication_owner.pending
-                            await _send_dialog(
-                                callback.message,
-                                "⚠️ График требует внимания\n\n"
-                                + "\n".join(warnings)
-                                + "\n\nОтветственные не будут удалены или заменены. "
-                                "График можно утвердить как есть, приняв эти "
-                                "предупреждения, или вернуться и исправить его.",
-                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                                    [readiness_button(
-                                        "⚠️ Утвердить с предупреждениями", "pokok",
-                                        service_id, plan_arg(plan, token),
-                                    )],
-                                    [readiness_button(
-                                        "⬅️ К графику", "plan", service_id,
-                                        key.replace("-", ""),
-                                    )],
-                                ]),
-                                _dialog_guard=owns_screen, _dialog_keep_rows=True,
-                                _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
-                                parse_mode=None,
-                            )
-                            return
                         png = None
                         if "png_digest" in preview:
                             png = await render_publication_png(registry, plan, working=True)
@@ -9527,12 +9682,56 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             if (png_changed or plan_version(current_plan) != preview["version"]
                                     or registry.get_service(service_id) != service):
                                 raise ValueError("График или чат изменился. Откройте предпросмотр заново.")
+                        warnings = registry.task_assignment_warnings(
+                            service_id, plan["slots"], complete=True, month=key,
+                            days=plan.get("days"),
+                        )
+                        together = together_approval.check_plan(registry, plan)
+                        acknowledged = warnings if (
+                            pending.get("warnings") == warnings
+                            and pending.get("together_warnings") == together.warnings
+                        ) else None
+                        if (warnings or together.warnings) and acknowledged is None:
+                            token = secrets.token_hex(4)
+                            publication_owner.pending = {
+                                "operation": "plan_warning", "service_id": service_id,
+                                "month": key, "revision": rev, "token": token,
+                                "warnings": warnings,
+                                "together_warnings": together.warnings,
+                                "publication": preview,
+                            }
+                            pending_inputs[actor_id] = publication_owner.pending
+                            await _send_dialog(
+                                callback.message,
+                                f"⚠️ {service_label(service)} › График › {month_title(*map(int, key.split('-')))} › Утверждение\n\n"
+                                "График требует внимания\n\n"
+                                + "\n\n".join([*warnings, *together.warnings])
+                                + "\n\nОтветственные не будут удалены или заменены. "
+                                "График можно утвердить как есть, приняв эти "
+                                "предупреждения, или вернуться и исправить его.",
+                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                    [readiness_button(
+                                        ("⚠️ Утвердить с расхождением" if together.warnings
+                                         else "⚠️ Утвердить с предупреждениями"), "pokok",
+                                        service_id, plan_arg(plan, token),
+                                    )],
+                                    [readiness_button(
+                                        "⬅️ К графику", "plan", service_id,
+                                        key.replace("-", ""),
+                                    )],
+                                ]),
+                                _dialog_guard=owns_screen, _dialog_keep_rows=True,
+                                _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
+                                parse_mode=None,
+                            )
+                            return
                         if not is_service_admin(actor_id, service_id):
                             raise PermissionError("Недостаточно прав.")
                         if not owns_screen():
                             return
                         pending_inputs.pop(actor_id, None)
                         publication_owner.pending = None
+                        attempted = True
                         plan = await schedule_plan.publish(
                             context.bot, registry, service, plan, actor_id,
                             debug, TELEGRAM_TEXT_LIMIT,
@@ -9540,21 +9739,29 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             png_data=png, expected_text=preview.get("text"),
                             expected_png_title=preview.get("png_title"),
                             mode=preview["mode"],
+                            expected_together=together.revisions,
+                        )
+                    except StaleTogetherConfirmation:
+                        notice = (
+                            "⚠️ Публикация отменена: связанные даты изменились. "
+                            "Откройте предпросмотр заново и проверьте предупреждение."
                         )
                     except ValueError as exc:
                         notice = f"⚠️ {exc}"
-                    except schedule_plan.PublishedNotSaved:
+                    except schedule_plan.PublishedNotSaved as exc:
                         debug.exception("Утверждение графика не сохранено")
-                        plan = registry.get_schedule_plan(service_id, key)
                         notice = (
                             "⚠️ График опубликован в чате, но отметка об "
                             "утверждении не сохранилась — не публикуйте его "
                             "повторно, сообщите суперадмину"
                         )
+                        if exc.cleanup_pending:
+                            notice = "⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
                     except Exception:  # noqa: BLE001
                         debug.exception("Не удалось опубликовать график")
                         notice = "❌ Не удалось опубликовать график в чате"
                     else:
+                        published = plan
                         notice = publication_delivery_notice(plan, approval=True)
                         if plan.get("approval_warnings"):
                             notice += "\n⚠️ Предупреждения сохранены вместе с графиком."
@@ -9574,17 +9781,116 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 + plan["unsent_notice"]
                             )
                         try:
-                            await send_excel_block(actor_id, service, plan)
+                            if is_service_admin(actor_id, service_id):
+                                await send_excel_block(actor_id, service, plan)
                         except Exception:  # noqa: BLE001
                             debug.exception("Не удалось отправить блок для Excel")
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
-            if not owns_screen():
-                await callback.message.answer(notice, parse_mode=None)
+            if published is not None:
+                notice += await publication_fragment_notice(registry, service_id, published)
+
+            def can_read_result():
+                try:
+                    return is_service_admin(actor_id, service_id)
+                except Exception:  # noqa: BLE001
+                    debug.exception("Не удалось проверить доступ к итогу публикации")
+                    return False
+
+            def can_show_result():
+                return owns_screen() and can_read_result()
+
+            fallback_started = False
+
+            async def send_result_without_screen():
+                nonlocal fallback_started
+                fallback_started = True
+                # Во время подготовки экрана могли отозвать права. Уведомление
+                # может содержать имена из неотправленного сообщения об изменениях.
+                allowed = True
+
+                async def send_part(chat_id, text, **kwargs):
+                    nonlocal allowed
+                    allowed = allowed and can_read_result()
+                    if allowed:
+                        return await callback.message.answer(text, **kwargs)
+
+                try:
+                    if visible_units(notice) > TELEGRAM_TEXT_LIMIT:
+                        await send_telegram_screen(send_part, actor_id, notice, limit=TELEGRAM_TEXT_LIMIT)
+                    else:
+                        await send_part(actor_id, notice, parse_mode=None)
+                    if not allowed:
+                        if attempted:
+                            await _notify_admin(
+                                context.bot, context.admin_id,
+                                f"{service_label(service) if service else service_id} › График › {key}\n\n{notice}",
+                                debug,
+                            )
+                        await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
+                except Exception:  # noqa: BLE001
+                    if not attempted:
+                        raise
+                    debug.exception("Не удалось отправить итог публикации без экрана")
+
+            def month_snapshot(month):
+                return (
+                    registry.get_readiness_run(service_id, month),
+                    registry.get_schedule_plan(service_id, month),
+                )
+
+            async def result_snapshot():
+                # После публикации и очистки нужен текущий график, без создания нового.
+                async with readiness.service_lock(service_id):
+                    return registry.get_service(service_id), *month_snapshot(key)
+
+            def result_is_current():
+                # После навигации и между частями экрана проверяем и утверждённую
+                # копию, даже если версия кнопок черновика не изменилась.
+                return can_show_result() and all(
+                    month_snapshot(month) == saved for month, saved in months.items()
+                )
+
+            if not can_show_result():
+                await send_result_without_screen()
                 return
-            if not plan_current(run, plan):
-                await show_readiness(callback.message, service_id, notice, owns_screen=owns_screen)
-            else:
-                await show_plan(callback.message, service, run, plan, notice, owns_screen=owns_screen)
+            try:
+                service, run, plan = await result_snapshot()
+                for _ in range(2):
+                    if not can_show_result():
+                        break
+                    months = {key: (run, plan)}
+                    if service is None or not plan_current(run, plan):
+                        # Экран опроса показывает графики текущего и следующего месяцев.
+                        if service is not None:
+                            for year, number in excel_months():
+                                month = f"{year:04d}-{number:02d}"
+                                if month != key:
+                                    months[month] = month_snapshot(month)
+                        await show_readiness(
+                            callback.message, service_id, notice,
+                            owns_screen=result_is_current, on_stale=send_result_without_screen,
+                        )
+                        return
+                    summary = await plan_screen_summary(registry, plan, run)
+                    fresh = await result_snapshot()
+                    if fresh != (service, run, plan):
+                        # Один повтор при правке во время расчёта, затем только итог.
+                        service, run, plan = fresh
+                        continue
+                    await show_plan(
+                        callback.message, service, run, plan, notice,
+                        owns_screen=result_is_current, on_stale=send_result_without_screen, summary=summary,
+                    )
+                    return
+            except Exception as exc:  # noqa: BLE001
+                # До попытки публикации прежнее восстановление меню остаётся
+                # в on_readiness, например при сбое показа предупреждения.
+                if not attempted and not isinstance(exc, (sqlite3.Error, ValueError)):
+                    raise
+                debug.exception("Не удалось показать график после публикации")
+            # Очистка частей экрана могла завершиться ошибкой уже после отправки итога.
+            if not fallback_started:
+                await send_result_without_screen()
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")
@@ -10523,14 +10829,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 "нового участника"
                             )
                         else:
-                            plan = await schedule_plan.build_draft(
-                                registry, run,
-                                getattr(
-                                    context, "load_upcoming_service_events", None
-                                ),
-                                debug,
-                            )
-                            notice += "\n🔄 График пересчитан"
+                            try:
+                                plan = await schedule_plan.build_draft(
+                                    registry, run,
+                                    getattr(context, "load_upcoming_service_events", None),
+                                    debug,
+                                )
+                            except StaleDraftRefresh:
+                                notice += (
+                                    "\n⚠️ Участник добавлен, но ответы или настройки изменились "
+                                    "во время расчёта. Прежний график сохранён. "
+                                    "Нажмите «🔄 Пересчитать», чтобы учесть нового участника."
+                                )
+                            else:
+                                notice += "\n🔄 График пересчитан"
                 if run is not None and run["status"] == "closed" and (
                     plan is not None
                 ):
@@ -10985,18 +11297,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     {**loaded, "service_id": service_id},
                     people,
                 )
-                warnings = registry.task_assignment_warnings(
+                task_warnings = registry.task_assignment_warnings(
                     service_id, loaded["slots"], tasks=loaded["tasks"],
                     complete=True, month=pending["month"], days=loaded["days"],
                     approved_slot_days=approved_days, excel_roster_changes=changes,
                 )
-                acknowledged = (
-                    warnings if action == "warnok"
-                    and pending.get("warnings") == warnings else None
-                )
+                candidate = {**(registry.get_schedule_plan(service_id, pending["month"]) or {}),
+                             **loaded, "service_id": service_id, "month": pending["month"]}
+                candidate.setdefault("approved", None)
+                together = together_approval.check_plan(registry, candidate)
+                warnings = task_warnings + list(together.warnings)
+                confirmed = (action == "warnok" and pending.get("warnings") == warnings
+                             and pending.get("together_revision") == together.revisions)
+                acknowledged = task_warnings if confirmed else None
                 if warnings and acknowledged is None:
                     token = secrets.token_urlsafe(6)
-                    pending.update(token=token, warnings=warnings)
+                    pending.update(token=token, warnings=warnings, together_revision=together.revisions)
                     lines = [
                         "⚠️ График из Excel требует внимания", "",
                         *warnings, "",
@@ -11033,6 +11349,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     excel_new_tasks=loaded["new_tasks"],
                     excel_roster_assignments=loaded["roster_assignments"],
                     expected_roster_changes=changes, expected_catalog=pending["catalog"],
+                    expected_together=together.revisions,
                 )
                 pending_inputs.pop(actor_id, None)
             year, month = map(int, pending["month"].split("-"))
@@ -11149,7 +11466,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _send_dialog(
                         callback.message,
                         "❓ Настройки задачи\n\n"
-                        "«Обозначать» показывает название задачи в тексте и PNG графика, "
+                        "«Обозначать» показывает название задачи в тексте и PNG графика "
+                        "и групповых напоминаниях Telegram и MAX, "
                         "а для единственной задачи — также в заголовке личного напоминания. "
                         "Назначенные люди и даты видны при любом значении. "
                         "«Связь» задаёт обязанности внутри смены, "
@@ -12296,6 +12614,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
+                if not plain_text(prepared.get("text") or "").strip():
+                    await _answer_callback(callback, "⚠️ Текст напоминания пуст. Откройте предпросмотр заново.")
+                    return
                 ttl_hours = reminder.get("ttl_hours")
                 if ttl_hours is None:
                     ttl_hours = service.get("group_reminder_ttl_hours")
@@ -13395,6 +13716,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             targets.append(f"MAX · «{service['max_chat_title']}»")
         return "\n".join(targets) or "Чат служения не привязан."
 
+    async def publication_fragment_notice(registry, service_id, result):
+        former = result.get("former_fragments")
+        if former:
+            try:
+                result["former_fragment_cleanup_failed"] = not await schedule_plan.cleanup_former_fragments(
+                    context.bot, registry, service_id, former, debug,
+                )
+            except Exception:  # noqa: BLE001
+                debug.exception("Не удалось завершить очистку фрагментов в прежнем чате")
+                result["former_fragment_cleanup_failed"] = True
+        if result.get("fragment_cleanup_failed") or result.get("former_fragment_cleanup_failed"):
+            return "\n⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
+        return ""
+
     def publication_delivery_notice(result, *, approval=False):
         if result.get("telegram_sent", True):
             if approval:
@@ -14312,6 +14647,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         "my_month": "📆 На месяц",
         "my_notifications": "⏰ Мои уведомления",
         "start": "🏠 Главное меню",
+        "system_info": "ℹ️ О системе",
+        "system_info_help": "? Справка",
     }
 
     def start_menu_operations(
@@ -14325,7 +14662,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "service_settings", "service_notify", "service_contact",
             ])
         if role == ROLE_SUPER_ADMIN:
-            operations.append("service_admins")
+            operations.extend(["service_admins", "system_info"])
         if linked:
             operations.extend(["my_schedule", "my_month", "my_notifications"])
         return operations
@@ -14346,6 +14683,50 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 for operation in operations
             ]
         )
+
+    async def show_system_info(message, actor_id: int, *, owns_screen, help_screen: bool = False):
+        if not owns_screen():
+            return
+        registry = service_registry()
+        if registry is None or not registry.is_super_admin(actor_id):
+            await _send_dialog(message, "❌ Системная информация доступна только суперадминистратору.",
+                               parse_mode=None, _dialog_guard=owns_screen)
+            return
+        from .system_info import render_system_info
+        if help_screen:
+            text = (
+                "ℹ️ О системе › Справка\n\n"
+                "Релиз — ссылка на слитый PR работающей версии бота. "
+                "Задачи — issue, явно указанные в описании этого PR. "
+                "Маркер установки подтверждается после успешного запуска при выкладке. "
+                "Если версии отличаются, обновление ещё не подтверждено или процесс работает с другой сборкой.\n\n"
+                "Диск — доступное место, RAM — память, доступная системе, включая освобождаемый кэш. "
+                "Время работы узла отсчитывается от запуска операционной системы, а не бота.\n\n"
+                "В истории показаны подтверждённые установки, которые наблюдала эта версия диагностики "
+                "на этом хосте и в этом окружении. Для старых выпусков сведений может не быть. "
+                "«Обновить сведения» только перечитывает информацию и не запускает обновление бота."
+            )
+            rows = [[InlineKeyboardButton(text="⬅️ К сведениям", callback_data="menu:system_info")]]
+        else:
+            runtime = getattr(context, "system_info", None)
+            data = await asyncio.to_thread(runtime.snapshot, registry) if runtime is not None else {}
+            if not owns_screen():
+                return
+            # Права могли отозвать во время чтения локальных сведений.
+            if not registry.is_super_admin(actor_id):
+                await _send_dialog(message, "❌ Недостаточно прав.", parse_mode=None,
+                                   _dialog_guard=owns_screen)
+                return
+            text = render_system_info(data, context.timezone)
+            rows = [
+                [InlineKeyboardButton(text="🔄 Обновить сведения", callback_data="menu:system_info")],
+                [InlineKeyboardButton(text="⬅️ К главному меню", callback_data="menu:start"),
+                 InlineKeyboardButton(text="? Справка", callback_data="menu:system_info_help")],
+            ]
+        await _send_dialog(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                           parse_mode=None, _dialog_add_button_icons=False,
+                           _dialog_keep_rows=True, _dialog_text_limit=2000,
+                           _dialog_guard=lambda: owns_screen() and registry.is_super_admin(actor_id))
 
     async def open_service_admins_menu(
         message: Message, actor_id: int
@@ -14492,9 +14873,45 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Меню устарело. Откройте /start.")
             return
         actor_id = callback.from_user.id
+        diagnostics = operation in {"system_info", "system_info_help"}
+        registry = service_registry()
+        def diagnostics_allowed():
+            return registry is not None and registry.is_super_admin(actor_id)
+        if diagnostics and not diagnostics_allowed():
+            await answer_quietly(callback, "❌ Системная информация доступна только суперадминистратору.")
+            return
+        generation = object()
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+        expected_pending = pending_inputs.get(actor_id)
+        source = getattr(callback.message, "message_id", None)
+        def owns_system_request():
+            return ((nav_state.get(actor_id) or {}).get("screen") == screen
+                    and pending_inputs.get(actor_id) is expected_pending
+                    and system_info_requests.get(actor_id) is generation)
+        if (diagnostics and isinstance(screen, int) and isinstance(source, int)
+                and screen not in screen_parts.get((callback.message.chat.id, source), (source,))):
+            await answer_quietly(callback, "⚠️ Этот экран уже устарел.")
+            return
+        if diagnostics:
+            system_info_requests[actor_id] = generation
         await _answer_callback(callback)
-        await clean_and_clear_pending_actor(actor_id)
+        if diagnostics:
+            if not owns_system_request():
+                return
+            if not diagnostics_allowed():
+                await answer_quietly(callback, "❌ Недостаточно прав.")
+                return
+            if not await clean_and_clear_pending_actor(
+                actor_id, owns_screen=lambda: owns_system_request() and diagnostics_allowed(),
+            ):
+                return
+            expected_pending = None
+            system_info_requests[actor_id] = generation
+        else:
+            await clean_and_clear_pending_actor(actor_id)
         await clean_previous_menu(callback.message, debug)
+        if diagnostics and not owns_system_request():
+            return
         if operation == "my_notifications":
             await open_my_notifications(callback.message, actor_id)
         elif operation == "my_schedule":
@@ -14505,6 +14922,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await show_start(callback.message, callback.from_user)
         elif operation == "service_admins":
             await open_service_admins_menu(callback.message, actor_id)
+        elif operation in {"system_info", "system_info_help"}:
+            await show_system_info(callback.message, actor_id, owns_screen=owns_system_request,
+                                   help_screen=operation == "system_info_help")
         else:
             await request_service_input(
                 callback.message, operation, actor_id=actor_id
@@ -16633,6 +17053,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def close_replacement_poll(
         poll_id: str, substitute: dict | None = None,
         actor_id: int | None = None,
+        *, expected_together: dict | None = None,
     ) -> bool:
         """Итог опроса по сроку (substitute=None) или замена по /change
         (в том числе для запроса без опроса или с закрытым опросом)."""
@@ -16645,6 +17066,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             source="admin" if substitute else "poll", actor_id=actor_id,
             admin_actor_id=context.admin_id, tz=context.timezone,
             logger=debug, report_limit=TELEGRAM_TEXT_LIMIT,
+            **({"expected_together": expected_together} if expected_together is not None else {}),
         )
         cancel = getattr(context, "cancel_replacement_close", None)
         if closed and substitute is not None and callable(cancel):
@@ -16716,6 +17138,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def admin_assign_replacement(
         actor_id: int, service_id: str, event_date, task: str,
         old_name: str, substitute: dict,
+        *, expected_together: dict | None = None,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
@@ -16725,7 +17148,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         if request is not None:
             return await close_replacement_poll(
-                request["poll_id"], substitute, actor_id
+                request["poll_id"], substitute, actor_id, expected_together=expected_together,
             )
         service = registry.get_service(service_id)
         if service is None:
@@ -16735,6 +17158,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             substitute, source="admin", actor_id=actor_id,
             admin_actor_id=context.admin_id, logger=debug,
             report_limit=TELEGRAM_TEXT_LIMIT, expect_current=True,
+            expected_together=expected_together,
         ):
             return False
         interaction.info(
@@ -17142,10 +17566,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def show_replace_confirm(message: Message, pending: dict) -> None:
         pending["step"] = "replace_confirm"
         substitute = pending["substitute"]
+        together = together_approval.check_replacement(
+            service_registry(), pending["service_id"], pending["event"].event_date,
+            pending["task"], pending["old_name"], substitute,
+        )
+        pending["together_warnings"] = together.warnings
+        pending["confirm_no"] = pending.get("confirm_no", 0) + 1
         rows = [[
-            replace_button("✅ Назначить", pending, "confirm"),
-            replace_button("⬅️ Назад", pending, "candidates"),
+            replace_button("⚠️ Назначить с расхождением" if together.warnings else "✅ Назначить",
+                           pending, "confirm", pending["confirm_no"]),
         ]]
+        back = replace_button("⬅️ Назад", pending, "candidates")
+        if together.warnings:
+            rows.append([back])
+        else:
+            rows[0].append(back)
         rows.append(replace_bottom(pending))
         await send_replace_screen(
             message,
@@ -17158,7 +17593,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             f"{person_label(substitute['name'], substitute.get('username'))}"
             "\n\n"
             "ℹ️ Замена действует только на эту дату и главнее графика. Чат "
-            "служения, админы и заменяющий получат сообщение.",
+            "служения, админы и заменяющий получат сообщение."
+            + ("\n\n" + "\n\n".join(together.warnings) if together.warnings else ""),
             rows,
         )
 
@@ -17340,15 +17776,31 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         elif action == "tg" and step == "replace_candidate" and selected:
             await ask_replace_telegram_user(message, actor_id, pending)
         elif action == "confirm" and step == "replace_confirm" and selected:
+            if arg != str(pending.get("confirm_no")):
+                await _answer_callback(callback, "⚠️ Экран устарел. Откройте подтверждение заново.")
+                return
             substitute = pending["substitute"]
             event = pending["event"]
+            together = together_approval.check_replacement(
+                registry, service_id, event.event_date, pending["task"],
+                pending["old_name"], substitute,
+            )
+            if together.warnings != pending.get("together_warnings"):
+                await show_replace_confirm(message, pending)
+                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
+                return
             # Повторное нажатие во время назначения не дублирует замену.
             pending["step"] = "replace_assigning"
             try:
                 done = await admin_assign_replacement(
                     actor_id, service_id, event.event_date, pending["task"],
                     pending["old_name"], substitute,
+                    expected_together=together.revisions,
                 )
+            except StaleTogetherConfirmation:
+                await show_replace_confirm(message, pending)
+                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
+                return
             except Exception:  # noqa: BLE001
                 debug.exception("Не удалось назначить замену с экрана")
                 pending["step"] = "replace_confirm"
@@ -17551,11 +18003,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 f"{target_date:%d.%m} — выберите другого человека."
             )
             return
+        together = together_approval.check_replacement(
+            registry, service_id, target_date, task, names[0], substitute,
+        )
+        if together.warnings:
+            await reply(
+                (("\n\n".join(together.warnings) + "\n\n") if is_private else "")
+                + "⚠️ Замена нарушит совместное служение «Вместе». "
+                "Для подтверждения откройте в личном чате бота «📅 График» → «🔁 Замены»."
+            )
+            return
         try:
             done = await admin_assign_replacement(
                 message.from_user.id, service_id, target_date, task,
                 names[0], substitute,
+                expected_together=together.revisions,
             )
+        except StaleTogetherConfirmation:
+            await reply("⚠️ Связанные назначения изменились. Откройте «📅 График» → «🔁 Замены» заново.")
+            return
         except Exception:  # noqa: BLE001
             debug.exception("Не удалось назначить замену")
             await reply("❌ Не удалось назначить замену. Подробности в журнале.")

@@ -23,6 +23,7 @@ from bot.ui import (
     send_telegram_screen,
     user_link,
     telegram_link,
+    github_link,
     validate_inline_keyboard,
 )
 
@@ -75,6 +76,21 @@ class DialogRenderingTest(unittest.TestCase):
             'https://t.me/chat" onclick="bad', "https://example.com",
         ):
             self.assertEqual(telegram_link(invalid, "Чат"), "Чат")
+
+    def test_github_release_and_issue_links_are_escaped_and_unsafe_urls_rejected(self):
+        for kind in ("pull", "issues"):
+            url = f"https://github.com/albazrov/reminder_bot/{kind}/166"
+            marker = github_link(url, "#166 <&>")
+            self.assertEqual(plain_text(marker), "#166 <&>")
+            chunks = render_screen_chunks("Release\n" + marker, limit=40)
+            self.assertIn(f'<a href="{url}">#166 &lt;&amp;&gt;</a>', "".join(chunks))
+        for invalid in (
+            "javascript:alert(1)", "http://github.com/a/b/pull/1",
+            "https://github.com.evil/a/b/pull/1", "https://github.com/a/b/blob/1",
+            "https://github.com/a/b/pull/1?next=evil", "https://github.com/a/b/pull/0",
+            'https://github.com/a/b/issues/1" onclick="bad',
+        ):
+            self.assertEqual(github_link(invalid, "#1"), "#1")
 
     def test_render_escapes_untrusted_text_and_bolds_title(self):
         self.assertEqual(

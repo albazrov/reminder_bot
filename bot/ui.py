@@ -78,7 +78,7 @@ def _escape_rich_text(text: str) -> str:
                 url = _decode_marker_value(match.group("url"))
             except ValueError:
                 url = ""
-            if _valid_telegram_url(url):
+            if _valid_telegram_url(url) or _valid_github_url(url):
                 pieces.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(value)}</a>')
             else:
                 pieces.append(html.escape(value))
@@ -154,6 +154,21 @@ def _valid_telegram_url(url: str) -> bool:
 def telegram_link(url: str, label: str) -> str:
     """A safe Telegram chat link, rendered by the same pipeline as mentions."""
     if not _valid_telegram_url(url):
+        return label
+    return f"\x00URL:{_encode_marker_value(url)}:{_encode_marker_value(label)}\x00"
+
+
+def _valid_github_url(url: str) -> bool:
+    match = re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9_-]+/(?P<repo>[A-Za-z0-9_.-]+)/(?:pull|issues)/[1-9][0-9]{0,8}",
+        url,
+    )
+    return bool(match and match["repo"] not in {".", ".."})
+
+
+def github_link(url: str, label: str) -> str:
+    """Only public GitHub PR/issue URLs, with escaped labels in the renderer."""
+    if not _valid_github_url(url):
         return label
     return f"\x00URL:{_encode_marker_value(url)}:{_encode_marker_value(label)}\x00"
 

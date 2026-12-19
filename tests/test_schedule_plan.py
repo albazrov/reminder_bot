@@ -1435,6 +1435,20 @@ class SchedulePlanTest(unittest.TestCase):
             recalculated["approved"]["2026-11-15"]["сборка"], ["Глеб"]
         )
 
+    def test_guarded_text_keeps_latest_change_missing_from_cumulative_summary(self):
+        plan = self.draft()
+        first = {"2026-11-01": {"звук": ["Алексей"]}, "2026-11-08": {"звук": ["Борис"]}}
+        previous = {**first, "2026-11-01": {"звук": ["Борис"]}}
+        plan = {**plan, "baseline": {"slots": first, "days": {}}, "approved": previous,
+                "slots": first, "days": {}, "approved_days": {}}
+        people = self.people()
+        text = schedule_plan.publication_text(self.service(), plan, people)
+        # Обоих уже упомянули в новом графике, но возврата к первой версии в сводке нет.
+        self.assertIn("01.11", text)
+        self.assertNotIn("Борис → Алексей", plain_text(text))
+        notice = schedule_plan.update_notice(self.service(), plan, people, replacement_text=text)
+        self.assertIn("Борис → Алексей", plain_text(notice))
+
     def test_publication_pinned_edited_and_answered(self):
         """Решение 17, 5б: первая публикация закрепляется, обновление
         правит её (под графиком — все изменения месяца) и отвечает на неё

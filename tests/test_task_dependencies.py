@@ -598,9 +598,8 @@ class DependentRegistryTest(unittest.TestCase):
             )
 
     def test_publish_keeps_accepted_warnings_in_message_and_snapshot(self):
-        plan = self.registry.get_schedule_plan("kitchen", "2026-11")
-        for assigned in plan["slots"].values():
-            assigned[DUTY] = []
+        slots = {day: {**assigned, DUTY: []} for day, assigned in self.slots.items()}
+        plan = self.registry.set_schedule_slots(1001, "kitchen", "2026-11", slots)
         warnings = self.registry.task_assignment_warnings(
             "kitchen", plan["slots"], complete=True, month="2026-11",
         )
@@ -608,21 +607,21 @@ class DependentRegistryTest(unittest.TestCase):
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)),
             pin_chat_message=AsyncMock(), delete_message=AsyncMock(),
         )
-        service = {
-            **self.registry.get_service("kitchen"),
-            "enabled": True, "group_chat_id": -123,
-        }
+        self.registry.set_group_chat(1001, "kitchen", -123, enabled=True)
+        service = self.registry.get_service("kitchen")
         with self.assertRaises(AssignmentWarnings):
             asyncio.run(schedule_plan.publish(
                 bot, self.registry, service, plan, 1001,
                 logging.getLogger("test-dependencies"), 4096,
             ))
         bot.send_message.assert_not_awaited()
+        self.assertIsNone(self.registry.get_schedule_plan("kitchen", "2026-11")["approved"])
         saved = asyncio.run(schedule_plan.publish(
             bot, self.registry, service,
             plan, 1001, logging.getLogger("test-dependencies"), 4096,
             acknowledged_warnings=warnings,
         ))
+        self.assertEqual(saved["approved"], slots)
         self.assertEqual(saved["approval_warnings"], warnings)
         self.assertIn("Утверждено с предупреждениями", "".join(
             call.args[1] for call in bot.send_message.await_args_list

@@ -34,6 +34,13 @@ from .task_rules import AssignmentWarnings, assignment_issues, dependent_tasks
 
 
 @dataclass(frozen=True)
+class ScheduleDraftApproval:
+    plan: dict
+    slot_days: dict
+    fixed_days: dict
+
+
+@dataclass(frozen=True)
 class MaxSchedulePublication:
     chat_id: int
     signature: str
@@ -265,6 +272,10 @@ class StaleDraftRefresh(ValueError):
     """График изменился после начала автоматического расчёта."""
 
 
+class StaleTogetherConfirmation(ValueError):
+    """Связанные назначения изменились после предпросмотра подтверждения."""
+
+
 class ServiceRegistry:
     def __init__(
         self, path: Path, on_change: Callable[[], None] | None = None
@@ -365,6 +376,23 @@ class ServiceRegistry:
                     signature TEXT NOT NULL,
                     assignments_json TEXT NOT NULL,
                     PRIMARY KEY(service_id, chat_id, month)
+                );
+
+                CREATE TABLE IF NOT EXISTS system_release_history (
+                    environment TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    sha TEXT NOT NULL,
+                    installed_at TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (environment, host, sha, installed_at)
+                );
+
+                CREATE TABLE IF NOT EXISTS system_release_metadata (
+                    sha TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY (sha, branch)
                 );
 
                 CREATE TABLE IF NOT EXISTS super_admins (
@@ -522,6 +550,31 @@ class ServiceRegistry:
                 -- График месяца по итогам опроса (этап 5.4–5.5): рабочая
                 -- копия (slots) и утверждённая (approved — опубликована
                 -- в чате). Отличаются — правки ещё не опубликованы.
+                CREATE TABLE IF NOT EXISTS pending_schedule_cleanup (
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    month TEXT NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    superseded INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (service_id, chat_id, message_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_replacement_notices (
+                    id TEXT PRIMARY KEY,
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    retry_after TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS pending_replacement_poll_stops (
+                    poll_id TEXT PRIMARY KEY REFERENCES replacement_polls(poll_id) ON DELETE CASCADE,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    retry_after TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS schedule_plans (
                     service_id TEXT NOT NULL REFERENCES services(id)
                         ON DELETE CASCADE,
@@ -828,6 +881,24 @@ class ServiceRegistry:
                     PRIMARY KEY (service_id, name)
                 );
 
+                CREATE TABLE IF NOT EXISTS member_together (
+                    service_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    peer_service_id TEXT NOT NULL,
+                    peer_name TEXT NOT NULL,
+                    created_by INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (service_id, name),
+                    UNIQUE (peer_service_id, peer_name),
+                    CHECK (service_id != peer_service_id OR name != peer_name),
+                    FOREIGN KEY (service_id, name)
+                        REFERENCES service_members(service_id, name)
+                        ON DELETE CASCADE ON UPDATE CASCADE,
+                    FOREIGN KEY (peer_service_id, peer_name)
+                        REFERENCES service_members(service_id, name)
+                        ON DELETE CASCADE ON UPDATE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS service_display_names (
                     service_id TEXT NOT NULL REFERENCES services(id)
                         ON DELETE CASCADE,
@@ -896,6 +967,7 @@ class ServiceRegistry:
                     assignments_json TEXT NOT NULL,
                     source_sunday TEXT,
                     shared_ordinary INTEGER NOT NULL DEFAULT 0,
+                    approved_ordinary INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (service_id, event_date, admin_id)
                 );
@@ -1256,12 +1328,14 @@ class ServiceRegistry:
                 ("schedule_plans", "target_thread_id", "INTEGER"),
                 ("admin_report_messages", "source_sunday", "TEXT"),
                 ("admin_report_messages", "shared_ordinary", "INTEGER NOT NULL DEFAULT 0"),
+                ("admin_report_messages", "approved_ordinary", "INTEGER NOT NULL DEFAULT 0"),
                 ("service_members", "tasks_manual",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "poll_stopped", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "result_sent", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_runs", "closed_announced",
                  "INTEGER NOT NULL DEFAULT 0"),
+                ("readiness_answers", "username_seen_at", "TEXT"),
                 ("readiness_runs", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("readiness_runs", "reverse_poll",
                  "INTEGER NOT NULL DEFAULT 0"),
@@ -1277,10 +1351,12 @@ class ServiceRegistry:
                 ("max_group_reminder_parts", "removed_parts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("max_group_reminder_parts", "last_day", "TEXT"),
                 ("max_group_reminder_parts", "contextual", "INTEGER NOT NULL DEFAULT 0"),
+                ("max_group_reminder_parts", "layout_version", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "generation", "TEXT NOT NULL DEFAULT ''"),
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
                 ("max_schedule_failures", "telegram_signature", "TEXT"),
+                ("pending_schedule_cleanup", "superseded", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 columns = {
                     row["name"]
@@ -2269,7 +2345,7 @@ class ServiceRegistry:
     def set_service_task_schedule_label(
         self, actor_id: int, service_id: str, task: str, show: bool,
     ) -> None:
-        """Настраивает подпись задачи в графике и заголовке личного напоминания."""
+        """Подпись задачи в графике, групповых и заголовке личного напоминания."""
         _validate_positive_id(actor_id, "actor_id")
         if not isinstance(show, bool):
             raise ValueError("Для подписи задачи выберите «да» или «нет».")
@@ -3382,6 +3458,10 @@ class ServiceRegistry:
 
     def queue_manual_max_reminder(self, service_id: str, chat_id: int, request_id: str, text: str) -> bool:
         from .max_api import reminder_message_parts
+        from .ui import plain_text
+
+        if not plain_text(text).strip():
+            raise ValueError("После подстановки полей текст напоминания пуст.")
 
         with self._connection(notify=False) as connection:
             return self._queue_max_message(
@@ -3547,14 +3627,29 @@ class ServiceRegistry:
                 {"group_chat_id": group_chat_id, "thread_id": thread_id},
             )
 
-    def reset_group_thread(self, service_id: str, thread_id: int) -> None:
+    def reset_group_thread(self, service_id: str, thread_id: int, *, chat_id: int | None = None) -> None:
         """Системный сброс темы, которой больше нет в чате (тема удалена)."""
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service(connection, service_id)
+            # The caller observed a deleted topic in this specific chat.
+            row = connection.execute("SELECT group_chat_id, group_thread_id FROM services WHERE id=?",
+                                     (service_id,)).fetchone()
+            if row["group_thread_id"] != thread_id or (chat_id is not None and row["group_chat_id"] != chat_id):
+                return
             connection.execute(
                 "UPDATE services SET group_thread_id = NULL "
                 "WHERE id = ? AND group_thread_id = ?",
                 (service_id, thread_id),
             )
+            for pending in connection.execute(
+                "SELECT id, payload_json FROM pending_replacement_notices WHERE service_id=?", (service_id,),
+            ).fetchall():
+                notice = json.loads(pending["payload_json"])
+                if notice.get("group") and notice.get("chat_id") == row["group_chat_id"] and notice.get("thread_id") == thread_id:
+                    notice["thread_id"] = None
+                    connection.execute("UPDATE pending_replacement_notices SET payload_json=? WHERE id=?",
+                                       (json.dumps(notice, ensure_ascii=False), pending["id"]))
 
     def set_service_enabled(
         self, actor_id: int, service_id: str, enabled: bool
@@ -4122,21 +4217,33 @@ class ServiceRegistry:
         *,
         source_sunday: str | None = None,
         shared_ordinary: bool = False,
+        approved_ordinary: bool = False,
     ) -> None:
         if source_sunday is not None:
             source_sunday = self._event_note_sunday(source_sunday)
         with self._connection() as connection:
+            # A partial delivery leaves different snapshots per recipient.
+            # Keep their update order even on a clock tie or a backward step.
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute(
+                "SELECT MAX(updated_at) FROM admin_report_messages "
+                "WHERE service_id=? AND event_date=?", (service_id, event_date),
+            ).fetchone()[0]
+            updated_at = _utc_now()
+            if previous and updated_at <= previous:
+                updated_at = (datetime.fromisoformat(previous) + timedelta(microseconds=1)).isoformat()
             connection.execute(
                 """
                 INSERT INTO admin_report_messages (
                     service_id, event_date, admin_id, message_id,
-                    assignments_json, source_sunday, shared_ordinary, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    assignments_json, source_sunday, shared_ordinary, approved_ordinary, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(service_id, event_date, admin_id) DO UPDATE SET
                     message_id = excluded.message_id,
                     assignments_json = excluded.assignments_json,
                     source_sunday = excluded.source_sunday,
                     shared_ordinary = excluded.shared_ordinary,
+                    approved_ordinary = excluded.approved_ordinary,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -4144,7 +4251,8 @@ class ServiceRegistry:
                     json.dumps(assignments, ensure_ascii=False, sort_keys=True),
                     source_sunday,
                     int(shared_ordinary),
-                    _utc_now(),
+                    int(approved_ordinary),
+                    updated_at,
                 ),
             )
 
@@ -4158,10 +4266,14 @@ class ServiceRegistry:
                 (service_id, event_date, admin_id),
             )
 
-    def list_admin_reports(self, service_id: str, event_date: str) -> list[dict]:
+    def list_admin_reports(
+        self, service_id: str, event_date: str, *, include_updated_at: bool = False,
+        include_provenance: bool = False,
+    ) -> list[dict]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary "
+                "SELECT admin_id, message_id, assignments_json, source_sunday, shared_ordinary, "
+                "approved_ordinary, updated_at "
                 "FROM admin_report_messages "
                 "WHERE service_id = ? AND event_date = ? ORDER BY admin_id",
                 (service_id, event_date),
@@ -4171,6 +4283,8 @@ class ServiceRegistry:
                 "admin_id": row["admin_id"],
                 "message_id": row["message_id"],
                 "assignments": json.loads(row["assignments_json"]),
+                **({"updated_at": row["updated_at"]} if include_updated_at else {}),
+                **({"approved_ordinary": bool(row["approved_ordinary"])} if include_provenance else {}),
                 **({"source_sunday": row["source_sunday"]}
                    if row["source_sunday"] is not None else {}),
                 **({"shared_ordinary": True} if row["shared_ordinary"] else {}),
@@ -4265,15 +4379,75 @@ class ServiceRegistry:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def claim_replacement_request(self, poll_id: str) -> bool:
+    def claim_replacement_request(self, poll_id: str, *, notices=()) -> bool:
         """Отмечает запрос выполненным; False — замену уже назначили."""
         with self._connection(notify=False) as connection:
+            self._retain_replacement_poll_stop(connection, poll_id)
             cursor = connection.execute(
                 "UPDATE replacement_polls SET filled = 1, status = 'closed' "
                 "WHERE poll_id = ? AND filled = 0",
                 (poll_id,),
             )
+            if cursor.rowcount:
+                self._record_replacement_notices(connection, notices)
         return cursor.rowcount > 0
+
+    @staticmethod
+    def _record_replacement_notices(connection, notices, *, replacement=None):
+        connection.executemany(
+            "INSERT INTO pending_replacement_notices (id, service_id, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            [(notice["id"], notice["service_id"],
+              json.dumps({**notice, "replacement": replacement}, ensure_ascii=False), _utc_now())
+             for notice in notices],
+        )
+
+    def replacement_notice_current(self, notice: dict) -> bool:
+        expected = notice.get("replacement")
+        if expected is None:
+            return True  # A stale-request notice describes the closed request.
+        service_id = notice["service_id"]
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT created_at FROM service_replacements "
+                "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
+                (service_id, expected["event_date"], expected["task"], expected["old_name"]),
+            ).fetchone()
+            if row is None or row["created_at"] != expected["created_at"]:
+                return False
+            active = self.list_replacements(service_id, expected["event_date"], connection=connection,
+                                            source_sunday=expected["source_sunday"])
+        return (any(all(row[key] == expected[key] for key in ("task", "old_name", "new_name", "telegram_id"))
+                    for row in active)
+                and not is_replaced(active, expected["task"], expected["new_name"]))
+
+    def pending_replacement_notices(self, *, ids=None, due_only=False) -> list[dict]:
+        with self._connection(notify=False) as connection:
+            if ids is not None:
+                if not ids:
+                    return []
+                rows = connection.execute(
+                    "SELECT payload_json FROM pending_replacement_notices WHERE id IN ("
+                    + ",".join("?" for _ in ids) + ") "
+                    + ("AND retry_after <= ? " if due_only else "")
+                    + "ORDER BY created_at, rowid", tuple(ids) + ((_utc_now(),) if due_only else ()),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT payload_json FROM pending_replacement_notices "
+                    + ("WHERE retry_after <= ? " if due_only else "")
+                    + "ORDER BY created_at, rowid LIMIT 100",
+                    (_utc_now(),) if due_only else (),
+                ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def complete_replacement_notice(self, notice_id: str) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute("DELETE FROM pending_replacement_notices WHERE id=?", (notice_id,))
+
+    def defer_replacement_notice(self, notice_id: str) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute("UPDATE pending_replacement_notices SET retry_after=? WHERE id=?",
+                               ((datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(), notice_id))
 
     def release_replacement_request(self, poll_id: str) -> None:
         """Назначение не удалось — запрос снова ждёт /change."""
@@ -4294,12 +4468,46 @@ class ServiceRegistry:
     def close_replacement_poll(self, poll_id: str) -> bool:
         """True — опрос закрыт этим вызовом (защита от двойного итога)."""
         with self._connection() as connection:
+            self._retain_replacement_poll_stop(connection, poll_id)
             cursor = connection.execute(
                 "UPDATE replacement_polls SET status = 'closed' "
                 "WHERE poll_id = ? AND status = 'open'",
                 (poll_id,),
             )
         return cursor.rowcount > 0
+
+    @staticmethod
+    def _retain_replacement_poll_stop(connection, poll_id):
+        # Called before the open -> closed transition in the same transaction.
+        # A later claim must not recreate an already acknowledged stop.
+        connection.execute(
+            "INSERT OR IGNORE INTO pending_replacement_poll_stops (poll_id, chat_id, message_id) "
+            "SELECT poll_id, chat_id, message_id FROM replacement_polls "
+            "WHERE poll_id=? AND status='open' AND filled=0 "
+            "AND message_id > 0 AND chat_id <> 0", (poll_id,),
+        )
+
+    def pending_replacement_poll_stops(self, *, poll_id=None, due_only=False):
+        clauses, params = [], []
+        if poll_id is not None:
+            clauses.append("poll_id=?"); params.append(poll_id)
+        if due_only:
+            clauses.append("retry_after<=?"); params.append(_utc_now())
+        with self._connection(notify=False) as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT * FROM pending_replacement_poll_stops "
+                + ("WHERE " + " AND ".join(clauses) if clauses else "")
+                + " ORDER BY retry_after, rowid LIMIT 100", params,
+            )]
+
+    def complete_replacement_poll_stop(self, poll_id):
+        with self._connection(notify=False) as connection:
+            connection.execute("DELETE FROM pending_replacement_poll_stops WHERE poll_id=?", (poll_id,))
+
+    def defer_replacement_poll_stop(self, poll_id):
+        with self._connection(notify=False) as connection:
+            connection.execute("UPDATE pending_replacement_poll_stops SET retry_after=? WHERE poll_id=?",
+                               ((datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(), poll_id))
 
     def record_poll_answer(
         self,
@@ -4441,12 +4649,12 @@ class ServiceRegistry:
                 "WHERE username = :name "
                 # Ответ на опрос не в счёт, если позже бот видел у этого
                 # ID другой username (человек сменил его).
-                "UNION ALL SELECT telegram_id, answered_at FROM "
+                "UNION ALL SELECT telegram_id, COALESCE(username_seen_at, answered_at) FROM "
                 "readiness_answers AS answer WHERE lower(username) = :name "
                 "AND NOT EXISTS (SELECT 1 FROM seen_usernames AS seen "
                 "WHERE seen.telegram_id = answer.telegram_id "
                 "AND seen.username != :name "
-                "AND seen.seen_at > answer.answered_at)"
+                "AND seen.seen_at > COALESCE(answer.username_seen_at, answer.answered_at))"
                 ") ORDER BY seen DESC LIMIT 1",
                 {"name": username},
             ).fetchone()
@@ -4615,6 +4823,10 @@ class ServiceRegistry:
         request_id: str | None = None,
         on_max_error: Callable[[Exception], None] | None = None,
         on_max_queued: Callable[[int], None] | None = None,
+        expected_together: dict | None = None,
+        claim_request: bool = False,
+        confirm_substitute: bool = False,
+        notices=(),
     ) -> bool:
         """Замена на одну дату.
 
@@ -4637,6 +4849,7 @@ class ServiceRegistry:
             # подряд не назначат замену дважды.
             connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
             now = _utc_now()
             if request_id is not None:
                 self.validate_replacement_request(
@@ -4704,6 +4917,16 @@ class ServiceRegistry:
                     "\n".join(errors)
                     + "\nСначала назначьте дополнительную обязанность другому участнику смены."
                 )
+            if claim_request:
+                if request_id is None:
+                    raise ValueError("Не указан запрос замены")
+                self._retain_replacement_poll_stop(connection, request_id)
+                claimed = connection.execute(
+                    "UPDATE replacement_polls SET filled=1, status='closed' "
+                    "WHERE poll_id=? AND filled=0", (request_id,),
+                )
+                if not claimed.rowcount:
+                    return False
             max_source = None
             if on_max_error is not None and source_sunday in matching:
                 try:
@@ -4776,6 +4999,26 @@ class ServiceRegistry:
                         actor, now,
                     ),
                 )
+            if confirm_substitute and telegram_id is not None:
+                try:
+                    self.set_confirmation(service_id, event_date, task, telegram_id, "confirmed",
+                                          connection=connection)
+                except (PermissionError, ValueError):
+                    pass  # A volunteer outside the roster has no personal confirmation.
+            source_kind = None
+            if notices and source_sunday:
+                from .schedule_plan import _approved_range_window
+
+                # Save provenance in the notice transaction. The approval and
+                # weekly report may both have disappeared by delivery time.
+                plan = self.get_schedule_plan(service_id, source_sunday[:7], connection=connection)
+                window = _approved_range_window(plan, date.fromisoformat(source_sunday))
+                source_kind = "range" if window is not None else "ordinary"
+            self._record_replacement_notices(connection, notices, replacement={
+                "event_date": event_date, "task": task, "old_name": old_name,
+                "new_name": new_name, "telegram_id": telegram_id,
+                "created_at": now, "source_sunday": source_sunday, "source_kind": source_kind,
+            })
             if max_source is not None and not same_assignment:
                 # Снимок MAX читает весь месяц. Ошибка на другой неделе
                 # не должна откатывать назначение или его привязку.
@@ -5467,12 +5710,15 @@ class ServiceRegistry:
                 (reminder_id, event_date, chat_id, generation, generation, index),
             ).fetchone() is not None
 
-    def max_reminder_uses_legacy_text(self, reminder_id, event_date, chat_id) -> bool:
+    def max_group_reminder_layout(self, reminder_id, event_date, chat_id) -> int:
+        """0: original, 1: dated rows, 2: grouped; old rows retain their format."""
         with self._connection(notify=False) as connection:
-            return connection.execute(
-                "SELECT 1 FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=? "
-                "AND contextual=0", (reminder_id, event_date, chat_id),
-            ).fetchone() is not None
+            row = connection.execute(
+                "SELECT contextual, layout_version FROM max_group_reminder_parts "
+                "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                (reminder_id, event_date, chat_id),
+            ).fetchone()
+            return 2 if row is None or row["layout_version"] == 2 else int(bool(row["contextual"]))
 
     def discard_max_group_reminder(self, reminder_id: int, event_date: str, chat_id: int) -> None:
         with self._connection() as connection:
@@ -5489,8 +5735,8 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute(
                 "INSERT OR IGNORE INTO max_group_reminder_parts "
-                "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation) "
-                "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,? FROM group_reminders r "
+                "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation,layout_version) "
+                "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,?,2 FROM group_reminders r "
                 "JOIN max_group_chats c ON c.service_id=r.service_id WHERE r.id=? AND c.chat_id=? AND r.enabled=1 "
                 "AND NOT EXISTS (SELECT 1 FROM group_reminder_deliveries d WHERE d.reminder_id=r.id "
                 "AND d.event_date=? AND d.recipient_key=?)",
@@ -5500,7 +5746,8 @@ class ServiceRegistry:
 
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
-        run_date: date, ordinary_only: bool, last_day: date | None = None,
+        run_date: date, ordinary_only: bool, last_day: date | None = None, grouped_text: bool = False,
+        cancellation: bool = False,
     ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
@@ -5524,9 +5771,10 @@ class ServiceRegistry:
                 generation = secrets.token_hex(16)
                 connection.execute(
                     "INSERT INTO max_group_reminder_parts (reminder_id, event_date, chat_id, "
-                    "parts_json, version, run_date, ordinary_only, last_day, contextual, generation) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation),
+                    "parts_json, version, run_date, ordinary_only, last_day, contextual, generation, layout_version) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation,
+                     2 if grouped_text else 0),
                 )
                 return parts, 0, generation
             if not parts and row["next_part"] == 0:
@@ -5566,6 +5814,34 @@ class ServiceRegistry:
                     retained += 1
                 if str(retained) in saved_removals:
                     retained += 1
+            if grouped_text and cancellation and not parts:
+                # A grouped correction replaces a whole snapshot, possibly over
+                # several accepted parts. Do not subtract its headings/names as
+                # if they were independent old assignments.
+                combined = saved_parts[:next_part] + [
+                    "Уточнение к напоминанию. Больше не актуально: ранее отправленные части этого напоминания отменены."
+                ]
+                connection.execute(
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='{}', generation=? "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                    (json.dumps(combined, ensure_ascii=False), version, generation, *key),
+                )
+                return combined, next_part, generation
+            if grouped_text and parts:
+                # Identical names under different headings have different meaning.
+                # A line Counter cannot detect task/day swaps in a grouped message.
+                # Keep the accepted cursor and publish a complete current version.
+                updates = reminder_message_parts(
+                    "Уточнение к напоминанию. Актуальный текст:\n\n" + "\n\n".join(parts)
+                )
+                combined = saved_parts[:retained] + updates
+                removals = {index: lines for index, lines in saved_removals.items() if int(index) < retained}
+                connection.execute(
+                    "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json=?, generation=? "
+                    "WHERE reminder_id=? AND event_date=? AND chat_id=?",
+                    (json.dumps(combined, ensure_ascii=False), version, json.dumps(removals), generation, *key),
+                )
+                return combined, next_part, generation
             confirmed = saved_parts[:retained]
             acknowledged: Counter[str] = Counter()
             acknowledged_order = []
@@ -5627,11 +5903,12 @@ class ServiceRegistry:
                 connection.execute(
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
                 )
-                connection.execute(
-                    "INSERT OR IGNORE INTO group_reminder_deliveries "
-                    "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
-                    (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
-                )
+                if not cancellation:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO group_reminder_deliveries "
+                        "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
+                        (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
+                    )
                 return [], 0, None
             parts = saved_parts[:next_part] + pending
             connection.execute(
@@ -5644,6 +5921,7 @@ class ServiceRegistry:
     def advance_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, index: int, *,
         generation: str, complete: bool,
+        cancellation: bool = False,
     ) -> bool:
         with self._connection() as connection:
             key = (reminder_id, event_date, chat_id, generation, index)
@@ -5652,11 +5930,12 @@ class ServiceRegistry:
                 deleted = connection.execute("DELETE FROM max_group_reminder_parts " + match, key)
                 if not deleted.rowcount:
                     return False
-                connection.execute(
-                    "INSERT OR IGNORE INTO group_reminder_deliveries "
-                    "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
-                    (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
-                )
+                if not cancellation:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO group_reminder_deliveries "
+                        "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
+                        (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
+                    )
                 return True
             return bool(connection.execute(
                 "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
@@ -6266,6 +6545,25 @@ class ServiceRegistry:
                 (service_id, *sorted(removed_ids)),
             )
 
+    def _check_binding_pairs(self, connection, service_id: str, telegram_id: int) -> None:
+        # Inspect the resulting aliases in the binding transaction. Moving a
+        # name away from a legacy conflict must remain possible.
+        peers = {
+            (row["peer_service_id"], self._member_aliases(
+                connection, row["peer_service_id"], row["peer_name"],
+            )[0])
+            for row in connection.execute(
+                "SELECT p.peer_service_id, p.peer_name FROM member_together p "
+                "JOIN service_members m ON m.service_id=p.service_id AND m.name=p.name "
+                "WHERE m.service_id=? AND m.telegram_id=?", (service_id, telegram_id),
+            )
+        }
+        if len(peers) > 1:
+            raise ValueError(
+                "У записей одного Telegram-аккаунта настроены разные пары. "
+                "Сначала проверьте привязки Telegram этих записей в составе."
+            )
+
     def set_responsible_contact(
         self,
         actor_id: int,
@@ -6287,6 +6585,7 @@ class ServiceRegistry:
         if not task or not name:
             raise ValueError("Название задачи и имя ответственного обязательны")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             other_tasks = [
@@ -6297,11 +6596,6 @@ class ServiceRegistry:
                     (service_id, name, task),
                 )
             ]
-            for contact_task in (task, *other_tasks):
-                self._write_contact(
-                    connection, actor_id, service_id, contact_task, name,
-                    telegram_id, username.strip().lstrip("@"),
-                )
             connection.execute(
                 """
                 INSERT INTO service_members (
@@ -6318,6 +6612,12 @@ class ServiceRegistry:
                     username.strip().lstrip("@"), _utc_now(),
                 ),
             )
+            self._check_binding_pairs(connection, service_id, telegram_id)
+            for contact_task in (task, *other_tasks):
+                self._write_contact(
+                    connection, actor_id, service_id, contact_task, name,
+                    telegram_id, username.strip().lstrip("@"),
+                )
             self._clear_member_exclusion(connection, service_id, name)
             self._drop_username_binding(connection, service_id, name)
             self._cleanup_unbound_user_data(connection, service_id)
@@ -6538,6 +6838,7 @@ class ServiceRegistry:
             raise ValueError("Имя участника обязательно.")
         username = username.strip().lstrip("@")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
@@ -6587,6 +6888,7 @@ class ServiceRegistry:
                     ),
                 )
                 roster_tasks = json.loads(member["tasks_json"])
+            self._check_binding_pairs(connection, service_id, telegram_id)
             bound_tasks = [
                 row["task"]
                 for row in connection.execute(
@@ -6829,6 +7131,340 @@ class ServiceRegistry:
                 {"name": name, "month_min": low, "month_max": high},
             )
 
+    def record_system_update(self, environment: str, host: str, sha: str, installed_at: str) -> None:
+        """Только подтверждённая локальная установка; не запускает backup/refresh."""
+        if environment not in ("dev", "test", "prod") or not isinstance(host, str) or not 1 <= len(host) <= 255:
+            raise ValueError("Некорректное окружение или хост.")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Некорректный SHA установки.")
+        if not isinstance(installed_at, str):
+            raise ValueError("Некорректное время установки.")
+        moment = datetime.fromisoformat(installed_at)
+        if moment.tzinfo is None:
+            raise ValueError("Время установки должно содержать часовой пояс.")
+        installed_at = moment.astimezone(timezone.utc).isoformat()
+        with self._connection(notify=False) as db:
+            db.execute(
+                "INSERT OR IGNORE INTO system_release_history VALUES (?, ?, ?, ?, ?)",
+                (environment, host, sha, installed_at, _utc_now()),
+            )
+            db.execute(
+                "DELETE FROM system_release_history WHERE environment=? AND host=? "
+                "AND rowid NOT IN (SELECT rowid FROM system_release_history WHERE environment=? AND host=? "
+                "ORDER BY installed_at DESC, observed_at DESC LIMIT 50)",
+                (environment, host, environment, host),
+            )
+
+    def store_release_metadata(self, metadata: dict) -> None:
+        from .release_info import validate_release
+
+        if not isinstance(metadata, dict):
+            raise ValueError("Некорректные сведения о релизе.")
+        valid = validate_release(metadata, metadata.get("sha"), metadata.get("branch"))
+        if valid is None:
+            raise ValueError("Некорректные сведения о релизе.")
+        with self._connection(notify=False) as db:
+            db.execute(
+                "INSERT INTO system_release_metadata VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(sha, branch) DO UPDATE SET metadata_json=excluded.metadata_json, observed_at=excluded.observed_at",
+                (valid["sha"], valid["branch"], json.dumps(valid), _utc_now()),
+            )
+            db.execute(
+                "DELETE FROM system_release_metadata WHERE branch=? AND rowid NOT IN "
+                "(SELECT rowid FROM system_release_metadata WHERE branch=? ORDER BY observed_at DESC, rowid DESC LIMIT 50)",
+                (valid["branch"], valid["branch"]),
+            )
+
+    def release_metadata(self, sha: str | None, branch: str) -> dict | None:
+        from .release_info import validate_release
+
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or branch not in {"test", "main"}:
+            return None
+        with self._connection(notify=False) as db:
+            row = db.execute(
+                "SELECT metadata_json FROM system_release_metadata WHERE sha=? AND branch=?", (sha, branch),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            if not isinstance(row["metadata_json"], str) or len(row["metadata_json"]) > 4096:
+                return None
+            return validate_release(json.loads(row["metadata_json"]), sha, branch)
+        except (TypeError, ValueError):
+            return None
+
+    def list_system_updates(self, environment: str, host: str, *, limit: int = 5) -> list[dict]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+            raise ValueError("Количество записей должно быть от 1 до 50.")
+        with self._connection() as db:
+            history = [dict(row) for row in db.execute(
+                "SELECT sha, installed_at FROM system_release_history WHERE environment=? AND host=? "
+                "ORDER BY installed_at DESC, observed_at DESC LIMIT ?", (environment, host, limit),
+            )]
+        for row in history:
+            if not isinstance(row["sha"], str) or not re.fullmatch(r"[0-9a-f]{40}", row["sha"]):
+                row["sha"] = None
+        return history
+
+    @staticmethod
+    def _member_aliases(connection, service_id, name) -> list[str]:
+        row = connection.execute(
+            "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?",
+            (service_id, name),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return [name]
+        return [r[0] for r in connection.execute(
+            "SELECT name FROM service_members WHERE service_id=? AND telegram_id=? ORDER BY name",
+            (service_id, row[0]),
+        )]
+
+    def member_together(self, service_id: str, name: str) -> dict | None:
+        """Одна согласованная пара на Telegram-идентичность внутри служения."""
+        with self._connection() as connection:
+            return self._member_together(connection, service_id, name)
+
+    def _member_together(self, connection, service_id: str, name: str) -> dict | None:
+        def targets(service, aliases):
+            rows = [row for alias in aliases for row in connection.execute(
+                "SELECT peer_service_id AS service_id, peer_name AS name "
+                "FROM member_together WHERE service_id=? AND name=?", (service, alias),
+            )]
+            identities = {(row["service_id"], self._member_aliases(
+                connection, row["service_id"], row["name"],
+            )[0]) for row in rows}
+            return rows, identities
+        aliases = self._member_aliases(connection, service_id, name)
+        rows, identities = targets(service_id, aliases)
+        if not rows:
+            return None
+        peer = dict(rows[0])
+        peer_aliases = self._member_aliases(connection, peer["service_id"], peer["name"])
+        _, reverse = targets(peer["service_id"], peer_aliases)
+        if connection.execute(
+            "SELECT 1 FROM service_members a JOIN service_members b ON a.telegram_id=b.telegram_id "
+            "WHERE a.service_id=? AND a.name=? AND b.service_id=? AND b.name=?",
+            (service_id, name, peer["service_id"], peer["name"]),
+        ).fetchone():
+            raise ValueError(
+                "Оба участника пары привязаны к одному аккаунту Telegram. "
+                "Проверьте привязки Telegram этих записей в составе."
+            )
+        if len(identities) != 1 or reverse != {(service_id, aliases[0])}:
+            raise ValueError(
+                "У записей одного Telegram-аккаунта настроены разные пары. "
+                "Сначала проверьте привязки Telegram этих записей в составе."
+            )
+        return peer
+
+    def list_member_together(self, service_id: str) -> list[dict]:
+        with self._connection() as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT name, peer_service_id, peer_name FROM member_together "
+                "WHERE service_id = ? ORDER BY name", (service_id,),
+            )]
+
+    def together_revision(self, service_id: str, month: str, *, connection=None) -> str | None:
+        """Снимок входов связанной группы: защищает сохранение от гонок."""
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            if connection is None:
+                db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM member_together WHERE service_id=?", (service_id,)).fetchone():
+                return None
+            services, pending, values = set(), [service_id], []
+            while pending:
+                current = pending.pop()
+                if current in services:
+                    continue
+                services.add(current)
+                rows = db.execute("SELECT * FROM member_together WHERE service_id=? ORDER BY name", (current,)).fetchall()
+                values.append(["pairs", current, [dict(row) for row in rows]])
+                pending += [row["peer_service_id"] for row in rows]
+            for current in sorted(services):
+                # Monotonic audit IDs also detect settings changed and restored
+                # while a worker was reading the related service.
+                audit = db.execute(
+                    "SELECT MAX(id) FROM configuration_audit WHERE service_id=?", (current,),
+                ).fetchone()[0]
+                values.append(["audit_revision", current, audit])
+                for table in ("services", "service_members", "service_tasks", "service_task_dependencies", "readiness_settings",
+                              "responsible_contacts", "service_replacements"):
+                    field = "id" if table == "services" else "service_id"
+                    rows = db.execute(f"SELECT * FROM {table} WHERE {field}=? ORDER BY rowid", (current,)).fetchall()
+                    values.append([table, current, [dict(row) for row in rows]])
+                rows = db.execute("SELECT * FROM readiness_runs WHERE service_id=? AND month=?", (current, month)).fetchall()
+                values.append(["runs", current, [dict(row) for row in rows]])
+                for row in rows:
+                    answers = db.execute(
+                        "SELECT run_id, telegram_id, username, full_name, dates_json, answered_at "
+                        "FROM readiness_answers WHERE run_id=? ORDER BY telegram_id", (row["id"],),
+                    ).fetchall()
+                    values.append(["answers", row["id"], [dict(a) for a in answers]])
+                plans = db.execute(
+                    "SELECT service_id, month, edited, approved_at, updated_at FROM schedule_plans "
+                    "WHERE service_id=? AND (month < ? OR (month=? AND (edited=1 OR approved_json IS NOT NULL))) "
+                    "ORDER BY month", (current, month, month),
+                ).fetchall()
+                values.append(["plans", current, [dict(row) for row in plans]])
+            return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def together_approval_revision(self, service_id: str, month: str, *, connection=None) -> str | None:
+        """Approval inputs only: votes and peers' unpublished edits cannot stale a confirmation."""
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            if connection is None:
+                db.execute("BEGIN")
+            links = [dict(row) for row in db.execute(
+                "SELECT name, peer_service_id, peer_name FROM member_together "
+                "WHERE service_id=? AND peer_service_id<>? ORDER BY name",
+                (service_id, service_id),
+            )]
+            if not links:
+                return None
+            values = [["pairs", links]]
+            for current in sorted({service_id, *(link["peer_service_id"] for link in links)}):
+                row = db.execute("SELECT name FROM services WHERE id=?", (current,)).fetchone()
+                values.append(["name", current, row["name"] if row else None])
+                # Identity aliases and fallback dates are resolved from the current catalog.
+                for table in ("service_members", "responsible_contacts", "service_tasks"):
+                    rows = db.execute(f"SELECT * FROM {table} WHERE service_id=? ORDER BY rowid", (current,)).fetchall()
+                    values.append([table, current, [dict(row) for row in rows]])
+                fields = (
+                    "month, tasks_json, slots_json, days_json, approved_json, approved_at, "
+                    "approved_tasks_json, approved_days_json, approved_slot_days_json, approved_fixed_days_json"
+                    if current == service_id else
+                    "month, approved_json, approved_at, approved_tasks_json, approved_days_json, "
+                    "approved_slot_days_json, approved_fixed_days_json"
+                )
+                rows = db.execute(
+                    f"SELECT {fields} FROM schedule_plans WHERE service_id=? AND month=?"
+                    + ("" if current == service_id else " AND approved_json IS NOT NULL"),
+                    (current, month),
+                ).fetchall()
+                values.append(["plan", current, [dict(row) for row in rows]])
+                rows = db.execute(
+                    "SELECT * FROM service_replacements WHERE service_id=? ORDER BY rowid", (current,),
+                ).fetchall()
+                values.append(["replacements", current, [dict(row) for row in rows]])
+            return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def check_together_revision(self, service_id: str, expected: dict | None, *, connection=None) -> None:
+        """Check again inside the write transaction; None preserves non-UI callers."""
+        if expected is not None and any(
+            self.together_approval_revision(service_id, month, connection=connection) != revision
+            for month, revision in expected.items()
+        ):
+            raise StaleTogetherConfirmation(
+                "Связанные графики или настройки изменились. Проверьте предупреждение заново."
+            )
+
+    def set_member_together(
+        self, actor_id: int, service_id: str, name: str,
+        peer_service_id: str | None = None, peer_name: str | None = None,
+        *, expected_peer=_UNSET,
+    ) -> None:
+        """Атомарно заменить/удалить пару с проверкой прав на оба служения."""
+        _validate_positive_id(actor_id, "actor_id")
+        if (peer_service_id is None) != (peer_name is None):
+            raise ValueError("Выберите служение и участника.")
+        if (service_id, name) == (peer_service_id, peer_name):
+            raise ValueError("Выберите другого участника.")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(connection, actor_id, service_id)
+            if not connection.execute(
+                "SELECT 1 FROM service_members WHERE service_id = ? AND name = ?",
+                (service_id, name),
+            ).fetchone():
+                raise ValueError("Участник больше не входит в состав.")
+            aliases = self._member_aliases(connection, service_id, name)
+            old_rows = [row for alias in aliases for row in connection.execute(
+                "SELECT peer_service_id, peer_name FROM member_together "
+                "WHERE service_id=? AND name=?", (service_id, alias),
+            )]
+            peer_identities = {
+                (row["peer_service_id"], self._member_aliases(
+                    connection, row["peer_service_id"], row["peer_name"],
+                )[0]) for row in old_rows
+            }
+            if len(peer_identities) > 1:
+                raise ValueError(
+                    "У записей одного Telegram-аккаунта настроены разные пары. "
+                    "Сначала проверьте привязки Telegram этих записей в составе."
+                )
+            old = old_rows[0] if old_rows else None
+            actual_peer = ({"service_id": old["peer_service_id"], "name": old["peer_name"]}
+                           if old else None)
+            if expected_peer is not _UNSET and expected_peer != actual_peer:
+                raise ValueError("Настройка изменилась. Откройте пару заново.")
+            for row in old_rows:
+                self._require_service_editor(connection, actor_id, row["peer_service_id"])
+            if peer_service_id is not None:
+                self._require_service_editor(connection, actor_id, peer_service_id)
+                if not connection.execute(
+                    "SELECT 1 FROM service_members m JOIN services s ON s.id=m.service_id "
+                    "WHERE m.service_id=? AND m.name=? AND s.archived=0 AND s.enabled=1",
+                    (peer_service_id, peer_name),
+                ).fetchone():
+                    raise ValueError("Выбранный участник или служение больше недоступны.")
+                ids = [row[0] for row in connection.execute(
+                    "SELECT telegram_id FROM service_members WHERE "
+                    "(service_id=? AND name=?) OR (service_id=? AND name=?)",
+                    (service_id, name, peer_service_id, peer_name),
+                )]
+                if len(ids) == 2 and ids[0] is not None and ids[0] == ids[1]:
+                    raise ValueError("Выберите другого человека, а не его запись в другом служении.")
+                peer_aliases = self._member_aliases(connection, peer_service_id, peer_name)
+                for alias in peer_aliases:
+                    occupied = connection.execute(
+                        "SELECT peer_service_id, peer_name FROM member_together "
+                        "WHERE service_id=? AND name=?", (peer_service_id, alias),
+                    ).fetchone()
+                    if occupied and (occupied["peer_service_id"] != service_id
+                                     or occupied["peer_name"] not in aliases):
+                        raise ValueError("У выбранного участника уже настроена другая пара.")
+            for alias in aliases:
+                connection.execute(
+                    "DELETE FROM member_together WHERE (service_id=? AND name=?) "
+                    "OR (peer_service_id=? AND peer_name=?)",
+                    (service_id, alias, service_id, alias),
+                )
+            if peer_service_id is not None:
+                now = _utc_now()
+                connection.executemany(
+                    "INSERT INTO member_together VALUES (?, ?, ?, ?, ?, ?)",
+                    [(service_id, name, peer_service_id, peer_name, actor_id, now),
+                     (peer_service_id, peer_name, service_id, name, actor_id, now)],
+                )
+            self._audit(connection, actor_id, "member_together", service_id,
+                        {"name": name, "peer_service_id": peer_service_id,
+                         "peer_name": peer_name})
+
+    def _prepare_pair_removal(self, connection, actor_id: int, service_id: str, name: str) -> None:
+        row = connection.execute(
+            "SELECT peer_service_id FROM member_together WHERE service_id=? AND name=?",
+            (service_id, name),
+        ).fetchone()
+        if row is None:
+            return  # Removing an unpaired name cannot cascade to a pair.
+        survivors = [alias for alias in self._member_aliases(connection, service_id, name) if alias != name]
+        if not survivors:
+            self._require_service_editor(connection, actor_id, row["peer_service_id"])
+            return
+        # Reject ambiguous legacy bindings before moving either endpoint.
+        self._member_together(connection, service_id, name)
+        if any(connection.execute(
+            "SELECT 1 FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
+        ).fetchone() for alias in survivors):
+            return  # A second, equivalent pair already represents both identities.
+        connection.execute(
+            "UPDATE member_together SET name=? WHERE service_id=? AND name=?",
+            (survivors[0], service_id, name),
+        )
+        connection.execute(
+            "UPDATE member_together SET peer_name=? WHERE peer_service_id=? AND peer_name=?",
+            (survivors[0], service_id, name),
+        )
+
     def remove_service_member(
         self, actor_id: int, service_id: str, name: str,
     ) -> bool:
@@ -6838,7 +7474,9 @@ class ServiceRegistry:
         там позже). True — он есть в «Списках»."""
         _validate_positive_id(actor_id, "actor_id")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            self._prepare_pair_removal(connection, actor_id, service_id, name)
             member = connection.execute(
                 "SELECT in_list FROM service_members "
                 "WHERE service_id = ? AND name = ?",
@@ -8774,17 +9412,19 @@ class ServiceRegistry:
         )
         return plan
 
-    def get_schedule_plan(self, service_id: str, month: str) -> dict | None:
+    def get_schedule_plan(self, service_id: str, month: str, *, connection=None) -> dict | None:
         """График месяца: slots — дата → задача → ключи людей
         (`readiness_people`), approved — опубликованная копия."""
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT p.*, s.group_chat_id AS service_chat, "
-                "s.group_thread_id AS service_thread "
-                "FROM schedule_plans p JOIN services s ON s.id = p.service_id "
-                "WHERE p.service_id = ? AND p.month = ?",
-                (service_id, month),
-            ).fetchone()
+        if connection is None:
+            with self._connection() as connection:
+                return self.get_schedule_plan(service_id, month, connection=connection)
+        row = connection.execute(
+            "SELECT p.*, s.group_chat_id AS service_chat, "
+            "s.group_thread_id AS service_thread "
+            "FROM schedule_plans p JOIN services s ON s.id = p.service_id "
+            "WHERE p.service_id = ? AND p.month = ?",
+            (service_id, month),
+        ).fetchone()
         return self._schedule_plan(row)
 
     def list_approved_schedule_plans(self, service_id: str, through_month: str) -> list[dict]:
@@ -8813,12 +9453,19 @@ class ServiceRegistry:
         note: str | None = None,
         expected_updated_at=_UNSET,
         expected_people: list[dict] | None = None,
+        expected_together=_UNSET,
+        days: dict | None = None,
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection() as connection:
-            if expected_updated_at is not _UNSET:
+            if expected_updated_at is not _UNSET or expected_together is not _UNSET:
                 connection.execute("BEGIN IMMEDIATE")
+            if expected_together is not _UNSET and expected_together != self.together_revision(
+                service_id, month, connection=connection,
+            ):
+                raise StaleDraftRefresh("Настройка пары, ответы или связанный график изменились во время расчёта.")
+            if expected_updated_at is not _UNSET:
                 current = connection.execute(
                     "SELECT updated_at FROM schedule_plans WHERE service_id = ? AND month = ?",
                     (service_id, month),
@@ -8850,6 +9497,11 @@ class ServiceRegistry:
                     note, _utc_now(),
                 ),
             )
+            if days:
+                connection.execute(
+                    "UPDATE schedule_plans SET days_json=? WHERE service_id=? AND month=?",
+                    (json.dumps(days, ensure_ascii=False), service_id, month),
+                )
         return self.get_schedule_plan(service_id, month)
 
     def rename_plan_task(
@@ -9164,6 +9816,7 @@ class ServiceRegistry:
         excel_roster_assignments: Sequence[tuple[str, str]] = (),
         expected_roster_changes: list[dict] | None = None,
         expected_catalog: list[dict] | None = None,
+        expected_together: dict | None = None,
     ) -> dict:
         """«📊 График Excel» → «✅ Подтвердить» (решение 15): график месяца
         из Excel как есть — итоговый график в боте (утверждён, без
@@ -9175,6 +9828,7 @@ class ServiceRegistry:
             now = _utc_now()
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
             if expected_catalog is not None and (
                 self.list_service_tasks(service_id, connection=connection) != expected_catalog
             ):
@@ -9341,6 +9995,26 @@ class ServiceRegistry:
             previous["additional_publication"] = json.loads(row["additional_publication_json"])
         return previous
 
+    def check_schedule_draft(
+        self, current: dict | None, expected_draft: ScheduleDraftApproval | None, *, connection=None,
+    ) -> None:
+        if expected_draft is None:
+            return
+        from .schedule_plan import approved_fixed_days, approved_slot_days
+
+        # Compare the draft itself even on a clock tie. A failed Telegram
+        # edit can independently change publication_stale during this attempt.
+        if current is not None and all(
+            current.get(key) == expected_draft.plan.get(key)
+            for key in ("updated_at", "run_id", "dates", "tasks", "slots", "days", "approved_at", "approved")
+        ):
+            # A personal day can change without rewriting an unapproved draft.
+            people = self.readiness_people(current["service_id"], connection=connection)
+            if (approved_slot_days(current, people) == expected_draft.slot_days
+                    and approved_fixed_days(current, people) == expected_draft.fixed_days):
+                return
+        raise StaleDraftRefresh("График изменился. Откройте предпросмотр заново.")
+
     def approve_schedule_plan(
         self,
         actor_id: int,
@@ -9366,6 +10040,8 @@ class ServiceRegistry:
         max_preparation_failed_chat: int | None = None,
         telegram_pending: bool = False,
         telegram_signature: str | None = None,
+        expected_together: dict | None = None,
+        expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -9375,9 +10051,12 @@ class ServiceRegistry:
         _validate_positive_id(actor_id, "actor_id")
         if message_ids is None and message_id is not None:
             message_ids = [message_id]
-        with self._connection() as connection:
+        with self._connection(notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
+            previous = self.get_schedule_plan(service_id, month, connection=connection)
+            self.check_schedule_draft(previous, expected_draft, connection=connection)
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
@@ -9421,14 +10100,89 @@ class ServiceRegistry:
                 preparation_failed_chat=max_preparation_failed_chat,
                 telegram_signature=telegram_signature,
             )
+            self._consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids,
+                                           additional_publication)
             self._audit(
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},
             )
-        result = self.get_schedule_plan(service_id, month)
+            result = self.get_schedule_plan(service_id, month, connection=connection)
+            self._retain_superseded_publications(connection, service_id, month, previous, result)
+        self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True
         return result
+
+    def _notify_schedule_saved(self):
+        # A committed publication must not look rejected if a callback fails.
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "График сохранён, но уведомление об изменении не обработано"
+                )
+
+    @staticmethod
+    def _consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids, additional):
+        references = [(chat_id, message_ids or [])]
+        if additional:
+            references.append((additional.get("chat_id"), additional.get("message_ids") or []))
+        for chat, ids in references:
+            connection.executemany(
+                "DELETE FROM pending_schedule_cleanup WHERE service_id=? AND month=? AND chat_id=? AND message_id=?",
+                [(service_id, month, chat, message_id) for message_id in ids],
+            )
+
+    @staticmethod
+    def _retain_superseded_publications(connection, service_id, month, previous, current):
+        new = schedule_publications(current or {})
+        kept = {(ref["chat_id"], message_id) for ref in new.values() for message_id in ref["message_ids"]}
+        targets = {ref["chat_id"] for ref in new.values()}
+        # Preserve the policy: replace posts in the target chats, leaving
+        # archived messages in a formerly bound chat untouched.
+        retired = {(ref["chat_id"], message_id)
+                   for ref in schedule_publications(previous or {}).values()
+                   if ref["chat_id"] in targets for message_id in ref["message_ids"]} - kept
+        connection.executemany(
+            "INSERT INTO pending_schedule_cleanup "
+            "(service_id, month, chat_id, message_id, created_at, superseded) VALUES (?, ?, ?, ?, ?, 1) "
+            "ON CONFLICT(service_id,chat_id,message_id) DO UPDATE SET superseded=1",
+            [(service_id, month, chat, message_id, _utc_now()) for chat, message_id in retired],
+        )
+
+    def retain_schedule_cleanup(self, service_id: str, month: str, chat_id: int,
+                                message_ids: Sequence[int]) -> None:
+        date.fromisoformat(month + "-01")
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int) or chat_id == 0:
+            raise ValueError("Некорректный чат")
+        for message_id in message_ids:
+            _validate_positive_id(message_id, "message_id")
+        with self._connection(notify=False) as connection:
+            self._require_service(connection, service_id)
+            connection.executemany(
+                "INSERT OR IGNORE INTO pending_schedule_cleanup "
+                "(service_id, month, chat_id, message_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                [(service_id, month, chat_id, message_id, _utc_now()) for message_id in message_ids],
+            )
+
+    def list_schedule_cleanup(self, service_id: str, *, month: str | None = None, superseded=False) -> list[dict]:
+        if month is not None:
+            date.fromisoformat(month + "-01")
+        with self._connection(notify=False) as connection:
+            return [dict(row) for row in connection.execute(
+                "SELECT month, chat_id, message_id FROM pending_schedule_cleanup WHERE service_id=? AND superseded=? "
+                + ("AND month=? " if month is not None else "")
+                + "ORDER BY created_at, message_id",
+                (service_id, superseded, month) if month is not None else (service_id, superseded),
+            )]
+
+    def complete_schedule_cleanup(self, service_id: str, chat_id: int, message_id: int) -> None:
+        with self._connection(notify=False) as connection:
+            connection.execute(
+                "DELETE FROM pending_schedule_cleanup WHERE service_id=? AND chat_id=? AND message_id=?",
+                (service_id, chat_id, message_id),
+            )
 
     def mark_schedule_publication_stale(self, service_id: str, plan: dict) -> bool:
         """Flag a partially edited publication without changing the approved schedule."""
@@ -9448,6 +10202,7 @@ class ServiceRegistry:
         max_publication: MaxSchedulePublication | None = None,
         max_preparation_failed_chat: int | None = None,
         telegram_signature: str | None = None,
+        expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
         publication_fields = (
@@ -9464,6 +10219,7 @@ class ServiceRegistry:
                 (service_id, plan["month"]),
             ).fetchone()
             current = self._schedule_plan(row)
+            self.check_schedule_draft(current, expected_draft, connection=connection)
             if (current is None or current["approved"] is None
                     or any(current.get(key) != plan.get(key) for key in publication_fields)):
                 raise ValueError("График изменился. Откройте предпросмотр заново.")
@@ -9486,16 +10242,14 @@ class ServiceRegistry:
                      telegram_signature, json.dumps(baseline, ensure_ascii=False),
                      plan["updated_at"], service_id, plan["month"]),
                 )
+                self._consume_schedule_cleanup(connection, service_id, plan["month"], chat_id,
+                                               message_ids, additional_publication)
                 self._audit(connection, actor_id, "schedule_plan_published", service_id,
                             {"month": plan["month"]})
-        if self.on_change is not None:
-            try:
-                self.on_change()
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "График сохранён, но уведомление об изменении не обработано"
-                )
-        result = self.get_schedule_plan(service_id, plan["month"])
+            result = self.get_schedule_plan(service_id, plan["month"], connection=connection)
+            if chat_id is not None:
+                self._retain_superseded_publications(connection, service_id, plan["month"], current, result)
+        self._notify_schedule_saved()
         if not queued_max:
             result["max_queue_failed"] = True
         return result
@@ -9562,21 +10316,24 @@ class ServiceRegistry:
                     (run["id"], telegram_id),
                 )
                 return True
+            now = _utc_now()
             connection.execute(
                 """
                 INSERT INTO readiness_answers (
                     run_id, telegram_id, username, full_name, dates_json,
-                    answered_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    answered_at, username_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, telegram_id) DO UPDATE SET
                     username = excluded.username,
                     full_name = excluded.full_name,
                     dates_json = excluded.dates_json,
-                    answered_at = excluded.answered_at
+                    answered_at = CASE WHEN readiness_answers.dates_json != excluded.dates_json
+                        THEN excluded.answered_at ELSE readiness_answers.answered_at END,
+                    username_seen_at = excluded.username_seen_at
                 """,
                 (
                     run["id"], telegram_id, (username or "").lstrip("@"),
-                    full_name or "", json.dumps(sorted(dates)), _utc_now(),
+                    full_name or "", json.dumps(sorted(dates)), now, now,
                 ),
             )
         return True

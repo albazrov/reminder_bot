@@ -2613,6 +2613,34 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_manual_reminder_rejects_empty_preview_and_stale_empty_confirmation(self):
+        import inspect
+        async def run():
+            self.registry.set_group_chat(67890, "sound", -100555, enabled=True)
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(67890, "sound"), -9001, "Команда",
+            )
+            self.context.get_group_reminder_preview = AsyncMock(return_value={
+                "has_data": True, "text": " \n", "date": "25.10.2026", "event_date": "2026-10-25",
+            })
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            rejected = await self._click(card.message, lambda button: button.text == "📤 Отправить сейчас")
+            self.assertIn("текст пуст", rejected.message.answer.await_args.args[0])
+            self.context.get_group_reminder_preview.return_value["text"] = "Valid reminder"
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            confirm = await self._click(card.message, lambda button: button.text == "📤 Отправить сейчас")
+            state = inspect.getclosurevars(self.callback_handler("on_group_reminder_action")).nonlocals
+            state["pending_inputs"][12345]["send_now"]["text"] = "\n"
+            self.context.bot.send_message.reset_mock()
+            rejected = await self._click(confirm.message, lambda button: button.text == "✅ Отправить")
+            self.assertIn("Текст напоминания пуст", rejected.answer.await_args.args[0])
+            self.context.bot.send_message.assert_not_awaited()
+            self.assertFalse(any(m["event_key"].startswith("manual:")
+                                 for m in self.registry.pending_max_messages("sound")))
+        asyncio.run(run())
+
     def test_assignment_field_picker_preserves_text_and_rejects_stale_choices(self):
         from bot.assignment_fields import assignment_field
 
@@ -5829,6 +5857,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                     "menu:service_notify",
                     "menu:service_contact",
                     "menu:service_admins",
+                    "menu:system_info",
                 ],
             )
 
@@ -5907,6 +5936,203 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.callback_data_list(callback.message),
             )
 
+        asyncio.run(run())
+
+    def system_info_fixture(self):
+        return {
+            "environment": "test", "host": "test-host", "operating_system": "Debian",
+            "build_sha": "b" * 40, "installed_sha": "b" * 40,
+            "started_at": "2026-12-16T10:00:00+00:00",
+            "installed_at": "2026-12-16T10:01:00+00:00",
+            "history": [{"sha": "b" * 40, "installed_at": "2026-12-16T10:01:00+00:00"}],
+            "release": {"repository": "albazrov/reminder_bot", "sha": "b" * 40, "branch": "test", "pr": 165, "issues": [162]},
+        }
+
+    def test_system_info_is_visible_to_super_admin_and_refresh_is_read_only(self):
+        from bot.ui import plain_text
+        async def run():
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            text = callback.message.answer.await_args.args[0]
+            self.assertIn("test-host", text)
+            self.assertIn("PR #165", plain_text(text))
+            self.assertNotIn("b" * 40, text)
+            self.assertEqual(self.inline_labels(callback.message),
+                             ["🔄 Обновить сведения", "⬅️ К главному меню", "? Справка"])
+            refreshed = await self.press_inline(callback.message, "🔄 Обновить сведения", "on_start_menu")
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+            help_screen = await self.press_inline(refreshed.message, "? Справка", "on_start_menu")
+            self.assertIn("не запускает обновление", help_screen.message.answer.await_args.args[0])
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+            self.context.bot.send_document.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_system_info_denies_service_admin_and_participant_callbacks(self):
+        async def run():
+            self.registry.add_service_admin(67890, "sound", 24680)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            for actor in (24680, 99999):
+                for operation in ("system_info", "system_info_help"):
+                    callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=actor),
+                                               message=self.message(actor, ""), answer=AsyncMock())
+                    await self.callback_handler("on_start_menu")(callback)
+                    text = callback.answer.await_args.args[0]
+                    self.assertIn("суперадминистратору", text)
+                    self.assertNotIn("test-host", text)
+                    callback.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_system_info_never_shows_in_a_group_chat(self):
+        async def run():
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, "", chat_type="group"), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            callback.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_system_info_rechecks_permissions_after_read(self):
+        async def run():
+            revoked = False
+            def snapshot(registry):
+                nonlocal revoked
+                revoked = True
+                return self.system_info_fixture()
+            self.context.system_info = SimpleNamespace(snapshot=snapshot)
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            with patch.object(self.registry, "is_super_admin", side_effect=lambda actor: not revoked):
+                await self.callback_handler("on_start_menu")(callback)
+            text = callback.message.answer.await_args.args[0]
+            self.assertIn("Недостаточно прав", text)
+            self.assertNotIn("test-host", text)
+        asyncio.run(run())
+
+    def test_delayed_system_info_or_help_cannot_replace_start_during_callback_cleanup(self):
+        async def run():
+            for operation in ("system_info", "system_info_help"):
+                for stage in ("answer", "cleanup"):
+                    with self.subTest(operation=operation, stage=stage):
+                        self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+                        callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                                   message=self.message(67890, ""), answer=AsyncMock())
+                        navigated = False
+                        async def navigate(*args, **kwargs):
+                            nonlocal navigated
+                            if not navigated:
+                                navigated = True
+                                await self.message_handler("on_start")(self.message(67890, "/start"))
+                        if stage == "answer":
+                            callback.answer.side_effect = navigate
+                            await self.callback_handler("on_start_menu")(callback)
+                        else:
+                            with patch("bot.handlers.clean_previous_message", side_effect=navigate), \
+                                    patch("bot.handlers.clean_previous_message_by_id", side_effect=navigate):
+                                await self.callback_handler("on_start_menu")(callback)
+                        self.assertTrue(navigated)
+                        self.context.system_info.snapshot.assert_not_called()
+                        callback.message.answer.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_system_info_rejects_old_source_message_and_keeps_current_callback_valid(self):
+        async def run():
+            start = self.message(67890, "/start")
+            start.answer.return_value = SimpleNamespace(message_id=10001)
+            await self.message_handler("on_start")(start)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            async def press(source, operation, result_id):
+                message = self.message(67890, "")
+                message.message_id = source
+                message.answer.return_value = SimpleNamespace(message_id=result_id)
+                callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=67890),
+                                           message=message, answer=AsyncMock())
+                await self.callback_handler("on_start_menu")(callback)
+                return callback
+            stale = await press(9999, "system_info", 10002)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+            current = await press(10001, "system_info", 10003)
+            self.assertIn("Релиз:", current.message.answer.await_args.args[0])
+            old_help = await press(10001, "system_info_help", 10004)
+            self.assertIn("устарел", old_help.answer.await_args.args[0])
+            old_help.message.answer.assert_not_awaited()
+            help_screen = await press(10003, "system_info_help", 10005)
+            self.assertIn("Справка", help_screen.message.answer.await_args.args[0])
+            refreshed = await press(10005, "system_info", 10006)
+            self.assertIn("Релиз:", refreshed.message.answer.await_args.args[0])
+            self.assertEqual(self.context.system_info.snapshot.call_count, 2)
+        asyncio.run(run())
+
+    def test_unauthorized_diagnostics_preserve_current_pending_workflow(self):
+        async def run():
+            self.registry.add_service_admin(67890, "sound", 24680)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            handler = self.callback_handler("on_start_menu")
+            state = inspect.getclosurevars(handler).nonlocals
+            for actor in (24680, 99999):
+                for operation in ("system_info", "system_info_help"):
+                    with self.subTest(actor=actor, operation=operation):
+                        pending = {"operation": "readiness_member", "menu_message_id": 55,
+                                   "menu_chat_id": actor, "selected": ["Task"]}
+                        state["pending_inputs"][actor] = pending
+                        state["nav_state"][actor] = {"screen": 55, "shown": False, "helpers": []}
+                        message = self.message(actor, "")
+                        message.message_id = 55
+                        callback = SimpleNamespace(data=f"menu:{operation}", from_user=SimpleNamespace(id=actor),
+                                                   message=message, answer=AsyncMock())
+                        await handler(callback)
+                        self.assertIs(state["pending_inputs"].get(actor), pending)
+                        self.assertEqual(state["nav_state"][actor]["screen"], 55)
+                        message.answer.assert_not_awaited()
+            self.context.system_info.snapshot.assert_not_called()
+        asyncio.run(run())
+
+    def test_newest_diagnostics_request_wins_when_older_read_finishes_first(self):
+        async def run():
+            start = self.message(67890, "/start")
+            start.answer.return_value = SimpleNamespace(message_id=11001)
+            await self.message_handler("on_start")(start)
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock())
+            entered = [asyncio.Event(), asyncio.Event()]
+            release = [asyncio.Event(), asyncio.Event()]
+            count = 0
+            async def read(*args):
+                nonlocal count
+                index = count
+                count += 1
+                entered[index].set()
+                await release[index].wait()
+                return {**self.system_info_fixture(), "host": "older-host" if index == 0 else "newer-host"}
+            def callback(result_id):
+                message = self.message(67890, "")
+                message.message_id = 11001
+                message.answer.return_value = SimpleNamespace(message_id=result_id)
+                return SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=message, answer=AsyncMock())
+            first, second = callback(11002), callback(11003)
+            with patch("bot.handlers.asyncio.to_thread", side_effect=read):
+                old = asyncio.create_task(self.callback_handler("on_start_menu")(first))
+                await asyncio.wait_for(entered[0].wait(), timeout=3)
+                new = asyncio.create_task(self.callback_handler("on_start_menu")(second))
+                try:
+                    await asyncio.wait_for(entered[1].wait(), timeout=3)
+                    release[0].set()
+                    await asyncio.wait_for(old, timeout=3)
+                    release[1].set()
+                    await asyncio.wait_for(new, timeout=3)
+                finally:
+                    for event in release:
+                        event.set()
+                    await asyncio.gather(old, new)
+            first.message.answer.assert_not_awaited()
+            text = second.message.answer.await_args.args[0]
+            self.assertIn("newer-host", text)
+            self.assertNotIn("older-host", text)
         asyncio.run(run())
 
     def test_start_menu_admins_item_offers_add_and_remove(self):
@@ -9740,7 +9966,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             actor_id, "sound", month, {day: {"звук": ["Алексей", "Борис"]}},
         )
         self.context.bot.edit_message_media = AsyncMock()
-        self.context.bot.send_photo = AsyncMock()
+        self.context.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=42))
 
         async def run():
             clicked = SimpleNamespace(
@@ -9760,14 +9986,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 clicked.message, lambda button: button.text == "👁 Предпросмотр", actor_id=actor_id,
             )
             self.assertIn("График будет отправлен картинкой", preview.message.answer.await_args.args[0])
+            self.assertIn("отдельным сообщением", preview.message.answer.await_args.args[0])
             self.assertIn("добавлен — ", preview.message.answer.await_args.args[0])
             self.context.bot.edit_message_media.assert_not_awaited()
             await self._click(
                 preview.message, lambda button: button.text == "🔄 Обновить в чате", actor_id=actor_id,
             )
-            self.context.bot.edit_message_media.assert_awaited_once()
-            self.assertEqual(self.context.bot.edit_message_media.await_args.kwargs["message_id"], 41)
-            self.context.bot.send_photo.assert_not_awaited()
+            self.context.bot.edit_message_media.assert_not_awaited()
+            self.context.bot.send_photo.assert_awaited_once()
             group_messages = [
                 call.args[1] for call in self.context.bot.send_message.await_args_list
                 if call.args[0] == chat_id
@@ -10566,7 +10792,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             source, label, "on_contact_person_choice"
         )
         return await self.press_inline(
-            card.message, "🔗 Привязать Telegram", "on_member_card"
+            card.message, "🔄 Telegram", "on_member_card"
         )
 
     async def type_text(self, text):
@@ -10651,6 +10877,236 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_member_pair_conflict_keeps_card_accessible_for_telegram_repair(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            with patch.object(self.registry, "member_together", side_effect=ValueError(
+                    "У записей одного Telegram-аккаунта настроены разные пары. Проверьте привязки Telegram.")):
+                card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+                self.assertIn("разные пары", card.message.answer.await_args.args[0])
+                labels = [button.text for row in card.message.answer.await_args.kwargs["reply_markup"].inline_keyboard for button in row]
+                self.assertIn("🔄 Telegram", labels)
+                pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+                self.assertIn("разные пары", pair.message.answer.await_args.args[0])
+                self.assertNotIn("не настроено", pair.message.answer.await_args.args[0])
+                self.assertEqual(self.registry.list_member_together("sound"), [])
+        asyncio.run(run())
+
+    def test_member_together_layout_choose_confirm_remove_and_stale(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(
+                members.message, "⚪ Пётр · не привязан", "on_contact_person_choice",
+            )
+            rows = card.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            labels = [[button.text for button in row] for row in rows]
+            self.assertEqual(labels, [
+                ["🔄 Telegram", "✏️ Имя"], ["📝 Задачи", "🤝 Вместе"],
+                ["📅 Свой день", "🔢 В месяц"], ["🗑 Удалить из состава"],
+                ["⬅️ К составу", "? Справка"],
+            ])
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+            saved = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+            self.assertEqual(self.registry.member_together("sound", "Пётр")["name"], "Алексей")
+            self.assertEqual(self.registry.member_together("sound", "Алексей")["name"], "Пётр")
+            with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                write.assert_not_called()
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            pair = await self.press_inline(saved.message, "🤝 Вместе", "on_member_card")
+            deleting = await self.press_inline(pair.message, "Удалить связь", "on_member_card")
+            self.assertIsNotNone(self.registry.member_together("sound", "Пётр"))
+            await self.press_inline(deleting.message, "✅ Удалить связь", "on_member_card")
+            self.assertIsNone(self.registry.member_together("sound", "Алексей"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_cancelled_during_menu_cleanup_does_not_write(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            cancelled = False
+            async def cancel(*args, **kwargs):
+                nonlocal cancelled
+                if not cancelled:
+                    cancelled = True
+                    await self.message_handler("on_start")(self.message(67890, "/start"))
+            with patch("bot.handlers.clean_previous_message", side_effect=cancel), \
+                    patch("bot.handlers.clean_previous_message_by_id", side_effect=cancel):
+                with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                    stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                    write.assert_not_called()
+            self.assertTrue(cancelled)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_does_not_replace_newer_selection_screen(self):
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            people = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            confirm = await self.press_inline(people.message, "Алексей", "on_member_card")
+            cancelled = False
+            async def cancel(*args, **kwargs):
+                nonlocal cancelled
+                if not cancelled:
+                    cancelled = True
+                    await self.press_inline(confirm.message, "⬅️ К выбору участника", "on_member_card")
+            with patch("bot.handlers.clean_previous_message", side_effect=cancel), \
+                    patch("bot.handlers.clean_previous_message_by_id", side_effect=cancel):
+                with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                    stale = await self.press_inline(confirm.message, "✅ Связать", "on_member_card")
+                    write.assert_not_called()
+            self.assertTrue(cancelled)
+            self.assertIn("устарел", stale.answer.await_args.args[0])
+            stale.message.answer.assert_not_awaited()
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_pair_confirmation_back_restores_second_participant_page(self):
+        for index in range(8):
+            self.registry.bind_service_member(67890, "sound", f"Участник {index}",
+                                               8000 + index, tasks=["звук"])
+        async def run():
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await self.press_inline(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await self.press_inline(card.message, "🤝 Вместе", "on_member_card")
+            services = await self.press_inline(pair.message, "Выбрать служение", "on_member_card")
+            first = await self.press_inline(services.message, "ЗВУК", "on_member_card")
+            second = await self.press_inline(first.message, "Далее ➡️", "on_member_card")
+            rows = second.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            expected = [[button.text for button in row] for row in rows]
+            chosen = next(b.text for row in rows for b in row
+                          if b.callback_data.startswith("mbr:pairchoose:"))
+            confirm = await self.press_inline(second.message, chosen, "on_member_card")
+            back = await self.press_inline(confirm.message, "⬅️ К выбору участника", "on_member_card")
+            rows = back.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual([[button.text for button in row] for row in rows], expected)
+            first_rows = first.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertNotEqual([[b.text for b in row] for row in first_rows], expected)
+        asyncio.run(run())
+
+    def test_pair_callbacks_from_old_messages_cannot_replace_or_save_current_screen(self):
+        async def run():
+            from itertools import count
+            ids = count(10000)
+            async def press(source, label, handler="on_member_card"):
+                button = next(b for row in source.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                              for b in row if b.text == label)
+                message = self.message(67890, "")
+                message.message_id = source.answer.return_value.message_id
+                message.answer.return_value = SimpleNamespace(message_id=next(ids))
+                callback = SimpleNamespace(data=button.callback_data, from_user=SimpleNamespace(id=67890),
+                                           message=message, answer=AsyncMock())
+                await self.callback_handler(handler)(callback)
+                return callback
+            self.registry.set_service_enabled(67890, "sound", True)
+            members = await self.open_members()
+            card = await press(members.message, "⚪ Пётр · не привязан", "on_contact_person_choice")
+            pair = await press(card.message, "🤝 Вместе")
+            services = await press(pair.message, "Выбрать служение")
+            people = await press(services.message, "ЗВУК")
+            confirm = await press(people.message, "Алексей")
+            with patch.object(self.registry, "set_member_together", wraps=self.registry.set_member_together) as write:
+                old_help = await press(pair.message, "? Справка")
+                self.assertIn("устарел", old_help.answer.await_args.args[0])
+                old_help.message.answer.assert_not_awaited()
+                # Current navigation remains usable even if Telegram kept the old messages.
+                back = await press(confirm.message, "⬅️ К выбору участника")
+                self.assertIn("Выберите участника", back.message.answer.await_args.args[0])
+                stale = await press(confirm.message, "✅ Связать")
+                self.assertIn("устарел", stale.answer.await_args.args[0])
+                stale.message.answer.assert_not_awaited()
+                write.assert_not_called()
+            self.assertIsNone(self.registry.member_together("sound", "Пётр"))
+        asyncio.run(run())
+
+    def test_plan_overview_uses_published_pairs_and_working_dates_when_dirty(self):
+        from bot import readiness, schedule_plan
+        r = self.registry
+        r.set_service_enabled(67890, "sound", True)
+        one, two = (t["name"] for t in r.list_service_tasks("sound")[:2])
+        for task in (one, two):
+            r.set_service_task_enabled(67890, "sound", task, True)
+            r.set_service_task_day(67890, "sound", task, 0)
+        r.bind_service_member(67890, "sound", "A", 111, tasks=[one])
+        r.bind_service_member(67890, "sound", "B", 222, tasks=[two])
+        r.bind_service_member(67890, "sound", "Replacement", 333, tasks=[two])
+        r.set_member_together(67890, "sound", "A", "sound", "B")
+        year, month = readiness.target_month(datetime.now(self.context.timezone).date())
+        key = f"{year:04d}-{month:02d}"
+        day = readiness.month_sundays(year, month)[0].isoformat()
+        keys = {p["name"]: p["key"] for p in r.readiness_people("sound")}
+        slots = {day: {one: [keys["A"]], two: [keys["B"]]}}
+        catalog = [{"name": t, "needed": 1, "max": 1, "day": 0} for t in (one, two)]
+        r.save_schedule_draft("sound", key, run_id=None, dates=[day], tasks=catalog, slots=slots, last_served={})
+        r.approve_schedule_plan(67890, "sound", key, slots, chat_id=None, message_id=None,
+                               approved_slot_days={day: {one: {keys["A"]: 0}, two: {keys["B"]: 0}}})
+        r.set_replacement("sound", day, two, "B", "Replacement", 333, "", "admin", 67890)
+        async def run():
+            for working in (False, True):
+                if working:
+                    r.set_service_task_day(67890, "sound", two, 1)
+                callback = SimpleNamespace(data=f"rdy:plan:sound:{year:04d}{month:02d}",
+                                           from_user=SimpleNamespace(id=67890), message=self.message(67890, ""),
+                                           answer=AsyncMock())
+                with patch("bot.handlers.schedule_plan.plan_summary", wraps=schedule_plan.plan_summary) as summary:
+                    await self.callback_handler("on_readiness")(callback)
+                    self.assertIs(summary.call_args.kwargs["draft"], working)
+                texts = "\n".join(c.args[0] for c in callback.message.answer.await_args_list)
+                self.assertIn("Совместное назначение не подтверждено", texts)
+        asyncio.run(run())
+
+    def test_outside_member_stays_saved_when_joint_draft_refresh_becomes_stale(self):
+        from bot import readiness, schedule_plan
+        from bot.service_registry import StaleDraftRefresh
+        r = self.registry
+        r.set_service_enabled(67890, "sound", True)
+        year, month = readiness.target_month(datetime.now(self.context.timezone).date())
+        key = f"{year:04d}-{month:02d}"
+        days = [d.isoformat() for d in readiness.month_sundays(year, month)]
+        run = r.create_readiness_run("sound", key, status="open", dates=days, poll_id="outside-stale")
+        r.record_readiness_answer("outside-stale", 12345, "", "New member", days[:1])
+        r.close_readiness_run(run["id"])
+        run = r.get_readiness_run_by_id(run["id"])
+        async def press(data):
+            callback = SimpleNamespace(data=data, from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_readiness")(callback)
+            return callback
+        async def execute():
+            original = await schedule_plan.build_draft(r, run, None, logging.getLogger("test-stale-member"))
+            choice = await press(f"rdy:addm:sound:{year:04d}{month:02d}.12345")
+            token = next(b.callback_data.rsplit(":", 1)[-1]
+                         for row in choice.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                         for b in row if b.callback_data.startswith("rdy:addms:"))
+            await press(f"rdy:addmt:sound:{token}.0")
+            with patch("bot.handlers.schedule_plan.build_draft", side_effect=StaleDraftRefresh("changed")):
+                saved = await press(f"rdy:addms:sound:{token}")
+            texts = "\n".join(c.args[0] for c in saved.message.answer.await_args_list)
+            self.assertIn("New member в составе", texts)
+            self.assertIn("Прежний график сохранён", texts)
+            self.assertIn("Пересчитать», чтобы учесть нового участника", texts)
+            self.assertIn(12345, {p["telegram_id"] for p in r.readiness_people("sound")})
+            self.assertEqual(r.get_schedule_plan("sound", key)["slots"], original["slots"])
+        asyncio.run(execute())
+
     def test_member_short_name_edit_reset_cancel_and_stale(self):
         async def run():
             members = await self.open_members()
@@ -10658,7 +11114,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 members.message, "⚪ Пётр · не привязан", "on_contact_person_choice",
             )
             edited = await self.press_inline(
-                card.message, "✏️ Короткое имя", "on_member_card",
+                card.message, "✏️ Имя", "on_member_card",
             )
             self.assertIn("32 символов", "".join(
                 call.args[0] for call in edited.message.answer.await_args_list if call.args
@@ -10669,7 +11125,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             ))
             saved = await self.type_text("Петя")
             self.assertEqual(self.registry.service_display_names("sound"), {"Пётр": "Петя"})
-            again = await self.press_inline(saved, "✏️ Короткое имя", "on_member_card")
+            again = await self.press_inline(saved, "✏️ Имя", "on_member_card")
             cancelled = await self.press_inline(
                 again.message, "⬅️ К человеку", "on_member_card",
             )
@@ -10682,7 +11138,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("устарел", stale.answer.await_args.args[0])
             self.assertEqual(self.registry.service_display_names("sound")["Пётр"], "Петя")
             again = await self.press_inline(
-                cancelled.message, "✏️ Короткое имя", "on_member_card",
+                cancelled.message, "✏️ Имя", "on_member_card",
             )
             await self.press_inline(
                 again.message, "🧹 Убрать короткое имя", "on_member_card",
@@ -11367,7 +11823,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "on_contact_person_choice",
             )
             text = card.message.answer.await_args.args[0]
-            self.assertIn("👤 Пётр", text)
+            self.assertIn("👤 ЗВУК › Состав › Пётр", text)
             self.assertIn("Задачи: Пульт", text)
             tasks = await self.press_inline(
                 card.message, "📝 Задачи", "on_member_card"
