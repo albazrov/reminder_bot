@@ -9783,13 +9783,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if published is not None:
                 notice += await publication_fragment_notice(registry, service_id, published)
 
+            def can_read_result():
+                try:
+                    return is_service_admin(actor_id, service_id)
+                except sqlite3.Error:
+                    debug.exception("Не удалось проверить доступ к итогу публикации")
+                    return False
+
             def can_show_result():
-                return owns_screen() and is_service_admin(actor_id, service_id)
+                return owns_screen() and can_read_result()
 
             async def send_result_without_screen():
                 # Во время подготовки экрана могли отозвать права. Уведомление
                 # может содержать имена из неотправленного сообщения об изменениях.
-                if is_service_admin(actor_id, service_id):
+                if can_read_result():
                     await callback.message.answer(notice, parse_mode=None)
                     return
                 if attempted:
@@ -9800,39 +9807,58 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                 await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
 
+            def month_snapshot(month):
+                return (
+                    registry.get_readiness_run(service_id, month),
+                    registry.get_schedule_plan(service_id, month),
+                )
+
             async def result_snapshot():
                 # После публикации и очистки нужен текущий график, без создания нового.
                 async with readiness.service_lock(service_id):
-                    return (
-                        registry.get_service(service_id),
-                        registry.get_readiness_run(service_id, key),
-                        registry.get_schedule_plan(service_id, key),
-                    )
+                    return registry.get_service(service_id), *month_snapshot(key)
+
+            def result_is_current():
+                # После навигации и между частями экрана проверяем и утверждённую
+                # копию, даже если версия кнопок черновика не изменилась.
+                return can_show_result() and all(
+                    month_snapshot(month) == saved for month, saved in months.items()
+                )
 
             if not can_show_result():
                 await send_result_without_screen()
                 return
-            service, run, plan = await result_snapshot()
-            for _ in range(2):
-                if not can_show_result():
-                    break
-                if service is None or not plan_current(run, plan):
-                    await show_readiness(
-                        callback.message, service_id, notice,
-                        owns_screen=can_show_result, on_stale=send_result_without_screen,
+            try:
+                service, run, plan = await result_snapshot()
+                for _ in range(2):
+                    if not can_show_result():
+                        break
+                    months = {key: (run, plan)}
+                    if service is None or not plan_current(run, plan):
+                        # Экран опроса показывает графики текущего и следующего месяцев.
+                        if service is not None:
+                            for year, number in excel_months():
+                                month = f"{year:04d}-{number:02d}"
+                                if month != key:
+                                    months[month] = month_snapshot(month)
+                        await show_readiness(
+                            callback.message, service_id, notice,
+                            owns_screen=result_is_current, on_stale=send_result_without_screen,
+                        )
+                        return
+                    summary = await plan_screen_summary(registry, plan, run)
+                    fresh = await result_snapshot()
+                    if fresh != (service, run, plan):
+                        # Один повтор при правке во время расчёта, затем только итог.
+                        service, run, plan = fresh
+                        continue
+                    await show_plan(
+                        callback.message, service, run, plan, notice,
+                        owns_screen=result_is_current, on_stale=send_result_without_screen, summary=summary,
                     )
                     return
-                summary = await plan_screen_summary(registry, plan, run)
-                fresh = await result_snapshot()
-                if fresh != (service, run, plan):
-                    # Один повтор при правке во время расчёта, затем только итог.
-                    service, run, plan = fresh
-                    continue
-                await show_plan(
-                    callback.message, service, run, plan, notice,
-                    owns_screen=can_show_result, on_stale=send_result_without_screen, summary=summary,
-                )
-                return
+            except (sqlite3.Error, ValueError):
+                debug.exception("Не удалось прочитать график после публикации")
             await send_result_without_screen()
             return
         else:

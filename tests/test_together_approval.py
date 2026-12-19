@@ -2573,6 +2573,87 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
     def test_approval_sends_only_result_after_two_concurrent_edits(self):
         self._check_edit_during_approval_summary(repeated=True)
 
+    def _check_result_guard(self, stage):
+        import inspect
+        import sqlite3
+        from bot.navigation import NAV_HINT
+
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        publish = schedule_plan.publish
+        load = self.r.get_schedule_plan
+        shown = []
+
+        async def attempt(*args, **kwargs):
+            if stage in {"restore", "current_month"}:
+                with self.r._connection() as db:
+                    db.execute("DELETE FROM schedule_plans WHERE service_id = 'sound'")
+                raise StaleTogetherConfirmation()
+            return await publish(*args, **kwargs)
+
+        def read(*args, **kwargs):
+            if stage == "read_error" and NAV_HINT in shown:
+                raise sqlite3.OperationalError("read failed after navigation")
+            return load(*args, **kwargs)
+
+        async def answer(text, **kwargs):
+            shown.append(text)
+            if text == NAV_HINT and stage == "restore":
+                self.save("sound", self.days[0])
+            elif text == NAV_HINT and stage == "current_month":
+                month = datetime.now(self.h.context.timezone).strftime("%Y-%m")
+                self.r.create_readiness_run("sound", month, status="skipped")
+            elif (text == NAV_HINT and stage == "navigation") or (text == "часть 1" and stage == "chunks"):
+                self.r.set_schedule_slots(67890, "sound", self.month, {
+                    self.days[0]: {self.tasks["sound"]: ["Other"]},
+                })
+            return SimpleNamespace(message_id=300 + len(shown))
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            handler = self.h.callback_handler("on_readiness")
+            state = inspect.getclosurevars(handler).nonlocals
+            state["nav_state"][67890]["hint_stale"] = True
+            message = self.h.message(67890, "")
+            message.answer.side_effect = answer
+            cb = SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
+                                 message=message, answer=AsyncMock())
+            with (
+                patch.object(schedule_plan, "publish", side_effect=attempt),
+                patch.object(self.r, "get_schedule_plan", side_effect=read),
+                patch("bot.handlers.render_screen_chunks", return_value=["часть 1", "часть 2"]),
+                patch("bot.handlers.clean_previous_message_by_id", new_callable=AsyncMock) as clean,
+            ):
+                await handler(cb)
+            self.assertEqual(shown[:-1], [NAV_HINT, "часть 1"] if stage == "chunks" else [NAV_HINT])
+            if stage == "chunks":
+                self.assertIn((self.h.context.bot, 67890, 302), [call.args[:3] for call in clean.await_args_list])
+            if stage in {"restore", "current_month"}:
+                self.assertIn("связанные даты изменились", shown[-1])
+            else:
+                self.assertIn("График утверждён и опубликован", shown[-1])
+            self.assertEqual(self.h.callback_data_list(message), [])
+
+        asyncio.run(run())
+
+    def test_result_guard_rechecks_plan_after_navigation(self):
+        self._check_result_guard("navigation")
+
+    def test_result_guard_removes_partial_screen_on_edit_between_chunks(self):
+        self._check_result_guard("chunks")
+
+    def test_result_guard_rechecks_missing_plan_before_readiness(self):
+        self._check_result_guard("restore")
+
+    def test_result_guard_rechecks_other_visible_readiness_month(self):
+        self._check_result_guard("current_month")
+
+    def test_result_guard_preserves_notice_on_failed_read(self):
+        self._check_result_guard("read_error")
+
     def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
         self.r.set_member_together(67890, "sound", "Ivan")
         plan = self.save("sound", self.days[0])
