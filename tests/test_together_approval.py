@@ -1255,8 +1255,10 @@ class TogetherApprovalTest(unittest.TestCase):
                 self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
                 self.assertNotIn("Other", session.request.call_args.kwargs["json"]["text"])
             else:
-                with self.assertRaisesRegex(ValueError, "предпросмотр"):
+                with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
                     asyncio.run(attempt)
+                self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.",
+                              str(caught.exception))
                 self.assertEqual(write.call_count, int(change_at_commit))
                 session.request.assert_not_called()
                 self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
@@ -1283,6 +1285,112 @@ class TogetherApprovalTest(unittest.TestCase):
 
     def test_max_repost_uses_approved_snapshot_when_working_copy_changes(self):
         self._blocked_max_approval(already_approved=True, repost=True)
+
+    def test_telegram_only_rechecks_unpaired_draft_after_cleanup(self):
+        self.r.set_member_together(1001, "sound", "Ivan")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 0)
+                plan = self.save("sound", "2027-01-03")
+                self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+
+                async def delete(chat, message_id):
+                    self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 1)
+                    if failed:
+                        raise RuntimeError("fragment remains")
+
+                bot.delete_message.side_effect = delete
+                with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
+                    asyncio.run(schedule_plan.publish(
+                        bot, self.r, self.r.get_service("sound"), plan, 1001, logging.getLogger("test"), 4096,
+                        expected_together=together_approval.check_plan(self.r, plan).revisions))
+                self.assertEqual("Сообщите суперадмину" in str(caught.exception), failed)
+                self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")],
+                                 [55] if failed else [])
+                self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+                bot.send_message.assert_not_awaited()
+
+    def test_telegram_repost_ignores_draft_edit_during_cleanup(self):
+        plan = self._plan_with_publication()
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        bot = fake_bot()
+
+        async def delete(chat, message_id):
+            self.r.set_schedule_slots(1001, "sound", "2027-01", {
+                "2027-01-03": {self.tasks["sound"]: ["Other"]},
+            })
+
+        bot.delete_message.side_effect = delete
+        result = asyncio.run(schedule_plan.publish(
+            bot, self.r, self.r.get_service("sound"), plan, 1001, logging.getLogger("test"), 4096,
+            approved_only=True))
+        self.assertTrue(result["telegram_sent"])
+        self.assertEqual(result["approved"], plan["approved"])
+        self.assertNotEqual(result["approved"], result["slots"])
+        bot.edit_message_text.assert_awaited_once()
+        self.assertIn("Ivan", bot.edit_message_text.await_args.args[0])
+        self.assertNotIn("Other", bot.edit_message_text.await_args.args[0])
+        bot.send_message.assert_not_awaited()
+
+    def _personal_day_during_publication(self, *, new_day, telegram_sent=False, fixed_task=False):
+        from tests.test_max_api import mock_max
+
+        self.r.set_member_together(1001, "sound", "Ivan")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        task = self.tasks["sound"]
+        if not fixed_task:
+            self.r.set_service_task_day(1001, "sound", task, None)
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(1001, "sound"), -9001, "Команда")
+        client, session, _ = mock_max()
+        self.r.max_client = client
+        logger = logging.getLogger("test")
+        asyncio.run(client.deliver(self.r, logger))
+        session.request.reset_mock()
+        plan = self.save("sound", "2027-01-03")
+        bot = fake_bot()
+
+        async def send(*args, **kwargs):
+            self.r.set_service_member_day(1001, "sound", "Ivan", new_day)
+            if telegram_sent:
+                return SimpleNamespace(message_id=55)
+            raise RuntimeError("Telegram unavailable")
+
+        bot.send_message.side_effect = send
+        attempt = schedule_plan.publish(
+            bot, self.r, self.r.get_service("sound"), plan, 1001, logger, 4096,
+            expected_together=together_approval.check_plan(self.r, plan).revisions)
+        if fixed_task:
+            self.assertTrue(asyncio.run(attempt)["max_sent"])
+            session.request.assert_called_once()
+            self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9001")
+        else:
+            with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
+                asyncio.run(attempt)
+            self.assertNotIn("Сообщите суперадмину", str(caught.exception))
+            self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+            self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
+            self.assertFalse(self.r.pending_max_messages("sound"))
+            session.request.assert_not_called()
+        bot.send_message.assert_awaited_once()
+        if telegram_sent:
+            bot.delete_message.assert_awaited_once_with(-100555, 55)
+        else:
+            bot.delete_message.assert_not_awaited()
+        self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+
+    def test_max_fallback_rejects_changed_personal_day(self):
+        self._personal_day_during_publication(new_day=-1)
+
+    def test_max_fallback_rejects_new_fixed_sunday_even_when_offset_stays_zero(self):
+        self._personal_day_during_publication(new_day=0)
+
+    def test_max_fallback_accepts_personal_day_masked_by_task_day(self):
+        self._personal_day_during_publication(new_day=-1, fixed_task=True)
+
+    def test_telegram_post_is_rolled_back_when_personal_day_changes_during_send(self):
+        self._personal_day_during_publication(new_day=-1, telegram_sent=True)
 
     def test_blocked_telegram_cleanup_rechecks_access_together_and_max_target(self):
         self.r.add_service_admin(1001, "sound", 501)
@@ -1636,7 +1744,8 @@ class TogetherApprovalTest(unittest.TestCase):
             failed = asyncio.run(deliver_replacement_notices(
                 bot, self.r, Mock(), ids=[notice["id"]], stop_polls=False))
         self.assertEqual(failed, [])
-        self.assertEqual(deadlines, [(10, 0), (10, 6), (10, 6), (10, 6)])  # Lock, two edits, resend.
+        # Week and date locks, two edits, resend.
+        self.assertEqual(deadlines, [(10, 0), (10, 0), (10, 6), (10, 6), (10, 6)])
         self.assertEqual([call.kwargs["chat_id"] for call in bot.edit_message_text.await_args_list], [501, 502])
         self.assertEqual(bot.send_message.await_args.args[0], 502)
         self.assertEqual(self.r.pending_replacement_notices(ids=[notice["id"]]), [])
@@ -2411,6 +2520,41 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
     def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
         self._check_former_chat_cleanup_after_publication(approved_only=True)
+
+    def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
+        self.r.set_member_together(67890, "sound", "Ivan")
+        plan = self.save("sound", self.days[0])
+        self.r.approve_schedule_plan(67890, "sound", self.month, plan["slots"],
+                                     chat_id=-100555, message_id=41)
+        self.r.set_schedule_slots(67890, "sound", self.month, {
+            self.days[0]: {self.tasks["sound"]: ["Other"]},
+        })
+        bot = self.h.context.bot
+
+        async def send(*args, **kwargs):
+            self.r.set_service_task_day(67890, "sound", self.tasks["sound"], 1)
+            return SimpleNamespace(message_id=55)
+
+        async def delete(chat, message_id):
+            if chat == -100555:
+                raise RuntimeError("fragment remains")
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            bot.send_message.side_effect = send
+            bot.delete_message.side_effect = delete
+            result = await self.press(self.button(preview, "rdy:pokok:"))
+            text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
+            self.assertIn("Откройте предпросмотр заново", text)
+            self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.", text)
+            self.assertEqual(self.r.get_schedule_plan("sound", self.month)["message_ids"], [41])
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+            self.assertEqual([call.args for call in bot.delete_message.await_args_list
+                              if call.args and call.args[0] == -100555], [(-100555, 55)])
+
+        asyncio.run(run())
 
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment

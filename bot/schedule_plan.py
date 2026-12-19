@@ -45,7 +45,8 @@ from .readiness import (
     task_lines,
 )
 from .service_registry import (
-    MaxSchedulePublication, StaleDraftRefresh, StaleTogetherConfirmation, plan_target_thread, schedule_publications,
+    MaxSchedulePublication, ScheduleDraftApproval, StaleDraftRefresh, StaleTogetherConfirmation,
+    plan_target_thread, schedule_publications,
 )
 from .services import (
     ScheduleColumn, normalized_name, split_day_key, task_day_key,
@@ -66,6 +67,12 @@ class PublishedNotSaved(RuntimeError):
     def __init__(self, message="", *, cleanup_pending=False):
         super().__init__(message)
         self.cleanup_pending = cleanup_pending
+
+
+def _stale_with_pending_cleanup(stale: StaleDraftRefresh) -> StaleDraftRefresh:
+    return StaleDraftRefresh(
+        f"{stale}\n⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
+    )
 
 
 def revision(plan: dict) -> str:
@@ -3123,6 +3130,13 @@ async def publish(
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     chat_id = _publication_chat(service)
     max_chat_id = service.get("max_chat_id")
+    expected_draft = None
+    offsets = fixed_days = None
+    if not approved_only:
+        people = registry.readiness_people(service["id"])
+        offsets = approved_slot_days(plan, people)
+        fixed_days = approved_fixed_days(plan, people)
+        expected_draft = ScheduleDraftApproval(plan, offsets, fixed_days)
     retirement_pending = False
     rollback_failure = None
     former_fragments = []
@@ -3136,18 +3150,26 @@ async def publish(
                 bot, registry, service["id"], [row for row in references if row["chat_id"] == chat_id], logger,
             )
         except PublishedNotSaved as exc:
-            if not max_chat_id:
-                raise
             # MAX preparation may have failed before any message was queued.
             # Block new Telegram posts while MAX builds its missing message.
             rollback_failure = exc
-            logger.warning("Очистка Telegram не завершена, повторяем только MAX")
+            if max_chat_id:
+                logger.warning("Очистка Telegram не завершена, повторяем только MAX")
     if chat_id is not None and rollback_failure is None:
         try:
             await _remove_pending_publications(bot, registry, service["id"], plan["month"], logger, superseded=True)
         except PublishedNotSaved:
             retirement_pending = True
             logger.warning("Очистка прежней публикации остаётся в очереди; текущий график можно обновить")
+    if expected_draft is not None:
+        try:
+            registry.check_schedule_draft(registry.get_schedule_plan(service["id"], plan["month"]), expected_draft)
+        except StaleDraftRefresh as exc:
+            if rollback_failure is not None:
+                raise _stale_with_pending_cleanup(exc) from rollback_failure
+            raise
+    if rollback_failure is not None and not max_chat_id:
+        raise rollback_failure
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
     modes = publication_modes(service, plan, mode, approved_only=approved_only)
@@ -3191,11 +3213,7 @@ async def publish(
         )
     if expected_text is not None and text != expected_text:
         raise ValueError("График изменился. Откройте предпросмотр заново.")
-    offsets = fixed_days = None
     old_signature = signature = None
-    if not approved_only:
-        offsets = approved_slot_days(plan, people)
-        fixed_days = approved_fixed_days(plan, people)
     if max_chat_id:
         if plan["approved"] is not None:
             old_signature = _max_plan_signature(
@@ -3336,8 +3354,6 @@ async def publish(
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
     if rollback_failure is not None and current_service.get("max_chat_id") != max_chat_id:
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
-    if max_chat_id and not approved_only:
-        registry.check_schedule_draft(registry.get_schedule_plan(service["id"], plan["month"]), plan)
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -3406,9 +3422,6 @@ async def publish(
             raise
 
     telegram_sent = send_telegram and not telegram_failed
-    # A MAX-only approval has no new Telegram post to reconcile. The draft
-    # must still match at commit, even without any cross-service pairs.
-    expected_draft = plan if max_chat_id and not approved_only and not telegram_sent else None
     primary = publications.get(mode) if telegram_sent else old_publications.get(plan.get("publication_format"))
     primary = primary or {}
     message_ids = primary.get("message_ids", [])
@@ -3483,10 +3496,10 @@ async def publish(
                 expected_draft=expected_draft,
             )
             break
-        except StaleDraftRefresh:
-            raise
-        except StaleTogetherConfirmation:
+        except (StaleDraftRefresh, StaleTogetherConfirmation) as stale:
             if rollback_failure is not None:
+                if isinstance(stale, StaleDraftRefresh):
+                    raise _stale_with_pending_cleanup(stale) from rollback_failure
                 raise rollback_failure
             try:
                 result = committed_publication()
@@ -3496,7 +3509,17 @@ async def publish(
                 raise PublishedNotSaved(str(exc)) from exc
             if result is not None:
                 break
-            await undo_rejected_publication()
+            if edited_message:
+                try:
+                    registry.mark_schedule_publication_stale(service["id"], plan)
+                except Exception:
+                    logger.exception("Не удалось отметить отклонённую правку графика")
+            try:
+                await undo_rejected_publication()
+            except PublishedNotSaved as cleanup_error:
+                if isinstance(stale, StaleDraftRefresh):
+                    raise _stale_with_pending_cleanup(stale) from cleanup_error
+                raise
             raise
         except Exception as exc:  # noqa: BLE001
             try:
