@@ -2115,15 +2115,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         help_arg = "-"
-        if imported_plan:
+        if imported_plan and imported_plan["approved"] and imported_plan["source"] == "excel":
+            help_arg = publication_month.replace("-", "")
             # Callback acknowledgement and menu cleanup can yield to another admin.
             service = registry.get_service(service_id)
         if (
-            service and imported_plan and imported_plan["approved"] and imported_plan["source"] == "excel"
-            and service.get("enabled", True)
+            help_arg != "-" and service and service.get("enabled", True)
             and (service.get("group_chat_id") or service.get("max_chat_id"))
         ):
-            help_arg = publication_month.replace("-", "")
             year, month = map(int, publication_month.split("-"))
             lines += ["", f"Выберите вид отправки графика на {month_title(year, month)}."]
             formats = schedule_plan.PUBLICATION_FORMATS
@@ -11119,21 +11118,27 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "❌ Недостаточно прав.")
             return
         message = callback.message
-        dialog_owner = None
-        if action in {"help", "menu"}:
-            dialog_owner = SimpleNamespace(
-                pending=pending_inputs.get(actor_id),
-                screen=(nav_state.get(actor_id) or {}).get("screen"),
-            )
-            source_id = getattr(message, "message_id", None)
-            if (
-                (source_id is not None and source_id != dialog_owner.screen)
-                or (arg != "-" and not re.fullmatch(r"[0-9]{6}", arg))
-            ):
-                await _answer_callback(callback, "⚠️ Откройте экран загрузки заново.")
-                return
+        dialog_owner = SimpleNamespace(
+            pending=pending_inputs.get(actor_id),
+            screen=(nav_state.get(actor_id) or {}).get("screen"),
+        )
+        source_id = getattr(message, "message_id", None)
+        navigation = action in {"help", "menu"}
+        if (
+            (source_id is not None and (navigation or dialog_owner.screen is not None)
+             and source_id != dialog_owner.screen)
+            or (navigation and arg != "-" and not re.fullmatch(r"[0-9]{6}", arg))
+        ):
+            await _answer_callback(callback, "⚠️ Откройте экран загрузки заново.")
+            return
+
+        def owns_dialog():
+            return owns_plan_screen(actor_id, dialog_owner)
+
         await _answer_callback(callback)
         await clean_previous_menu(message, debug)
+        if not owns_dialog():
+            return
         try:
             if action == "help":
                 await _send_dialog(
@@ -11146,18 +11151,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         InlineKeyboardButton(text="⬅️ Назад", callback_data=f"xls:menu:{service_id}:{arg}"),
                     ]]),
-                    _dialog_guard=lambda: owns_plan_screen(actor_id, dialog_owner),
+                    _dialog_guard=owns_dialog,
                 )
                 return
             if action == "menu":
                 publication_month = f"{arg[:4]}-{arg[4:]}" if arg != "-" else None
                 await show_excel_schedule(
                     message, actor_id, service, publication_month=publication_month,
-                    owns_screen=lambda: owns_plan_screen(actor_id, dialog_owner),
+                    owns_screen=owns_dialog,
                 )
                 return
             if action == "load" and re.fullmatch(r"\d{6}", arg):
-                await clean_and_clear_pending_actor(actor_id)
+                if not await clean_and_clear_pending_actor(actor_id, owns_screen=owns_dialog):
+                    return
+                dialog_owner.pending = None
                 year, month = int(arg[:4]), int(arg[4:])
                 loader = getattr(context, "load_upcoming_service_events", None)
                 if not 1 <= month <= 12 or loader is None:
@@ -11170,14 +11177,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "version": plan_version(registry.get_schedule_plan(service_id, key)),
                 }
                 pending_inputs[actor_id] = pending
-                await _send_dialog(
+                dialog_owner.pending = pending
+                progress = await _send_dialog(
                     message,
                     f"⏳ {service_label(service)}: читаю лист "
                     f"«{month_title(year, month)}»…",
-                    parse_mode=None,
+                    parse_mode=None, _dialog_guard=owns_dialog,
                 )
+                if progress is None:
+                    return
+                dialog_owner.screen = progress.message_id
                 first = date(year, month, 1)
-                if pending_inputs.get(actor_id) is not pending:
+                if not owns_dialog():
                     return
                 source: dict[str, str] = {}
                 try:
@@ -11191,19 +11202,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                 except Exception:  # noqa: BLE001 — показать и не упасть
                     debug.exception("Не удалось прочитать график Excel")
-                    if pending_inputs.get(actor_id) is not pending:
+                    if not owns_dialog():
                         return
                     pending_inputs.pop(actor_id, None)
+                    dialog_owner.pending = None
                     await show_excel_schedule(
                         message, actor_id, service,
                         "⚠️ Не удалось прочитать лист месяца — проверьте "
                         "файл и попробуйте снова.",
+                        owns_screen=owns_dialog,
                     )
                     return
-                if pending_inputs.get(actor_id) is not pending:
+                if not owns_dialog():
                     return
                 if not is_service_admin(actor_id, service_id):
                     pending_inputs.pop(actor_id, None)
+                    dialog_owner.pending = None
                     raise PermissionError("Недостаточно прав.")
                 pending["catalog"] = registry.list_service_tasks(service_id)
                 loaded = schedule_plan.excel_plan(
@@ -11225,11 +11239,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     for people in tasks.values()
                 ):
                     pending_inputs.pop(actor_id, None)
+                    dialog_owner.pending = None
                     await show_excel_schedule(
                         message, actor_id, service,
                         f"⚠️ На листе «{month_title(year, month)}» для "
                         "служения нет назначений."
                         + (f"\n\n{missing_notice}" if missing_notice else ""),
+                        owns_screen=owns_dialog,
                     )
                     return
                 changes = registry.excel_roster_changes(
@@ -11293,6 +11309,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         message, "\n".join(lines), parse_mode=None,
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=bool(changes), _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
+                        _dialog_guard=owns_dialog,
                     )
                 return
             pending = pending_inputs.get(actor_id)
@@ -11303,19 +11320,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 or pending.get("token") != arg
             ):
                 await show_excel_schedule(
-                    message, actor_id, service, "⚠️ Этот экран уже устарел."
+                    message, actor_id, service, "⚠️ Этот экран уже устарел.",
+                    owns_screen=owns_dialog,
                 )
                 return
             if action == "no":
                 pending_inputs.pop(actor_id, None)
+                dialog_owner.pending = None
                 await show_excel_schedule(
-                    message, actor_id, service, "↩️ Загрузка отменена."
+                    message, actor_id, service, "↩️ Загрузка отменена.",
+                    owns_screen=owns_dialog,
                 )
                 return
             loaded = pending["loaded"]
             changes = pending["roster_changes"]
             async with readiness.service_lock(service_id):
-                if pending_inputs.get(actor_id) is not pending:
+                if not owns_dialog() or pending.get("token") != arg:
                     return
                 candidate_version = getattr(context, "schedule_candidate_version", None)
                 if candidate_version is not None and (
@@ -11381,6 +11401,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             message, "\n".join(lines), parse_mode=None,
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                             _dialog_keep_rows=True, _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
+                            _dialog_guard=owns_dialog,
                         )
                     return
                 registry.import_excel_plan(
@@ -11397,18 +11418,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     expected_together=together.revisions,
                 )
                 pending_inputs.pop(actor_id, None)
+                dialog_owner.pending = None
             year, month = map(int, pending["month"].split("-"))
             await show_excel_schedule(
                 message, actor_id, registry.get_service(service_id),
                 f"✅ График на {month_title(year, month)} из Excel — итоговый "
                 "в боте: по нему напоминания и замены."
                 + "\n".join(excel_roster_lines(changes, applied=True)),
-                publication_month=pending["month"],
+                publication_month=pending["month"], owns_screen=owns_dialog,
             )
         except (PermissionError, ValueError) as exc:
             await _send_dialog(
                 message, _status_text(str(exc), "❌")
                 + "\n\nЗагрузите исправленный график заново.",
+                _dialog_guard=owns_dialog,
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
                         text="⬅️ К загрузке графика",
@@ -11422,6 +11445,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _send_dialog(
                 message,
                 "❌ Ошибка базы данных. Загрузите график заново и повторите.",
+                _dialog_guard=owns_dialog,
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
                         text="⬅️ К загрузке графика",

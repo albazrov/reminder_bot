@@ -1585,6 +1585,10 @@ class ServiceScreensTest(unittest.TestCase):
             help_data = self.buttons(initial)[-1].callback_data
             self.assertEqual(help_data, "xls:help:sound:-")
             initial_help = await self.press(help_data, source_id=901, response_id=902)
+            stale_load = await self.press(self.buttons(initial)[1].callback_data, source_id=901)
+            stale_load.message.answer.assert_not_awaited()
+            self.assertIn("заново", str(stale_load.answer.await_args))
+            self.context.load_upcoming_service_events.assert_not_awaited()
             initial_back = back_callback(markup(initial_help))
             self.assertEqual(initial_back, "xls:menu:sound:-")
             restored = await self.press(initial_back, source_id=902, response_id=903)
@@ -1646,14 +1650,16 @@ class ServiceScreensTest(unittest.TestCase):
                     if button.callback_data.startswith("spub:")]
 
         async def import_month(response_id):
-            preview = await self.press("xls:load:sound:202611")
+            preview = await self.press("xls:load:sound:202611", source_id=response_id - 1)
             confirm = next(button.callback_data for button in self.buttons(preview)
                            if button.callback_data.startswith("xls:ok:"))
             return await self.press(confirm, response_id=response_id)
 
         async def run():
             self.registry.set_group_chat(1001, "sound", None, enabled=True)
-            self.assertEqual(formats(await import_month(909)), [])
+            no_chat = await import_month(909)
+            self.assertEqual(formats(no_chat), [])
+            self.assertEqual(self.buttons(no_chat)[-1].callback_data, "xls:help:sound:202611")
 
             self.registry.redeem_max_link_code(
                 self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
@@ -1662,12 +1668,23 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual(formats(imported), ["spub:text:sound:202611", "spub:png:sound:202611"])
             help_screen = await self.press(self.buttons(imported)[-1].callback_data,
                                            source_id=910, response_id=911)
+
             async def disable_during_ack(*args, **kwargs):
                 self.registry.set_group_chat(1001, "sound", None, enabled=False)
 
             with patch("bot.handlers._answer_callback", side_effect=disable_during_ack):
-                back = await self.press(self.buttons(help_screen)[0].callback_data, source_id=911)
+                back = await self.press(self.buttons(help_screen)[0].callback_data,
+                                        source_id=911, response_id=912)
             self.assertEqual(formats(back), [])
+            help_data = self.buttons(back)[-1].callback_data
+            self.assertEqual(help_data, "xls:help:sound:202611")
+
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            help_screen = await self.press(help_data, source_id=912, response_id=913)
+            back_data = self.buttons(help_screen)[0].callback_data
+            self.assertEqual(back_data, "xls:menu:sound:202611")
+            restored = await self.press(back_data, source_id=913, response_id=914)
+            self.assertEqual(formats(restored), formats(imported))
 
         asyncio.run(run())
 

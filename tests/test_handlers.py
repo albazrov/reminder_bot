@@ -9118,6 +9118,110 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_excel_load_database_error_does_not_replace_a_newer_screen(self):
+        async def run():
+            actor_id = 67890
+            handler = self.callback_handler("on_excel_schedule")
+            state = inspect.getclosurevars(handler).nonlocals
+            started, release = asyncio.Event(), asyncio.Event()
+            newer = self.message(actor_id, "")
+
+            async def answer(*args, **kwargs):
+                started.set()
+                await release.wait()
+                return SimpleNamespace(message_id=922)
+
+            newer.answer.side_effect = answer
+            newer_task = None
+
+            async def load(**kwargs):
+                nonlocal newer_task
+                # Новый экран уже занял блокировку, но ещё не завершил отправку.
+                newer_task = asyncio.create_task(self.dialog_sender()(newer, "Новый экран"))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                release.set()
+                return []
+
+            async def press():
+                callback = SimpleNamespace(
+                    data="xls:load:sound:202611", from_user=SimpleNamespace(id=actor_id),
+                    message=self.message(actor_id, ""), answer=AsyncMock(),
+                )
+                callback.message.answer.return_value = SimpleNamespace(message_id=921)
+                await handler(callback)
+                return callback.message
+
+            self.context.load_upcoming_service_events = AsyncMock(return_value=[])
+            with patch.object(self.registry, "list_service_tasks", side_effect=sqlite3.OperationalError):
+                current = await press()
+                self.assertIn("Ошибка базы данных", current.answer.await_args.args[0])
+                self.assertIn("service:service_excel:sound", self.callback_data_list(current))
+                self.context.load_upcoming_service_events.side_effect = load
+                stale = await press()
+                await newer_task
+            self.assertEqual(stale.answer.await_count, 1)
+            self.assertIn("читаю лист", stale.answer.await_args.args[0])
+            self.assertEqual(state["nav_state"][actor_id]["screen"], 922)
+            self.assertNotIn(922, [call.kwargs.get("message_id")
+                                   for call in self.context.bot.delete_message.await_args_list])
+
+        asyncio.run(run())
+
+    def test_excel_confirmation_database_error_does_not_replace_a_newer_screen(self):
+        async def run():
+            actor_id = 67890
+            handler = self.callback_handler("on_excel_schedule")
+            state = inspect.getclosurevars(handler).nonlocals
+            self.context.load_upcoming_service_events = AsyncMock(return_value=[
+                ServiceEvent("sound", date(2026, 11, 1), (ServiceAssignment("звук", "А"),)),
+            ])
+
+            async def press(data):
+                callback = SimpleNamespace(
+                    data=data, from_user=SimpleNamespace(id=actor_id),
+                    message=self.message(actor_id, ""), answer=AsyncMock(),
+                )
+                await handler(callback)
+                return callback.message
+
+            for action in ("ok", "warnok"):
+                with self.subTest(action=action):
+                    loaded = await press("xls:load:sound:202611")
+                    confirm = next(item for item in self.callback_data_list(loaded)
+                                   if item.startswith("xls:ok:"))
+                    if action == "warnok":
+                        with patch.object(self.registry, "task_assignment_warnings", return_value=["⚠️"]):
+                            warning = await press(confirm)
+                        confirm = next(item for item in self.callback_data_list(warning)
+                                       if item.startswith("xls:warnok:"))
+                    started, release = asyncio.Event(), asyncio.Event()
+                    newer = self.message(actor_id, "")
+
+                    async def answer(*args, **kwargs):
+                        started.set()
+                        await release.wait()
+                        return SimpleNamespace(message_id=925)
+
+                    def fail(*args):
+                        release.set()
+                        raise sqlite3.OperationalError
+
+                    newer.answer.side_effect = answer
+                    task = asyncio.create_task(self.dialog_sender()(newer, "Новый экран"))
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    try:
+                        with patch.object(self.registry, "get_schedule_plan", side_effect=fail) as read:
+                            stale = await asyncio.wait_for(press(confirm), timeout=2)
+                        read.assert_called_once_with("sound", "2026-11")
+                    finally:
+                        release.set()
+                        await task
+                    stale.answer.assert_not_awaited()
+                    self.assertEqual(state["nav_state"][actor_id]["screen"], 925)
+                    self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+
+        asyncio.run(run())
+
     def test_excel_warning_confirmation_and_validation_error_keep_navigation(self):
         from bot.excel_parser import RosterMember
 
