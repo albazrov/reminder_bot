@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections import Counter
 from functools import wraps
 from collections.abc import Callable, Iterator, Sequence
 from datetime import date, timedelta
@@ -1399,26 +1400,36 @@ def publication_text(service: dict, plan: dict, people: list[dict],
 
 
 def update_notice(service: dict, plan: dict, people: list[dict],
-                  settings: dict | None = None) -> str | None:
+                  settings: dict | None = None, *, replacement_text: str | None = None) -> str | None:
     """Короткий ответ на закреплённый график при обновлении: только новые
     изменения (от прошлой утверждённой копии) с упоминаниями — правка
     сообщения в Telegram не уведомляет. None — сообщать нечего."""
     if plan["approved"] is None:
         return None
     by_key = {person["key"]: person for person in people}
+    mentions = set()
 
     def link(key: str) -> str:
         person = by_key.get(key)
-        return (
-            user_link(person["telegram_id"], display_name(person)) if person
-            else key
-        )
+        if not person:
+            return key
+        label = display_name(person)
+        value = user_link(person["telegram_id"], label)
+        if value != label:
+            mentions.add(value)
+        return value
 
     changes = change_lines(
         plan, people, plan["approved"], plan.get("approved_days") or {},
         settings, link,
     )
     if not changes:
+        return None
+    # В новом сообщении — изменения с первой публикации, а в ответе — с
+    # последней. Сохраняем ответ и при потере упоминания снятого участника.
+    if (replacement_text is not None
+            and Counter(map(plain_text, changes)) <= Counter(replacement_text.splitlines())
+            and all(mention in replacement_text for mention in mentions)):
         return None
     return "\n".join(
         [publication_title(service, plan["month"], True, settings), ""]
@@ -3567,7 +3578,10 @@ async def publish(
     if (telegram_sent and not approved_only and show_changes
             and (len(edited_modes) == len(modes)
                  or (expected_together is not None and old_publications))):
-        notice = update_notice(service, display_plan, people, settings)
+        notice = update_notice(
+            service, display_plan, people, settings,
+            replacement_text=text if "text" in modes and "text" not in edited_modes else None,
+        )
         if notice:
             try:
                 await send_to_service_group(

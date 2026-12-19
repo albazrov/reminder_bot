@@ -9473,10 +9473,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if current_mode:
                 lines.append("Бот обновит график в чате служения.")
                 if service.get("schedule_publication_show_changes", True):
+                    display_plan = schedule_plan.visible_schedule(registry, plan)
+                    people = registry.readiness_people(service_id)
+                    settings = registry.get_readiness_settings(service_id)
+                    modes = schedule_plan.publication_modes(service, plan, current_mode, approved_only=False)
                     notice = schedule_plan.update_notice(
-                        service, schedule_plan.visible_schedule(registry, plan),
-                        registry.readiness_people(service_id),
-                        registry.get_readiness_settings(service_id),
+                        service, display_plan, people, settings,
+                        replacement_text=schedule_plan.publication_text(
+                            service, display_plan, people, schedule_plan.window_of(registry, service_id), settings,
+                        ) if "text" in modes else None,
                     )
                     if notice:
                         lines.append("Участники получат текстовое уведомление об изменениях.")
@@ -9595,6 +9600,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     service, schedule_plan.visible_schedule(registry, plan),
                     registry.readiness_people(service_id),
                     registry.get_readiness_settings(service_id),
+                    replacement_text=preview.get("text"),
                 )
                 if notice:
                     body += f"\n\nТекстовое уведомление об изменениях\n\n{notice}"
@@ -9800,15 +9806,27 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 fallback_started = True
                 # Во время подготовки экрана могли отозвать права. Уведомление
                 # может содержать имена из неотправленного сообщения об изменениях.
-                allowed = can_read_result()
-                if not allowed and attempted:
-                    await _notify_admin(
-                        context.bot, context.admin_id,
-                        f"{service_label(service) if service else service_id} › График › {key}\n\n{notice}",
-                        debug,
-                    )
+                allowed = True
+
+                async def send_part(chat_id, text, **kwargs):
+                    nonlocal allowed
+                    allowed = allowed and can_read_result()
+                    if allowed:
+                        return await callback.message.answer(text, **kwargs)
+
                 try:
-                    await callback.message.answer(notice if allowed else "❌ Недостаточно прав.", parse_mode=None)
+                    if visible_units(notice) > TELEGRAM_TEXT_LIMIT:
+                        await send_telegram_screen(send_part, actor_id, notice, limit=TELEGRAM_TEXT_LIMIT)
+                    else:
+                        await send_part(actor_id, notice, parse_mode=None)
+                    if not allowed:
+                        if attempted:
+                            await _notify_admin(
+                                context.bot, context.admin_id,
+                                f"{service_label(service) if service else service_id} › График › {key}\n\n{notice}",
+                                debug,
+                            )
+                        await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
                 except Exception:  # noqa: BLE001
                     if not attempted:
                         raise

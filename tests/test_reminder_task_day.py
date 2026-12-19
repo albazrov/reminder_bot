@@ -806,23 +806,23 @@ class TaskDayProcessingTest(unittest.TestCase):
         session.request.assert_called_once()
         self.assertEqual(session.request.call_args.kwargs["json"]["text"], parts[1])
 
-    def test_legacy_retry_reconciles_live_label_visibility(self):
+    def test_legacy_retry_preserves_original_headings_even_when_hidden(self):
         from bot.app import _render_group_reminder
         from bot.max_api import message_parts, reminder_message_parts
         from bot.presentation import format_task_assignments
         from tests.test_max_api import mock_max
 
-        for contextual in (0, 1):
-            with self.subTest(contextual=contextual):
+        for contextual, hidden_before, append in ((0, True, False), (0, True, True), (0, False, False), (1, False, False)):
+            with self.subTest(contextual=contextual, hidden_before=hidden_before, append=append):
                 client, session, _ = mock_max()
                 self.registry.max_client = client
                 if not self.registry.get_service("sound").get("max_chat_id"):
                     self.registry.redeem_max_link_code(
                         self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
                     )
-                self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", True)
+                self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", not hidden_before)
                 reminder = self.reminder("спевка")
-                template = "{sunday_date}\n{task_assignments}"
+                template = "{sunday_date}" if append else "{sunday_date}\n{task_assignments}"
                 self.registry.update_group_reminder(SUPER, reminder, body=template)
                 assignments = {"спевка": [f"Participant {index:02} " + "A" * 230 for index in range(20)]}
                 text = (
@@ -832,6 +832,8 @@ class TaskDayProcessingTest(unittest.TestCase):
                         assignments, {}, "28.10.2026",
                     )
                 )
+                if append:
+                    text += "\n\n" + format_task_assignments(assignments, service_id="sound")
                 parts = (reminder_message_parts if contextual else message_parts)(text)
                 key = reminder, WEDNESDAY.isoformat(), -9001
                 _, _, generation = self.registry.prepare_max_group_reminder(
@@ -843,11 +845,7 @@ class TaskDayProcessingTest(unittest.TestCase):
                 self.registry.set_service_task_schedule_label(SUPER, "sound", "спевка", False)
                 self.process(reminder, None, assignments)
                 texts = [c.kwargs["json"]["text"] for c in session.request.call_args_list]
-                if contextual:
-                    self.assertEqual(texts, [parts[1]])
-                else:
-                    self.assertIn("Больше не актуально", "\n".join(texts))
-                    self.assertFalse(any("спевка" in text for text in texts if "Больше не актуально" not in text))
+                self.assertEqual(texts, [parts[1]])
                 self.assertTrue(any("Participant 19" in text for text in texts))
                 self.assertFalse(self.registry.pending_max_group_reminders())
                 self.registry.update_group_reminder(SUPER, reminder, enabled=False)
@@ -979,6 +977,39 @@ class TaskDayProcessingTest(unittest.TestCase):
         _, _, generation = prepare(["Restored"])
         self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=True)
         self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+
+    def test_short_name_changed_during_final_post_reconciles_only_visible_changes(self):
+        from tests.test_max_api import mock_max
+
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        self.registry.bind_service_member(SUPER, "sound", "Alex", 123, tasks=["звук"])
+        for assigned, new_name in ((False, "New"), (True, "New"), (True, "")):
+            with self.subTest(assigned=assigned, new_name=new_name):
+                client, session, response = mock_max()
+                self.registry.max_client = client
+                reminder = self.reminder(None)
+                self.registry.set_service_member_short_name(SUPER, "sound", "Alex", "Old")
+                assignments = {"звук": ["Alex" if assigned else "Other"]}
+
+                async def rename():
+                    self.registry.set_service_member_short_name(SUPER, "sound", "Alex", new_name)
+                    return {"message": {"body": {"mid": "accepted"}}}
+
+                response.json.side_effect = rename
+                self.process(reminder, SUNDAY, assignments, today=SUNDAY)
+                session.request.assert_called_once()
+                self.assertEqual(bool(self.registry.pending_max_group_reminders()), assigned)
+                if assigned:
+                    self.assertIn("Old", session.request.call_args.kwargs["json"]["text"])
+                    response.json.side_effect = None
+                    self.process(reminder, None, assignments, today=SUNDAY)
+                    self.assertEqual(session.request.call_count, 2)
+                    self.assertIn(new_name or "Alex", session.request.call_args.kwargs["json"]["text"])
+                self.assertFalse(self.registry.pending_max_group_reminders())
+                self.assertTrue(self.registry.is_group_reminder_delivered(reminder, SUNDAY.isoformat(), "max:-9001"))
+                self.registry.update_group_reminder(SUPER, reminder, enabled=False)
 
     def test_label_change_during_final_post_keeps_receipt_for_fresh_reconciliation(self):
         from tests.test_max_api import mock_max

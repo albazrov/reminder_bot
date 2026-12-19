@@ -236,14 +236,15 @@ def resolve_assignment_fields(
                                 dated_label if window and not is_fixed else
                                 (f" — {day:%d.%m}" if day.isoformat() != sunday else "")
                             ) if own else ""
-                            heading = f"{task_emoji(name)} {name}" if normalized_name(name) in visible_labels else ""
+                            # Unfinished MAX deliveries predate the label filter.
+                            heading = f"{task_emoji(name)} {name}"
                             if own or (day >= cutoff and not undated_added):
                                 legacy_lines.append(
-                                    f"{heading}{legacy_day} — {label}".removeprefix(" — ")
+                                    f"{heading}{legacy_day} — {label}"
                                 )
                                 undated_added = True
                             legacy_dated_lines.append(
-                                f"{heading}{dated_label} — {label}".removeprefix(" — ")
+                                f"{heading}{dated_label} — {label}"
                             )
                         first, last = (start, end) if window and not is_fixed else (day, day)
                         result.coverage.add((source_id, name, (person or {}).get("name") or key, first, last))

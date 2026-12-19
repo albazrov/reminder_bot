@@ -354,6 +354,62 @@ class ReportDeliveryTest(RegistryTestCase):
         self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [-20002, SUPER])
         self.assertEqual(self.registry.list_admin_reports("sound", FUTURE.isoformat())[0]["message_id"], 7)
 
+    def test_empty_template_recovers_failed_report_only_after_telegram_delivery(self):
+        from bot import app
+        from tests.test_max_api import mock_max
+
+        self.registry.set_group_chat(SUPER, "sound", -20002, enabled=True)
+        self._approve_report_day(["Алексей"])
+        day = FUTURE.isoformat()
+        logger = MagicMock()
+
+        def deliver():
+            with patch.object(app, "_notify_admin", new=AsyncMock(return_value=True)):
+                asyncio.run(app._process_service_reminder(
+                    bot, SimpleNamespace(admin_tg_id=SUPER, yandex_public_url=""), self.registry.path.parent,
+                    ZoneInfo("UTC"), self.registry, "sound", reminder_id, logger, logger, run_date=FUTURE,
+                    state_cache=SimpleNamespace(state={}, save=MagicMock()),
+                ))
+
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                reminder_id = self.registry.add_group_reminder(
+                    SUPER, "sound", 0, "10:00", "{informational_notes}", allow_duplicate=True,
+                )
+                bot = SimpleNamespace(send_message=AsyncMock(side_effect=[
+                    SimpleNamespace(message_id=5), RuntimeError("network"), SimpleNamespace(message_id=7),
+                ]))
+                deliver()
+                bot.send_message.assert_not_awaited()
+                self.registry.update_group_reminder(SUPER, reminder_id, body="{task_assignments}")
+                deliver()
+                self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [-20002, SUPER])
+                self.assertEqual(self.registry.list_admin_reports("sound", day), [])
+                self.assertTrue(self.registry.is_group_reminder_delivered(reminder_id, day, "group:-20002"))
+
+                if pending:
+                    client, session, _ = mock_max()
+                    self.registry.max_client = client
+                    self.registry.redeem_max_link_code(
+                        self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+                    )
+                    key = reminder_id, day, -9001
+                    _, _, generation = self.registry.prepare_max_group_reminder(
+                        *key, ["Accepted", "Pending"], run_date=FUTURE, ordinary_only=False, grouped_text=True,
+                    )
+                    self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=False)
+                self.registry.update_group_reminder(SUPER, reminder_id, body="{informational_notes}")
+                deliver()
+                if pending:
+                    session.request.assert_called_once()
+                    self.assertIn("отменены", session.request.call_args.kwargs["json"]["text"])
+                self.assertFalse(self.registry.pending_max_group_reminders())
+                self.assertEqual([call.args[0] for call in bot.send_message.await_args_list], [-20002, SUPER, SUPER])
+                report, = self.registry.list_admin_reports("sound", day)
+                self.assertEqual(report["message_id"], 7)
+                self.assertEqual(report["assignments"]["звук"]["names"], ["Алексей"])
+                self.registry.delete_admin_report("sound", day, SUPER)
+
     def test_conflicting_legacy_timestamps_wait_for_known_snapshot(self):
         day = FUTURE.isoformat()
         for admin, names in ((ADMIN, ["Алексей"]), (ADMIN + 1, ["Виктор"])):
