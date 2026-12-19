@@ -158,7 +158,7 @@
 <g id="node10" class="node">
 <title>test</title>
 <path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M254.15,-228.84C254.15,-228.84 67.85,-228.84 67.85,-228.84 61.85,-228.84 55.85,-222.84 55.85,-216.84 55.85,-216.84 55.85,-193.56 55.85,-193.56 55.85,-187.56 61.85,-181.56 67.85,-181.56 67.85,-181.56 254.15,-181.56 254.15,-181.56 260.15,-181.56 266.15,-187.56 266.15,-193.56 266.15,-193.56 266.15,-216.84 266.15,-216.84 266.15,-222.84 260.15,-228.84 254.15,-228.84"/>
-<text text-anchor="middle" x="161" y="-207.85" font-family="Arial" font-size="13.00" fill="#162d48">Test на Raspberry Pi и Debian</text>
+<text text-anchor="middle" x="161" y="-207.85" font-family="Arial" font-size="13.00" fill="#162d48">Test на Debian TEST2</text>
 <text text-anchor="middle" x="161" y="-192.85" font-family="Arial" font-size="13.00" fill="#162d48">Проверка SHA и приёмка</text>
 </g>
 <!-- testpr&#45;&gt;test -->
@@ -263,7 +263,7 @@
 </ol>
 
 <h2>Как подтвердить выпуск</h2>
-<p>После разрешённого слияния в <code>test</code> дождитесь успешного CI события <code>push</code>. <a href="HOST_MIGRATION.md">Raspberry Pi и Debian (TEST2)</a> по расписанию забирают один SHA. Проверьте версию и работу обоих ботов. Зафиксируйте приёмку для проверенного SHA.</p>
+<p>После разрешённого слияния в <code>test</code> дождитесь успешного CI события <code>push</code>. <a href="HOST_MIGRATION.md">Debian TEST2</a> забирает релиз по таймеру. Проверьте установленный SHA и работу тестового бота. Зафиксируйте приёмку для проверенного SHA.</p>
 <p>Режим <code>test-only</code> останавливает выпуск после test. Для <code>prod-after-approval</code> получите ручное подтверждение до PR в <code>main</code>. Даже при <code>prod-auto</code> действующий регламент требует явного разрешения владельца на выпуск в прод.</p>
 <p>После слияния в <code>main</code> проверьте тесты и шаг «Развертывание и запуск бота» в GitHub Actions. На <a href="PROD_DEPLOY_DEBIAN.md">Debian</a> подтвердите SHA <code>main</code> и стабильность <code>reminderbot-prod.service</code>. Сохраните ссылки на проверенные PR и запуски в GitHub Project.</p>
 </main>

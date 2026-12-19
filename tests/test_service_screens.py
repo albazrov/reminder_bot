@@ -1662,8 +1662,11 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual(formats(imported), ["spub:text:sound:202611", "spub:png:sound:202611"])
             help_screen = await self.press(self.buttons(imported)[-1].callback_data,
                                            source_id=910, response_id=911)
-            self.registry.set_group_chat(1001, "sound", None, enabled=False)
-            back = await self.press(self.buttons(help_screen)[0].callback_data, source_id=911)
+            async def disable_during_ack(*args, **kwargs):
+                self.registry.set_group_chat(1001, "sound", None, enabled=False)
+
+            with patch("bot.handlers._answer_callback", side_effect=disable_during_ack):
+                back = await self.press(self.buttons(help_screen)[0].callback_data, source_id=911)
             self.assertEqual(formats(back), [])
 
         asyncio.run(run())

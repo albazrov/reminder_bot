@@ -42,7 +42,7 @@ class IssueDeliveryPreflightTests(unittest.TestCase):
     def test_test_only_stops_before_production(self):
         body = FORM.format(mode="test-only", manual="_No response_")
         stages = preflight.preview(body)["этапы"]
-        self.assertIn("Raspberry Pi и Debian", stages[-1])
+        self.assertIn("Debian TEST2", stages[-1])
         self.assertFalse(any("main" in stage for stage in stages))
 
     def test_auto_mode_still_requires_release_permission(self):

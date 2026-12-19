@@ -96,7 +96,7 @@ def preview(body):
         "Разработка, тесты и локальное ревью в dev",
         "PR dev → test, CI и ревью CodeRabbit",
         "Разрешение на слияние в test и проверка CI после слияния",
-        "Проверка SHA test и запуска ботов на Raspberry Pi и Debian",
+        "Проверка SHA test и запуска бота на Debian TEST2",
     ]
     if mode == "prod-after-approval":
         stages.append("Ручная приёмка")

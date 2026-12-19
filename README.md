@@ -4,9 +4,9 @@
 Администраторы и участники работают в Telegram. В подключённые групповые
 чаты MAX бот дублирует графики, изменения и напоминания.
 
-Рабочий бот запущен на **Debian** под управлением systemd. Два тестовых
-бота работают на Debian (TEST2) и Raspberry Pi. Raspberry Pi также забирает
-резервные копии prod на USB. [История выпусков](EXECUTION_PLAN.md).
+Рабочий бот запущен на **Debian** под управлением systemd. Релиз
+проверяем на Debian TEST2. Raspberry Pi хранит резервные копии на USB
+и служит площадкой для ручного восстановления test и prod. [История выпусков](EXECUTION_PLAN.md).
 
 ## Возможности
 
@@ -134,6 +134,8 @@ public_url). Test и prod используют разные порты. Публ
 
 ### Логи, бэкапы, восстановление
 
+Для автономного экземпляра из каталога приложения
+
 ```bash
 ./manage.sh logs
 ./manage.sh debug-logs
@@ -143,6 +145,24 @@ public_url). Test и prod используют разные порты. Публ
 ./manage.sh backup-data
 # Восстановление только в остановленный экземпляр из выбранного снимка
 ./manage.sh restore-data "/абсолютный/путь/к/снимку"
+```
+
+На Debian prod для обеих операций укажите рабочий каталог состояния.
+Для создания снимка выполните
+
+```bash
+cd /srv/reminderbot-production/prod
+sudo -H -u reminderbot-prod env SHM_DIR=/srv/reminderbot-production/state ./manage.sh backup-data
+```
+
+Восстановление заменяет данные. Используйте проверенный снимок только
+после штатной остановки службы и при отсутствии параллельного деплоя.
+Задайте абсолютный путь к снимку в `SNAPSHOT`.
+
+```bash
+cd /srv/reminderbot-production/prod
+test "$(systemctl show -p ActiveState --value reminderbot-prod.service)" = inactive &&
+  sudo -H -u reminderbot-prod env SHM_DIR=/srv/reminderbot-production/state ./manage.sh restore-data "${SNAPSHOT:?}"
 ```
 
 `backup` сохраняет interaction-лог. `backup-data` создаёт проверенный
@@ -245,8 +265,10 @@ SHM_DIR=/dev/shm/reminder_bot/test LOG_DIR=/dev/shm/reminder_bot/test/logs ./man
 На Debian автозапуском управляют `reminderbot-prod.service` и
 `reminderbot-test.service`. Для проверки достаточно команды
 `systemctl is-active reminderbot-prod.service reminderbot-test.service`.
-На Pi оставьте задания test и USB-бэкапа. Запуск второго prod с тем же
-токеном создаст конфликт polling.
+На Pi оставляйте резервные экземпляры выключенными. При переключении
+остановите прежний экземпляр или отзовите его токены, смените токены
+выбранного окружения и запустите только нужную службу вручную.
+Резервирование prod на USB работает независимо от тестового бота.
 
 ## Команды бота
 
@@ -474,9 +496,9 @@ SHM_DIR=/dev/shm/reminder_bot/test LOG_DIR=/dev/shm/reminder_bot/test/logs ./man
 изменения в `test` или `main`.
 
 1. PR `dev → test` запускает CI. После merge и успешной проверки SHA
-   ветки `test` Raspberry Pi и Debian забирают этот релиз.
-2. Проверьте установленный SHA и работу бота на обоих тестовых хостах.
-   [Инструкция по деплою test](docs/HOST_MIGRATION.md#защищённый-деплой-test-на-raspberry-pi-и-debian).
+   ветки `test` Debian TEST2 забирает релиз по таймеру.
+2. Проверьте установленный SHA и работу бота на Debian TEST2.
+   [Инструкция по деплою test](docs/HOST_MIGRATION.md#проверка-установленного-sha-после-обновления).
 3. После приёмки test откройте PR `test → main`. Проверьте CI, итог
    CodeRabbit и обсуждения для актуальной версии этого PR. После слияния
    GitHub Actions запускает [деплой на Debian](docs/PROD_DEPLOY_DEBIAN.md).

@@ -24,7 +24,7 @@ albazrov/reminder_bot.
 
 Контекст проекта:
 - Работай в dev. Сверяй текущие версии с GitHub и EXECUTION_PLAN.md.
-- Ветку test забирают Debian TEST2 и Raspberry Pi после успешного CI.
+- После успешного CI проверяй test только на Debian TEST2. На Raspberry Pi test и prod резервные, включаются вручную после смены токенов.
   Продакшен работает на Debian. Raspberry Pi забирает комплект prod на USB.
 - Инструкции по выпуску и подтверждению версии находятся в
   docs/PROD_DEPLOY_DEBIAN.md. Уточняй статус задач в GitHub Issues.

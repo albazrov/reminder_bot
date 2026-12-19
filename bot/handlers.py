@@ -2115,8 +2115,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         help_arg = "-"
+        if imported_plan:
+            # Callback acknowledgement and menu cleanup can yield to another admin.
+            service = registry.get_service(service_id)
         if (
-            imported_plan and imported_plan["approved"] and imported_plan["source"] == "excel"
+            service and imported_plan and imported_plan["approved"] and imported_plan["source"] == "excel"
             and service.get("enabled", True)
             and (service.get("group_chat_id") or service.get("max_chat_id"))
         ):
