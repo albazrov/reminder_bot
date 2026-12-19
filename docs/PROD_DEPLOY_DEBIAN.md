@@ -20,7 +20,47 @@
 
 **Ход выпуска.** Скрипт получает точный коммит, разворачивает его во временное дерево и готовит venv. Блокировка `/srv/reminderbot-production/state/export.lock` согласует установку с экспортом на USB. После остановки службы создаётся штатный снимок, сохраняются предыдущие код и SQLite, устанавливается новая ревизия. Локальные credentials, конфигурации, каталог служений и данные сохраняются. После проверки процесса и PID по истечении интервала стабилизации обновляется `/srv/reminderbot-production/release/installed`. Архив `project-<SHA>.tar.gz` используется при следующем резервировании с Raspberry Pi.
 
-**Проверка.** На Debian сверить `systemctl show reminderbot-prod -p ActiveState -p MainPID -p NRestarts` и `sudo cat /srv/reminderbot-production/release/installed` с SHA зелёного push-CI. Журнал конкретной установки доступен через `sudo journalctl -u reminderbot-prod-deploy@<SHA>.service`. При необходимости повторно выполнить то же задание deploy в GitHub; сервер заново сверяет версию и CI. Закрытый ключ пользователя для расшифровки USB-бэкапов не связан с ключом запуска релизов.
+## Как подтвердить выпуск
+
+1. Откройте запуск `deploy.yml` для события `push` в `main`. Скопируйте
+   полный SHA и проверьте, что успешно завершились и тесты, и шаг
+   «Развертывание и запуск бота». SHA слияния в `main` может отличаться
+   от SHA принятого `test`. Сравнивать установленную версию нужно с `main`.
+2. В терминале Debian проверьте процесс дважды. До и после паузы ожидаются
+   `ActiveState=active`, один и тот же ненулевой `MainPID` и отсутствие
+   новых перезапусков. Сопоставьте время старта с выкладкой.
+
+   ```bash
+   systemctl show reminderbot-prod.service -p ActiveState -p MainPID -p NRestarts -p ExecMainStartTimestamp
+   sleep 30
+   systemctl show reminderbot-prod.service -p ActiveState -p MainPID -p NRestarts -p ExecMainStartTimestamp
+   ```
+
+3. Сверьте SHA. Вариант с правами администратора Debian:
+
+   ```bash
+   read -r -p 'Полный SHA main из GitHub Actions: ' sha
+   if [[ $sha =~ ^[0-9a-f]{40}$ ]]; then
+     sudo journalctl -u "reminderbot-prod-deploy@${sha}.service" --no-pager -n 40
+     installed=$(sudo cat /srv/reminderbot-production/release/installed) &&
+       if [[ $installed == "$sha" ]]; then echo "Версия подтверждена"; else echo "Версии расходятся"; fi
+   else
+     echo "Проверьте введённый SHA"
+   fi
+   ```
+
+   Без доступа к журналу используйте [проверку свежего USB-комплекта](usb-backup/README.md#проверка-версии-релиза-без-sudo).
+   Запишите в отчёт, каким способом подтверждён SHA.
+4. В личном чате рабочего бота проверьте `/start`. В «ℹ️ О системе»
+   суперадминистратор может сверить окружение, хост и ссылку на PR.
+   Зафиксируйте результаты в GitHub Project вместе со ссылкой на запуск.
+
+Команда SSH вызывает `systemctl start`. Вывод контроллера остаётся в журнале
+systemd и может отсутствовать в GitHub Actions. Завершившаяся одноразовая
+служба установки может иметь состояние `inactive`. Работать постоянно должна
+`reminderbot-prod.service`. Если доказательства расходятся, сначала проверьте
+журнал и состояние восстановления. Отсутствие строки в Actions само по себе
+не требует повторной выкладки.
 
 ## Восстановление
 

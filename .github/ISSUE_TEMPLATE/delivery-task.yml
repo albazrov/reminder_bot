@@ -1,0 +1,47 @@
+name: Задача для пилота «Задача → Deploy»
+description: Опишите изменение, критерии приёмки и предполагаемый режим выпуска
+body:
+  - type: markdown
+    attributes:
+      value: Форма служит для предпросмотра. Слияние PR и выпуск в прод требуют отдельного разрешения владельца. Не добавляйте токены и персональные данные.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Цель
+      description: Что должно измениться и где это видно пользователю.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Критерии приёмки
+      description: Перечислите проверяемые результаты, каждый отдельным пунктом.
+      placeholder: |
+        - [ ] Описан первый наблюдаемый результат.
+        - [ ] Проверено поведение при ошибке.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Тестирование
+      description: Какие сценарии надо проверить помимо обязательного набора тестов.
+    validations:
+      required: true
+  - type: dropdown
+    id: release
+    attributes:
+      label: Режим выпуска
+      description: test-only останавливается после test. prod-auto предусматривает выпуск после проверок. Для prod-after-approval опишите дополнительную ручную приёмку.
+      options:
+        - test-only
+        - prod-auto
+        - prod-after-approval
+      default: 0
+    validations:
+      required: true
+  - type: textarea
+    id: manual_acceptance
+    attributes:
+      label: Ручная приёмка
+      description: Для prod-after-approval укажите, что проверяет сопровождающий в тестовом боте.

@@ -1557,6 +1557,117 @@ class ServiceScreensTest(unittest.TestCase):
             self.registry, 1001, "sound", self.now.date(), include_load=True,
         ))
 
+    def test_excel_import_menu_preserves_month_and_formats_when_returning_from_help(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+        from bot.navigation import back_callback
+
+        self.now = self.now.replace(month=12)
+        self.registry.set_schedule_publication_format(1001, "sound", "png")
+        self.context.load_upcoming_service_events.return_value = [
+            ServiceEvent("sound", date(2027, 1, 3), (ServiceAssignment("звук", "Анна"),)),
+        ]
+
+        def markup(callback):
+            return callback.message.answer.await_args.kwargs["reply_markup"]
+
+        def rows(callback):
+            return [[button.text for button in row] for row in markup(callback).inline_keyboard]
+
+        async def run():
+            initial = await self.press("service:service_excel:sound", response_id=901)
+            self.assertEqual(rows(initial), [
+                ["Декабрь", "Январь"], ["У кого нет тг"], ["⬅️ Назад", "❓ Справка"],
+            ])
+            self.assertIn("январь 2027", self.text(initial))
+            self.assertEqual(back_callback(markup(initial)), "rdy:month:sound")
+            self.assertIn("service:service_sync:sound",
+                          [button.callback_data for button in self.buttons(initial)])
+            help_data = self.buttons(initial)[-1].callback_data
+            self.assertEqual(help_data, "xls:help:sound:-")
+            initial_help = await self.press(help_data, source_id=901, response_id=902)
+            initial_back = back_callback(markup(initial_help))
+            self.assertEqual(initial_back, "xls:menu:sound:-")
+            restored = await self.press(initial_back, source_id=902, response_id=903)
+            self.assertEqual(rows(restored), rows(initial))
+
+            january = self.buttons(restored)[1].callback_data
+            self.assertEqual(january, "xls:load:sound:202701")
+            preview = await self.press(january, source_id=903)
+            confirm = next(button.callback_data for button in self.buttons(preview)
+                           if button.callback_data.startswith("xls:ok:"))
+            imported = await self.press(confirm, response_id=904)
+            self.assertEqual(rows(imported), [
+                ["Декабрь", "Январь"], ["Текстом", "✅ Картинкой"],
+                ["У кого нет тг"], ["⬅️ Назад", "❓ Справка"],
+            ])
+            flows = [button.callback_data for button in self.buttons(imported)
+                     if button.callback_data.startswith("spub:")]
+            self.assertEqual(flows, ["spub:text:sound:202701", "spub:png:sound:202701"])
+            help_data = self.buttons(imported)[-1].callback_data
+            self.assertEqual(help_data, "xls:help:sound:202701")
+            help_screen = await self.press(help_data, source_id=904, response_id=905)
+            stale = await self.press(initial_back, source_id=902)
+            stale.message.answer.assert_not_awaited()
+            self.assertIn("заново", str(stale.answer.await_args))
+            restored = await self.press(back_callback(markup(help_screen)), source_id=905, response_id=906)
+            self.assertEqual(rows(restored), rows(imported))
+            self.assertIn("вид отправки графика на январь 2027", self.text(restored))
+
+            await self.press(help_data, source_id=906, response_id=907)
+            nav = next(item.callback for item in self.router.message.handlers
+                       if item.callback.__name__ == "on_nav_button")
+            cancel = self.message(text="↩️ Отмена")
+            cancel.answer.return_value = SimpleNamespace(message_id=908)
+            with patch("bot.handlers.datetime", wraps=datetime) as clock:
+                clock.now.side_effect = lambda tz=None: self.now if tz else datetime.now()
+                await nav(cancel)
+            restored = SimpleNamespace(message=cancel)
+            self.assertEqual(rows(restored), rows(imported))
+            graph = await self.press(back_callback(markup(restored)), source_id=908)
+            self.assertIn("service:service_excel:sound",
+                          [button.callback_data for button in self.buttons(graph)])
+            sent_chats = [
+                call.args[0] if call.args else call.kwargs.get("chat_id")
+                for call in self.context.bot.send_message.await_args_list
+            ]
+            self.assertNotIn(-10055, sent_chats)
+
+        asyncio.run(run())
+
+    def test_excel_import_formats_require_enabled_service_with_telegram_or_max_chat(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+
+        self.context.load_upcoming_service_events.return_value = [
+            ServiceEvent("sound", date(2026, 11, 1), (ServiceAssignment("звук", "Анна"),)),
+        ]
+
+        def formats(screen):
+            return [button.callback_data for button in self.buttons(screen)
+                    if button.callback_data.startswith("spub:")]
+
+        async def import_month(response_id):
+            preview = await self.press("xls:load:sound:202611")
+            confirm = next(button.callback_data for button in self.buttons(preview)
+                           if button.callback_data.startswith("xls:ok:"))
+            return await self.press(confirm, response_id=response_id)
+
+        async def run():
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            self.assertEqual(formats(await import_month(909)), [])
+
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            imported = await import_month(910)
+            self.assertEqual(formats(imported), ["spub:text:sound:202611", "spub:png:sound:202611"])
+            help_screen = await self.press(self.buttons(imported)[-1].callback_data,
+                                           source_id=910, response_id=911)
+            self.registry.set_group_chat(1001, "sound", None, enabled=False)
+            back = await self.press(self.buttons(help_screen)[0].callback_data, source_id=911)
+            self.assertEqual(formats(back), [])
+
+        asyncio.run(run())
+
     def test_auto_help_and_next_month_preserve_approved_current_graph(self):
         self.registry.add_service_task(1001, "sound", "Микшер")
         self.registry.set_responsible_contact(1001, "sound", "Микшер", "A", 3001)
