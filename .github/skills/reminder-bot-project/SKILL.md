@@ -178,6 +178,11 @@ Deployed environments:
   («ЗВУК › 📅 График › Замены»); «back» is named and behaves the same
   everywhere; same-meaning buttons have the same label; ≤ 6 buttons per screen
   without paging, 2–3 per row; dangerous actions in a separate bottom row.
+- The user approved two more exceptions on 19.12.2026 after checking TEST2.
+  Keep the action rows on «📅 График» and «📥 Загрузить» together as shown
+  in `UI_SKETCHES.md`, even when more than six buttons are visible. Long
+  schedule content may still be paged. Preserve conditional visibility of
+  the Excel publication formats and keep the month choices side by side.
 - The user-approved member-card sketch (16.12.2026) is an explicit exception:
   keep its nine buttons and the Together viewer row
   `[Изменить участника] [Удалить связь]`; deletion still needs its separate
