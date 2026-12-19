@@ -1255,8 +1255,10 @@ class TogetherApprovalTest(unittest.TestCase):
                 self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
                 self.assertNotIn("Other", session.request.call_args.kwargs["json"]["text"])
             else:
-                with self.assertRaisesRegex(ValueError, "предпросмотр"):
+                with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
                     asyncio.run(attempt)
+                self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.",
+                              str(caught.exception))
                 self.assertEqual(write.call_count, int(change_at_commit))
                 session.request.assert_not_called()
                 self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
@@ -1283,6 +1285,112 @@ class TogetherApprovalTest(unittest.TestCase):
 
     def test_max_repost_uses_approved_snapshot_when_working_copy_changes(self):
         self._blocked_max_approval(already_approved=True, repost=True)
+
+    def test_telegram_only_rechecks_unpaired_draft_after_cleanup(self):
+        self.r.set_member_together(1001, "sound", "Ivan")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        bot = fake_bot()
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 0)
+                plan = self.save("sound", "2027-01-03")
+                self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+
+                async def delete(chat, message_id):
+                    self.r.set_service_task_day(1001, "sound", self.tasks["sound"], 1)
+                    if failed:
+                        raise RuntimeError("fragment remains")
+
+                bot.delete_message.side_effect = delete
+                with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
+                    asyncio.run(schedule_plan.publish(
+                        bot, self.r, self.r.get_service("sound"), plan, 1001, logging.getLogger("test"), 4096,
+                        expected_together=together_approval.check_plan(self.r, plan).revisions))
+                self.assertEqual("Сообщите суперадмину" in str(caught.exception), failed)
+                self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")],
+                                 [55] if failed else [])
+                self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+                bot.send_message.assert_not_awaited()
+
+    def test_telegram_repost_ignores_draft_edit_during_cleanup(self):
+        plan = self._plan_with_publication()
+        self.r.retain_schedule_cleanup("sound", "2027-01", -100555, [55])
+        bot = fake_bot()
+
+        async def delete(chat, message_id):
+            self.r.set_schedule_slots(1001, "sound", "2027-01", {
+                "2027-01-03": {self.tasks["sound"]: ["Other"]},
+            })
+
+        bot.delete_message.side_effect = delete
+        result = asyncio.run(schedule_plan.publish(
+            bot, self.r, self.r.get_service("sound"), plan, 1001, logging.getLogger("test"), 4096,
+            approved_only=True))
+        self.assertTrue(result["telegram_sent"])
+        self.assertEqual(result["approved"], plan["approved"])
+        self.assertNotEqual(result["approved"], result["slots"])
+        bot.edit_message_text.assert_awaited_once()
+        self.assertIn("Ivan", bot.edit_message_text.await_args.args[0])
+        self.assertNotIn("Other", bot.edit_message_text.await_args.args[0])
+        bot.send_message.assert_not_awaited()
+
+    def _personal_day_during_publication(self, *, new_day, telegram_sent=False, fixed_task=False):
+        from tests.test_max_api import mock_max
+
+        self.r.set_member_together(1001, "sound", "Ivan")
+        self.r.set_group_chat(1001, "sound", -100555, enabled=True)
+        task = self.tasks["sound"]
+        if not fixed_task:
+            self.r.set_service_task_day(1001, "sound", task, None)
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(1001, "sound"), -9001, "Команда")
+        client, session, _ = mock_max()
+        self.r.max_client = client
+        logger = logging.getLogger("test")
+        asyncio.run(client.deliver(self.r, logger))
+        session.request.reset_mock()
+        plan = self.save("sound", "2027-01-03")
+        bot = fake_bot()
+
+        async def send(*args, **kwargs):
+            self.r.set_service_member_day(1001, "sound", "Ivan", new_day)
+            if telegram_sent:
+                return SimpleNamespace(message_id=55)
+            raise RuntimeError("Telegram unavailable")
+
+        bot.send_message.side_effect = send
+        attempt = schedule_plan.publish(
+            bot, self.r, self.r.get_service("sound"), plan, 1001, logger, 4096,
+            expected_together=together_approval.check_plan(self.r, plan).revisions)
+        if fixed_task:
+            self.assertTrue(asyncio.run(attempt)["max_sent"])
+            session.request.assert_called_once()
+            self.assertEqual(session.request.call_args.kwargs["params"]["chat_id"], "-9001")
+        else:
+            with self.assertRaisesRegex(ValueError, "предпросмотр") as caught:
+                asyncio.run(attempt)
+            self.assertNotIn("Сообщите суперадмину", str(caught.exception))
+            self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
+            self.assertIsNone(self.r.max_schedule_publication("sound", "2027-01"))
+            self.assertFalse(self.r.pending_max_messages("sound"))
+            session.request.assert_not_called()
+        bot.send_message.assert_awaited_once()
+        if telegram_sent:
+            bot.delete_message.assert_awaited_once_with(-100555, 55)
+        else:
+            bot.delete_message.assert_not_awaited()
+        self.assertEqual(self.r.list_schedule_cleanup("sound"), [])
+
+    def test_max_fallback_rejects_changed_personal_day(self):
+        self._personal_day_during_publication(new_day=-1)
+
+    def test_max_fallback_rejects_new_fixed_sunday_even_when_offset_stays_zero(self):
+        self._personal_day_during_publication(new_day=0)
+
+    def test_max_fallback_accepts_personal_day_masked_by_task_day(self):
+        self._personal_day_during_publication(new_day=-1, fixed_task=True)
+
+    def test_telegram_post_is_rolled_back_when_personal_day_changes_during_send(self):
+        self._personal_day_during_publication(new_day=-1, telegram_sent=True)
 
     def test_blocked_telegram_cleanup_rechecks_access_together_and_max_target(self):
         self.r.add_service_admin(1001, "sound", 501)
@@ -1636,7 +1744,8 @@ class TogetherApprovalTest(unittest.TestCase):
             failed = asyncio.run(deliver_replacement_notices(
                 bot, self.r, Mock(), ids=[notice["id"]], stop_polls=False))
         self.assertEqual(failed, [])
-        self.assertEqual(deadlines, [(10, 0), (10, 6), (10, 6), (10, 6)])  # Lock, two edits, resend.
+        # Week and date locks, two edits, resend.
+        self.assertEqual(deadlines, [(10, 0), (10, 0), (10, 6), (10, 6), (10, 6)])
         self.assertEqual([call.kwargs["chat_id"] for call in bot.edit_message_text.await_args_list], [501, 502])
         self.assertEqual(bot.send_message.await_args.args[0], 502)
         self.assertEqual(self.r.pending_replacement_notices(ids=[notice["id"]]), [])
@@ -2345,9 +2454,9 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.r.approve_schedule_plan(67890, service, self.month, slots, chat_id=None, message_id=None)
         return self.r.get_schedule_plan(service, self.month)
 
-    async def press(self, data, handler="on_readiness"):
-        cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=67890),
-                             message=self.h.message(67890, ""), answer=AsyncMock())
+    async def press(self, data, handler="on_readiness", *, actor_id=67890):
+        cb = SimpleNamespace(data=data, from_user=SimpleNamespace(id=actor_id),
+                             message=self.h.message(actor_id, ""), answer=AsyncMock())
         await self.h.callback_handler(handler)(cb)
         return cb
 
@@ -2395,12 +2504,21 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 self.assertFalse(readiness.service_lock("sound").locked())
                 self.assertEqual(self.r.get_schedule_plan("sound", self.month)["message_ids"], [99])
                 self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+                if not approved_only:
+                    async with readiness.service_lock("sound"):
+                        current = self.r.set_schedule_slots(67890, "sound", self.month, {
+                            self.days[0]: {self.tasks["sound"]: ["Other"]},
+                        })
             finally:
                 release.set()
                 sent = await publishing
             text = "\n".join(call.args[0] for call in sent.message.answer.await_args_list)
             self.assertIn("Не удалось убрать части неутверждённого графика", text)
             self.assertNotIn("удалить прежний график", text)
+            if not approved_only:
+                self.assertIn("График утверждён и опубликован", text)
+                self.assertIn("• Other", text)
+                self.assertTrue(self.button(sent, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
             self.assertEqual([call.args for call in bot.delete_message.await_args_list
                               if call.args and call.args[0] == -100777], [(-100777, 66)])
             self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
@@ -2411,6 +2529,405 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
     def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
         self._check_former_chat_cleanup_after_publication(approved_only=True)
+
+    def _check_edit_during_approval_summary(self, *, repeated):
+        from bot import readiness
+
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        summarize = schedule_plan.plan_summary
+        drafts = []
+
+        def edit(*args, **kwargs):
+            self.assertFalse(readiness.service_lock("sound").locked())
+            drafts.append(kwargs["draft"])
+            if len(drafts) == 1 or repeated:
+                self.r.set_schedule_slots(67890, "sound", self.month, {
+                    self.days[0]: {self.tasks["sound"]: ["Other" if len(drafts) == 1 else "Ivan"]},
+                })
+            return summarize(*args, **kwargs)
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            with patch.object(schedule_plan, "plan_summary", side_effect=edit):
+                result = await self.press(self.button(preview, "rdy:pokok:"))
+            self.assertEqual(drafts, [False, True])
+            text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
+            self.assertIn("График утверждён и опубликован", text)
+            if repeated:
+                self.assertEqual(self.h.callback_data_list(result.message), [])
+                self.assertNotIn("• Other", text)
+            else:
+                self.assertIn("• Other", text)
+                current = self.r.get_schedule_plan("sound", self.month)
+                self.assertTrue(self.button(result, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
+
+        asyncio.run(run())
+
+    def test_approval_refreshes_summary_after_concurrent_edit(self):
+        self._check_edit_during_approval_summary(repeated=False)
+
+    def test_approval_sends_only_result_after_two_concurrent_edits(self):
+        self._check_edit_during_approval_summary(repeated=True)
+
+    def _check_result_guard(self, stage):
+        import inspect
+        import sqlite3
+        from bot.navigation import NAV_HINT
+
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        publish = schedule_plan.publish
+        load = self.r.get_schedule_plan
+        shown = []
+
+        async def attempt(*args, **kwargs):
+            if stage in {"restore", "current_month"}:
+                with self.r._connection() as db:
+                    db.execute("DELETE FROM schedule_plans WHERE service_id = 'sound'")
+                raise StaleTogetherConfirmation()
+            return await publish(*args, **kwargs)
+
+        def read(*args, **kwargs):
+            if stage == "read_error" and NAV_HINT in shown:
+                raise sqlite3.OperationalError("read failed after navigation")
+            return load(*args, **kwargs)
+
+        async def answer(text, **kwargs):
+            shown.append(text)
+            if text == NAV_HINT and stage == "restore":
+                self.save("sound", self.days[0])
+            elif text == NAV_HINT and stage == "current_month":
+                month = datetime.now(self.h.context.timezone).strftime("%Y-%m")
+                self.r.create_readiness_run("sound", month, status="skipped")
+            elif (text == NAV_HINT and stage == "navigation") or (
+                text == "часть 1" and stage in {"chunks", "cleanup_error"}
+            ):
+                self.r.set_schedule_slots(67890, "sound", self.month, {
+                    self.days[0]: {self.tasks["sound"]: ["Other"]},
+                })
+            return SimpleNamespace(message_id=300 + len(shown))
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            handler = self.h.callback_handler("on_readiness")
+            state = inspect.getclosurevars(handler).nonlocals
+            state["nav_state"][67890]["hint_stale"] = True
+            message = self.h.message(67890, "")
+            message.answer.side_effect = answer
+            cb = SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
+                                 message=message, answer=AsyncMock())
+            with (
+                patch.object(schedule_plan, "publish", side_effect=attempt),
+                patch.object(self.r, "get_schedule_plan", side_effect=read),
+                patch("bot.handlers.render_screen_chunks", return_value=["часть 1", "часть 2"]),
+                patch("bot.handlers.clean_previous_message_by_id", new_callable=AsyncMock) as clean,
+            ):
+                if stage == "cleanup_error":
+                    clean.side_effect = RuntimeError("failed after fallback")
+                await handler(cb)
+            if stage in {"chunks", "cleanup_error"}:
+                self.assertEqual(shown[:-1], [NAV_HINT, "часть 1"])
+                self.assertIn((self.h.context.bot, 67890, 302), [call.args[:3] for call in clean.await_args_list])
+            else:
+                self.assertEqual(shown[:-1], [NAV_HINT])
+            if stage in {"restore", "current_month"}:
+                self.assertIn("связанные даты изменились", shown[-1])
+            else:
+                self.assertIn("График утверждён и опубликован", shown[-1])
+            self.assertEqual(self.h.callback_data_list(message), [])
+
+        asyncio.run(run())
+
+    def test_result_guard_rechecks_plan_after_navigation(self):
+        self._check_result_guard("navigation")
+
+    def test_result_guard_removes_partial_screen_on_edit_between_chunks(self):
+        self._check_result_guard("chunks")
+
+    def test_result_guard_rechecks_missing_plan_before_readiness(self):
+        self._check_result_guard("restore")
+
+    def test_result_guard_rechecks_other_visible_readiness_month(self):
+        self._check_result_guard("current_month")
+
+    def test_result_guard_preserves_notice_on_failed_read(self):
+        self._check_result_guard("read_error")
+
+    def test_result_cleanup_error_does_not_repeat_fallback(self):
+        self._check_result_guard("cleanup_error")
+
+    async def _prepare_result_callback(self, actor_id=67890):
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
+        ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
+        preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
+        message = self.h.message(actor_id, "")
+        return SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
+                               message=message, answer=AsyncMock())
+
+    def test_result_telegram_error_sends_only_saved_outcome(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            cb.message.answer.side_effect = [
+                TelegramBadRequest(method=None, message="screen failed"), SimpleNamespace(message_id=500),
+            ]
+            await self.h.callback_handler("on_readiness")(cb)
+            screen, fallback = cb.message.answer.await_args_list
+            self.assertIsNotNone(screen.kwargs.get("reply_markup"))
+            self.assertIn("График утверждён и опубликован", fallback.args[0])
+            self.assertNotIn("Ivan", fallback.args[0])
+            self.assertIsNone(fallback.kwargs.get("reply_markup"))
+            self.assertIsNotNone(self.r.get_schedule_plan("sound", self.month)["approved"])
+        asyncio.run(run())
+
+    def test_result_failed_fallback_is_logged_once_without_generic_screen(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            cb.message.answer.side_effect = OSError("chat unavailable")
+            with patch.object(schedule_plan, "plan_summary", side_effect=RuntimeError("summary failed")):
+                await self.h.callback_handler("on_readiness")(cb)
+            cb.message.answer.assert_awaited_once()
+            self.assertIn("График утверждён и опубликован", cb.message.answer.await_args.args[0])
+            self.h.context.debug_logger.exception.assert_any_call("Не удалось отправить итог публикации без экрана")
+        asyncio.run(run())
+
+    def test_result_error_after_revocation_does_not_disclose_schedule(self):
+        async def run():
+            self.r.add_service_admin(67890, "sound", 777)
+            cb = await self._prepare_result_callback(777)
+
+            def revoke(*args, **kwargs):
+                self.r.remove_service_admin(67890, "sound", 777)
+                raise OSError("render failed")
+
+            with patch.object(schedule_plan, "plan_summary", side_effect=revoke), \
+                    patch("bot.handlers._notify_admin", new_callable=AsyncMock) as notify:
+                await self.h.callback_handler("on_readiness")(cb)
+            notify.assert_awaited_once()
+            self.assertEqual(notify.await_args.args[1], self.h.context.admin_id)
+            self.assertIn("График утверждён и опубликован", notify.await_args.args[2])
+            cb.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
+        asyncio.run(run())
+
+    def test_result_fragment_error_preserves_success_and_cleanup_warning(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            self.r.retain_schedule_cleanup("sound", self.month, -100777, [66])
+            with patch.object(schedule_plan, "cleanup_former_fragments", side_effect=OSError("cleanup failed")):
+                await self.h.callback_handler("on_readiness")(cb)
+            text = cb.message.answer.await_args.args[0]
+            self.assertIn("График утверждён и опубликован", text)
+            self.assertIn("Не удалось убрать части неутверждённого графика", text)
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
+        asyncio.run(run())
+
+    def test_result_render_cancellation_does_not_trigger_fallback(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            with patch.object(schedule_plan, "plan_summary", side_effect=asyncio.CancelledError()), \
+                    self.assertRaises(asyncio.CancelledError):
+                await self.h.callback_handler("on_readiness")(cb)
+            cb.message.answer.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
+        self.r.set_member_together(67890, "sound", "Ivan")
+        plan = self.save("sound", self.days[0])
+        self.r.approve_schedule_plan(67890, "sound", self.month, plan["slots"],
+                                     chat_id=-100555, message_id=41)
+        self.r.set_schedule_slots(67890, "sound", self.month, {
+            self.days[0]: {self.tasks["sound"]: ["Other"]},
+        })
+        bot = self.h.context.bot
+
+        async def send(*args, **kwargs):
+            self.r.set_service_task_day(67890, "sound", self.tasks["sound"], 1)
+            return SimpleNamespace(message_id=55)
+
+        async def delete(chat, message_id):
+            if chat == -100555:
+                raise RuntimeError("fragment remains")
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            bot.send_message.side_effect = send
+            bot.delete_message.side_effect = delete
+            result = await self.press(self.button(preview, "rdy:pokok:"))
+            text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
+            self.assertIn("Откройте предпросмотр заново", text)
+            self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.", text)
+            current = self.r.get_schedule_plan("sound", self.month)
+            self.assertEqual(current["message_ids"], [41])
+            self.assertNotEqual(self.button(result, "rdy:pok:"), self.button(opened, "rdy:pok:"))
+            self.assertTrue(self.button(result, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
+            self.assertEqual([call.args for call in bot.delete_message.await_args_list
+                              if call.args and call.args[0] == -100555], [(-100555, 55)])
+
+        asyncio.run(run())
+
+    def _reject_together_approval(self, change, *, actor_id=67890):
+        self.save("kitchen", self.days[0], True)
+        self.save("sound", self.days[0])
+
+        async def reject(*args, **kwargs):
+            change()
+            raise StaleTogetherConfirmation()
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
+            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
+            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
+            with patch.object(schedule_plan, "publish", side_effect=reject) as publish:
+                result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=actor_id)
+                publish.assert_awaited_once()
+            return ("\n".join(call.args[0] for call in result.message.answer.await_args_list),
+                    self.h.callback_data_list(result.message))
+
+        return asyncio.run(run())
+
+    def test_rejected_together_approval_shows_current_assignments(self):
+        text, buttons = self._reject_together_approval(lambda: self.r.set_schedule_slots(
+            67890, "sound", self.month, {self.days[0]: {self.tasks["sound"]: ["Other"]}},
+        ))
+        self.assertIn("связанные даты изменились", text)
+        self.assertIn("• Other", text)
+        self.assertNotIn("• Ivan", text)
+        self.assertTrue(any(data.startswith("rdy:pok:") for data in buttons))
+
+    def test_rejected_approval_returns_to_readiness_if_draft_disappeared(self):
+        def remove():
+            with self.r._connection() as connection:
+                connection.execute("DELETE FROM schedule_plans WHERE service_id = 'sound'")
+
+        text, buttons = self._reject_together_approval(remove)
+        self.assertIn("связанные даты изменились", text)
+        self.assertNotIn("Ivan", text)
+        self.assertFalse(any(data.startswith("rdy:pok:") for data in buttons))
+        self.assertIsNone(self.r.get_schedule_plan("sound", self.month))
+
+    def test_rejected_approval_returns_to_new_poll(self):
+        text, buttons = self._reject_together_approval(lambda: self.r.create_readiness_run(
+            "sound", self.month, status="open", dates=self.days, deadline=f"{self.month}-01T00:00:00+00:00",
+        ))
+        self.assertIn("🟢 идёт до", text)
+        self.assertNotIn("Ivan", text)
+        self.assertFalse(any(data.startswith("rdy:pok:") for data in buttons))
+
+    def test_rejected_approval_does_not_show_plan_after_admin_revocation(self):
+        self.r.add_service_admin(67890, "sound", 777)
+        text, buttons = self._reject_together_approval(
+            lambda: self.r.remove_service_admin(67890, "sound", 777), actor_id=777,
+        )
+        self.assertIn("Недостаточно прав", text)
+        self.assertNotIn("Ivan", text)
+        self.assertEqual(buttons, [])
+
+    def _check_revoked_publication(self, stage):
+        self.r.add_service_admin(67890, "sound", 777)
+        self.save("kitchen", self.days[0], True)
+        plan = self.save("sound", self.days[0])
+        bot = self.h.context.bot
+        summary = schedule_plan.plan_summary
+        check = together_approval.check_plan
+
+        def revoke(when):
+            if stage == when:
+                self.r.remove_service_admin(67890, "sound", 777)
+
+        def check_plan(*args, **kwargs):
+            revoke("before")
+            return check(*args, **kwargs)
+
+        async def publish(*args, **kwargs):
+            revoke("publish")
+            if stage == "cleanup":
+                revoke("cleanup")
+                raise schedule_plan.PublishedNotSaved(cleanup_pending=True)
+            return {**plan, "approved": plan["slots"], "unsent_notice": "Ivan → Other"}
+
+        async def send(chat_id, text, **kwargs):
+            if chat_id == 777:
+                revoke("chunk")
+            return SimpleNamespace(message_id=98)
+
+        def excel_file(*args):
+            revoke("file")
+            return b"xlsx"
+
+        def plan_summary(*args, **kwargs):
+            revoke("summary")
+            return summary(*args, **kwargs)
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=777)
+            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=777)
+            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=777)
+            bot.send_message.reset_mock()
+            bot.send_message.side_effect = send
+            with (
+                patch.object(together_approval, "check_plan", side_effect=check_plan),
+                patch.object(schedule_plan, "publish", side_effect=publish) as attempt,
+                patch.object(schedule_plan, "excel_text", return_value="Ivan\n" * 1000),
+                patch.object(schedule_plan, "has_sheet_columns", return_value=True),
+                patch.object(schedule_plan, "has_unresolved_range", return_value=False),
+                patch.object(schedule_plan, "excel_file", side_effect=excel_file),
+                patch.object(schedule_plan, "plan_summary", side_effect=plan_summary),
+            ):
+                result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=777)
+            self.assertEqual(attempt.await_count, 0 if stage == "before" else 1)
+            result.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
+            calls = bot.send_message.await_args_list
+            sent = [call.args[1] for call in calls if call.args[0] == 777]
+            if stage in {"before", "publish", "cleanup"}:
+                self.assertEqual(sent, [])
+            elif stage == "chunk":
+                self.assertEqual(len(sent), 1)
+            if stage != "summary":
+                bot.send_document.assert_not_awaited()
+            notices = [call.args[1] for call in calls if call.args[0] == self.h.context.admin_id]
+            if stage == "before":
+                self.assertEqual(notices, [])
+                return
+            self.assertEqual(len(notices), 1)
+            self.assertIn("ЗВУК", notices[0])
+            self.assertIn(self.month, notices[0])
+            if stage == "cleanup":
+                self.assertIn("Не удалось убрать части неутверждённого графика", notices[0])
+            else:
+                self.assertIn("График утверждён и опубликован", notices[0])
+                self.assertIn("Ivan → Other", notices[0])
+
+        asyncio.run(run())
+
+    def test_revocation_before_publish_does_not_notify_admin(self):
+        self._check_revoked_publication("before")
+
+    def test_revocation_forwards_success_without_sending_excel(self):
+        self._check_revoked_publication("publish")
+
+    def test_revocation_forwards_cleanup_warning(self):
+        self._check_revoked_publication("cleanup")
+
+    def test_revocation_stops_remaining_excel_chunks(self):
+        self._check_revoked_publication("chunk")
+
+    def test_revocation_during_excel_generation_blocks_document(self):
+        self._check_revoked_publication("file")
+
+    def test_revocation_during_summary_redirects_dialog_fallback(self):
+        self._check_revoked_publication("summary")
 
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment

@@ -146,6 +146,48 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertIsNone(r.member_together("kitchen", "C"))
         self.assertTrue(any(p["name"] == "C" for p in r.list_service_members("kitchen")))
 
+    def test_roster_removal_preserves_pair_until_last_alias_and_checks_peer_rights(self):
+        r = self.registry
+        r.add_service_admin(1001, "sound", 2002)
+        r.bind_service_member(1001, "sound", "A2", 111)
+        r.bind_service_member(1001, "sound", "A3", 111)
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        for removed, survivor in (("A3", "A"), ("A", "A2")):
+            r.remove_service_member(2002, "sound", removed)
+            self.assertEqual(r.member_together("sound", survivor), {"service_id": "kitchen", "name": "C"})
+            self.assertEqual(r.member_together("kitchen", "C"), {"service_id": "sound", "name": survivor})
+        before = r.list_service_members("sound")
+        with self.assertRaises(PermissionError):
+            r.remove_service_member(2002, "sound", "A2")
+        self.assertEqual(r.list_service_members("sound"), before)
+        self.assertEqual(r.member_together("kitchen", "C")["name"], "A2")
+        r.remove_service_member(2002, "sound", "B")
+        r.add_service_admin(1001, "kitchen", 2002)
+        r.remove_service_member(2002, "sound", "A2")
+        self.assertIsNone(r.member_together("kitchen", "C"))
+
+    def test_same_service_pair_survives_roster_alias_removal(self):
+        r = self.registry
+        r.bind_service_member(1001, "sound", "A2", 111)
+        r.set_member_together(1001, "sound", "B", "sound", "A")
+        r.remove_service_member(1001, "sound", "A")
+        self.assertEqual(r.member_together("sound", "B")["name"], "A2")
+        self.assertEqual(r.member_together("sound", "A2")["name"], "B")
+
+    def test_legacy_equivalent_pairs_do_not_overwrite_the_surviving_pair(self):
+        r = self.registry
+        r.bind_service_member(1001, "sound", "A2", 555)
+        r.bind_service_member(1001, "kitchen", "C2", 666)
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        r.set_member_together(1001, "sound", "A2", "kitchen", "C2")
+        with r._connection() as db:
+            db.execute("UPDATE service_members SET telegram_id=111 WHERE service_id='sound' AND name='A2'")
+            db.execute("UPDATE service_members SET telegram_id=333 WHERE service_id='kitchen' AND name='C2'")
+        r.remove_service_member(1001, "sound", "A")
+        self.assertEqual(r.member_together("sound", "A2")["name"], "C2")
+        self.assertEqual(r.member_together("kitchen", "C")["name"], "A2")
+        self.assertEqual(len(r.list_member_together("kitchen")), 1)
+
     def test_self_unknown_and_same_telegram_identity_are_rejected(self):
         r = self.registry
         for service, name in (("sound", "A"), ("sound", "missing")):

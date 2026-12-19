@@ -34,6 +34,13 @@ from .task_rules import AssignmentWarnings, assignment_issues, dependent_tasks
 
 
 @dataclass(frozen=True)
+class ScheduleDraftApproval:
+    plan: dict
+    slot_days: dict
+    fixed_days: dict
+
+
+@dataclass(frozen=True)
 class MaxSchedulePublication:
     chat_id: int
     signature: str
@@ -7215,37 +7222,40 @@ class ServiceRegistry:
     def member_together(self, service_id: str, name: str) -> dict | None:
         """Одна согласованная пара на Telegram-идентичность внутри служения."""
         with self._connection() as connection:
-            def targets(service, aliases):
-                rows = [row for alias in aliases for row in connection.execute(
-                    "SELECT peer_service_id AS service_id, peer_name AS name "
-                    "FROM member_together WHERE service_id=? AND name=?", (service, alias),
-                )]
-                identities = {(row["service_id"], self._member_aliases(
-                    connection, row["service_id"], row["name"],
-                )[0]) for row in rows}
-                return rows, identities
-            aliases = self._member_aliases(connection, service_id, name)
-            rows, identities = targets(service_id, aliases)
-            if not rows:
-                return None
-            peer = dict(rows[0])
-            peer_aliases = self._member_aliases(connection, peer["service_id"], peer["name"])
-            _, reverse = targets(peer["service_id"], peer_aliases)
-            if connection.execute(
-                "SELECT 1 FROM service_members a JOIN service_members b ON a.telegram_id=b.telegram_id "
-                "WHERE a.service_id=? AND a.name=? AND b.service_id=? AND b.name=?",
-                (service_id, name, peer["service_id"], peer["name"]),
-            ).fetchone():
-                raise ValueError(
-                    "Оба участника пары привязаны к одному аккаунту Telegram. "
-                    "Проверьте привязки Telegram этих записей в составе."
-                )
-            if len(identities) != 1 or reverse != {(service_id, aliases[0])}:
-                raise ValueError(
-                    "У записей одного Telegram-аккаунта настроены разные пары. "
-                    "Сначала проверьте привязки Telegram этих записей в составе."
-                )
-            return peer
+            return self._member_together(connection, service_id, name)
+
+    def _member_together(self, connection, service_id: str, name: str) -> dict | None:
+        def targets(service, aliases):
+            rows = [row for alias in aliases for row in connection.execute(
+                "SELECT peer_service_id AS service_id, peer_name AS name "
+                "FROM member_together WHERE service_id=? AND name=?", (service, alias),
+            )]
+            identities = {(row["service_id"], self._member_aliases(
+                connection, row["service_id"], row["name"],
+            )[0]) for row in rows}
+            return rows, identities
+        aliases = self._member_aliases(connection, service_id, name)
+        rows, identities = targets(service_id, aliases)
+        if not rows:
+            return None
+        peer = dict(rows[0])
+        peer_aliases = self._member_aliases(connection, peer["service_id"], peer["name"])
+        _, reverse = targets(peer["service_id"], peer_aliases)
+        if connection.execute(
+            "SELECT 1 FROM service_members a JOIN service_members b ON a.telegram_id=b.telegram_id "
+            "WHERE a.service_id=? AND a.name=? AND b.service_id=? AND b.name=?",
+            (service_id, name, peer["service_id"], peer["name"]),
+        ).fetchone():
+            raise ValueError(
+                "Оба участника пары привязаны к одному аккаунту Telegram. "
+                "Проверьте привязки Telegram этих записей в составе."
+            )
+        if len(identities) != 1 or reverse != {(service_id, aliases[0])}:
+            raise ValueError(
+                "У записей одного Telegram-аккаунта настроены разные пары. "
+                "Сначала проверьте привязки Telegram этих записей в составе."
+            )
+        return peer
 
     def list_member_together(self, service_id: str) -> list[dict]:
         with self._connection() as connection:
@@ -7429,6 +7439,32 @@ class ServiceRegistry:
                         {"name": name, "peer_service_id": peer_service_id,
                          "peer_name": peer_name})
 
+    def _prepare_pair_removal(self, connection, actor_id: int, service_id: str, name: str) -> None:
+        row = connection.execute(
+            "SELECT peer_service_id FROM member_together WHERE service_id=? AND name=?",
+            (service_id, name),
+        ).fetchone()
+        if row is None:
+            return  # Removing an unpaired name cannot cascade to a pair.
+        survivors = [alias for alias in self._member_aliases(connection, service_id, name) if alias != name]
+        if not survivors:
+            self._require_service_editor(connection, actor_id, row["peer_service_id"])
+            return
+        # Reject ambiguous legacy bindings before moving either endpoint.
+        self._member_together(connection, service_id, name)
+        if any(connection.execute(
+            "SELECT 1 FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
+        ).fetchone() for alias in survivors):
+            return  # A second, equivalent pair already represents both identities.
+        connection.execute(
+            "UPDATE member_together SET name=? WHERE service_id=? AND name=?",
+            (survivors[0], service_id, name),
+        )
+        connection.execute(
+            "UPDATE member_together SET peer_name=? WHERE peer_service_id=? AND peer_name=?",
+            (survivors[0], service_id, name),
+        )
+
     def remove_service_member(
         self, actor_id: int, service_id: str, name: str,
     ) -> bool:
@@ -7438,7 +7474,9 @@ class ServiceRegistry:
         там позже). True — он есть в «Списках»."""
         _validate_positive_id(actor_id, "actor_id")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            self._prepare_pair_removal(connection, actor_id, service_id, name)
             member = connection.execute(
                 "SELECT in_list FROM service_members "
                 "WHERE service_id = ? AND name = ?",
@@ -9957,15 +9995,25 @@ class ServiceRegistry:
             previous["additional_publication"] = json.loads(row["additional_publication_json"])
         return previous
 
-    @staticmethod
-    def check_schedule_draft(current: dict | None, expected_draft: dict | None) -> None:
+    def check_schedule_draft(
+        self, current: dict | None, expected_draft: ScheduleDraftApproval | None, *, connection=None,
+    ) -> None:
+        if expected_draft is None:
+            return
+        from .schedule_plan import approved_fixed_days, approved_slot_days
+
         # Compare the draft itself even on a clock tie. A failed Telegram
         # edit can independently change publication_stale during this attempt.
-        if expected_draft is not None and (current is None or any(
-            current.get(key) != expected_draft.get(key)
+        if current is not None and all(
+            current.get(key) == expected_draft.plan.get(key)
             for key in ("updated_at", "run_id", "dates", "tasks", "slots", "days", "approved_at", "approved")
-        )):
-            raise StaleDraftRefresh("График изменился. Откройте предпросмотр заново.")
+        ):
+            # A personal day can change without rewriting an unapproved draft.
+            people = self.readiness_people(current["service_id"], connection=connection)
+            if (approved_slot_days(current, people) == expected_draft.slot_days
+                    and approved_fixed_days(current, people) == expected_draft.fixed_days):
+                return
+        raise StaleDraftRefresh("График изменился. Откройте предпросмотр заново.")
 
     def approve_schedule_plan(
         self,
@@ -9993,7 +10041,7 @@ class ServiceRegistry:
         telegram_pending: bool = False,
         telegram_signature: str | None = None,
         expected_together: dict | None = None,
-        expected_draft: dict | None = None,
+        expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
         """«✅ Утвердить»: опубликованная копия = slots. updated_at —
         версия опубликованного графика: если дни служения сменились, пока
@@ -10008,7 +10056,7 @@ class ServiceRegistry:
             self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
             previous = self.get_schedule_plan(service_id, month, connection=connection)
-            self.check_schedule_draft(previous, expected_draft)
+            self.check_schedule_draft(previous, expected_draft, connection=connection)
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
@@ -10154,7 +10202,7 @@ class ServiceRegistry:
         max_publication: MaxSchedulePublication | None = None,
         max_preparation_failed_chat: int | None = None,
         telegram_signature: str | None = None,
-        expected_draft: dict | None = None,
+        expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
         publication_fields = (
@@ -10171,7 +10219,7 @@ class ServiceRegistry:
                 (service_id, plan["month"]),
             ).fetchone()
             current = self._schedule_plan(row)
-            self.check_schedule_draft(current, expected_draft)
+            self.check_schedule_draft(current, expected_draft, connection=connection)
             if (current is None or current["approved"] is None
                     or any(current.get(key) != plan.get(key) for key in publication_fields)):
                 raise ValueError("График изменился. Откройте предпросмотр заново.")

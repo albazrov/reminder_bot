@@ -690,7 +690,11 @@ async def _refresh_schedule_reference_data(
 
 
 def _saved_note_events(registry, public_url: str, first: date, last: date) -> list:
-    notes = registry.get_schedule_notes(hashlib.sha256(public_url.encode()).hexdigest())
+    return _saved_note_events_by_key(registry, hashlib.sha256(public_url.encode()).hexdigest(), first, last)
+
+
+def _saved_note_events_by_key(registry, source_key: str, first: date, last: date) -> list:
+    notes = registry.get_schedule_notes(source_key)
     return [
         ServiceEvent(service, date.fromisoformat(day), (
             ServiceAssignment(task, name, is_informational=True),
@@ -3792,6 +3796,8 @@ async def _run_locked(args: CliArgs) -> None:
             system_info=system_info,
             schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
+        if service_registry is not None:
+            service_registry.schedule_source_key = context.schedule_source_key
 
         async def prepare_test_previews() -> dict:
             return await _prepare_test_notification_previews(
