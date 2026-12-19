@@ -10,7 +10,26 @@
   [GitHub Issues](https://github.com/albazrov/reminder_bot/issues).
   [BACKLOG.md](BACKLOG.md) содержит только ссылки на эту очередь.
 
-## Последний выпуск: 26.11.2026
+## Последний выпуск · 19.12.2026
+
+[PR #168](https://github.com/albazrov/reminder_bot/pull/168) выпущен на Debian.
+В него вошли [совместные назначения #160](https://github.com/albazrov/reminder_bot/issues/160),
+[«О системе» #162](https://github.com/albazrov/reminder_bot/issues/162)
+и [единые групповые напоминания #164](https://github.com/albazrov/reminder_bot/issues/164).
+
+| Этап | Результат |
+|---|---|
+| Локальная проверка | 1 600 тестов прошли, 12 пропущены. Успешны `compileall`, проверка синтаксиса Python 3.10 и `git diff --check`. |
+| [Test](https://github.com/albazrov/reminder_bot/actions/runs/50469399712) | `c9b37d8` запущен на Debian TEST2 и Raspberry Pi. Ручная приёмка подтверждена. |
+| [Ревью релиза](https://github.com/albazrov/reminder_bot/pull/168) | CodeRabbit не выявил новых замечаний. Проверены 47 обсуждений, открытых нет. Оценка риска умеренная. |
+| [Prod](https://github.com/albazrov/reminder_bot/actions/runs/50475201802) | `693b0703b1efc4adfae2bafee37324771ebcf552`. Содержимое совпало с принятой версией test. |
+| Debian и USB | Служба запущена в 11:20 по Берлину. При повторной проверке PID сохранился, перезапусков не было. Маркер установки и Git-архив свежего экспорта подтвердили коммит, все четыре контрольные суммы совпали. |
+
+[Порядок проверки релиза](docs/PROD_DEPLOY_DEBIAN.md).
+Журнал назначений и подробные причины расхождений «Вместе»
+[вынесены в #170](https://github.com/albazrov/reminder_bot/issues/170).
+
+## Выпуск 26.11.2026
 
 PR #81 (`dev` → `test`) и PR #84 (`test` → `main`) слиты. Production
 обновлён до `6cad288ffa279d2747440943cee60185e730e2ea`;

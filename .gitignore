@@ -31,3 +31,6 @@ logs_backup/
 .run_state/
 *.log
 qodo_review.md
+.DS_Store
+/reminderbot-test-db-*.tar.gz
+/*.xlsx

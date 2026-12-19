@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>От задачи GitHub до деплоя reminder_bot</title>
+<style>
+  :root { color-scheme: light; color: #172f46; background: #f0f4f8; font: 16px/1.6 system-ui, sans-serif; }
+  body { margin: 0; }
+  main { max-width: 62rem; margin: 1.5rem auto; padding: clamp(1rem, 4vw, 3rem); background: white; }
+  h1, h2, h3 { line-height: 1.23; }
+  h1 { font-size: clamp(1.9rem, 4.2vw, 3.1rem); margin: 0 0 .6em; }
+  h2 { border-bottom: 1px solid #cbd9e5; padding-bottom: .35em; margin-top: 1.8em; }
+  h3 { margin-top: 1.65em; }
+  figure { margin: 1.5rem 0; }
+  .scroll { overflow-x: auto; }
+  .diagram { border: 1px solid #cbd9e5; border-radius: .6rem; padding: .5rem; background: #fbfdff; }
+  svg { display: block; width: 100%; max-width: 55rem; min-width: 43rem; height: auto; margin: auto; }
+  figcaption { margin-top: .6rem; }
+  th, td { padding: .55rem .8rem; border-bottom: 1px solid #d5e0e9; text-align: left; vertical-align: top; }
+  th { background: #edf5fd; }
+  table { border-collapse: collapse; width: 100%; }
+  td:first-child { min-width: 9rem; }
+  a { color: #135682; }
+  pre { background: #edf4fa; padding: .85rem 1rem; overflow-x: auto; border-radius: .4rem; line-height: 1.5; }
+  code { font: .9em ui-monospace, monospace; }
+  @media print {
+    :root, main { background: white; }
+    main { padding: 0; margin: 0; max-width: none; }
+    figure { break-before: page; break-inside: avoid; }
+    svg { min-width: 0; max-width: 158mm; }
+    pre { white-space: pre-wrap; }
+  }
+</style>
+</head>
+<body>
+<main>
+<h1>От задачи GitHub до деплоя reminder_bot</h1>
+<p><strong>Сейчас</strong> <a href="ISSUE_TO_DEPLOY.md">предпросмотр задачи</a> проверяет форму и право начать пилот. Дальше действует маршрут <code>dev → test → main</code>. Слияния и выпуск в прод требуют явного разрешения владельца. Рабочий бот запущен на Debian.</p>
+<h2>Проект пилота с изолированной разработкой</h2>
+<p>На схеме показан полный путь до продакшена. Первый пробный запуск публикации заканчивается черновиком PR в <code>dev</code>. Разработка в VM и публикация через GitHub App требуют отдельного согласования. Команда предпросмотра их не запускает.</p>
+<figure>
+<div class="diagram scroll" tabindex="0">
+<svg role="img" aria-labelledby="process-title process-desc" width="688pt" height="928pt"
+ viewBox="0.00 0.00 688.06 928.34" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><title id="process-title">План пилота от issue до prod</title><desc id="process-desc">Если локальный Codex-ревьюер, проверки PR в dev или test либо CodeRabbit в main находят замечания, каждый этап направляет их диспетчеру. Диспетчер передаёт замечания на исправление Codex-разработчику в Linux VM.</desc>
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(11.52 916.82)">
+
+<g id="clust2" class="cluster">
+<title>cluster_vm</title>
+<path fill="#f4f8fc" stroke="#92a9be" stroke-width="1.3" d="M20,-555.18C20,-555.18 302,-555.18 302,-555.18 308,-555.18 314,-561.18 314,-567.18 314,-567.18 314,-728.74 314,-728.74 314,-734.74 308,-740.74 302,-740.74 302,-740.74 20,-740.74 20,-740.74 14,-740.74 8,-734.74 8,-728.74 8,-728.74 8,-567.18 8,-567.18 8,-561.18 14,-555.18 20,-555.18"/>
+<text text-anchor="middle" x="161" y="-722.49" font-family="Arial" font-size="15.00" fill="#243f58" style="paint-order:stroke;stroke:#f4f8fc;stroke-width:6px;stroke-linejoin:round">Изолированная Linux VM</text>
+</g>
+<!-- owner -->
+<g id="node1" class="node">
+<title>owner</title>
+<path fill="#fff3db" stroke="#b18848" stroke-width="1.2" d="M277.77,-905.3C277.77,-905.3 44.23,-905.3 44.23,-905.3 38.23,-905.3 32.22,-899.3 32.22,-893.3 32.22,-893.3 32.22,-855.02 32.22,-855.02 32.22,-849.02 38.22,-843.02 44.22,-843.02 44.22,-843.02 277.77,-843.02 277.77,-843.02 283.77,-843.02 289.77,-849.02 289.77,-855.02 289.77,-855.02 289.77,-893.3 289.77,-893.3 289.77,-899.3 283.77,-905.3 277.77,-905.3"/>
+<text text-anchor="middle" x="161" y="-884.31" font-family="Arial" font-size="13.00" fill="#162d48">Владелец и Codex</text>
+<text text-anchor="middle" x="161" y="-869.31" font-family="Arial" font-size="13.00" fill="#162d48">Согласуют issue и критерии приёмки</text>
+<text text-anchor="middle" x="161" y="-854.31" font-family="Arial" font-size="13.00" fill="#162d48">Владелец вручную разрешает старт</text>
+</g>
+<!-- intake -->
+<g id="node2" class="node">
+<title>intake</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M289.4,-812.02C289.4,-812.02 32.6,-812.02 32.6,-812.02 26.6,-812.02 20.6,-806.02 20.6,-800.02 20.6,-800.02 20.6,-776.74 20.6,-776.74 20.6,-770.74 26.6,-764.74 32.6,-764.74 32.6,-764.74 289.4,-764.74 289.4,-764.74 295.4,-764.74 301.4,-770.74 301.4,-776.74 301.4,-776.74 301.4,-800.02 301.4,-800.02 301.4,-806.02 295.4,-812.02 289.4,-812.02"/>
+<text text-anchor="middle" x="161" y="-791.03" font-family="Arial" font-size="13.00" fill="#162d48">Диспетчер на Mac</text>
+<text text-anchor="middle" x="161" y="-776.03" font-family="Arial" font-size="13.00" fill="#162d48">Собирает контекст и фиксирует SHA dev</text>
+</g>
+<!-- owner&#45;&gt;intake -->
+<g id="edge4" class="edge">
+<title>owner&#45;&gt;intake</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-842.91C161,-836.02 161,-828.66 161,-821.69"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-821.97 161,-814.37 158.34,-821.97 163.66,-821.97"/>
+</g>
+<!-- issue_log -->
+<g id="node3" class="node">
+<title>issue_log</title>
+<path fill="#f4f0fa" stroke="#9b7cb6" stroke-width="1.2" d="M626.65,-812.02C626.65,-812.02 371.35,-812.02 371.35,-812.02 365.35,-812.02 359.35,-806.02 359.35,-800.02 359.35,-800.02 359.35,-776.74 359.35,-776.74 359.35,-770.74 365.35,-764.74 371.35,-764.74 371.35,-764.74 626.65,-764.74 626.65,-764.74 632.65,-764.74 638.65,-770.74 638.65,-776.74 638.65,-776.74 638.65,-800.02 638.65,-800.02 638.65,-806.02 632.65,-812.02 626.65,-812.02"/>
+<text text-anchor="middle" x="499" y="-791.03" font-family="Arial" font-size="13.00" fill="#162d48">GitHub Issue</text>
+<text text-anchor="middle" x="499" y="-776.03" font-family="Arial" font-size="13.00" fill="#162d48">Оркестратор ведёт историю выполнения</text>
+</g>
+<!-- intake&#45;&gt;issue_log -->
+<g id="edge1" class="edge">
+<title>intake:e&#45;&gt;issue_log:w</title>
+<path fill="none" stroke="#8c71a4" stroke-width="1.25" stroke-dasharray="5,2" d="M301.4,-788.38C301.4,-788.38 315,-803.38 315,-803.38 315,-803.38 345.75,-803.38 345.75,-803.38 345.75,-803.38 346.4,-802.66 347.42,-801.54"/>
+<polygon fill="#8c71a4" stroke="#8c71a4" stroke-width="1.25" points="354.94,-797.2 358.08,-789.78 351,-793.63 354.94,-797.2"/>
+<text text-anchor="middle" x="330.38" y="-806.43" font-family="Arial" font-size="11.00" fill="#644a7a">Отчёт</text>
+</g>
+<!-- work -->
+<g id="node4" class="node">
+<title>work</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M283.02,-697.74C283.02,-697.74 38.98,-697.74 38.98,-697.74 32.98,-697.74 26.97,-691.74 26.97,-685.74 26.97,-685.74 26.97,-662.46 26.97,-662.46 26.97,-656.46 32.97,-650.46 38.97,-650.46 38.97,-650.46 283.02,-650.46 283.02,-650.46 289.02,-650.46 295.02,-656.46 295.02,-662.46 295.02,-662.46 295.02,-685.74 295.02,-685.74 295.02,-691.74 289.02,-697.74 283.02,-697.74"/>
+<text text-anchor="middle" x="161" y="-676.75" font-family="Arial" font-size="13.00" fill="#162d48">Codex&#45;разработчик</text>
+<text text-anchor="middle" x="161" y="-661.75" font-family="Arial" font-size="13.00" fill="#162d48">Реализация или исправление → тесты</text>
+</g>
+<!-- intake&#45;&gt;work -->
+<g id="edge5" class="edge">
+<title>intake&#45;&gt;work</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-764.39C161,-747.96 161,-725.64 161,-707.43"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-707.55 161,-699.95 158.34,-707.55 163.66,-707.55"/>
+</g>
+<!-- review -->
+<g id="node5" class="node">
+<title>review</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M284.52,-619.46C284.52,-619.46 37.48,-619.46 37.48,-619.46 31.48,-619.46 25.47,-613.46 25.47,-607.46 25.47,-607.46 25.47,-584.18 25.47,-584.18 25.47,-578.18 31.47,-572.18 37.47,-572.18 37.47,-572.18 284.52,-572.18 284.52,-572.18 290.52,-572.18 296.52,-578.18 296.52,-584.18 296.52,-584.18 296.52,-607.46 296.52,-607.46 296.52,-613.46 290.52,-619.46 284.52,-619.46"/>
+<text text-anchor="middle" x="161" y="-598.47" font-family="Arial" font-size="13.00" fill="#162d48">Отдельный Codex&#45;ревьюер</text>
+<text text-anchor="middle" x="161" y="-583.47" font-family="Arial" font-size="13.00" fill="#162d48">Проверяет diff в контексте репозитория</text>
+</g>
+<!-- work&#45;&gt;review -->
+<g id="edge2" class="edge">
+<title>work&#45;&gt;review</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-650.21C161,-643.64 161,-636.33 161,-629.3"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-629.45 161,-621.85 158.34,-629.45 163.66,-629.45"/>
+</g>
+<!-- publish -->
+<g id="node6" class="node">
+<title>publish</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M259.77,-518.68C259.77,-518.68 62.23,-518.68 62.23,-518.68 56.23,-518.68 50.22,-512.68 50.22,-506.68 50.22,-506.68 50.22,-468.4 50.22,-468.4 50.22,-462.4 56.22,-456.4 62.22,-456.4 62.22,-456.4 259.77,-456.4 259.77,-456.4 265.77,-456.4 271.77,-462.4 271.77,-468.4 271.77,-468.4 271.77,-506.68 271.77,-506.68 271.77,-512.68 265.77,-518.68 259.77,-518.68"/>
+<text text-anchor="middle" x="161" y="-497.69" font-family="Arial" font-size="13.00" fill="#162d48">Скрипт на Mac + GitHub App</text>
+<text text-anchor="middle" x="161" y="-482.69" font-family="Arial" font-size="13.00" fill="#162d48">Проверяет патч и публикует его</text>
+<text text-anchor="middle" x="161" y="-467.69" font-family="Arial" font-size="13.00" fill="#162d48">в той же рабочей ветке PR</text>
+</g>
+<!-- review&#45;&gt;publish -->
+<g id="edge6" class="edge">
+<title>review&#45;&gt;publish</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-571.76C161,-559.04 161,-542.89 161,-528.21"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-528.32 161,-520.72 158.34,-528.32 163.66,-528.32"/>
+<text text-anchor="middle" x="225.5" y="-536.73" font-family="Arial" font-size="11.00" fill="#344f69">Тесты и ревью пройдены</text>
+</g>
+<!-- dev -->
+<g id="node7" class="node">
+<title>dev</title>
+<path fill="#e8f5ee" stroke="#63987d" stroke-width="1.2" d="M269.15,-425.4C269.15,-425.4 52.85,-425.4 52.85,-425.4 46.85,-425.4 40.85,-419.4 40.85,-413.4 40.85,-413.4 40.85,-375.12 40.85,-375.12 40.85,-369.12 46.85,-363.12 52.85,-363.12 52.85,-363.12 269.15,-363.12 269.15,-363.12 275.15,-363.12 281.15,-369.12 281.15,-375.12 281.15,-375.12 281.15,-413.4 281.15,-413.4 281.15,-419.4 275.15,-425.4 269.15,-425.4"/>
+<text text-anchor="middle" x="161" y="-404.41" font-family="Arial" font-size="13.00" fill="#162d48">PR в dev</text>
+<text text-anchor="middle" x="161" y="-389.41" font-family="Arial" font-size="13.00" fill="#162d48">CI и CodeRabbit проверяют</text>
+<text text-anchor="middle" x="161" y="-374.41" font-family="Arial" font-size="13.00" fill="#162d48">последнюю версию PR</text>
+</g>
+<!-- publish&#45;&gt;dev -->
+<g id="edge7" class="edge">
+<title>publish&#45;&gt;dev</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-456.15C161,-449.44 161,-442.24 161,-435.23"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-435.33 161,-427.73 158.34,-435.33 163.66,-435.33"/>
+</g>
+<!-- testpr -->
+<g id="node9" class="node">
+<title>testpr</title>
+<path fill="#e8f5ee" stroke="#63987d" stroke-width="1.2" d="M251.52,-319.62C251.52,-319.62 70.47,-319.62 70.47,-319.62 64.47,-319.62 58.47,-313.62 58.47,-307.62 58.47,-307.62 58.47,-284.34 58.47,-284.34 58.47,-278.34 64.47,-272.34 70.47,-272.34 70.47,-272.34 251.52,-272.34 251.52,-272.34 257.52,-272.34 263.52,-278.34 263.52,-284.34 263.52,-284.34 263.52,-307.62 263.52,-307.62 263.52,-313.62 257.52,-319.62 251.52,-319.62"/>
+<text text-anchor="middle" x="161" y="-298.63" font-family="Arial" font-size="13.00" fill="#162d48">PR dev → test</text>
+<text text-anchor="middle" x="161" y="-283.63" font-family="Arial" font-size="13.00" fill="#162d48">CI и ревью CodeRabbit</text>
+</g>
+<!-- dev&#45;&gt;testpr -->
+<g id="edge10" class="edge">
+<title>dev&#45;&gt;testpr</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-362.8C161,-352.06 161,-339.96 161,-329.09"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-329.41 161,-321.81 158.34,-329.41 163.66,-329.41"/>
+<text text-anchor="middle" x="245.38" y="-337.67" font-family="Arial" font-size="11.00" fill="#344f69">Разрешено слияние в dev</text>
+</g>
+<!-- test -->
+<g id="node10" class="node">
+<title>test</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M254.15,-228.84C254.15,-228.84 67.85,-228.84 67.85,-228.84 61.85,-228.84 55.85,-222.84 55.85,-216.84 55.85,-216.84 55.85,-193.56 55.85,-193.56 55.85,-187.56 61.85,-181.56 67.85,-181.56 67.85,-181.56 254.15,-181.56 254.15,-181.56 260.15,-181.56 266.15,-187.56 266.15,-193.56 266.15,-193.56 266.15,-216.84 266.15,-216.84 266.15,-222.84 260.15,-228.84 254.15,-228.84"/>
+<text text-anchor="middle" x="161" y="-207.85" font-family="Arial" font-size="13.00" fill="#162d48">Test на Debian TEST2</text>
+<text text-anchor="middle" x="161" y="-192.85" font-family="Arial" font-size="13.00" fill="#162d48">Проверка SHA и приёмка</text>
+</g>
+<!-- testpr&#45;&gt;test -->
+<g id="edge11" class="edge">
+<title>testpr&#45;&gt;test</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-272.12C161,-261.94 161,-249.78 161,-238.69"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-238.79 161,-231.19 158.34,-238.79 163.66,-238.79"/>
+<text text-anchor="middle" x="245.38" y="-246.89" font-family="Arial" font-size="11.00" fill="#344f69">Слияние в test и успешный CI</text>
+</g>
+<!-- release -->
+<g id="node11" class="node">
+<title>release</title>
+<path fill="#e8f5ee" stroke="#63987d" stroke-width="1.2" d="M234.28,-138.06C234.28,-138.06 87.72,-138.06 87.72,-138.06 81.73,-138.06 75.72,-132.06 75.72,-126.06 75.72,-126.06 75.72,-102.78 75.72,-102.78 75.72,-96.78 81.72,-90.78 87.72,-90.78 87.72,-90.78 234.28,-90.78 234.28,-90.78 240.28,-90.78 246.28,-96.78 246.28,-102.78 246.28,-102.78 246.28,-126.06 246.28,-126.06 246.28,-132.06 240.28,-138.06 234.28,-138.06"/>
+<text text-anchor="middle" x="161" y="-117.07" font-family="Arial" font-size="13.00" fill="#162d48">PR test → main</text>
+<text text-anchor="middle" x="161" y="-102.07" font-family="Arial" font-size="13.00" fill="#162d48">CI и ревью CodeRabbit</text>
+</g>
+<!-- test&#45;&gt;release -->
+<g id="edge12" class="edge">
+<title>test&#45;&gt;release</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-181.34C161,-171.16 161,-159 161,-147.91"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-148.01 161,-140.41 158.34,-148.01 163.66,-148.01"/>
+<text text-anchor="middle" x="245.38" y="-156.11" font-family="Arial" font-size="11.00" fill="#344f69">Разрешён переход к main</text>
+</g>
+<!-- prod -->
+<g id="node12" class="node">
+<title>prod</title>
+<path fill="#edf5fd" stroke="#7494b5" stroke-width="1.2" d="M244.02,-47.28C244.02,-47.28 77.98,-47.28 77.98,-47.28 71.97,-47.28 65.97,-41.28 65.97,-35.28 65.97,-35.28 65.97,-12 65.97,-12 65.97,-6 71.97,0 77.97,0 77.97,0 244.02,0 244.02,0 250.02,0 256.02,-6 256.02,-12 256.02,-12 256.02,-35.28 256.02,-35.28 256.02,-41.28 250.02,-47.28 244.02,-47.28"/>
+<text text-anchor="middle" x="161" y="-26.29" font-family="Arial" font-size="13.00" fill="#162d48">Слияние в main → Debian</text>
+<text text-anchor="middle" x="161" y="-11.29" font-family="Arial" font-size="13.00" fill="#162d48">Проверка SHA и службы prod</text>
+</g>
+<!-- release&#45;&gt;prod -->
+<g id="edge13" class="edge">
+<title>release&#45;&gt;prod</title>
+<path fill="none" stroke="#516e89" stroke-width="1.25" d="M161,-90.56C161,-80.38 161,-68.22 161,-57.13"/>
+<polygon fill="#516e89" stroke="#516e89" stroke-width="1.25" points="163.66,-57.23 161,-49.63 158.34,-57.23 163.66,-57.23"/>
+<text text-anchor="middle" x="245.38" y="-65.33" font-family="Arial" font-size="11.00" fill="#344f69">Владелец разрешил выпуск</text>
+</g>
+<!-- Review feedback routed through the orchestrator -->
+<g id="review-feedback" font-family="Arial" font-size="12">
+<title>Возврат замечаний на исправление</title>
+<g id="feedback-dispatcher">
+<rect x="390" y="-708" width="260" height="66" rx="12" fill="#fff3db" stroke="#b18848" stroke-width="1.2"/>
+<text x="520" y="-689" text-anchor="middle" fill="#162d48" font-size="13" font-weight="bold">Диспетчер на Mac</text>
+<text x="520" y="-673" text-anchor="middle" fill="#162d48">Управляющая часть оркестратора</text>
+<text x="520" y="-657" text-anchor="middle" fill="#162d48">Принимает замечания и выбирает SHA</text>
+</g>
+<g id="feedback-to-vm">
+<title>Диспетчер возвращает замечания разработчику в VM</title>
+<path d="M390,-674 H306" fill="none" stroke="#ae5929" stroke-width="1.5"/>
+<polygon points="297,-674 306,-678 306,-670" fill="#ae5929"/>
+<text x="344" y="-682" text-anchor="middle" fill="#874220">В VM</text>
+</g>
+<g id="feedback-from-local">
+<title>Локальное ревью Codex → диспетчер</title>
+<path d="M296.52,-595.82 H462 Q470,-595.82 470,-603.82 V-634" fill="none" stroke="#ae5929" stroke-width="1.5"/>
+<polygon points="470,-642 466,-634 474,-634" fill="#ae5929"/>
+<text x="325.52" y="-603.82" fill="#874220">Требуется исправление</text>
+</g>
+<g id="feedback-from-dev">
+<title>Ревью PR в dev → диспетчер</title>
+<path d="M281.15,-394.26 H492 Q500,-394.26 500,-402.26 V-634" fill="none" stroke="#ae5929" stroke-width="1.5"/>
+<polygon points="500,-642 496,-634 504,-634" fill="#ae5929"/>
+<text x="310.15" y="-402.26" fill="#874220">Требуется исправление</text>
+</g>
+<g id="feedback-from-test">
+<title>Ревью PR в test → диспетчер</title>
+<path d="M263.52,-295.98 H552 Q560,-295.98 560,-303.98 V-634" fill="none" stroke="#ae5929" stroke-width="1.5"/>
+<polygon points="560,-642 556,-634 564,-634" fill="#ae5929"/>
+<text x="292.52" y="-303.98" fill="#874220">Требуется исправление</text>
+</g>
+<g id="feedback-from-main">
+<title>Ревью PR в main → диспетчер</title>
+<path d="M246.28,-114.42 H612 Q620,-114.42 620,-122.42 V-634" fill="none" stroke="#ae5929" stroke-width="1.5"/>
+<polygon points="620,-642 616,-634 624,-634" fill="#ae5929"/>
+<text x="275.28" y="-122.42" fill="#874220">Требуется исправление</text>
+</g>
+</g>
+</g>
+</svg>
+</div>
+<figcaption>Оранжевые стрелки ведут от каждого ревью к диспетчеру. Он возвращает замечания Codex-разработчику в VM. На узком экране схему можно прокрутить горизонтально.</figcaption>
+</figure>
+
+<h2>Участники пилота</h2>
+<div class="scroll"><table>
+<thead><tr><th scope="col">Участник</th><th scope="col">Действия</th></tr></thead>
+<tbody>
+<tr><td>Владелец</td><td>Согласует требования, эскизы и критерии приёмки. Меткой <code>agent:auto</code> подтверждает описание задачи. Отдельно разрешает слияния и выпуск.</td></tr>
+<tr><td>Диспетчер на Mac</td><td>Проверяет хеш описания и SHA <code>dev</code>. Для доработки фиксирует также SHA открытого PR. Передаёт в VM согласованное описание, обезличенные данные и замечания по проверяемой версии.</td></tr>
+<tr><td>Разработчик в VM</td><td>Реализует задачу или исправляет подтверждённые замечания. Выполняет тесты без обращений к рабочим сервисам.</td></tr>
+<tr><td>Ревьюер в VM</td><td>В отдельной сессии проверяет полный diff относительно общей базы с <code>dev</code>, затронутые вызовы и критерии приёмки.</td></tr>
+<tr><td>Публикатор на Mac</td><td>Сверяет исходный SHA и патч, затем публикует его через GitHub App в ветке <code>agent/issue-N</code>. Доступ к ключу приложения остаётся на Mac.</td></tr>
+<tr><td>GitHub Actions и ревьюеры</td><td>Workflow <code>agent-draft-checks.yml</code> проверяет кандидат на слияние в <code>dev</code> без деплоя. Для действующего процесса CodeRabbit проверяет актуальный SHA каждого PR. Сводку и замечания к строкам кода читают отдельно.</td></tr>
+</tbody>
+</table></div>
+
+<h2>Как вернуть замечание на исправление</h2>
+<ol>
+<li>Запишите в задаче проверенный SHA, шаги воспроизведения и ожидаемый результат. Оставьте токены, личные данные и исходные логи за пределами отчёта.</li>
+<li>Для открытого PR в <code>dev</code> подготовьте исправление на его текущем SHA. Запустите тесты и проверьте весь diff. Если вершина ветки изменилась за время работы, повторите проверку на новой версии.</li>
+<li>Обновите тот же PR без force push. Сверьте CI и ревью для нового коммита. Если замечание поступило на этапе <code>test</code> или <code>main</code>, проведите исправление через <code>dev</code> и повторите тестовый выпуск.</li>
+</ol>
+
+<h2>Как подтвердить выпуск</h2>
+<p>После разрешённого слияния в <code>test</code> дождитесь успешного CI события <code>push</code>. <a href="HOST_MIGRATION.md">Debian TEST2</a> забирает релиз по таймеру. Проверьте установленный SHA и работу тестового бота. Зафиксируйте приёмку для проверенного SHA.</p>
+<p>Режим <code>test-only</code> останавливает выпуск после test. Для <code>prod-after-approval</code> получите ручное подтверждение до PR в <code>main</code>. Даже при <code>prod-auto</code> действующий регламент требует явного разрешения владельца на выпуск в прод.</p>
+<p>После слияния в <code>main</code> проверьте тесты и шаг «Развертывание и запуск бота» в GitHub Actions. На <a href="PROD_DEPLOY_DEBIAN.md">Debian</a> подтвердите SHA <code>main</code> и стабильность <code>reminderbot-prod.service</code>. Сохраните ссылки на проверенные PR и запуски в GitHub Project.</p>
+</main>
+</body>
+</html>

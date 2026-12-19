@@ -6,7 +6,7 @@ user-invocable: true
 
 # reminder_bot project workflow
 
-Use this skill for project-wide work in `albazrov/reminder_bot_fork`, including
+Use this skill for project-wide work in `albazrov/reminder_bot`, including
 code changes, reviews, tests, operational diagnosis, and documentation.
 Project requirements and examples are also recorded in `README.md`, `TZ2.txt`,
 and `UI_SKETCHES.md` (v1, current); check the relevant section when behavior
@@ -26,14 +26,14 @@ Detect where you are first: `uname -s` → `Darwin` = Mac dev checkout,
 `Linux` + `/home/pi` = Raspberry Pi. The Debian host runs the bot with systemd. Below, `$PY` is the interpreter of the
 current environment.
 
-| | Mac (development) | Raspberry Pi (test and USB backup) | Debian (test, prod) |
+| | Mac (development) | Raspberry Pi (standby and USB backup) | Debian (test, prod) |
 |---|---|---|---|
-| Checkout | `/Users/alex/projects/app/reminder_bot_fork`, branch `dev` | `/mnt/external_data/reminder_bot/test` | `/srv/reminder_bot/test`; `/srv/reminderbot-production/prod` |
-| `$PY` | `/Users/alex/projects/.venv/bin/python` (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/home/pi/.venv/bin/python` | Release-specific venv |
+| Checkout | Local checkout of `albazrov/reminder_bot`, branch `dev` | `/mnt/external_data/reminder_bot/test` | `/srv/reminder_bot/test`; `/srv/reminderbot-production/prod` |
+| `$PY` | Existing project interpreter (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/home/pi/.venv/bin/python` | Release-specific venv |
 | Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | `/dev/shm/app/reminder_bot/src/.tmp` (RAM, not the SD card) | Private state directories per service |
 | Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | `/dev/shm/reminder_bot/debug/` (dir 700, files 600) | Private diagnostic files only |
-| Role | write code, run tests, open PRs | run the test bot and pull prod backups; code arrives only through GitHub | Test timer and main release controller |
-| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `manage.sh` / cron watchdog; manual stops, restarts and deployments require an explicit request | `reminderbot-test.service` and `reminderbot-prod.service` |
+| Role | write code, run tests, open PRs | manual standby for test and prod, independent USB backups | Test timer and main release controller |
+| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | keep standby stopped until explicit failover and token rotation | `reminderbot-test.service` and `reminderbot-prod.service` |
 | Tests | `TMPDIR=… $PY -m unittest discover -s tests -q > <tmp>/full.log 2>&1` in the background; some tests are skipped on macOS (POSIX-only) | run in the background too: a heavy foreground run can be killed (exit 137) | GitHub Actions runs release tests before deployment |
 
 Mac specifics:
@@ -49,9 +49,13 @@ Deployed environments:
 
 - Test and prod have separate directories, configs, databases and tokens.
 - On push to `main`, the GitHub-hosted prod job requests deployment on Debian
-  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Test hosts pull
+  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Debian TEST2 pulls
   the protected `test` SHA after an authorized merge and successful push CI.
-  See `docs/HOST_MIGRATION.md` for the Raspberry Pi cron and Debian timer.
+  See `docs/HOST_MIGRATION.md` for the Debian timer. Pi standby is outside release acceptance.
+  The controller writes to the Debian systemd journal. Confirm the installed
+  main SHA from the marker or a fresh verified USB export and check the
+  running service. A missing controller log line in Actions alone does not
+  imply a failed deployment.
 - Never edit files on the Pi by hand; fix in `dev` and ship through a PR.
 
 ## Git flow and the local `dev` branch
@@ -63,7 +67,7 @@ Deployed environments:
   overwrite another contributor's work.
 - Release path: `dev` → PR to `test` → verify checks, review summary and inline
   findings → test deployment/manual verification → PR `test` → `main` →
-  production deployment. A successful Greptile check alone does not mean there
+  production deployment. A successful CodeRabbit check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
 - Before opening a `dev → test` PR, review the complete proposed diff locally.
@@ -88,7 +92,7 @@ Deployed environments:
   commit and push it to `dev`, and check CI and review findings on the PR for
   the pushed commit. Use the existing `dev → test` PR or open one if needed.
   Opening or updating this PR runs CI. After an authorized merge and successful
-  push CI on `test`, both test hosts pull the same approved SHA.
+  push CI on `test`, verify the approved SHA and service only on Debian TEST2.
   Keep unrelated local changes outside the commit.
 - For changes outside the bug-fix workflow, commit and push only on explicit
   request.
@@ -349,7 +353,9 @@ Deployed environments:
   Include visibility in stale-preview/delivery checks. Unchanged MAX retries
   resume accepted cursors; a changed grouped message after partial delivery
   sends a complete current clarification, because a Counter of bare names
-  cannot detect moves between tasks/days. Retain legacy queue compatibility.
+  cannot detect moves between tasks/days. Pending layouts 0/1 keep the original
+  task headings, including week and service fields. Layout 2 uses live labels.
+  Recheck visible short names, including cleared names, before completing MAX.
 
 - Group reminders are independent records with their own `reminder_days`,
   `reminder_time`, enabled state, and optional body. `body = NULL` resolves
@@ -639,9 +645,10 @@ Deployed environments:
   summaries is released in production as part of PR #84. Safe Excel refresh
   remains in `BACKLOG.md`.
 - Participant pairs («🤝 Вместе», issue #160): `member_together` stores
-  symmetric service/member endpoints with one pair per record. Mutation
-  requires editor rights on both services; member deletion cascades both
-  endpoints without removing the partner. The shared planner reconciles
+  symmetric endpoints with one pair per Telegram identity within a service.
+  Reject binds that merge different pairs. Preserve both endpoints when a
+  roster alias survives. Removing the last paired name or changing the pair
+  requires editor rights on both services. The shared planner reconciles
   actual dates within or across services, including flexible windows. Latest
   changed response has priority where a joint assignment is valid; a silent
   partner follows the respondent, explicit refusal never counts as silence.
