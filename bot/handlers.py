@@ -7642,16 +7642,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         return run, plan
 
-    async def show_plan(
-        message: Message, service: dict, run: dict, plan: dict,
-        notice: str | None = None, *, owns_screen=None, on_stale=None,
-    ) -> None:
-        """«📋 График»: предложенный (или утверждённый) график месяца."""
-        registry = service_registry()
-        summary = await asyncio.to_thread(
+    async def plan_screen_summary(registry, plan, run):
+        return await asyncio.to_thread(
             schedule_plan.plan_summary, registry, plan, run,
             draft=plan.get("approved") is None or bool(plan.get("dirty")),
         )
+
+    async def show_plan(
+        message: Message, service: dict, run: dict, plan: dict,
+        notice: str | None = None, *, owns_screen=None, on_stale=None, summary=None,
+    ) -> None:
+        """«📋 График»: предложенный (или утверждённый) график месяца."""
+        registry = service_registry()
+        if summary is None:
+            summary = await plan_screen_summary(registry, plan, run)
         text = schedule_plan.plan_text(
             service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
             context.timezone, schedule_plan.window_of(registry, service["id"]),
@@ -9796,25 +9800,40 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                 await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
 
+            async def result_snapshot():
+                # После публикации и очистки нужен текущий график, без создания нового.
+                async with readiness.service_lock(service_id):
+                    return (
+                        registry.get_service(service_id),
+                        registry.get_readiness_run(service_id, key),
+                        registry.get_schedule_plan(service_id, key),
+                    )
+
             if not can_show_result():
                 await send_result_without_screen()
                 return
-            if published is None:
-                # Во время отправки или очистки могли измениться опрос и черновик.
-                # Для возврата на экран не создаём новый график.
-                service = registry.get_service(service_id)
-                run = registry.get_readiness_run(service_id, key)
-                plan = registry.get_schedule_plan(service_id, key)
-
-            if service is None or not plan_current(run, plan):
-                await show_readiness(
-                    callback.message, service_id, notice, owns_screen=can_show_result, on_stale=send_result_without_screen,
-                )
-            else:
+            service, run, plan = await result_snapshot()
+            for _ in range(2):
+                if not can_show_result():
+                    break
+                if service is None or not plan_current(run, plan):
+                    await show_readiness(
+                        callback.message, service_id, notice,
+                        owns_screen=can_show_result, on_stale=send_result_without_screen,
+                    )
+                    return
+                summary = await plan_screen_summary(registry, plan, run)
+                fresh = await result_snapshot()
+                if fresh != (service, run, plan):
+                    # Один повтор при правке во время расчёта, затем только итог.
+                    service, run, plan = fresh
+                    continue
                 await show_plan(
                     callback.message, service, run, plan, notice,
-                    owns_screen=can_show_result, on_stale=send_result_without_screen,
+                    owns_screen=can_show_result, on_stale=send_result_without_screen, summary=summary,
                 )
+                return
+            await send_result_without_screen()
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")

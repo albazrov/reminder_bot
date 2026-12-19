@@ -2504,12 +2504,21 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 self.assertFalse(readiness.service_lock("sound").locked())
                 self.assertEqual(self.r.get_schedule_plan("sound", self.month)["message_ids"], [99])
                 self.assertIn("Ivan", session.request.call_args.kwargs["json"]["text"])
+                if not approved_only:
+                    async with readiness.service_lock("sound"):
+                        current = self.r.set_schedule_slots(67890, "sound", self.month, {
+                            self.days[0]: {self.tasks["sound"]: ["Other"]},
+                        })
             finally:
                 release.set()
                 sent = await publishing
             text = "\n".join(call.args[0] for call in sent.message.answer.await_args_list)
             self.assertIn("Не удалось убрать части неутверждённого графика", text)
             self.assertNotIn("удалить прежний график", text)
+            if not approved_only:
+                self.assertIn("График утверждён и опубликован", text)
+                self.assertIn("• Other", text)
+                self.assertTrue(self.button(sent, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
             self.assertEqual([call.args for call in bot.delete_message.await_args_list
                               if call.args and call.args[0] == -100777], [(-100777, 66)])
             self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
@@ -2520,6 +2529,49 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
     def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
         self._check_former_chat_cleanup_after_publication(approved_only=True)
+
+    def _check_edit_during_approval_summary(self, *, repeated):
+        from bot import readiness
+
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        summarize = schedule_plan.plan_summary
+        drafts = []
+
+        def edit(*args, **kwargs):
+            self.assertFalse(readiness.service_lock("sound").locked())
+            drafts.append(kwargs["draft"])
+            if len(drafts) == 1 or repeated:
+                self.r.set_schedule_slots(67890, "sound", self.month, {
+                    self.days[0]: {self.tasks["sound"]: ["Other" if len(drafts) == 1 else "Ivan"]},
+                })
+            return summarize(*args, **kwargs)
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            ask = await self.press(self.button(opened, "rdy:pok:"))
+            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            with patch.object(schedule_plan, "plan_summary", side_effect=edit):
+                result = await self.press(self.button(preview, "rdy:pokok:"))
+            self.assertEqual(drafts, [False, True])
+            text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
+            self.assertIn("График утверждён и опубликован", text)
+            if repeated:
+                self.assertEqual(self.h.callback_data_list(result.message), [])
+                self.assertNotIn("• Other", text)
+            else:
+                self.assertIn("• Other", text)
+                current = self.r.get_schedule_plan("sound", self.month)
+                self.assertTrue(self.button(result, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
+
+        asyncio.run(run())
+
+    def test_approval_refreshes_summary_after_concurrent_edit(self):
+        self._check_edit_during_approval_summary(repeated=False)
+
+    def test_approval_sends_only_result_after_two_concurrent_edits(self):
+        self._check_edit_during_approval_summary(repeated=True)
 
     def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
         self.r.set_member_together(67890, "sound", "Ivan")
