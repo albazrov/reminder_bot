@@ -817,7 +817,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         async def dialog_is_stale() -> bool:
             if guard is None or guard():
                 return False
-            if fallback:
+            if callable(fallback):
+                await fallback()
+            elif fallback:
                 await target.answer(fallback, parse_mode=None)
             return True
 
@@ -6852,7 +6854,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback)
 
     async def show_readiness(
-        message: Message, service_id: str, notice: str | None = None, *, owns_screen=None
+        message: Message, service_id: str, notice: str | None = None, *, owns_screen=None, on_stale=None,
     ) -> None:
         """Карточка служения → «📅 График»: опрос готовности и график месяца
         (этап 5)."""
@@ -6861,7 +6863,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if service is None:
             await _send_dialog(
                 message, "Служение не найдено.", parse_mode=None,
-                _dialog_guard=owns_screen, _dialog_fallback=notice,
+                _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             )
             return
         tz = context.timezone
@@ -7183,7 +7185,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await _send_dialog(
             message,
             "\n".join(lines),
-            _dialog_guard=owns_screen, _dialog_fallback=notice,
+            _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keyboard_limit=sum(len(row) for row in rows),
             _dialog_keep_rows=True,
@@ -7642,7 +7644,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_plan(
         message: Message, service: dict, run: dict, plan: dict,
-        notice: str | None = None, *, owns_screen=None,
+        notice: str | None = None, *, owns_screen=None, on_stale=None,
     ) -> None:
         """«📋 График»: предложенный (или утверждённый) график месяца."""
         registry = service_registry()
@@ -7703,7 +7705,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             service_id,
         )])
         await _send_dialog(
-            message, text, _dialog_guard=owns_screen, _dialog_fallback=notice,
+            message, text, _dialog_guard=owns_screen, _dialog_fallback=on_stale or notice,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -8263,15 +8265,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> None:
         """Админу — утверждённый график для переноса в Excel: текст и
         .xlsx с колонками служения."""
+        async def send_part(*args, **kwargs):
+            if is_service_admin(actor_id, service["id"]):
+                return await context.bot.send_message(*args, **kwargs)
+
         registry = service_registry()
         people = registry.readiness_people(service["id"])
         await send_telegram_screen(
-            context.bot.send_message, actor_id,
+            send_part, actor_id,
             schedule_plan.excel_text(registry, service, plan, people),
             limit=TELEGRAM_TEXT_LIMIT,
         )
         if (
-            not schedule_plan.has_sheet_columns(registry, service["id"])
+            not is_service_admin(actor_id, service["id"])
+            or not schedule_plan.has_sheet_columns(registry, service["id"])
             or schedule_plan.has_unresolved_range(plan, people)
         ):
             # У служения нет колонки на листе графика — файл не нужен.
@@ -8279,6 +8286,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         data = await asyncio.to_thread(
             schedule_plan.excel_file, registry, service, plan, people
         )
+        if not is_service_admin(actor_id, service["id"]):
+            return
         await context.bot.send_document(
             actor_id,
             BufferedInputFile(data, filename=f"{service['id']}-{plan['month']}.xlsx"),
@@ -9611,6 +9620,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⏳ Проверяю график…")
             rev = schedule_plan.revision(plan)
             published = None
+            attempted = False
             async with readiness.service_lock(service_id):
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
@@ -9711,6 +9721,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             return
                         pending_inputs.pop(actor_id, None)
                         publication_owner.pending = None
+                        attempted = True
                         plan = await schedule_plan.publish(
                             context.bot, registry, service, plan, actor_id,
                             debug, TELEGRAM_TEXT_LIMIT,
@@ -9760,17 +9771,33 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 + plan["unsent_notice"]
                             )
                         try:
-                            await send_excel_block(actor_id, service, plan)
+                            if is_service_admin(actor_id, service_id):
+                                await send_excel_block(actor_id, service, plan)
                         except Exception:  # noqa: BLE001
                             debug.exception("Не удалось отправить блок для Excel")
                             notice += "\n⚠️ Блок для Excel отправить не удалось"
             if published is not None:
                 notice += await publication_fragment_notice(registry, service_id, published)
-            if not is_service_admin(actor_id, service_id):
+
+            def can_show_result():
+                return owns_screen() and is_service_admin(actor_id, service_id)
+
+            async def send_result_without_screen():
+                # Во время подготовки экрана могли отозвать права. Уведомление
+                # может содержать имена из неотправленного сообщения об изменениях.
+                if is_service_admin(actor_id, service_id):
+                    await callback.message.answer(notice, parse_mode=None)
+                    return
+                if attempted:
+                    await _notify_admin(
+                        context.bot, context.admin_id,
+                        f"{service_label(service) if service else service_id} › График › {key}\n\n{notice}",
+                        debug,
+                    )
                 await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
-                return
-            if not owns_screen():
-                await callback.message.answer(notice, parse_mode=None)
+
+            if not can_show_result():
+                await send_result_without_screen()
                 return
             if published is None:
                 # Во время отправки или очистки могли измениться опрос и черновик.
@@ -9779,13 +9806,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 run = registry.get_readiness_run(service_id, key)
                 plan = registry.get_schedule_plan(service_id, key)
 
-            def can_show_result():
-                return owns_screen() and is_service_admin(actor_id, service_id)
-
             if service is None or not plan_current(run, plan):
-                await show_readiness(callback.message, service_id, notice, owns_screen=can_show_result)
+                await show_readiness(
+                    callback.message, service_id, notice, owns_screen=can_show_result, on_stale=send_result_without_screen,
+                )
             else:
-                await show_plan(callback.message, service, run, plan, notice, owns_screen=can_show_result)
+                await show_plan(
+                    callback.message, service, run, plan, notice,
+                    owns_screen=can_show_result, on_stale=send_result_without_screen,
+                )
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")

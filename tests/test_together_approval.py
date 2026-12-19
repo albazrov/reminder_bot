@@ -2616,6 +2616,101 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.assertNotIn("Ivan", text)
         self.assertEqual(buttons, [])
 
+    def _check_revoked_publication(self, stage):
+        self.r.add_service_admin(67890, "sound", 777)
+        self.save("kitchen", self.days[0], True)
+        plan = self.save("sound", self.days[0])
+        bot = self.h.context.bot
+        summary = schedule_plan.plan_summary
+        check = together_approval.check_plan
+
+        def revoke(when):
+            if stage == when:
+                self.r.remove_service_admin(67890, "sound", 777)
+
+        def check_plan(*args, **kwargs):
+            revoke("before")
+            return check(*args, **kwargs)
+
+        async def publish(*args, **kwargs):
+            revoke("publish")
+            if stage == "cleanup":
+                revoke("cleanup")
+                raise schedule_plan.PublishedNotSaved(cleanup_pending=True)
+            return {**plan, "approved": plan["slots"], "unsent_notice": "Ivan → Other"}
+
+        async def send(chat_id, text, **kwargs):
+            if chat_id == 777:
+                revoke("chunk")
+            return SimpleNamespace(message_id=98)
+
+        def excel_file(*args):
+            revoke("file")
+            return b"xlsx"
+
+        def plan_summary(*args, **kwargs):
+            revoke("summary")
+            return summary(*args, **kwargs)
+
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=777)
+            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=777)
+            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=777)
+            bot.send_message.reset_mock()
+            bot.send_message.side_effect = send
+            with (
+                patch.object(together_approval, "check_plan", side_effect=check_plan),
+                patch.object(schedule_plan, "publish", side_effect=publish) as attempt,
+                patch.object(schedule_plan, "excel_text", return_value="Ivan\n" * 1000),
+                patch.object(schedule_plan, "has_sheet_columns", return_value=True),
+                patch.object(schedule_plan, "has_unresolved_range", return_value=False),
+                patch.object(schedule_plan, "excel_file", side_effect=excel_file),
+                patch.object(schedule_plan, "plan_summary", side_effect=plan_summary),
+            ):
+                result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=777)
+            self.assertEqual(attempt.await_count, 0 if stage == "before" else 1)
+            result.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
+            calls = bot.send_message.await_args_list
+            sent = [call.args[1] for call in calls if call.args[0] == 777]
+            if stage in {"before", "publish", "cleanup"}:
+                self.assertEqual(sent, [])
+            elif stage == "chunk":
+                self.assertEqual(len(sent), 1)
+            if stage != "summary":
+                bot.send_document.assert_not_awaited()
+            notices = [call.args[1] for call in calls if call.args[0] == self.h.context.admin_id]
+            if stage == "before":
+                self.assertEqual(notices, [])
+                return
+            self.assertEqual(len(notices), 1)
+            self.assertIn("ЗВУК", notices[0])
+            self.assertIn(self.month, notices[0])
+            if stage == "cleanup":
+                self.assertIn("Не удалось убрать части неутверждённого графика", notices[0])
+            else:
+                self.assertIn("График утверждён и опубликован", notices[0])
+                self.assertIn("Ivan → Other", notices[0])
+
+        asyncio.run(run())
+
+    def test_revocation_before_publish_does_not_notify_admin(self):
+        self._check_revoked_publication("before")
+
+    def test_revocation_forwards_success_without_sending_excel(self):
+        self._check_revoked_publication("publish")
+
+    def test_revocation_forwards_cleanup_warning(self):
+        self._check_revoked_publication("cleanup")
+
+    def test_revocation_stops_remaining_excel_chunks(self):
+        self._check_revoked_publication("chunk")
+
+    def test_revocation_during_excel_generation_blocks_document(self):
+        self._check_revoked_publication("file")
+
+    def test_revocation_during_summary_redirects_dialog_fallback(self):
+        self._check_revoked_publication("summary")
+
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment
         self.save("kitchen", self.days[0], True)
