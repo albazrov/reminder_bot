@@ -2604,7 +2604,9 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             elif text == NAV_HINT and stage == "current_month":
                 month = datetime.now(self.h.context.timezone).strftime("%Y-%m")
                 self.r.create_readiness_run("sound", month, status="skipped")
-            elif (text == NAV_HINT and stage == "navigation") or (text == "часть 1" and stage == "chunks"):
+            elif (text == NAV_HINT and stage == "navigation") or (
+                text == "часть 1" and stage in {"chunks", "cleanup_error"}
+            ):
                 self.r.set_schedule_slots(67890, "sound", self.month, {
                     self.days[0]: {self.tasks["sound"]: ["Other"]},
                 })
@@ -2627,10 +2629,14 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 patch("bot.handlers.render_screen_chunks", return_value=["часть 1", "часть 2"]),
                 patch("bot.handlers.clean_previous_message_by_id", new_callable=AsyncMock) as clean,
             ):
+                if stage == "cleanup_error":
+                    clean.side_effect = RuntimeError("failed after fallback")
                 await handler(cb)
-            self.assertEqual(shown[:-1], [NAV_HINT, "часть 1"] if stage == "chunks" else [NAV_HINT])
-            if stage == "chunks":
+            if stage in {"chunks", "cleanup_error"}:
+                self.assertEqual(shown[:-1], [NAV_HINT, "часть 1"])
                 self.assertIn((self.h.context.bot, 67890, 302), [call.args[:3] for call in clean.await_args_list])
+            else:
+                self.assertEqual(shown[:-1], [NAV_HINT])
             if stage in {"restore", "current_month"}:
                 self.assertIn("связанные даты изменились", shown[-1])
             else:
@@ -2653,6 +2659,85 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
     def test_result_guard_preserves_notice_on_failed_read(self):
         self._check_result_guard("read_error")
+
+    def test_result_cleanup_error_does_not_repeat_fallback(self):
+        self._check_result_guard("cleanup_error")
+
+    async def _prepare_result_callback(self, actor_id=67890):
+        self.r.set_member_together(67890, "sound", "Ivan")
+        self.save("sound", self.days[0])
+        self.h.context.bot.pin_chat_message = AsyncMock()
+        opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
+        ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
+        preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
+        message = self.h.message(actor_id, "")
+        return SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
+                               message=message, answer=AsyncMock())
+
+    def test_result_telegram_error_sends_only_saved_outcome(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            cb.message.answer.side_effect = [
+                TelegramBadRequest(method=None, message="screen failed"), SimpleNamespace(message_id=500),
+            ]
+            await self.h.callback_handler("on_readiness")(cb)
+            screen, fallback = cb.message.answer.await_args_list
+            self.assertIsNotNone(screen.kwargs.get("reply_markup"))
+            self.assertIn("График утверждён и опубликован", fallback.args[0])
+            self.assertNotIn("Ivan", fallback.args[0])
+            self.assertIsNone(fallback.kwargs.get("reply_markup"))
+            self.assertIsNotNone(self.r.get_schedule_plan("sound", self.month)["approved"])
+        asyncio.run(run())
+
+    def test_result_failed_fallback_is_logged_once_without_generic_screen(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            cb.message.answer.side_effect = OSError("chat unavailable")
+            with patch.object(schedule_plan, "plan_summary", side_effect=RuntimeError("summary failed")):
+                await self.h.callback_handler("on_readiness")(cb)
+            cb.message.answer.assert_awaited_once()
+            self.assertIn("График утверждён и опубликован", cb.message.answer.await_args.args[0])
+            self.h.context.debug_logger.exception.assert_any_call("Не удалось отправить итог публикации без экрана")
+        asyncio.run(run())
+
+    def test_result_error_after_revocation_does_not_disclose_schedule(self):
+        async def run():
+            self.r.add_service_admin(67890, "sound", 777)
+            cb = await self._prepare_result_callback(777)
+
+            def revoke(*args, **kwargs):
+                self.r.remove_service_admin(67890, "sound", 777)
+                raise OSError("render failed")
+
+            with patch.object(schedule_plan, "plan_summary", side_effect=revoke), \
+                    patch("bot.handlers._notify_admin", new_callable=AsyncMock) as notify:
+                await self.h.callback_handler("on_readiness")(cb)
+            notify.assert_awaited_once()
+            self.assertEqual(notify.await_args.args[1], self.h.context.admin_id)
+            self.assertIn("График утверждён и опубликован", notify.await_args.args[2])
+            cb.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
+        asyncio.run(run())
+
+    def test_result_fragment_error_preserves_success_and_cleanup_warning(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            self.r.retain_schedule_cleanup("sound", self.month, -100777, [66])
+            with patch.object(schedule_plan, "cleanup_former_fragments", side_effect=OSError("cleanup failed")):
+                await self.h.callback_handler("on_readiness")(cb)
+            text = cb.message.answer.await_args.args[0]
+            self.assertIn("График утверждён и опубликован", text)
+            self.assertIn("Не удалось убрать части неутверждённого графика", text)
+            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
+        asyncio.run(run())
+
+    def test_result_render_cancellation_does_not_trigger_fallback(self):
+        async def run():
+            cb = await self._prepare_result_callback()
+            with patch.object(schedule_plan, "plan_summary", side_effect=asyncio.CancelledError()), \
+                    self.assertRaises(asyncio.CancelledError):
+                await self.h.callback_handler("on_readiness")(cb)
+            cb.message.answer.assert_not_awaited()
+        asyncio.run(run())
 
     def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
         self.r.set_member_together(67890, "sound", "Ivan")

@@ -9786,26 +9786,33 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             def can_read_result():
                 try:
                     return is_service_admin(actor_id, service_id)
-                except sqlite3.Error:
+                except Exception:  # noqa: BLE001
                     debug.exception("Не удалось проверить доступ к итогу публикации")
                     return False
 
             def can_show_result():
                 return owns_screen() and can_read_result()
 
+            fallback_started = False
+
             async def send_result_without_screen():
+                nonlocal fallback_started
+                fallback_started = True
                 # Во время подготовки экрана могли отозвать права. Уведомление
                 # может содержать имена из неотправленного сообщения об изменениях.
-                if can_read_result():
-                    await callback.message.answer(notice, parse_mode=None)
-                    return
-                if attempted:
+                allowed = can_read_result()
+                if not allowed and attempted:
                     await _notify_admin(
                         context.bot, context.admin_id,
                         f"{service_label(service) if service else service_id} › График › {key}\n\n{notice}",
                         debug,
                     )
-                await callback.message.answer("❌ Недостаточно прав.", parse_mode=None)
+                try:
+                    await callback.message.answer(notice if allowed else "❌ Недостаточно прав.", parse_mode=None)
+                except Exception:  # noqa: BLE001
+                    if not attempted:
+                        raise
+                    debug.exception("Не удалось отправить итог публикации без экрана")
 
             def month_snapshot(month):
                 return (
@@ -9857,9 +9864,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         owns_screen=result_is_current, on_stale=send_result_without_screen, summary=summary,
                     )
                     return
-            except (sqlite3.Error, ValueError):
-                debug.exception("Не удалось прочитать график после публикации")
-            await send_result_without_screen()
+            except Exception as exc:  # noqa: BLE001
+                # До попытки публикации прежнее восстановление меню остаётся
+                # в on_readiness, например при сбое показа предупреждения.
+                if not attempted and not isinstance(exc, (sqlite3.Error, ValueError)):
+                    raise
+                debug.exception("Не удалось показать график после публикации")
+            # Очистка частей экрана могла завершиться ошибкой уже после отправки итога.
+            if not fallback_started:
+                await send_result_without_screen()
             return
         else:
             await show_plan(callback.message, service, run, plan, "⚠️ Экран устарел")
@@ -13688,9 +13701,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def publication_fragment_notice(registry, service_id, result):
         former = result.get("former_fragments")
         if former:
-            result["former_fragment_cleanup_failed"] = not await schedule_plan.cleanup_former_fragments(
-                context.bot, registry, service_id, former, debug,
-            )
+            try:
+                result["former_fragment_cleanup_failed"] = not await schedule_plan.cleanup_former_fragments(
+                    context.bot, registry, service_id, former, debug,
+                )
+            except Exception:  # noqa: BLE001
+                debug.exception("Не удалось завершить очистку фрагментов в прежнем чате")
+                result["former_fragment_cleanup_failed"] = True
         if result.get("fragment_cleanup_failed") or result.get("former_fragment_cleanup_failed"):
             return "\n⚠️ Не удалось убрать части неутверждённого графика. Сообщите суперадмину."
         return ""
