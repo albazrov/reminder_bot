@@ -1520,7 +1520,7 @@ async def get_group_reminder_preview(
         else:
             selected_sources = None
             if reminder.get("task"):
-                _, task_sources = _ordinary_task_sources(
+                all_task_sources, task_sources = _ordinary_task_sources(
                     registry, service["id"], reminder, event_date,
                 )
                 if len(task_sources) == 1:
@@ -1543,6 +1543,15 @@ async def get_group_reminder_preview(
                 include_empty_approved_date=saved_occurrence is not None,
                 **({"source_sundays": selected_sources} if selected_sources is not None else {}),
             )
+            # A one-off weekday can vanish, or remain covered by another
+            # month's task. Only the original Sunday's plan confirms removal.
+            if (
+                saved_occurrence is not None and reminder.get("task")
+                and event_date.weekday() != 6 and _reminder_task_names(reminder, assignments) == []
+            ):
+                event_found = not all_task_sources and registry.replacement_date_reapproved(
+                    service["id"], event_date, reminder["task"],
+                )
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
         result["error"] = str(exc)

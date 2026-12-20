@@ -95,21 +95,25 @@ def _current(registry, row):
             and (not row["expires_at"] or datetime.now(timezone.utc).isoformat() < row["expires_at"]))
 
 
+_RELATED_REPLACEMENT = """
+((r.service_id=t.service_id
+      AND (r.event_date=t.event_date OR r.source_sunday=t.event_date))
+     OR EXISTS (SELECT 1 FROM reminder_edit_sources s
+                WHERE s.chat_id=t.chat_id AND s.message_id=t.message_id
+                AND s.service_id=r.service_id
+                AND s.sunday=COALESCE(r.source_sunday,r.event_date)))"""
+
+
 async def refresh(bot, registry, preview, today, logger):
     now = datetime.now(timezone.utc)
     with registry._connection(notify=False) as db:
         db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
                    (now.isoformat(), (today - timedelta(days=6)).isoformat()))
         rows = db.execute(
-            """SELECT t.*, MAX(MAX(r.revision,r.approval_revision)) AS revision
+            f"""SELECT t.*, MAX(MAX(r.revision,r.approval_revision)) AS revision
                FROM reminder_edit_targets t
                JOIN service_replacements r ON MAX(r.revision,r.approval_revision)>t.checked_revision
-                AND ((r.service_id=t.service_id
-                      AND (r.event_date=t.event_date OR r.source_sunday=t.event_date))
-                     OR EXISTS (SELECT 1 FROM reminder_edit_sources s
-                                WHERE s.chat_id=t.chat_id AND s.message_id=t.message_id
-                                AND s.service_id=r.service_id
-                                AND s.sunday=COALESCE(r.source_sunday,r.event_date)))
+                AND {_RELATED_REPLACEMENT}
                WHERE t.retry_after<=?
                GROUP BY t.chat_id,t.message_id ORDER BY t.retry_after,t.checked_revision LIMIT 20""",
             (now.isoformat(),),
@@ -117,6 +121,7 @@ async def refresh(bot, registry, preview, today, logger):
     for row in rows:
         key = row["chat_id"], row["message_id"]
         remove = False
+        withdrawn = False
         try:
             if not _current(registry, row):
                 remove = True
@@ -124,8 +129,8 @@ async def refresh(bot, registry, preview, today, logger):
                 day = date.fromisoformat(row["event_date"])
                 source = date.fromisoformat(row["source_sunday"]) if row["source_sunday"] else None
                 result = await preview(row["reminder_id"], (day, date.fromisoformat(row["sent_day"]), source))
-                remove = result.get("assignment_removed", False)
-                if (not result.get("has_data") and not remove) or result.get("event_date") != row["event_date"]:
+                withdrawn = result.get("assignment_removed", False)
+                if (not result.get("has_data") and not withdrawn) or result.get("event_date") != row["event_date"]:
                     raise ValueError("Нет подтверждённых данных для обновления")
                 if not _current(registry, row):
                     remove = True
@@ -147,6 +152,18 @@ async def refresh(bot, registry, preview, today, logger):
         with registry._connection(notify=False) as db:
             if remove:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
+            elif withdrawn:
+                # The assignment may have been restored while Telegram was editing.
+                db.execute(
+                    f"""DELETE FROM reminder_edit_targets AS t
+                        WHERE t.chat_id=? AND t.message_id=?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM service_replacements r
+                              WHERE MAX(r.revision,r.approval_revision)>?
+                                AND {_RELATED_REPLACEMENT}
+                          )""",
+                    (*key, row["revision"]),
+                )
             else:
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
                            "checked_at=?,retry_after='' WHERE chat_id=? AND message_id=?",

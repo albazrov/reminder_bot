@@ -5490,6 +5490,43 @@ class ServiceRegistry:
                         entry["names"].add(assignment.name)
         return blocks
 
+    def replacement_date_reapproved(self, service_id: str, event_date: date, task: str) -> bool:
+        """A shifted task date can disappear entirely from its Sunday's plan."""
+        sundays = {
+            (event_date + timedelta(days=offset)).isoformat()
+            for offset in range(-6, 7) if (event_date.weekday() + offset) % 7 == 6
+        }
+        possible_months = {sunday[:7] for sunday in sundays}
+        with self._connection(notify=False) as connection:
+            rows = connection.execute(
+                "SELECT source_sunday, revision, approval_revision, created_at FROM service_replacements "
+                "WHERE service_id=? AND event_date=? AND task=?",
+                (service_id, event_date.isoformat(), task),
+            ).fetchall()
+            plans = {}
+            for row in rows:
+                if row["approval_revision"] <= row["revision"]:
+                    return False
+                source = row["source_sunday"]
+                if source in sundays:
+                    month = source[:7]
+                elif source is None and len(possible_months) == 1:
+                    month = next(iter(possible_months))
+                else:
+                    return False
+                if month not in plans:
+                    plans[month] = self.get_schedule_plan(service_id, month, connection=connection)
+                plan = plans[month]
+                if not plan or plan["approved"] is None:
+                    return False
+                # Legacy rows are marked for recheck within six days of any
+                # reapproved month, even when it owns neither possible Sunday.
+                if source is None and (
+                    not plan["approved_at"] or _timestamp_after(row["created_at"], plan["approved_at"])
+                ):
+                    return False
+            return bool(rows)
+
     def list_replacements(self, service_id: str, event_date: str, *,
                           connection=None, source_sunday: str | None = None,
                           include_source: bool = False) -> list[dict]:
