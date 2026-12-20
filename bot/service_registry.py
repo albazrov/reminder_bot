@@ -2734,7 +2734,8 @@ class ServiceRegistry:
             }
 
     def effective_assignments(self, service_id: str, event_date: str, *,
-                              connection=None, keyed: bool = False) -> dict[str, list[str]]:
+                              connection=None, keyed: bool = False,
+                              replacement_people: dict[str, dict] | None = None) -> dict[str, list[str]]:
         from .schedule_plan import _apply_assignment_replacements, plan_events
 
         target = date.fromisoformat(event_date)
@@ -2759,7 +2760,10 @@ class ServiceRegistry:
                         names = result.setdefault(assignment.task, [])
                         if assignment.name not in names:
                             names.append(assignment.name)
-        effective = _apply_assignment_replacements(result, replacements, people, keyed=keyed)
+        effective = _apply_assignment_replacements(
+            result, replacements, people, keyed=keyed,
+            replacement_people=replacement_people, replacement_day=target,
+        )
         # Replay against the spelling saved in the approved plan. Only then
         # merge legacy keys, so a replacement of an alias still finds its slot.
         if aliases:
@@ -2803,8 +2807,16 @@ class ServiceRegistry:
             # A saved Telegram name need not coincide with any roster spelling.
             # Reject conflicting identities instead of silently choosing one.
             linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
-            if not linked and not any(p["name"] == old_name or p["key"] == old_name for p in people):
-                linked.add(old_name)  # A previous volunteer outside the roster.
+            if not linked:
+                # External volunteers normally use their display name as a key.
+                # Replay with distinct external keys to see whether a roster
+                # namesake really holds a second slot under that same key.
+                if any(p["key"] == old_name for p in candidates):
+                    if unscheduled or old_name in self.effective_assignments(
+                        service_id, event_date, connection=connection, keyed=True, replacement_people={},
+                    ).get(task, ()):
+                        return []
+                linked.add(old_name)
             if keys - linked:
                 return []
             keys = linked
@@ -5477,6 +5489,43 @@ class ServiceRegistry:
                         )
                         entry["names"].add(assignment.name)
         return blocks
+
+    def replacement_date_reapproved(self, service_id: str, event_date: date, task: str) -> bool:
+        """A shifted task date can disappear entirely from its Sunday's plan."""
+        sundays = {
+            (event_date + timedelta(days=offset)).isoformat()
+            for offset in range(-6, 7) if (event_date.weekday() + offset) % 7 == 6
+        }
+        possible_months = {sunday[:7] for sunday in sundays}
+        with self._connection(notify=False) as connection:
+            rows = connection.execute(
+                "SELECT source_sunday, revision, approval_revision, created_at FROM service_replacements "
+                "WHERE service_id=? AND event_date=? AND task=?",
+                (service_id, event_date.isoformat(), task),
+            ).fetchall()
+            plans = {}
+            for row in rows:
+                if row["approval_revision"] <= row["revision"]:
+                    return False
+                source = row["source_sunday"]
+                if source in sundays:
+                    month = source[:7]
+                elif source is None and len(possible_months) == 1:
+                    month = next(iter(possible_months))
+                else:
+                    return False
+                if month not in plans:
+                    plans[month] = self.get_schedule_plan(service_id, month, connection=connection)
+                plan = plans[month]
+                if not plan or plan["approved"] is None:
+                    return False
+                # Legacy rows are marked for recheck within six days of any
+                # reapproved month, even when it owns neither possible Sunday.
+                if source is None and (
+                    not plan["approved_at"] or _timestamp_after(row["created_at"], plan["approved_at"])
+                ):
+                    return False
+            return bool(rows)
 
     def list_replacements(self, service_id: str, event_date: str, *,
                           connection=None, source_sunday: str | None = None,

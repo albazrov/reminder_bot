@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from bot import readiness, replacement, replacement_options, schedule_plan
-from bot.excel_parser import RosterMember
+from bot.excel_parser import RosterMember, ServiceAssignment, ServiceEvent
 from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
 from bot.ui import visible_units
 
@@ -159,6 +159,40 @@ class BatchReplacementTest(unittest.TestCase):
         )
         self.registry.approve_schedule_plan(ADMIN, service, day[:7], slots, chat_id=None, message_id=None)
         return service, task, day
+
+    def test_external_volunteer_can_be_replaced_despite_namesake_on_another_task(self):
+        service, task, day = self.approve_sound(["B"])
+        self.registry.set_service_member_tasks(ADMIN, service, "A", ["сборка"])
+        self.registry.set_replacement(service, day, task, "B", "A", 999, "", "poll", ADMIN)
+        option, = replacement_options.build_options(
+            self.registry, service, FIRST, task, "A", {"name": "C", "telegram_id": IDS["C"]},
+            [ServiceEvent(service, FIRST, (ServiceAssignment(task, "A"),))],
+        )
+        self.assertIsNone(option["error"])
+        change, = option["changes"]
+        self.assertEqual(change["old_telegram_id"], 999)
+        self.assertEqual(self.registry.validate_replacement_batch(service, [change])[day][task], ["C"])
+        args = (service, day, task, "A", "C", IDS["C"], "", "admin", ADMIN)
+        self.assertFalse(self.registry.set_replacement(
+            *args, expect_current=True, old_telegram_id=IDS["A"],
+        ))
+        self.assertTrue(self.registry.set_replacement(
+            *args, expect_current=True, old_telegram_id=change["old_telegram_id"],
+        ))
+        self.assertEqual(self.registry.effective_assignments(service, day, keyed=True)[task], ["C"])
+
+    def test_external_volunteer_and_assigned_namesake_remain_ambiguous(self):
+        service, task, day = self.approve_sound(["B"])
+        self.registry.set_replacement(service, day, task, "B", "A", 999, "", "poll", ADMIN)
+        # A legacy approval may also assign the roster member under the same key.
+        with self.registry._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_json=? WHERE service_id=? AND month=?",
+                       (json.dumps({day: {task: ["A", "B"]}}), service, day[:7]))
+        self.assertFalse(self.registry.set_replacement(
+            service, day, task, "A", "C", IDS["C"], "", "admin", ADMIN,
+            expect_current=True, old_telegram_id=999,
+        ))
+        self.assertEqual(len(self.registry.list_replacements(service, day)), 1)
 
     def test_roster_name_cannot_shadow_another_assignees_saved_alias(self):
         service, task, day = self.approve_sound(["A", "D"])

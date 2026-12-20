@@ -780,6 +780,7 @@ async def _load_service_task_assignments(
     backup_manager: BackupManager | None = None,
     require_approved_plan: bool = False,
     source_sundays: set[str] | None = None,
+    include_empty_approved_date: bool = False,
 ) -> dict[str, dict[str, object]] | tuple[dict[str, dict[str, object]], bool]:
     """Назначения служения из графика; issues пополняется предупреждениями.
 
@@ -809,7 +810,9 @@ async def _load_service_task_assignments(
             event for event in planned
             if event.service_id == service_id and event.event_date == only_date
         ]
-        event_found = bool(events)
+        # A saved reminder can be withdrawn only when the approved plan
+        # covers this date, including an empty day after reapproval.
+        event_found = bool(events) or include_empty_approved_date
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
@@ -1441,6 +1444,18 @@ def _group_preview_state(registry, public_url: str, service_id: str,
     return state, tuple(sorted(group_task_labels(registry, service_id)))
 
 
+def _withdrawn_reminder(event_date: date, date_text: str) -> dict:
+    return {
+        "has_data": False,
+        "event_date": event_date.isoformat(),
+        "assignment_removed": True,
+        "text": (
+            f"График на {date_text} изменился. "
+            "Назначение из этого напоминания больше не действует."
+        ),
+    }
+
+
 async def get_group_reminder_preview(
     reminder_id: int,
     credentials,
@@ -1481,6 +1496,10 @@ async def get_group_reminder_preview(
         if source_day is not None else None
     )
     if source_day is not None and range_snapshot is None:
+        if saved_occurrence is not None and event_date == source_day:
+            plan = registry.get_schedule_plan(service["id"], source_day.strftime("%Y-%m"))
+            if plan and plan["approved"] is not None and source_day.isoformat() not in plan["approved"]:
+                return _withdrawn_reminder(source_day, source_day.strftime("%d.%m.%Y"))
         raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
     display_date = event_date.strftime("%d.%m.%Y")
     period_label = None
@@ -1517,7 +1536,7 @@ async def get_group_reminder_preview(
         else:
             selected_sources = None
             if reminder.get("task"):
-                _, task_sources = _ordinary_task_sources(
+                all_task_sources, task_sources = _ordinary_task_sources(
                     registry, service["id"], reminder, event_date,
                 )
                 if len(task_sources) == 1:
@@ -1537,8 +1556,18 @@ async def get_group_reminder_preview(
                 registry=registry,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
+                include_empty_approved_date=saved_occurrence is not None,
                 **({"source_sundays": selected_sources} if selected_sources is not None else {}),
             )
+            # A one-off weekday can vanish, or remain covered by another
+            # month's task. Only the original Sunday's plan confirms removal.
+            if (
+                saved_occurrence is not None and reminder.get("task")
+                and event_date.weekday() != 6 and _reminder_task_names(reminder, assignments) == []
+            ):
+                event_found = not all_task_sources and registry.replacement_date_reapproved(
+                    service["id"], event_date, reminder["task"],
+                )
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
         result["error"] = str(exc)
@@ -1550,6 +1579,14 @@ async def get_group_reminder_preview(
         )
         result["error"] = "Не удалось загрузить график. Попробуйте позже."
         return result
+
+    if saved_occurrence is not None and (event_found or range_snapshot is not None):
+        names = _reminder_task_names(reminder, assignments)
+        if names == [] or not any(
+            not task_is_informational(info) and task_assignment_names(info)
+            for info in assignments.values()
+        ):
+            return _withdrawn_reminder(event_date, date_text)
 
     if not event_found:
         result["error"] = f"Нет данных из графика на {date_text}."
