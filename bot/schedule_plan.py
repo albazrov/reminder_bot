@@ -181,8 +181,7 @@ def plan_tasks(registry, service_id: str, *, catalog: list[dict] | None = None) 
             "name": task["name"], "needed": task["needed"], "max": task["max"],
             "implicit": task["implicit"], "day": task.get("day"),
             "difficulty": task.get("difficulty", 1),
-            **({"requires_any": task["requires_any"]}
-               if task.get("requires_any") else {}),
+            **task_rules.dependency_fields(task),
         }
         for task in (
             catalog if catalog is not None else registry.plan_tasks(service_id)
@@ -1104,12 +1103,18 @@ def candidates(
     )
     silent = {person["key"] for person in summary.not_answered}
     free, quiet, rest = [], [], []
+    anchors = task_rules.dependent_tasks(plan["tasks"]).get(task)
+    mode = task_rules.dependency_modes(plan["tasks"]).get(task)
+    team = {
+        key for anchor in anchors or () for key in slot_people(plan, day, anchor)
+    }
     for person in summary.people:
         key = person["key"]
         if key in taken or not person["tasks"]:
             continue
-        anchors = task_rules.dependent_tasks(plan["tasks"]).get(task)
-        if anchors and task not in person["tasks"]:
+        if anchors and (task not in person["tasks"] or (
+            mode == "required" and key not in team
+        )):
             continue
         if key in silent:
             (quiet if task in person["tasks"] else rest).append(key)
@@ -1123,6 +1128,9 @@ def candidates(
                 free.append(key)
             else:
                 rest.append(key)
+    if mode == "preferred":
+        for group in (free, quiet, rest):
+            group.sort(key=lambda key: key not in team)
     return free, quiet, rest
 
 
@@ -1145,7 +1153,7 @@ def choice_notes(plan: dict, summary: Summary, key: str, day: str,
     if person is not None and task not in person["tasks"]:
         notes.append(f"⚠️ не приписан(а) к «{task}»")
     anchors = task_rules.dependent_tasks(plan["tasks"]).get(task)
-    if anchors and not any(
+    if anchors and task not in task_rules.dependency_modes(plan["tasks"]) and not any(
         key in slot_people(plan, day, anchor) for anchor in anchors
     ):
         notes.append("⚠️ ответственный не входит в смену; "
@@ -1680,11 +1688,16 @@ def _apply_assignment_replacements(
 
     current = keyed_assignments(assignments)
     others = keyed_assignments(other_assignments or {})
+    # A previous replacement may have used the Telegram display name. Its
+    # next link still uses that spelling, while the keyed list holds the ID's
+    # roster key. Keep the mapping local to the task and this date.
+    replacement_keys = {}
     for replacement in replacements:
         task = replacement["task"]
+        previous_key = replacement_keys.pop((task, replacement["old_name"]), None)
         item = {
             **replacement,
-            "old_name": person_key(
+            "old_name": previous_key or person_key(
                 replacement["old_name"], task,
                 assigned=tuple(dict.fromkeys(
                     [*current.get(task, ()), *others.get(task, ())],
@@ -1696,6 +1709,8 @@ def _apply_assignment_replacements(
                 username=replacement.get("username") or "",
             ) if keyed else replacement["new_name"],
         }
+        if keyed and by_key.get(item["new_name"], {}).get("name") != replacement["new_name"]:
+            replacement_keys[task, replacement["new_name"]] = item["new_name"]
         belongs_elsewhere = (
             item["old_name"] not in current.get(task, ())
             and item["old_name"] in others.get(task, ())

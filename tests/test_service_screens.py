@@ -461,6 +461,68 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_quick_add_allows_linked_duty_but_keeps_independent_tasks_exclusive(self):
+        day = "2026-11-15"
+        head, duty, other = "Микшер", "Запись", "Эфир"
+        for task in (head, duty, other):
+            self.registry.add_service_task(1001, "sound", task)
+        for uid, name in enumerate(("Анна", "Борис", "Вера"), 3001):
+            self.registry.bind_service_member(1001, "sound", name, uid, tasks=[head, duty, other])
+        slots = {day: {head: ["Анна"], duty: [], other: ["Вера"]}}
+
+        async def open_add(name):
+            dates = await self.press("rdy:pedit:sound:202611")
+            screen = await self.press(next(
+                b.callback_data for b in self.buttons(dates)
+                if b.callback_data.startswith("rdy:pdate:")
+            ))
+            tasks = await self.press(next(
+                b.callback_data for b in self.buttons(screen)
+                if b.callback_data.startswith("rdy:pquick:") and b.callback_data.endswith(".add")
+            ))
+            return await self.press(next(
+                b.callback_data for b in self.buttons(tasks)
+                if b.callback_data.startswith("rdy:pbulktask:") and name in b.text
+            ))
+
+        def handler(name):
+            return next(item.callback for item in self.router.message.handlers
+                        if item.callback.__name__ == name)
+
+        async def run(mode, telegram):
+            self.registry.set_task_dependency(1001, "sound", duty, [head], mode=mode)
+            self.plan(slots, approved=False, tasks=self.registry.plan_tasks("sound"))
+            independent = await open_add(other)
+            self.assertNotIn("Анна", self.text(independent))
+            self.assertNotIn("Вера", self.text(independent))
+            self.assertIn("1. Борис", self.text(independent))
+            candidates = await open_add(duty)
+            self.assertIn("1. Анна", self.text(candidates))
+            self.assertNotIn("Вера", self.text(candidates))
+            self.assertEqual("2. Борис" in self.text(candidates), mode == "preferred")
+            if telegram:
+                picker = await self.press(next(
+                    b.callback_data for b in self.buttons(candidates)
+                    if b.callback_data.startswith("rdy:pnew:")
+                ))
+                request = picker.message.answer.await_args.kwargs[
+                    "reply_markup"
+                ].keyboard[0][0].request_users
+                message = self.message(text=None)
+                message.users_shared = SimpleNamespace(
+                    request_id=request.request_id,
+                    users=[SimpleNamespace(user_id=3001, first_name="Анна", last_name="", username="")],
+                )
+                await handler("on_users_shared")(message)
+            else:
+                await handler("on_service_parameter")(self.message(text="1"))
+            saved = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(saved["slots"][day], {**slots[day], duty: ["Анна"]})
+
+        for mode, telegram in [("required", False), ("required", True), ("preferred", False)]:
+            with self.subTest(mode=mode, telegram=telegram):
+                asyncio.run(run(mode, telegram))
+
     def test_slot_editor_separates_people_and_changes_only_selected_task_day(self):
         from bot.excel_parser import RosterMember
 
@@ -794,6 +856,45 @@ class ServiceScreensTest(unittest.TestCase):
             stale.message.answer.assert_not_awaited()
             plan = self.registry.get_schedule_plan("sound", "2026-11")
             self.assertEqual(plan["slots"]["2026-11-15"]["Микшер"], [])
+
+        asyncio.run(run())
+
+    def test_required_duty_rejects_new_telegram_user_before_roster_registration(self):
+        for task in ("Микшер", "Запись"):
+            self.registry.add_service_task(1001, "sound", task)
+        self.registry.set_task_dependency(1001, "sound", "Запись", ["Микшер"], mode="required")
+        self.registry.bind_service_member(1001, "sound", "Борис", 3002, tasks=["Микшер", "Запись"])
+        slots = {"2026-11-15": {"Микшер": ["Борис"], "Запись": []}}
+        self.plan(slots, approved=False, tasks=self.registry.plan_tasks("sound"))
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            day = await self.press(next(
+                b.callback_data for b in self.buttons(dates)
+                if b.callback_data.startswith("rdy:pdate:")
+            ))
+            slot = await self.press(next(
+                b.callback_data for b in self.buttons(day)
+                if b.callback_data.startswith("rdy:ptask:") and "Запись" in b.text
+            ))
+            picker = await self.press(next(
+                b.callback_data for b in self.buttons(slot)
+                if b.callback_data.startswith("rdy:pnew:")
+            ))
+            request = picker.message.answer.await_args.kwargs[
+                "reply_markup"
+            ].keyboard[0][0].request_users
+            shared = self.message(text=None)
+            shared.users_shared = SimpleNamespace(
+                request_id=request.request_id,
+                users=[SimpleNamespace(user_id=3001, first_name="Анна", last_name="", username="")],
+            )
+            handler = next(item.callback for item in self.router.message.handlers
+                           if item.callback.__name__ == "on_users_shared")
+            await handler(shared)
+            self.assertIn("из участников смены", shared.answer.await_args.args[0])
+            self.assertIsNone(self.registry.service_person("sound", 3001))
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"], slots)
 
         asyncio.run(run())
 

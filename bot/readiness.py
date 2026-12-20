@@ -36,6 +36,7 @@ from .month_summary import month_end, month_key, month_title, next_month
 from .presentation import task_emoji
 from .schedule_planner import Plan, PlanInput, build_plan
 from .services import sort_tasks_for_display
+from .task_rules import dependency_modes, dependent_tasks
 from .service_registry import (  # noqa: F401 — шаблоны для экранов
     DEFAULT_READINESS_CHAT_REMINDER,
     DEFAULT_READINESS_CLOSED,
@@ -560,10 +561,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             for person in people
             if person.get("month_limit") or common
         }
-        dependencies = {
-            task["name"]: tuple(task["requires_any"])
-            for task in catalog if task.get("requires_any")
-        }
+        dependencies = dependent_tasks(catalog)
         last_duty = {}
         if dependencies:
             from .schedule_plan import _effective_plan_assignments
@@ -607,6 +605,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             ),
             bundles=summary.bundles,
             dependencies=dependencies,
+            dependency_modes=dependency_modes(catalog),
             last_duty=last_duty,
             # Ответы — по времени ответа: кто раньше, тот первее при
             # конкуренции за дату (решение 16).

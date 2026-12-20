@@ -4,6 +4,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 
+def dependency_fields(task: dict) -> dict:
+    """Keep legacy snapshots without a mode distinct from both explicit modes."""
+    if not task.get("requires_any"):
+        return {}
+    fields = {"requires_any": list(task["requires_any"])}
+    if task.get("dependency_mode") is not None:
+        fields["dependency_mode"] = task["dependency_mode"]
+    return fields
+
+
+def dependency_modes(tasks: list[dict]) -> dict[str, str]:
+    return {
+        task["name"]: task["dependency_mode"]
+        for task in tasks if task.get("requires_any") and task.get("dependency_mode")
+    }
+
+
 def dependent_tasks(tasks: list[dict]) -> dict[str, tuple[str, ...]]:
     return {
         task["name"]: tuple(task["requires_any"])
@@ -22,6 +39,7 @@ def assignment_issues(
     skills: Mapping[str, set[str]], *, complete: bool,
 ) -> tuple[list[str], list[str]]:
     rules = dependent_tasks(tasks)
+    modes = dependency_modes(tasks)
     errors = []
     warnings = []
     known = {task["name"] for task in tasks}
@@ -53,8 +71,9 @@ def assignment_issues(
                 if len(values) != len(set(values)):
                     errors.append(f"{day} · {name}: человек назначен дважды.")
             for person in people:
-                if person not in team:
-                    warnings.append(f"{day} · {task}: ответственный не входит в смену.")
+                if person not in team and modes.get(task) != "preferred":
+                    issues = errors if modes.get(task) == "required" else warnings
+                    issues.append(f"{day} · {task}: ответственный не входит в смену.")
                 if task not in skills.get(person, set()):
                     errors.append(f"{day} · {task}: у человека нет допуска к задаче.")
             for anchor in anchors:

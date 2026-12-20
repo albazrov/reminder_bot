@@ -1,0 +1,121 @@
+"""Refresh known Telegram reminders after a replacement without sending a second copy."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date, datetime, timedelta, timezone
+
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import LinkPreviewOptions
+
+from .group_send import group_message_reference
+from .notifier import TELEGRAM_TEXT_LIMIT
+from .ui import render_edit_screen
+
+
+def capture(refs, route, message, chat_id, thread_id):
+    reference = group_message_reference(message, chat_id)
+    if reference is not None:
+        refs.append(reference)
+        route["group_thread_id"] = thread_id
+
+
+def _fingerprint(registry, service, reminder):
+    # Never re-purpose an existing message for another topic, template or rule.
+    fields = ("id", "task", "task_day", "reminder_days", "active_from", "active_until", "reminder_time")
+    data = [service.get("group_thread_id"), registry.resolve_group_text(reminder, service),
+            *(reminder.get(key) for key in fields)]
+    return hashlib.sha256(json.dumps(data, default=str).encode()).hexdigest()
+
+
+def remember(registry, service, reminder, refs, event_date, source_sunday, sent_day,
+             ttl_hours, started_at, logger, assignment_state=None):
+    if len(refs) != 1 or not event_date:
+        return
+    chat, message = refs[0]
+    if chat != service.get("group_chat_id"):
+        return
+    try:
+        until = started_at + timedelta(hours=ttl_hours) if ttl_hours else None
+        with registry._connection(notify=False) as db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO reminder_edit_targets "
+                "(service_id,reminder_id,chat_id,message_id,event_date,source_sunday,sent_day,"
+                "expires_at,fingerprint,checked_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (service["id"], reminder["id"], chat, message, str(event_date),
+                 str(source_sunday) if source_sunday else None, str(sent_day),
+                 until.isoformat() if until else None, _fingerprint(registry, service, reminder),
+                 started_at.isoformat()),
+            )
+            if inserted.rowcount and assignment_state:
+                sunday, _, states = assignment_state
+                db.executemany(
+                    "INSERT OR IGNORE INTO reminder_edit_sources VALUES (?,?,?,?)",
+                    [(chat, message, key[0], sunday) for key, *_ in states],
+                )
+    except Exception:
+        logger.exception("Не удалось сохранить ссылку для обновления напоминания")
+
+
+def _current(registry, row):
+    service = registry.get_service(row["service_id"])
+    reminder = registry.get_group_reminder(row["reminder_id"])
+    return (service and service["enabled"] and service.get("group_chat_id") == row["chat_id"]
+            and reminder and reminder["enabled"] and reminder["service_id"] == row["service_id"]
+            and row["fingerprint"] == _fingerprint(registry, service, reminder)
+            and (not row["expires_at"] or datetime.now(timezone.utc).isoformat() < row["expires_at"]))
+
+
+async def refresh(bot, registry, preview, today, logger):
+    now = datetime.now(timezone.utc)
+    with registry._connection(notify=False) as db:
+        db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
+                   (now.isoformat(), (today - timedelta(days=6)).isoformat()))
+        rows = db.execute(
+            """SELECT t.*, MAX(r.created_at) AS revision FROM reminder_edit_targets t
+               JOIN service_replacements r ON r.created_at>t.checked_at
+                AND ((r.service_id=t.service_id
+                      AND (r.event_date=t.event_date OR r.source_sunday=t.event_date))
+                     OR EXISTS (SELECT 1 FROM reminder_edit_sources s
+                                WHERE s.chat_id=t.chat_id AND s.message_id=t.message_id
+                                AND s.service_id=r.service_id
+                                AND s.sunday=COALESCE(r.source_sunday,r.event_date)))
+               WHERE t.retry_after<=?
+               GROUP BY t.chat_id,t.message_id ORDER BY t.retry_after,t.checked_at LIMIT 20""",
+            (now.isoformat(),),
+        ).fetchall()
+    for row in rows:
+        key = row["chat_id"], row["message_id"]
+        remove = False
+        try:
+            if not _current(registry, row):
+                remove = True
+            else:
+                day = date.fromisoformat(row["event_date"])
+                source = date.fromisoformat(row["source_sunday"]) if row["source_sunday"] else None
+                result = await preview(row["reminder_id"], (day, date.fromisoformat(row["sent_day"]), source))
+                if not result.get("has_data") or result.get("event_date") != row["event_date"]:
+                    raise ValueError("Нет подтверждённых данных для обновления")
+                if not _current(registry, row):
+                    remove = True
+                else:
+                    await bot.edit_message_text(
+                        chat_id=key[0], message_id=key[1], text=render_edit_screen(result["text"], limit=TELEGRAM_TEXT_LIMIT),
+                        parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
+                    )
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            if "message is not modified" not in str(exc).lower():
+                logger.warning("Telegram не разрешил обновить напоминание %s", row["reminder_id"])
+                remove = True
+        except Exception as exc:
+            logger.warning("Повтор обновления напоминания %s (%s)", row["reminder_id"], type(exc).__name__)
+            with registry._connection(notify=False) as db:
+                db.execute("UPDATE reminder_edit_targets SET retry_after=? WHERE chat_id=? AND message_id=?",
+                           ((now + timedelta(minutes=5)).isoformat(), *key))
+            continue
+        with registry._connection(notify=False) as db:
+            if remove:
+                db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
+            else:
+                db.execute("UPDATE reminder_edit_targets SET checked_at=?,retry_after='' "
+                           "WHERE chat_id=? AND message_id=?", (row["revision"], *key))

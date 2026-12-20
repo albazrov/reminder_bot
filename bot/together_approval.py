@@ -60,9 +60,27 @@ def _assignments(registry, plan, people, keys, *, draft=False):
                   for task, assigned in tasks.items()} for day, tasks in assignments.items()}
 
 
-def _conflicts(registry, plan, *, replacement=None):
+def _after_replacements(before, replacements, people, keys):
     from . import schedule_plan
 
+    after = before.copy()
+    remaining = []
+    for replacement in replacements:
+        day = replacement["event_date"]
+        current = after.get(day, {})
+        old_key = replacement.get("old_key") or keys.get(
+            replacement["old_name"], replacement["old_name"],
+        )
+        if old_key not in current.get(replacement["task"], ()):
+            remaining.append(replacement)
+            continue
+        after[day] = schedule_plan._apply_assignment_replacements(
+            current, [{**replacement, "old_name": old_key}], people, keyed=True,
+        )
+    return after, remaining
+
+
+def _conflicts(registry, plan, *, replacements=None):
     service_id, month = plan["service_id"], plan["month"]
     people = registry.readiness_people(service_id)
     keys = _member_keys(registry, service_id, people)
@@ -70,17 +88,13 @@ def _conflicts(registry, plan, *, replacement=None):
         _assignments(registry, plan, people, keys)
         if plan.get("approved") is not None else {}
     )
-    if replacement is None:
+    if replacements is None:
         after = _assignments(registry, plan, people, keys, draft=True)
+        remaining = []
     else:
-        moment = date.fromisoformat(replacement["event_date"])
-        current = before.get(moment, {})
-        old_key = keys.get(replacement["old_name"], replacement["old_name"])
-        if old_key not in current.get(replacement["task"], ()):
+        after, remaining = _after_replacements(before, replacements, people, keys)
+        if after == before:
             return []
-        after = {**before, moment: schedule_plan._apply_assignment_replacements(
-            current, [{**replacement, "old_name": old_key}], people, keyed=True,
-        )}
     labels = {service["id"]: service["name"] for service in registry.list_services()}
     warnings = []
     for link in registry.list_member_together(service_id):
@@ -113,10 +127,12 @@ def _conflicts(registry, plan, *, replacement=None):
         for own_month in sorted(_source_months(month) - {month}):
             adjacent = registry.get_schedule_plan(service_id, own_month)
             if adjacent is not None and adjacent.get("approved") is not None:
-                days = _days(_assignments(registry, adjacent, people, keys), own_key)
-                adjacent_days = {day for day in days if in_scope(day)}
-                own_days.update(adjacent_days)
-                before_days.update(adjacent_days)
+                previous = _assignments(registry, adjacent, people, keys)
+                # One change can only belong to one source plan. The same
+                # date and task in two adjacent approvals can be two seats.
+                updated, _ = _after_replacements(previous, remaining, people, keys)
+                own_days.update(day for day in _days(updated, own_key) if in_scope(day))
+                before_days.update(day for day in _days(previous, own_key) if in_scope(day))
         if plan.get("approved") is not None and own_days == before_days:
             continue
         peer_days = {day for days in peer_months.values() for day in days if in_scope(day)}
@@ -127,7 +143,7 @@ def _conflicts(registry, plan, *, replacement=None):
         warnings.append(
             "⚠️ Нарушится совместное служение «Вместе».\n"
             f"{link['name']} — {labels.get(service_id, service_id)}\n"
-            f"После {'замены' if replacement else 'утверждения'}: {_dates(own_days)}\n\n"
+            f"После {'замены' if replacements else 'утверждения'}: {_dates(own_days)}\n\n"
             f"{link['peer_name']} — {labels.get(peer_service, peer_service)}\n"
             f"В утверждённом графике: {_dates(peer_days)}\n\n"
             f"Даты не совпадут. График «{labels.get(peer_service, peer_service)}» "
@@ -146,20 +162,29 @@ def check_plan(registry, plan):
 
 
 def check_replacement(registry, service_id, event_date, task, old_name, substitute):
+    return check_replacements(registry, service_id, [{
+        "event_date": event_date, "task": task, "old_name": old_name, "substitute": substitute,
+    }])
+
+
+def check_replacements(registry, service_id, changes):
+    """Compare participants' actual dates only after applying the entire swap."""
     # A task before/after Sunday may belong to a schedule in an adjacent month.
-    months = sorted({(event_date + timedelta(days=offset)).strftime("%Y-%m")
-                     for offset in (-6, 0, 6)})
+    months = sorted({(change["event_date"] + timedelta(days=offset)).strftime("%Y-%m")
+                     for change in changes for offset in (-6, 0, 6)})
     watched = set().union(*(_source_months(month) for month in months))
     revisions = {month: registry.together_approval_revision(service_id, month) for month in sorted(watched)}
-    replacement = {
-        "event_date": event_date.isoformat(), "task": task, "old_name": old_name,
-        "new_name": substitute["name"], "telegram_id": substitute.get("telegram_id"),
-        "username": substitute.get("username") or "",
-    }
+    replacements = [{
+        "event_date": change["event_date"], "task": change["task"],
+        "old_name": change["old_name"], "old_key": change.get("old_key"),
+        "new_name": change["substitute"]["name"],
+        "telegram_id": change["substitute"].get("telegram_id"),
+        "username": change["substitute"].get("username") or "",
+    } for change in changes]
     warnings = []
     for month in months:
         plan = registry.get_schedule_plan(service_id, month)
         if plan is not None and plan.get("approved") is not None:
-            warnings.extend(_conflicts(registry, plan, replacement=replacement))
+            warnings.extend(_conflicts(registry, plan, replacements=replacements))
     registry.check_together_revision(service_id, revisions)
     return TogetherApproval(tuple(dict.fromkeys(warnings)), revisions)

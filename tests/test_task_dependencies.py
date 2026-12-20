@@ -719,5 +719,13 @@ class DependentHandlerTest(unittest.TestCase):
         self.assertEqual(task["requires_any"], [TEAM])
         stale = click(save)
         self.assertIn("устарел", stale.answer.await_args.args[0])
+        click(button("svc_tasks:dep:"))
+        click(button("svc_tasks:dflip:"))
+        click(button("svc_tasks:dmode:", "Желательная"))
+        click(button("svc_tasks:dsave:"))
+        tasks = {item["name"]: item for item in self.registry.plan_tasks("kitchen")}
+        self.assertFalse(tasks[DUTY].get("requires_any"))
+        self.assertEqual(tasks[TEAM]["requires_any"], [DUTY])
+        self.assertEqual(tasks[TEAM]["dependency_mode"], "preferred")
         forbidden = click("svc_tasks:open:kitchen", 501)
         self.assertIn("прав", forbidden.answer.await_args.args[0])

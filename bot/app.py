@@ -36,6 +36,7 @@ from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from apscheduler.jobstores.base import JobLookupError
 
 if __package__:
+    from . import reminder_edits
     from .assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -65,7 +66,6 @@ if __package__:
     )
     from .admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
-    from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
     from .logger import setup_loggers
     from .notifier import (
@@ -146,7 +146,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     )
     from bot.admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
-    from bot.group_send import group_message_reference
+    from bot import reminder_edits
     from bot.assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -1451,6 +1451,7 @@ async def get_group_reminder_preview(
     *,
     body: str | None = None,
     manual: bool = False,
+    saved_occurrence: tuple[date, date, date | None] | None = None,
     backup_manager: BackupManager | None = None,
 ) -> dict:
     """Готовит предпросмотр; body подменяет текст напоминания (объединение)."""
@@ -1461,7 +1462,7 @@ async def get_group_reminder_preview(
     if service is None:
         raise ValueError("Служение для напоминания не найдено.")
 
-    occurrence = group_reminder_occurrence(
+    occurrence = saved_occurrence or group_reminder_occurrence(
         datetime.now(tz), reminder, registry, service["id"],
     )
     if occurrence is None:
@@ -2511,19 +2512,18 @@ async def _process_service_reminder(
                 ttl_hours = service.get("group_reminder_ttl_hours")
             message_refs: list[tuple[int, int]] = []
 
-            def capture_message(message, chat_id: int) -> None:
-                reference = group_message_reference(message, chat_id)
-                if reference is not None:
-                    message_refs.append(reference)
-
+            route = dict(service)
+            started = datetime.now(timezone.utc)
             try:
                 await send_to_service_group(
                     lambda chat_id, text, **kwargs: send_telegram_screen(
                         bot.send_message, chat_id, text,
                         limit=TELEGRAM_TEXT_LIMIT,
                         on_message=(
-                            lambda message: capture_message(message, chat_id)
-                        ) if ttl_hours is not None else None,
+                            lambda message: reminder_edits.capture(
+                                message_refs, route, message, chat_id, kwargs.get("message_thread_id"),
+                            )
+                        ),
                         **kwargs,
                     ),
                     group_chat_id,
@@ -2565,6 +2565,10 @@ async def _process_service_reminder(
                 )
             else:
                 sent_at = datetime.now(timezone.utc)
+                reminder_edits.remember(
+                    registry, route, reminder, message_refs, event_date, event_date if range_week else None,
+                    started.astimezone(tz).date(), ttl_hours, started, debug_logger, field_values.state,
+                )
                 if ttl_hours is not None and message_refs:
                     try:
                         registry.capture_group_reminder_messages(
@@ -4398,12 +4402,21 @@ async def _run_locked(args: CliArgs) -> None:
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
 
+            async def render_saved_reminder(reminder_id, occurrence):
+                return await get_group_reminder_preview(
+                    reminder_id, credentials, shm_dir, tz, service_registry, debug_logger,
+                    saved_occurrence=occurrence, backup_manager=backup_manager,
+                )
+
             async def retry_replacement_notices():
                 from .replacement import deliver_replacement_notices
                 task = asyncio.current_task()
                 active_jobs.add(task)
                 try:
                     await deliver_replacement_notices(bot, service_registry, debug_logger)
+                    await reminder_edits.refresh(
+                        bot, service_registry, render_saved_reminder, datetime.now(tz).date(), debug_logger,
+                    )
                 except Exception:
                     debug_logger.exception("Не удалось повторить оповещения о заменах")
                 finally:
