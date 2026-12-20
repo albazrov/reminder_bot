@@ -17985,6 +17985,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             event = pending["event"]
             option = pending["chosen_option"]
             changes = option["changes"]
+            return_week = pending.get("week", {}).get("date")
             pending["step"] = "replace_assigning"
             try:
                 affected = {item["event_date"] for item in changes}
@@ -18016,6 +18017,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                 notice = ("✅ Замена назначена\n" + replacement_summary(option) if done else
                           "ℹ️ Назначения изменились или эту замену уже назначили. Проверьте график.")
+                if done and option["swap_date"] is not None:
+                    return_week = None
             except StaleTogetherConfirmation:
                 notice = "⚠️ Связанные назначения изменились. Проверьте график и выберите замену заново."
             except (ValueError, PermissionError) as exc:
@@ -18025,7 +18028,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 notice = "⚠️ Не удалось подтвердить замену. Проверьте актуальный график."
             await open_replace_dates(
                 message, actor_id, service_id, notice,
-                week=pending["week"]["date"] if "week" in pending else None,
+                week=return_week,
             )
         else:
             await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
