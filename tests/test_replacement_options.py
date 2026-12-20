@@ -213,6 +213,25 @@ class ReplacementOptionsTest(unittest.TestCase):
         self.assertEqual(self.r.list_replacements("sound", FIRST.isoformat())[0]["old_name"], "IvanOld")
         self.assertEqual(self.r.effective_assignments("sound", FIRST.isoformat(), keyed=True)[task], ["Other"])
 
+    def test_external_replacement_does_not_inherit_roster_alias(self):
+        task = self.r.list_service_tasks("sound")[0]["name"]
+        self.r.set_service_task_day(1001, "sound", task, 0)
+        for name, account in (("A", 111), ("A-old", 111), ("B", 222), ("C", 333)):
+            self.r.bind_service_member(1001, "sound", name, account, tasks=[task])
+        day = FIRST.isoformat()
+        self.approve("sound", {day: {task: ["B"]}})
+        self.r.set_replacement("sound", day, task, "B", "A-old", 999, "", "admin", 1001)
+        self.assertEqual(self.r.effective_assignments("sound", day, keyed=True)[task], ["A-old"])
+        events = [ServiceEvent("sound", FIRST, (ServiceAssignment(task, "A-old"),))]
+        option, = build_options(self.r, "sound", FIRST, task, "A-old",
+                                {"name": "C", "telegram_id": 333}, events)
+        self.assertIsNone(option["error"])
+        self.assertEqual(option["changes"][0]["old_telegram_id"], 999)
+        args = ("sound", day, task, "A-old", "C", 333, "", "admin", 1001)
+        self.assertFalse(self.r.set_replacement(*args, expect_current=True, old_telegram_id=111))
+        self.assertTrue(self.r.set_replacement(*args, expect_current=True, old_telegram_id=999))
+        self.assertEqual(self.r.effective_assignments("sound", day, keyed=True)[task], ["C"])
+
     def test_next_single_replacement_resolves_active_duty_alias_by_account(self):
         self.save("A", "B")
         self.r.bind_service_member(1001, "kitchen", "B-alt", 502, tasks=[HEAD, DUTY])

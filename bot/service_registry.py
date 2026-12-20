@@ -2763,12 +2763,19 @@ class ServiceRegistry:
         # Replay against the spelling saved in the approved plan. Only then
         # merge legacy keys, so a replacement of an alias still finds its slot.
         if aliases:
-            return {task: [aliases.get(key, key) for key in keys] for task, keys in effective.items()}
+            # Explicit replacements were resolved by Telegram ID during replay.
+            # An external volunteer's display name is not a roster alias.
+            explicit = {(r["task"], r["new_name"]) for r in replacements if r["telegram_id"]}
+            return {
+                task: [key if (task, key) in explicit else aliases.get(key, key) for key in keys]
+                for task, keys in effective.items()
+            }
         return effective
 
     def replacement_old_keys(
         self, service_id, event_date, task, old_name, *, connection=None, people=None,
         assigned=None, displayed=None, allow_unscheduled=False,
+        expected_id=NO_REPLACEMENT_PREVIEW,
     ) -> list[str]:
         """Resolve the outgoing assignment without guessing between namesakes."""
         if people is None:
@@ -2797,8 +2804,7 @@ class ServiceRegistry:
             # Reject conflicting identities instead of silently choosing one.
             linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
             if not linked and not any(p["name"] == old_name or p["key"] == old_name for p in people):
-                if old_name not in self.replacement_aliases(service_id, people, connection=connection):
-                    linked.add(old_name)  # A previous volunteer outside the roster.
+                linked.add(old_name)  # A previous volunteer outside the roster.
             if keys - linked:
                 return []
             keys = linked
@@ -2807,6 +2813,10 @@ class ServiceRegistry:
             key = aliases.get(old_name, old_name)
             if unscheduled or key in current:
                 keys.add(key)
+        if expected_id is not NO_REPLACEMENT_PREVIEW and len(keys) == 1:
+            account = saved_id or next((p["telegram_id"] for p in people if p["key"] in keys), None)
+            if account != expected_id:
+                return []
         return list(keys) if unscheduled else [key for key in current if key in keys]
 
     def replacement_assignment_errors(
@@ -5014,10 +5024,9 @@ class ServiceRegistry:
                 people = self.readiness_people(service_id, connection=connection)
                 keys = self.replacement_old_keys(
                     service_id, event_date, task, old_name, connection=connection,
-                    people=people, allow_unscheduled=True,
+                    people=people, allow_unscheduled=True, expected_id=old_telegram_id,
                 )
-                by_key = {person["key"]: person["telegram_id"] for person in people}
-                if len(keys) != 1 or by_key.get(keys[0]) != old_telegram_id:
+                if len(keys) != 1:
                     return False
             errors = self.replacement_assignment_errors(
                 service_id, event_date, task, old_name, new_name,
@@ -5101,12 +5110,11 @@ class ServiceRegistry:
                 old_keys = self.replacement_old_keys(
                     service_id, day, task, old_name, connection=connection,
                     people=people, assigned=before, displayed=displayed,
+                    expected_id=entry.get("old_telegram_id", NO_REPLACEMENT_PREVIEW),
                 )
                 if (entry.get("expected_tasks", tasks) != tasks
                         or entry.get("expected_assignments", before) != before
-                        or len(old_keys) != 1 or entry.get("old_key", old_keys[0]) != old_keys[0]
-                        or ("old_telegram_id" in entry and entry["old_telegram_id"]
-                            != by_key.get(old_keys[0], {}).get("telegram_id"))):
+                        or len(old_keys) != 1 or entry.get("old_key", old_keys[0]) != old_keys[0]):
                     raise StaleReplacementRequest("Назначения или правила изменились. Проверьте график заново.")
                 telegram_id = substitute.get("telegram_id")
                 if telegram_id is not None:
