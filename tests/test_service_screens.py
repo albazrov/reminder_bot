@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime
@@ -942,6 +943,40 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_saved_telegram_assignment_survives_summary_read_failure(self):
+        self.registry.add_service_task(1001, "sound", "Микшер")
+        self.plan(
+            {"2026-11-15": {"Микшер": []}},
+            tasks=[{"name": "Микшер", "needed": 1, "max": 1}],
+        )
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            day = await self.press(next(
+                b.callback_data for b in self.buttons(dates)
+                if b.callback_data.startswith("rdy:pdate:")
+            ))
+            slot = await self.press(next(
+                b.callback_data for b in self.buttons(day)
+                if b.callback_data.startswith("rdy:ptask:")
+            ))
+            original = schedule_plan.plan_summary
+
+            def unavailable(*args, **kwargs):
+                if self.registry.service_person("sound", 3001):
+                    raise sqlite3.OperationalError("summary unavailable")
+                return original(*args, **kwargs)
+
+            with patch.object(schedule_plan, "plan_summary", side_effect=unavailable):
+                result = await self.share_new_plan_user(slot)
+            self.assertIn("✅ Поставлен(а): Анна", self.text(result))
+            self.assertNotIn("Не удалось сохранить", self.text(result))
+            self.assertEqual(self.registry.service_person("sound", 3001)["name"], "Анна")
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["Микшер"], ["Анна"])
+
+        asyncio.run(run())
+
     def test_quick_telegram_add_rolls_back_on_write_failure_and_can_retry(self):
         self.registry.add_service_task(1001, "sound", "Микшер")
         slots = {"2026-11-15": {"Микшер": []}}
@@ -972,7 +1007,16 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"], slots)
             with self.registry._connection() as db:
                 db.execute("DROP TRIGGER reject_slots")
-            await self.share_new_plan_user(failed)
+            original = self.registry.readiness_people
+
+            def unavailable(*args, **kwargs):
+                if self.registry.service_person("sound", 3001):
+                    raise sqlite3.OperationalError("day unavailable")
+                return original(*args, **kwargs)
+
+            with patch.object(self.registry, "readiness_people", side_effect=unavailable):
+                result = await self.share_new_plan_user(failed)
+            self.assertIn("✅ Назначение сохранено", self.text(result))
             self.assertEqual(self.registry.service_person("sound", 3001)["name"], "Анна")
             plan = self.registry.get_schedule_plan("sound", "2026-11")
             self.assertEqual(plan["slots"]["2026-11-15"]["Микшер"], ["Анна"])

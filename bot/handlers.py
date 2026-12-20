@@ -8415,7 +8415,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 if action == "padd":
                     if new_member is not None:
-                        summary = schedule_plan.plan_summary(registry, plan, run)
+                        try:
+                            summary = schedule_plan.plan_summary(registry, plan, run)
+                        except sqlite3.Error:
+                            debug.exception("Назначение сохранено, сводка недоступна")
+                            return run, plan, day_index, task_index, f"✅ Поставлен(а): {person}"
                     names = {item["key"]: item["name"] for item in summary.people}
                     notes = schedule_plan.choice_notes(
                         plan, summary, person, day, task["name"]
@@ -8500,6 +8504,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 pending.get("new_members", {}).get(user.user_id, {}).get("name"),
             )
 
+        quick_saved = False
         try:
             key = person_key()
             if key is None:
@@ -8598,6 +8603,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             validate_new_people=True,
                             new_members=[new_member] if new_member is not None else (),
                         )
+                        quick_saved = True
                         pending_inputs.pop(actor_id, None)
                         names = {
                             person["key"]: person["name"]
@@ -8688,6 +8694,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         except sqlite3.Error:
+            if quick_saved:
+                debug.exception("Назначение сохранено, экран дня недоступен")
+                await _send_dialog(
+                    message, "✅ Назначение сохранено. Для просмотра откройте график заново.",
+                    reply_markup=ReplyKeyboardRemove(), parse_mode=None,
+                )
+                return
             debug.exception("Не удалось добавить пользователя в график")
             if pending.get("bulk_editor"):
                 if pending_inputs.get(actor_id) is not pending:
@@ -8741,7 +8754,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     message, actor_id, "❌ Не удалось сохранить — попробуйте позже"
                 )
             return
-        await reshow_plan_slot(message, actor_id, notice)
+        try:
+            await reshow_plan_slot(message, actor_id, notice)
+        except sqlite3.Error:
+            debug.exception("Не удалось обновить экран задачи после выбора участника")
+            await _send_dialog(
+                message, (notice or "Откройте график заново.") + "\nНе удалось обновить экран задачи.",
+                reply_markup=ReplyKeyboardRemove(), parse_mode=None,
+            )
 
     def owns_plan_screen(actor_id, owner) -> bool:
         return (
