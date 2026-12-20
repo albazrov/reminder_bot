@@ -5,7 +5,9 @@ from dataclasses import replace
 from datetime import timedelta
 from itertools import chain, combinations, product
 
-from .schedule_planner import Plan, PlanInput, _can_serve, build_plan, repair_gaps
+from .schedule_planner import (
+    Plan, PlanInput, _can_serve, build_plan, fill_preferred_duties, repair_gaps,
+)
 
 
 def assigned_days(plan: Plan, person: str) -> frozenset:
@@ -61,8 +63,14 @@ def _valid(plan: Plan, data: PlanInput) -> bool:
                        for person in plan.slots.get((slot[0], task), ())
                        if data.slot_dates.get((*slot, person), slot[0]) ==
                        data.slot_dates.get((slot[0], task, person), slot[0])}
-            if not set(people) <= allowed:
-                return False
+            for person in set(people) - allowed:
+                if data.dependency_modes.get(slot[1]) != "preferred":
+                    return False
+                day = data.slot_dates.get((*slot, person), slot[0])
+                if any(other != slot and person in names
+                       and data.slot_dates.get((*other, person), other[0]) == day
+                       for other, names in plan.slots.items()):
+                    return False
     return True
 
 
@@ -140,9 +148,11 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
                 needed=needed, slot_dates=data.slot_dates)
     # Сохраняем исходное распределение, пока оно не конфликтует с резервом
     # пары. Поток переставляет только цепочки, нужные для восстановления мест.
+    # A directly reserved preferred duty consumes the person's day too.
+    # A compatible fixed anchor is already present in the plan.
     busy = {(person, data.slot_dates.get((*slot, person), slot[0]))
             for slot, people in plan.slots.items() for person in people
-            if slot[1] not in data.dependencies}
+            if slot[1] not in data.dependencies or data.dependency_modes.get(slot[1]) == "preferred"}
     for slot, people in baseline.slots.items():
         if slot[1] in data.dependencies:
             continue
@@ -188,6 +198,8 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
     for duty, anchors in data.dependencies.items():
         for week in data.dates:
             slot = (week, duty)
+            if fixed.get(slot) and data.dependency_modes.get(duty) == "preferred":
+                continue
             candidates = {person for task in anchors for person in plan.slots.get((week, task), ())
                           if _can_serve(constrained, person, week, duty)
                           and data.slot_dates.get((week, duty, person), week) ==
@@ -196,19 +208,26 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
             plan.slots[slot] = sorted(candidates, key=lambda p: (
                 p not in preferred, data.last_duty.get(p, data.dates[0]), p,
             ))[:data.needed[duty]]
+    fill_preferred_duties(plan, constrained)
     if _anchors is None and plan.covered_required() < baseline.covered_required():
         # A pair may displace the only duty-qualified person while every primary
         # seat remains full. Ordinary gap repair cannot see that lost duty.
-        # Try reserving an eligible anchor seat as part of the primary repair.
+        # Try an eligible anchor first. For a preferred link we can also
+        # reserve the duty itself and let the flow refill the other role.
         missing = []
         for duty, anchors in sorted(data.dependencies.items()):
             for week in data.dates:
                 if len(plan.slots.get((week, duty), ())) >= data.needed[duty]:
                     continue
                 choices = []
+                fallback = []
                 for person in sorted(data.tasks):
                     if not _can_serve(constrained, person, week, duty):
                         continue
+                    if (data.dependency_modes.get(duty) == "preferred"
+                            and data.slot_dates.get((week, duty, person), week) == week
+                            and person not in reservations):
+                        fallback.append(((week, duty), person))
                     for anchor in sorted(anchors):
                         slot = (week, anchor)
                         if (not _can_serve(constrained, person, *slot)
@@ -218,8 +237,8 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
                         if person in reservations and slot not in reservation_slots[person]:
                             continue
                         choices.append((slot, person))
-                if choices:
-                    missing.append(choices)
+                if choices or fallback:
+                    missing.append(choices + fallback)
         for trial, choices in enumerate(product(*missing) if missing else ()):
             if trial >= 128:
                 break

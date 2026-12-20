@@ -18,7 +18,7 @@ from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
 from .presentation import apply_replacements, is_replaced  # noqa: F401
 from .service_registry import MaxScheduleNeedsRepublish, StaleReplacementRequest, StaleTogetherConfirmation
-from .ui import send_telegram_screen, user_link
+from .ui import plain_text, screen_text_chunks, send_telegram_screen, user_link, visible_units
 
 POLL_COLLECT = timedelta(hours=12)
 # Ответы собираются не позже чем за 12 часов до начала дня события.
@@ -472,6 +472,83 @@ async def assign_replacement(
     except Exception:  # noqa: BLE001
         logger.exception("Замена сохранена, но оповещение о ней не завершено")
         failed = ["оповещение прервано"]
+    await _finish_delivery(
+        bot, registry, service, actor_id, admin_actor_id, logger, failed, max_errors, max_messages,
+        f"Замена «{task}» {event_date:%d.%m.%Y} ({substitute['name']} вместо {old_name}) сохранена",
+    )
+    return True
+
+
+async def assign_replacement_batch(
+    bot, registry, service, changes, *, actor_id, admin_actor_id, logger, report_limit,
+    expected_together, cancel_replacement_close=None,
+) -> bool:
+    """Commit first, then announce the exchange once, including all changed dates."""
+    service_id = service["id"]
+    by_day = {}
+    individual = []
+    for change in changes:
+        day, task, old = change["event_date"], change["task"], change["old_name"]
+        substitute = change["substitute"]
+        old_id = change.get("old_telegram_id")
+        if "old_telegram_id" not in change:
+            old_id = (registry.get_responsible_contact(service_id, task, old) or {}).get("telegram_id")
+        by_day.setdefault(day, []).append(
+            f"{task}: {user_link(substitute.get('telegram_id'), substitute['name'])} "
+            f"вместо {user_link(old_id, old)}"
+        )
+        individual.append(_individual_notices(service, day, task, old, substitute, report_limit))
+    lines = ["✅ Замены в графике"]
+    for day, entries in by_day.items():
+        lines.extend(["", f"{day:%d.%m.%Y}", *entries])
+    summary = "\n".join(lines)
+    if visible_units(summary) > 4096:
+        raise ValueError("Сообщение о заменах слишком длинное. Уточните названия задач и участников.")
+    notices = []
+    if service.get("group_chat_id") and service.get("enabled", True):
+        notices.append(_notice(service_id, service["group_chat_id"], summary, "чат служения",
+                               group=True, thread_id=service.get("group_thread_id")))
+    admin_parts = screen_text_chunks(f"{service['name']}\n{plain_text(summary)}", limit=4096)
+    for recipient in report_recipients(registry, service_id, admin_actor_id):
+        notices.extend(_notice(service_id, recipient, part, "админы") for part in admin_parts)
+    max_errors, max_messages = [], []
+    try:
+        polls = registry.set_replacement_batch(
+            service_id, changes, actor_id=actor_id, expected_together=expected_together,
+            notices=notices, individual_notices=individual,
+            on_max_error=max_errors.append, on_max_queued=max_messages.append,
+        )
+    except StaleReplacementRequest:
+        return False
+    if polls is None:
+        raise ValueError(
+            "После утверждения графика прежний запрос на замену устарел и был закрыт. "
+            "Проверьте назначения и подтвердите замену заново."
+        )
+    for poll_id in polls:
+        try:
+            if cancel_replacement_close:
+                cancel_replacement_close(poll_id)
+            await stop_pending_replacement_poll(bot, registry, poll_id, logger)
+        except Exception:
+            logger.exception("Не удалось завершить опрос после замены")
+    try:
+        ids = [notice["id"] for notice in notices]
+        ids.extend(notice["id"] for group in individual for notice in group)
+        failed = await deliver_replacement_notices(bot, registry, logger, ids=ids, stop_polls=False)
+    except Exception:
+        logger.exception("Замены сохранены, но оповещение о них не завершено")
+        failed = ["оповещение прервано"]
+    await _finish_delivery(
+        bot, registry, service, actor_id, admin_actor_id, logger, failed, max_errors, max_messages,
+        f"Замены в графике «{service['name']}» сохранены",
+    )
+    return True
+
+
+async def _finish_delivery(
+    bot, registry, service, actor_id, admin_actor_id, logger, failed, max_errors, max_messages, result,
+):
     if service.get("max_chat_id"):
         try:
             if any(isinstance(exc, MaxScheduleNeedsRepublish) for exc in max_errors):
@@ -499,14 +576,12 @@ async def assign_replacement(
             ))
             await _notify(
                 bot, recipients,
-                f"⚠️ Замена «{task}» {event_date:%d.%m.%Y} ({substitute['name']} "
-                f"вместо {old_name}) сохранена, но сообщение не дошло: "
+                f"⚠️ {result}, но сообщение не дошло: "
                 f"{', '.join(failed)}. Предупредите их сами.",
                 logger,
             )
         except Exception:  # noqa: BLE001
             logger.exception("Не удалось сообщить о сбое оповещения замены")
-    return True
 
 
 def _notice(service_id, chat_id, text, label, *, group=False, thread_id=None, poll=None,
@@ -543,6 +618,13 @@ def _replacement_notices(registry, service, event_date, task, old_name, substitu
     for recipient in report_recipients(registry, service["id"], admin_actor_id):
         notices.append(_notice(service["id"], recipient,
                                f"{admin_text} ({service['name']}, {how})", "админы"))
+    notices.extend(_individual_notices(service, event_date, task, old_name, substitute, report_limit))
+    return notices
+
+
+def _individual_notices(service, event_date, task, old_name, substitute, report_limit):
+    date_text = f"{event_date:%d.%m.%Y}"
+    notices = []
     if substitute.get("telegram_id"):
         notices.append(_notice(service["id"], substitute["telegram_id"],
                                f"✅ Вы назначены: «{task}» · {service['name']} · {date_text} "
@@ -601,7 +683,10 @@ def _fresh_notice(registry, notice_id):
     role = notice.get("recipient_role") or ("group" if notice["group"] else "admin")
     if role == "report_refresh":
         return notice, service  # Rebuild from current assignments, including later changes.
-    if not registry.replacement_notice_current(notice):
+    if not registry.replacement_notice_current(notice) or any(
+        not registry.replacement_notice_current({**notice, "replacement": item})
+        for item in notice.get("batch_replacements", ())
+    ):
         raise _SkipNotice
     if role == "admin":
         if not (registry.is_super_admin(notice["chat_id"])

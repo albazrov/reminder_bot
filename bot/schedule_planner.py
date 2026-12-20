@@ -86,6 +86,8 @@ class PlanInput:
     task_difficulty: Mapping[str, int] = field(default_factory=dict)
     # У этих людей личный месячный предел; для них вес задачи не применяется.
     personal_limits: frozenset[str] = frozenset()
+    # Без явного режима действует прежнее правило назначения только внутри смены.
+    dependency_modes: Mapping[str, str] = field(default_factory=dict)
     # Результаты дорогих проверок (вход неизменяем, значения стабильны);
     # replace() даёт новому входу пустой кэш.
     _cache: dict = field(
@@ -1026,6 +1028,51 @@ def _fill_optional(plan: Plan, data: PlanInput) -> None:
             counts[task] = counts.get(task, 0) + 1
 
 
+def fill_preferred_duties(plan: Plan, data: PlanInput) -> None:
+    """Заполнить свободную обязанность после распределения основных задач."""
+    for duty, anchors in data.dependencies.items():
+        if data.dependency_modes.get(duty) != "preferred":
+            continue
+        rank = _priority(data)
+        served: dict[str, set[date]] = {}
+        duty_counts: dict[str, int] = {}
+        for (week, task), people in plan.slots.items():
+            for person in people:
+                actual = plan.slot_dates.get((week, task, person), week)
+                served.setdefault(person, set()).add(actual)
+                if task == duty:
+                    duty_counts[person] = duty_counts.get(person, 0) + 1
+        for week in sorted(set(data.dates)):
+            if plan.slots[week, duty]:
+                continue
+            team = {
+                person for anchor in anchors for person in plan.slots[week, anchor]
+                if plan.slot_dates.get((week, anchor, person), week) == week
+            }
+            candidates = [
+                person for person in data.free
+                if _can_serve(data, person, week, duty)
+                and plan.slot_dates.get((week, duty, person), week) == week
+                and (person in team or week not in served.get(person, ()))
+            ]
+            if not candidates:
+                continue
+
+            def cost(person: str) -> tuple:
+                days = served.get(person, set())
+                return (
+                    person not in team,
+                    _person_cost(data, person, days | {week}) - _person_cost(data, person, days),
+                    duty_counts.get(person, 0), data.last_duty.get(person, date.min),
+                    rank[person],
+                )
+
+            chosen = min(candidates, key=cost)
+            plan.slots[week, duty].append(chosen)
+            served.setdefault(chosen, set()).add(week)
+            duty_counts[chosen] = duty_counts.get(chosen, 0) + 1
+
+
 def _build_plan(data: PlanInput) -> Plan:
     required, optional = _seats(data)
     plan = Plan(
@@ -1208,7 +1255,7 @@ def _build_plan(data: PlanInput) -> Plan:
     # могут назначаться одному человеку, только если это разные фактические дни.
     for event_date in sorted(set(data.dates)):
         assign_week(event_date, required, required_pass=True)
-    if plan.gaps():
+    if data.dependencies or plan.gaps():
         fixed = {
             (event_date, task): frozenset({person})
             for event_date, person in duty_choices.items()
@@ -1216,11 +1263,29 @@ def _build_plan(data: PlanInput) -> Plan:
             if person in plan.slots[(event_date, task)]
         } if data.dependencies else {}
         repair_gaps(plan, data, fixed=fixed)
+        if data.dependencies:
+            duty, anchors = next(iter(data.dependencies.items()))
+            for event_date, person in duty_choices.items():
+                plan.slots[event_date, duty] = [person]
+            if data.dependency_modes.get(duty) == "preferred":
+                fill_preferred_duties(plan, data)
+                if any(not plan.slots[week, duty] for week in data.dates):
+                    # Единственного исполнителя может занимать другая задача.
+                    # Сохраняем выбранные пары и ищем цепочку перестановок.
+                    for week in data.dates:
+                        for person in plan.slots[week, duty]:
+                            for task in (duty, *anchors):
+                                if person in plan.slots[week, task]:
+                                    fixed[week, task] = frozenset({person})
+                    repair_gaps(plan, data, fixed=fixed, include_preferred=True)
         used_days.clear()
         served_weeks.clear()
         task_counts.clear()
         last = dict(data.last_served)
         for (event_date, task), people in sorted(plan.slots.items()):
+            if task in data.dependencies and event_date in duty_choices:
+                # Внутри смены нагрузку уже учитывает основная задача.
+                continue
             for person in people:
                 used_days.setdefault(person, set()).add(
                     plan.slot_dates.get((event_date, task, person), event_date)
@@ -1240,10 +1305,6 @@ def _build_plan(data: PlanInput) -> Plan:
             ))
         ]
         assign_week(event_date, optional_seats, required_pass=False)
-    if data.dependencies:
-        duty = next(iter(data.dependencies))
-        for event_date, person in duty_choices.items():
-            plan.slots[(event_date, duty)] = [person]
     for people in plan.slots.values():
         people.sort()
     return plan
@@ -1277,6 +1338,7 @@ def _person_cost(
 def repair_gaps(
     plan: Plan, data: PlanInput, *,
     fixed: Mapping[tuple[date, str], frozenset[str]] | None = None,
+    include_preferred: bool = False,
 ) -> None:
     """Дополняет обязательное покрытие перестановками по всему месяцу.
 
@@ -1300,7 +1362,10 @@ def repair_gaps(
         capacity[(start, end)] = capacity.get((start, end), 0) + amount
 
     fixed = fixed or {}
-    seats = sorted(key for key in plan.slots if key[1] not in data.dependencies)
+    seats = sorted(
+        key for key in plan.slots if key[1] not in data.dependencies
+        or (include_preferred and data.dependency_modes.get(key[1]) == "preferred")
+    )
     total = sum(plan.needed[key[1]] - len(fixed.get(key, ())) for key in seats)
     fixed_days: dict[str, set[date]] = {}
     for key, people in fixed.items():
@@ -1322,6 +1387,8 @@ def repair_gaps(
             if not _can_serve(data, person, key[0], key[1]):
                 continue
             service_day = plan.slot_dates.get((*key, person), key[0])
+            if key[1] in data.dependencies and service_day != key[0]:
+                continue
             if service_day in fixed_days.get(person, ()):
                 continue
             if service_day not in days:

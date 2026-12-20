@@ -8,7 +8,7 @@ import logging
 import re
 import secrets
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
@@ -45,7 +45,6 @@ from .commands import (
 )
 from .admin_report import notify_admins_declined, refresh_admin_reports
 from .group_send import (
-    group_message_reference,
     send_to_service_group,
     thread_kwargs,
 )
@@ -62,7 +61,9 @@ from .navigation import (
     nav_keyboard,
     replaces_nav_keyboard,
 )
+from . import dependency_editor, reminder_edits, replacement_options
 from .replacement import (
+    assign_replacement_batch,
     assign_replacement,
     finish_replacement,
     parse_change_args,
@@ -5318,11 +5319,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             f"📋 {task['name'].lower()}\n\n"
             f"Статус: {'🟢 включена' if task['enabled'] else '🔴 выключена'}.\n"
-            + (
-                "Дополнительная обязанность: ровно один человек из назначенных на "
-                + ", ".join(task["requires_any"]) + ".\n"
-                if task.get("requires_any") else "Основная задача.\n"
-            ) +
+            + dependency_editor.describe(
+                task["name"], dependency_editor.current(service_registry().list_service_tasks(service_id)),
+            ) + "\n" +
             f"Сложность для повторных назначений: {task['difficulty']} из 3.\n"
             "Выключенные задачи не читаются из графика. "
             "Для настройки напоминаний сначала включите задачу.",
@@ -5412,49 +5411,52 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if task is None:
             raise ValueError("Задача больше не существует — откройте список заново.")
         pending["step"] = "task_dependency"
-        selected = pending.setdefault("dependency_anchors", list(task.get("requires_any", [])))
-        session = pending["session_id"]
-        choices = [item for item in tasks if item["name"] != task["name"] and item["enabled"]]
-        page = pending.get("dependency_page", 0) if page is None else page
-        page = max(0, min(page, max(0, (len(choices) - 1) // 3)))
-        pending["dependency_page"] = page
-        rows = layout_buttons([
-            InlineKeyboardButton(
-                text=("✅ " if item["name"] in selected else "⬜ ") + item["name"],
-                callback_data=f"svc_tasks:danchor:{service_id}:{item['position']}:{session}",
+        state = pending["dependency"]
+        selected = state["selected"]
+        session = pending["session_id"] = secrets.token_urlsafe(9)
+
+        def button(label, action, arg=None):
+            suffix = "" if arg is None else f":{arg}"
+            return InlineKeyboardButton(
+                text=label, callback_data=f"svc_tasks:{action}:{service_id}{suffix}:{session}",
             )
+
+        choices = [item for item in tasks if item["name"] != task["name"] and item["enabled"]]
+        page = max(0, min(state["page"], max(0, (len(choices) - 1) // 3)))
+        rows = layout_buttons([
+            button(("✅ " if item["name"] in selected else "⬜ ") + item["name"],
+                   "danchor", item["position"])
             for item in choices[page * 3:(page + 1) * 3]
         ])
         if len(choices) > 3:
-            rows.append([
-                InlineKeyboardButton(
-                    text="⬅️ Стр.",
-                    callback_data=f"svc_tasks:dpage:{service_id}:{max(0, page - 1)}:{session}",
-                ),
-                InlineKeyboardButton(
-                    text="➡️ Стр.",
-                    callback_data=f"svc_tasks:dpage:{service_id}:{page + 1}:{session}",
-                ),
-            ])
-        rows += [
-            [InlineKeyboardButton(text="✅ Сохранить",
-                                  callback_data=f"svc_tasks:dsave:{service_id}:{session}")],
-            [InlineKeyboardButton(text="Убрать зависимость",
-                                  callback_data=f"svc_tasks:dclear:{service_id}:{session}")],
-            [InlineKeyboardButton(text="⬅️ К задаче",
-                                  callback_data=f"svc_tasks:dback:{service_id}:{session}")],
-        ]
+            rows.append([button("⬅️ Стр.", "dpage", max(0, page - 1)),
+                         button("➡️ Стр.", "dpage", page + 1)])
+        rows.append([button("Сделать основной" if state["as_duty"] else "Сделать зависимой", "dflip")])
+        rows.extend([[button(("✅ " if state["mode"] == value else "⬜ ") + label, "dmode", value)]
+                     for value, label in dependency_editor.MODES.items()])
+        rows.append([button("✅ Сохранить", "dsave")])
+        before = state["before"]
+        if before and (task["name"] == before[0] or task["name"] in before[1]):
+            rows.append([button("Убрать зависимость", "dclear")])
+        rows.append([button("⬅️ К задаче", "dback")])
+        prompt = ("Выберите одну или несколько основных задач."
+                  if state["as_duty"] else "Какая задача зависит от этой основной задачи?")
+        lines = [f"🔗 {task['name']} › Связь", prompt]
+        if before:
+            lines.append(f"Сейчас «{before[0]}» зависит от " + ", ".join(before[1]) + ".")
+        proposed = dependency_editor.proposal(state)
+        if proposed:
+            duty, anchors = proposed
+            lines.append(f"После сохранения «{duty}» зависит от " + ", ".join(anchors) + ".")
+        lines.extend(["", "Желательная — бот предпочитает участника смены, но может назначить другого.",
+                      "Обязательная — только участник смены. Для обеих нужен допуск."])
+        if state["mode"] is None:
+            lines.append("Пока действует прежнее правило. Выберите режим для перехода.")
+        lines.append("После сохранения проверьте график и утвердите изменения. "
+                     "Уже утверждённые назначения автоматически не меняются.")
         await _send_dialog(
-            message,
-            f"📋 {task['name']} › Обязанность внутри смены\n\n"
-            "Выберите основные задачи. Ответственным будет ровно один "
-            "допущенный человек, назначенный на любую из выбранных задач "
-            "в это воскресенье. Например: «старший» или «в смене».\n"
-            "Одна дополнительная обязанность на служение. После сохранения "
-            "пересчитайте черновик; утверждённый график автоматически не меняется.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-            _dialog_keep_rows=True,
-            _dialog_keyboard_limit=sum(len(row) for row in rows),
+            message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_keep_rows=True, _dialog_keyboard_limit=sum(len(row) for row in rows),
             parse_mode=None,
         )
 
@@ -7870,6 +7872,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             raise ValueError(f"Укажите номера от 1 до {count}.")
         return list(dict.fromkeys(indexes))
 
+    def bulk_busy_people(plan, day, task):
+        # A weekly bundle alone does not permit a second assignment in this
+        # editor. A duty and its anchor, however, may share one participant.
+        return set(schedule_plan.busy_on(plan, day, task)) | set(
+            schedule_plan.slot_people(plan, day, task)
+        )
+
     async def show_plan_bulk_editor(
         message: Message, actor_id: int, service: dict, run: dict, plan: dict,
         day_index: int, task_index: int | None, *, pending: dict | None = None,
@@ -8024,12 +8033,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             free, quiet, rest = schedule_plan.candidates(
                 staged, summary, day, task_name
             )
-            already_in_week = {
-                person for person, _ in _day_participants(staged, day)
-            }
+            busy = bulk_busy_people(staged, day, task_name)
             candidates = [
                 person for person in (*free, *quiet, *rest)
-                if person not in already_in_week
+                if person not in busy
                 and (
                     not pending.get("quick")
                     or any(
@@ -8052,9 +8059,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "заново."
                     )
             pending["candidate_keys"] = candidates
+            assigned = {person for person, _ in _day_participants(staged, day)}
             lines = [
                 f"➕ {date.fromisoformat(day):%d.%m} · «{task_name}»",
-                "Участники, которые не назначены на этот день:",
+                ("Выберите участника для этой задачи."
+                 if assigned.intersection(candidates)
+                 else "Участники, которые не назначены на этот день:"),
             ]
             lines.extend(
                 f"{index}. {names.get(person, person)}"
@@ -8320,8 +8330,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> tuple:
         """Правка задачи даты (padd / prem / pclear) на свежем графике под
         блокировкой; → (опрос, график, № даты, № задачи, пояснение).
-        new_member — добавить человека в состав (→ его ключ) под той же
-        блокировкой, только если место в задаче есть."""
+        new_member — данные новой привязки для записи вместе с назначением."""
         registry = service_registry()
         day_index, task_index = pending["day_index"], pending["task_index"]
         notice = None
@@ -8349,6 +8358,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             people = slots.setdefault(day, {}).setdefault(task["name"], [])
             changed = False
             if new_member is not None:
+                if task.get("dependency_mode") == "required":
+                    raise ValueError("Выберите ответственного из участников смены.")
                 limit = task["max"] or task["needed"]
                 if limit > 1 and len(people) >= limit:
                     raise ValueError(
@@ -8358,7 +8369,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     schedule_plan.plan_summary, registry, plan, run
                 )
                 require_plan_editor(actor_id, pending, token)
-                person = new_member()
+                latest = registry.get_schedule_plan(service_id, key)
+                if not latest or schedule_plan.revision(latest) != pending["revision"]:
+                    raise ValueError("График изменился — откройте его заново.")
+                person = new_member["name"]
             if action == "pclear":
                 changed = bool(people)
                 people.clear()
@@ -8389,21 +8403,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 else:
                     people.append(person)
                     changed = True
-                    if new_member is not None:
-                        # Не отдаём управление между привязкой и сохранением:
-                        # отмена не должна оставить участника без назначения.
-                        summary = schedule_plan.plan_summary(registry, plan, run)
-                    else:
+                    if new_member is None:
                         summary = await asyncio.to_thread(
                             schedule_plan.plan_summary, registry, plan, run
                         )
-                    require_plan_editor(actor_id, pending, token)
-                    names = {
-                        item["key"]: item["name"] for item in summary.people
-                    }
-                    plan_view = {**plan, "slots": slots}
+                        require_plan_editor(actor_id, pending, token)
+            if changed:
+                plan = registry.set_schedule_slots(
+                    actor_id, service_id, key, slots,
+                    new_members=[new_member] if new_member is not None else (),
+                )
+                if action == "padd":
+                    if new_member is not None:
+                        try:
+                            summary = schedule_plan.plan_summary(registry, plan, run)
+                        except sqlite3.Error:
+                            debug.exception("Назначение сохранено, сводка недоступна")
+                            return run, plan, day_index, task_index, f"✅ Поставлен(а): {person}"
+                    names = {item["key"]: item["name"] for item in summary.people}
                     notes = schedule_plan.choice_notes(
-                        plan_view, summary, person, day, task["name"]
+                        plan, summary, person, day, task["name"]
                     )
                     notice = "\n".join(
                         [f"✅ Поставлен(а): {names.get(person, person)}"
@@ -8411,20 +8430,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             if replaced else "")]
                         + notes
                     )
-            if changed:
-                plan = registry.set_schedule_slots(
-                    actor_id, service_id, key, slots
-                )
         return run, plan, day_index, task_index, notice
 
     async def reshow_plan_slot(
         message: Message, actor_id: int, notice: str | None = None,
     ) -> None:
         """Вернуться к экрану задачи даты после выбора в Telegram."""
-        pending = pending_inputs.get(actor_id) or {}
+        pending = pending_inputs.get(actor_id)
+        if not pending or "service_id" not in pending or "month" not in pending:
+            return
+        screen = (nav_state.get(actor_id) or {}).get("screen")
         registry = service_registry()
         service = registry.get_service(pending.get("service_id", ""))
         run, plan = await load_plan(pending["service_id"], pending["month"])
+        if (pending_inputs.get(actor_id) is not pending
+                or (nav_state.get(actor_id) or {}).get("screen") != screen):
+            return
         task = next(
             (item for item in (plan or {}).get("tasks", [])
              if item["name"] == pending.get("task")),
@@ -8448,6 +8469,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def on_plan_user_shared(message: Message, share: tuple) -> None:
         """«➕ Другой человек из Telegram»: в состав на задачу и в дату."""
         actor_id = message.from_user.id
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+
+        def owns_screen():
+            return (nav_state.get(actor_id) or {}).get("screen") == screen
+
         pending = pending_inputs.get(actor_id)
         if (
             pending is None
@@ -8486,9 +8512,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     for person in registry.readiness_people(service_id)
                     if person["telegram_id"] == user.user_id
                 ),
-                None,
+                pending.get("new_members", {}).get(user.user_id, {}).get("name"),
             )
 
+        quick_saved = False
         try:
             key = person_key()
             if key is None:
@@ -8505,7 +8532,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 } | {
                     member["name"]
                     for member in registry.list_service_members(service_id)
-                }
+                } | {member["name"] for member in pending.get("new_members", {}).values()}
                 name = name[:60]
                 if name in taken:
                     unique = (
@@ -8519,19 +8546,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                     name = unique
 
-            def add_member() -> str:
-                # В состав — под блокировкой графика, когда место проверено.
-                registry.bind_service_member(
-                    actor_id, service_id, name, user.user_id, username,
-                    tasks=[pending["task"]], from_readiness=True,
-                )
-                added = person_key()
-                if added is None:
-                    raise ValueError(
-                        "Не удалось добавить пользователя в состав — "
-                        "попробуйте через «👥 Ответственные»."
-                    )
-                return added
+            new_member = {
+                "name": name, "telegram_id": user.user_id, "username": username,
+                "day": pending["day"], "task": pending["task"],
+            } if key is None else None
 
             if pending.get("bulk_editor"):
                 async with readiness.service_lock(service_id):
@@ -8560,18 +8578,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError(
                             "Сначала выберите задачу для добавления."
                         )
-                    key = person_key()
-                    if key is None:
-                        key = add_member()
                     day = pending["day"]
-                    working = pending["working_slots"]
-                    if any(
-                        key in people
-                        for people in working.get(day, {}).values()
-                    ):
-                        raise ValueError(
-                            "Этот участник уже назначен на выбранную неделю."
-                        )
+                    working = copy_plan_slots(pending["working_slots"])
                     task = next(
                         (item for item in plan["tasks"]
                          if item["name"] == pending["task"]),
@@ -8581,13 +8589,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError(
                             "Задача больше не найдена — откройте график заново."
                         )
-                    if key in schedule_plan.busy_on(
-                        {**plan, "slots": working}, day, task["name"],
-                        readiness.week_bundles(registry, service_id),
+                    if person_key() != key:
+                        raise ValueError("Состав изменился — выберите участника заново.")
+                    if task.get("requires_any") and working.get(day, {}).get(task["name"]):
+                        raise ValueError("Ответственный уже назначен. Сначала уберите его с задачи.")
+                    if task.get("dependency_mode") == "required" and not any(
+                        key in working.get(day, {}).get(anchor, ()) for anchor in task["requires_any"]
                     ):
+                        raise ValueError("Выберите ответственного из участников смены.")
+                    if key in bulk_busy_people({**plan, "slots": working}, day, task["name"]):
                         raise ValueError(
-                            "В этот день участник уже занят на другой задаче."
+                            "Этот участник уже назначен на выбранную неделю."
                         )
+                    if new_member is not None:
+                        key = new_member["name"]
+                    elif task.get("requires_any") and key not in pending.get("candidate_keys", []):
+                        raise ValueError("Выберите участника с допуском к этой задаче.")
                     working.setdefault(day, {}).setdefault(
                         task["name"], []
                     ).append(key)
@@ -8595,7 +8612,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, pending["month"], working,
                             validate_new_people=True,
+                            new_members=[new_member] if new_member is not None else (),
                         )
+                        quick_saved = True
                         pending_inputs.pop(actor_id, None)
                         names = {
                             person["key"]: person["name"]
@@ -8606,6 +8625,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             plan["dates"].index(day), names,
                         )
                         return
+                    pending["working_slots"] = working
+                    if new_member is not None:
+                        pending.setdefault("new_members", {})[user.user_id] = new_member
                     pending["stage"] = "add"
                     pending["step"] = "plan_add_numbers"
                     pending["selected"] = []
@@ -8626,7 +8648,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             run, plan, _, _, notice = await change_slot(
                 actor_id, service_id, pending["month"], pending, "padd", key,
                 token,
-                new_member=add_member if key is None else None,
+                new_member=new_member,
             )
         except PlanEditorStale:
             await message.answer(
@@ -8683,6 +8705,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             return
         except sqlite3.Error:
+            if quick_saved:
+                debug.exception("Назначение сохранено, экран дня недоступен")
+                if not owns_screen():
+                    return
+                await _send_dialog(
+                    message, "✅ Назначение сохранено. Для просмотра откройте график заново.",
+                    reply_markup=ReplyKeyboardRemove(), parse_mode=None, _dialog_guard=owns_screen,
+                )
+                return
             debug.exception("Не удалось добавить пользователя в график")
             if pending.get("bulk_editor"):
                 if pending_inputs.get(actor_id) is not pending:
@@ -8736,7 +8767,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     message, actor_id, "❌ Не удалось сохранить — попробуйте позже"
                 )
             return
-        await reshow_plan_slot(message, actor_id, notice)
+        try:
+            await reshow_plan_slot(message, actor_id, notice)
+        except sqlite3.Error:
+            debug.exception("Не удалось обновить экран задачи после выбора участника")
+            if not owns_screen():
+                return
+            await _send_dialog(
+                message, (notice or "Откройте график заново.") + "\nНе удалось обновить экран задачи.",
+                reply_markup=ReplyKeyboardRemove(), parse_mode=None, _dialog_guard=owns_screen,
+            )
 
     def owns_plan_screen(actor_id, owner) -> bool:
         return (
@@ -9153,6 +9193,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         task_people[:] = [
                             person for person in task_people if person not in selected
                         ]
+                    pending["new_members"] = {
+                        uid: member for uid, member in pending.get("new_members", {}).items()
+                        if member["name"] not in selected
+                    }
                     pending["stage"] = "task"
                     pending["selected"] = []
                     pending["selected_keys"] = []
@@ -9266,6 +9310,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, key, pending["working_slots"],
                             validate_new_people=True,
+                            new_members=list(pending.get("new_members", {}).values()),
                         )
                     else:
                         plan = fresh_plan
@@ -11626,47 +11671,30 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
                 await _answer_callback(callback)
                 return
-            if action in {"dep", "danchor", "dpage", "dsave", "dclear", "dback"}:
-                if len(parts) != (5 if action in {"danchor", "dpage"} else 4):
+            if action in {"dep", "danchor", "dpage", "dmode", "dflip", "dsave", "dclear", "dback"}:
+                if len(parts) != (5 if action in {"danchor", "dpage", "dmode"} else 4):
                     raise ValueError("Некорректная кнопка — откройте задачу заново.")
                 expected = "task_card" if action == "dep" else "task_dependency"
                 if pending.get("step") != expected:
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
-                task = next(
-                    (item for item in registry.list_service_tasks(service_id)
-                     if item["position"] == pending.get("task_position")), None,
-                )
+                tasks = registry.list_service_tasks(service_id)
+                task = next((item for item in tasks if item["position"] == pending.get("task_position")), None)
                 if task is None:
                     raise ValueError("Задача больше не существует.")
                 if action == "dep":
-                    pending.pop("dependency_anchors", None)
-                    pending.pop("dependency_page", None)
-                elif action == "dpage":
-                    pending["dependency_page"] = int(parts[3])
-                elif action == "danchor":
-                    anchor = next(
-                        (item for item in registry.list_service_tasks(service_id)
-                         if str(item["position"]) == parts[3] and item["enabled"]),
-                        None,
-                    )
-                    if anchor is None or anchor["name"] == task["name"]:
-                        raise ValueError("Выберите основную задачу из списка.")
-                    selected = pending["dependency_anchors"]
-                    if anchor["name"] in selected:
-                        selected.remove(anchor["name"])
-                    else:
-                        selected.append(anchor["name"])
-                elif action in {"dsave", "dclear"}:
-                    selected = pending["dependency_anchors"] if action == "dsave" else []
-                    if action == "dsave" and not selected:
-                        raise ValueError("Выберите хотя бы одну основную задачу.")
-                    registry.set_task_dependency(actor_id, service_id, task["name"], selected)
+                    pending["dependency"] = dependency_editor.start(task["name"], tasks)
+                elif action != "dback":
+                    state = pending["dependency"]
+                    if task["name"] != state["name"]:
+                        raise ValueError("Задача изменилась. Откройте настройки заново.")
+                    dependency_editor.apply(state, action, parts[3], tasks)
+                    if action in {"dsave", "dclear"}:
+                        dependency_editor.save(registry, actor_id, service_id, state, action == "dclear")
                 if action in {"dsave", "dclear", "dback"}:
-                    task = next(
-                        item for item in registry.list_service_tasks(service_id)
-                        if item["name"] == task["name"]
-                    )
+                    task = next(item for item in registry.list_service_tasks(service_id)
+                                if item["name"] == task["name"])
+                    pending["session_id"] = secrets.token_urlsafe(9)
                     await show_service_task_card(callback.message, actor_id, service_id, task)
                 else:
                     await show_task_dependency(callback.message, actor_id, service_id)
@@ -12734,23 +12762,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             debug.exception("Не удалось поставить ручное напоминание MAX в очередь")
                         max_status = "MAX: в очереди." if max_queued else "⚠️ MAX: не добавлено в очередь."
                     if service.get("group_chat_id"):
+                        route = reminder_edits.delivery_route(registry, service)
+                        started = datetime.now(timezone.utc)
                         await send_to_service_group(
                             lambda chat_id, text, **kwargs: send_telegram_screen(
                                 context.bot.send_message, chat_id, text,
                                 limit=TELEGRAM_TEXT_LIMIT,
                                 on_message=(
-                                    lambda message: (
-                                        message_refs.append(reference)
-                                        if (reference := group_message_reference(
-                                            message, chat_id
-                                        )) is not None
-                                        else None
+                                    lambda message: reminder_edits.capture(
+                                        message_refs, route, message, chat_id, kwargs.get("message_thread_id"),
                                     )
-                                ) if ttl_hours is not None else None,
+                                ),
                                 **kwargs,
                             ),
                             service["group_chat_id"], prepared["text"], service,
                             registry=registry, logger=debug,
+                        )
+                        reminder_edits.remember(
+                            registry, route, reminder, message_refs, prepared["event_date"],
+                            prepared.get("source_sunday"), started.astimezone(context.timezone).date(),
+                            ttl_hours, started, debug, prepared.get("assignment_state"),
                         )
                 except Exception:  # noqa: BLE001
                     if ttl_hours is not None and message_refs:
@@ -17444,6 +17475,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
+    def replacement_approvals(registry, service_id, events):
+        months = {f"{event.event_date + timedelta(days=n):%Y-%m}" for event in events for n in (-6, 0, 6)}
+        return {month: (registry.get_schedule_plan(service_id, month) or {}).get("approved_at")
+                for month in months}
+
     async def open_replace_dates(
         message: Message, actor_id: int, service_id: str, notice: str = "",
         week: date | None = None,
@@ -17474,6 +17510,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 and month_start <= event.event_date <= replace_window_end()
             ]
             range_cache = {}
+            approvals = replacement_approvals(registry, service_id, events)
             weeks = replace_weeks(events, service_id, range_cache)
             month_weeks = replace_weeks(month_events, service_id, range_cache)
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -17486,6 +17523,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "session_id": secrets.token_urlsafe(9),
             "step": "replace_date",
             "events": events or [],
+            "approvals": approvals if events else {},
             "weeks": weeks,
             "month_weeks": month_weeks,
             "label": service_label(service),
@@ -17501,10 +17539,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         title = f"🔁 {pending['label']} › График › Замены"
         if events is None:
-            text = f"{title}\n⚠️ Не удалось загрузить график. Попробуйте позже."
+            text = f"{title}\n{notice}\n⚠️ Не удалось загрузить график. Попробуйте позже."
         elif not pending["weeks"]:
             text = (
-                f"{title}\n⚪ В этом и следующем месяце назначений в графике "
+                f"{title}\n{notice}\n⚪ В этом и следующем месяце назначений в графике "
                 "нет."
             )
         else:
@@ -17632,40 +17670,121 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         await send_replace_screen(message, text, rows, paged=len(rows) > 10)
 
-    async def show_replace_confirm(message: Message, pending: dict) -> None:
-        pending["step"] = "replace_confirm"
-        substitute = pending["substitute"]
-        together = together_approval.check_replacement(
-            service_registry(), pending["service_id"], pending["event"].event_date,
-            pending["task"], pending["old_name"], substitute,
+    def replacement_summary(option, *, usernames=False):
+        changes = option["changes"]
+        lines = []
+        for day in dict.fromkeys(item["event_date"] for item in changes):
+            if len(changes) > 1 or not usernames:
+                lines.append(f"📅 {day:%d.%m.%Y}")
+            day_changes = [c for c in changes if c["event_date"] == day]
+            for change in day_changes:
+                person = change["substitute"]
+                label = person_label(person["name"], person.get("username")) if usernames else person["name"]
+                lines.append(f"{change['task']}: {label} вместо {change['old_name']}")
+            duty = option["duty"]
+            if duty and all(c["task"] != duty for c in day_changes):
+                old = option["duty_before"].get(day) or "не назначен"
+                lines.append(f"{duty}: {old} (без изменений)")
+        return "\n".join(lines)
+
+    def needs_batch(option):
+        first = option["changes"][0]
+        return len(option["changes"]) > 1 or option["duty"] is not None or any(
+            t["name"] == first["task"] and t.get("requires_any")
+            for t in first["expected_tasks"]
         )
-        pending["together_warnings"] = together.warnings
-        pending["confirm_no"] = pending.get("confirm_no", 0) + 1
-        rows = [[
-            replace_button("⚠️ Назначить с расхождением" if together.warnings else "✅ Назначить",
-                           pending, "confirm", pending["confirm_no"]),
-        ]]
+
+    async def show_replace_confirm(message: Message, pending: dict, *, group=None, choice=None) -> None:
+        registry = service_registry()
+        pending["session_id"] = secrets.token_urlsafe(9)
+        pending["step"] = "replace_options"
+        if group is None:
+            try:
+                pending["options"] = replacement_options.build_options(
+                    registry, pending["service_id"], pending["event"].event_date, pending["task"],
+                    pending["old_name"], pending["substitute"], pending["events"],
+                )
+            except (ValueError, sqlite3.Error, StaleTogetherConfirmation):
+                debug.exception("Не удалось проверить варианты замены")
+                pending["options"] = []
+        options = pending["options"]
+        if not options:
+            await send_replace_screen(message, replace_path(pending) +
+                "\n⚠️ Не удалось проверить назначения. Откройте свежий график.",
+                [[replace_button("⬅️ К датам", pending, "dates")]])
+            return
+        groups = list(dict.fromkeys(item["swap_date"] for item in options))
+        heading = replace_path(pending) + "\n\n"
         back = replace_button("⬅️ Назад", pending, "candidates")
-        if together.warnings:
+        if group is None and len(groups) > 1:
+            rows = []
+            for index, day in enumerate(groups):
+                label = (f"🔄 Обменять даты {pending['event'].event_date:%d.%m} и {day:%d.%m}" if day
+                         else f"Заменить только {pending['event'].event_date:%d.%m}")
+                rows.append([replace_button(label, pending, "swap", index)])
+            rows.append([back])
+            await send_replace_screen(
+                message, heading + replacement_summary(options[0]) +
+                f"\n\n{pending['substitute']['name']} уже выполняет эту задачу в другие дни. "
+                "Выберите разовую замену или обмен датами.", rows, paged=len(rows) > 6,
+            )
+            return
+        group = group if group is not None else 0
+        pending["option_group"] = group
+        variants = [item for item in options if item["swap_date"] == groups[group]]
+        if len(groups) > 1:
+            back = replace_button("⬅️ Назад", pending, "swaps")
+        if choice is None and len(variants) > 1:
+            base = variants[0]
+            text = heading + replacement_summary(base) + f"\n\nЧто сделать с задачей «{base['duty']}»?"
+            rows = []
+            for index, item in enumerate(variants):
+                label = ("🔄 Обменять даты связанной задачи" if item["swap_date"] else "Заменить тоже"
+                         ) if item["duty_changed"] else "Оставить как есть"
+                if item["error"]:
+                    text += f"\n\n⚠️ «{label}» недоступно. {item['error']}"
+                else:
+                    rows.append([replace_button(label, pending, "duty", index)])
+            await send_replace_screen(message, text, rows + [[back]])
+            return
+        if len(variants) > 1:
+            back = replace_button("⬅️ Назад", pending, "swap", group)
+        option = variants[choice or 0]
+        if option["error"]:
+            await send_replace_screen(message, heading + replacement_summary(option)
+                                      + "\n\n⚠️ " + option["error"], [[back], replace_bottom(pending)])
+            return
+        changes = option["changes"]
+        try:
+            together = together_approval.check_replacements(registry, pending["service_id"], changes)
+        except (ValueError, sqlite3.Error):
+            await send_replace_screen(message, heading + "⚠️ Не удалось проверить назначения. Обновите график.",
+                                      [[replace_button("⬅️ К датам", pending, "dates")]])
+            return
+        pending["step"] = "replace_confirm"
+        pending["chosen_option"] = option
+        pending["option_approval"] = together
+        pending["confirm_no"] = pending.get("confirm_no", 0) + 1
+        label = "✅ Назначить" if len(changes) == 1 else "✅ Подтвердить изменения"
+        rows = [[replace_button("⚠️ Назначить с расхождением" if together.warnings else label,
+                                pending, "confirm", pending["confirm_no"])]]
+        if together.warnings or len(changes) > 1:
             rows.append([back])
         else:
             rows[0].append(back)
         rows.append(replace_bottom(pending))
-        await send_replace_screen(
-            message,
-            f"{replace_path(pending)}\n\n"
-            f"{replace_month_text(pending)}\n\n"
-            f"Подтвердите замену\n"
-            f"🗓 {selected_replace_period(pending)} · "
-            f"«{pending['task']}»\n"
-            f"{pending['old_name']} → "
-            f"{person_label(substitute['name'], substitute.get('username'))}"
-            "\n\n"
-            "ℹ️ Замена действует только на эту дату и главнее графика. Чат "
-            "служения, админы и заменяющий получат сообщение."
-            + ("\n\n" + "\n\n".join(together.warnings) if together.warnings else ""),
-            rows,
-        )
+        if len(changes) == 1:
+            heading += replace_month_text(pending) + "\n\nПодтвердите замену\n"
+            heading += f"🗓 {selected_replace_period(pending)}\n"
+        else:
+            heading += "Проверьте назначения\n"
+        text = heading + replacement_summary(option, usernames=True)
+        if len(changes) == 1:
+            text += "\n\nℹ️ Замена действует только на эту дату и главнее графика."
+        else:
+            text += "\n\nℹ️ Изменения будут сохранены вместе."
+        text += " Чат служения, админы и заменяющие получат сообщение."
+        await send_replace_screen(message, "\n\n".join([text, *option["warnings"], *together.warnings]), rows)
 
     async def ask_replace_telegram_user(message: Message, actor_id: int, pending: dict) -> None:
         pending["step"] = "await_user"
@@ -17833,7 +17952,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             pending["old_name"] = name
             await show_replace_candidates(message, actor_id, pending)
-        elif action == "candidates" and step == "replace_confirm" and selected:
+        elif action in {"swap", "swaps", "duty"} and step in {"replace_options", "replace_confirm"} and selected:
+            options = pending.get("options", [])
+            groups = list(dict.fromkeys(item["swap_date"] for item in options))
+            group = pending.get("option_group", 0)
+            if action == "swaps":
+                await show_replace_confirm(message, pending)
+            elif action == "swap" and arg.isdecimal() and int(arg) < len(groups):
+                await show_replace_confirm(message, pending, group=int(arg))
+            elif (action == "duty" and arg.isdecimal() and group < len(groups)
+                  and int(arg) < sum(item["swap_date"] == groups[group] for item in options)):
+                await show_replace_confirm(message, pending, group=group, choice=int(arg))
+            else:
+                await _answer_callback(callback, "⚠️ Выбор устарел.")
+                return
+        elif action == "candidates" and step in {"replace_confirm", "replace_options"} and selected:
             await show_replace_candidates(message, actor_id, pending)
         elif action == "pick" and step == "replace_candidate" and selected:
             candidate = pick(pending.get("candidates", []), arg)
@@ -17850,37 +17983,46 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             substitute = pending["substitute"]
             event = pending["event"]
-            together = together_approval.check_replacement(
-                registry, service_id, event.event_date, pending["task"],
-                pending["old_name"], substitute,
-            )
-            if together.warnings != pending.get("together_warnings"):
-                await show_replace_confirm(message, pending)
-                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
-                return
-            # Повторное нажатие во время назначения не дублирует замену.
+            option = pending["chosen_option"]
+            changes = option["changes"]
             pending["step"] = "replace_assigning"
             try:
-                done = await admin_assign_replacement(
-                    actor_id, service_id, event.event_date, pending["task"],
-                    pending["old_name"], substitute,
-                    expected_together=together.revisions,
+                affected = {item["event_date"] for item in changes}
+                stamps = replacement_approvals(
+                    registry, service_id, [e for e in pending["events"] if e.event_date in affected],
                 )
+                if any(pending["approvals"].get(month) != value for month, value in stamps.items()):
+                    raise StaleTogetherConfirmation("График изменился.")
+                together = together_approval.check_replacements(registry, service_id, changes)
+                if any(c["event_date"] < datetime.now(context.timezone).date() for c in changes):
+                    raise StaleTogetherConfirmation("Назначения изменились.")
+                if together.warnings != pending["option_approval"].warnings:
+                    await show_replace_confirm(message, pending)
+                    await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
+                    return
+                if needs_batch(option) and together != pending["option_approval"]:
+                    raise StaleTogetherConfirmation("Назначения изменились.")
+                if needs_batch(option):
+                    done = await assign_replacement_batch(
+                        context.bot, registry, registry.get_service(service_id), changes,
+                        actor_id=actor_id, admin_actor_id=context.admin_id, logger=debug,
+                        report_limit=TELEGRAM_TEXT_LIMIT, expected_together=together.revisions,
+                        cancel_replacement_close=getattr(context, "cancel_replacement_close", None),
+                    )
+                else:
+                    done = await admin_assign_replacement(
+                        actor_id, service_id, event.event_date, pending["task"],
+                        pending["old_name"], substitute, expected_together=together.revisions,
+                    )
+                notice = ("✅ Замена назначена\n" + replacement_summary(option) if done else
+                          "ℹ️ Назначения изменились или эту замену уже назначили. Проверьте график.")
             except StaleTogetherConfirmation:
-                await show_replace_confirm(message, pending)
-                await _answer_callback(callback, "Связанные назначения изменились. Проверьте подтверждение.")
-                return
+                notice = "⚠️ Связанные назначения изменились. Проверьте график и выберите замену заново."
+            except (ValueError, PermissionError) as exc:
+                notice = f"⚠️ Замена не выполнена. {exc}"
             except Exception:  # noqa: BLE001
                 debug.exception("Не удалось назначить замену с экрана")
-                pending["step"] = "replace_confirm"
-                await _answer_callback(callback, "❌ Не удалось назначить замену.")
-                return
-            notice = (
-                f"✅ Замена назначена: «{pending['task']}» "
-                f"{event.event_date:%d.%m} — {substitute['name']} вместо "
-                f"{pending['old_name']}."
-                if done else "ℹ️ Эту замену уже назначили."
-            )
+                notice = "⚠️ Не удалось подтвердить замену. Проверьте актуальный график."
             await open_replace_dates(
                 message, actor_id, service_id, notice,
                 week=pending["week"]["date"] if "week" in pending else None,
@@ -18795,11 +18937,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 task = pending.get("task")
                                 if task not in {item["name"] for item in plan["tasks"]}:
                                     raise ValueError("Задача больше не найдена.")
-                                if any(
-                                    person in task_people
-                                    for person in chosen
-                                    for task_people in slots.get(day, {}).values()
-                                ):
+                                if bulk_busy_people(plan, day, task).intersection(chosen):
                                     raise ValueError("Участник уже назначен на этот день.")
                                 slots.setdefault(day, {}).setdefault(task, []).extend(chosen)
                             plan = registry.set_schedule_slots(

@@ -700,6 +700,56 @@ class DirectChangeTest(HandlersTest):
         await self._handler("on_replace_action")(callback)
         return callback.message
 
+    def test_exchange_main_and_related_assignment_in_one_confirmation(self):
+        from bot import schedule_plan
+
+        first = self.day + timedelta(days=(6 - self.day.weekday()) % 7)
+        second = first + timedelta(days=7)
+        linked = "сборка"
+        main = "звук"
+        self.registry.set_task_dependency(SUPER, "sound", linked, [main], mode="preferred")
+        self.registry.set_responsible_contact(SUPER, "sound", linked, "Вера", 6021)
+        self.events.clear()
+        for month in {first.strftime("%Y-%m"), second.strftime("%Y-%m")}:
+            slots = {day.isoformat(): {main: [a], linked: [b]}
+                     for day, a, b in ((first, "Алексей", "Вера"), (second, "Борис", "Борис"))
+                     if day.strftime("%Y-%m") == month}
+            self.registry.save_schedule_draft(
+                "sound", month, run_id=None, dates=list(slots), tasks=self.registry.plan_tasks("sound"),
+                slots=slots, last_served={},
+            )
+            warnings = self.registry.task_assignment_warnings("sound", slots, complete=True, month=month)
+            plan = self.registry.approve_schedule_plan(
+                SUPER, "sound", month, slots, chat_id=None, message_id=None,
+                acknowledged_warnings=warnings,
+            )
+            self.events.extend(schedule_plan.plan_events(plan, self.registry.readiness_people("sound")))
+
+        async def run():
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            week = await self._press(card.message, f"🗓 {first:%d.%m}")
+            candidates = await self._press(week, "звук ·")
+            choice = await self._press(candidates, "Борис")
+            dates = await self._press(choice, "Обменять даты")
+            self.assertIn("Вера", dates.answer.await_args.args[0])
+            keep = await self._press(dates, "Оставить как есть")
+            self.assertIn("Вера (без изменений)", keep.answer.await_args.args[0])
+            dates = await self._press(keep, "Назад")
+            confirm = await self._press(dates, "Обменять даты связанной задачи")
+            self.assertEqual(confirm.answer.await_args.args[0].count("вместо"), 4)
+            self.assertFalse(self.registry.list_replacements("sound", first.isoformat()))
+            result = await self._press(confirm, "Подтвердить изменения")
+            self.assertIn("✅ Замена назначена", result.answer.await_args.args[0])
+            await self._press(confirm, "Подтвердить изменения")
+            for day, a, b in [(first, "Борис", "Борис"), (second, "Алексей", "Вера")]:
+                self.assertEqual(self.registry.effective_assignments("sound", day.isoformat()),
+                                 {main: [a], linked: [b]})
+            self.assertEqual(len(self.sent_to(-1005)), 1)
+            self.assertEqual(self.sent_to(-1005)[0].count("вместо"), 4)
+
+        asyncio.run(run())
+
     def test_replace_screen_flow(self):
         """Решение 17, 5в: неделя → задача (с датой и людьми) → кто
         заменит; над кнопками — график месяца; внизу — к неделе и к
@@ -754,7 +804,7 @@ class DirectChangeTest(HandlersTest):
             confirm = await self._press(candidates, "Борис")
             confirm_text = confirm.answer.await_args.args[0]
             self.assertIn(
-                "Алексей → Борис (@boris_b)\n\nℹ️ Замена действует",
+                "сборка: Борис (@boris_b) вместо Алексей\n\nℹ️ Замена действует",
                 confirm_text,
             )
             self.assertIn("📋 График на", confirm_text)
