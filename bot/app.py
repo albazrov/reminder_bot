@@ -1444,6 +1444,18 @@ def _group_preview_state(registry, public_url: str, service_id: str,
     return state, tuple(sorted(group_task_labels(registry, service_id)))
 
 
+def _withdrawn_reminder(event_date: date, date_text: str) -> dict:
+    return {
+        "has_data": False,
+        "event_date": event_date.isoformat(),
+        "assignment_removed": True,
+        "text": (
+            f"График на {date_text} изменился. "
+            "Назначение из этого напоминания больше не действует."
+        ),
+    }
+
+
 async def get_group_reminder_preview(
     reminder_id: int,
     credentials,
@@ -1484,6 +1496,10 @@ async def get_group_reminder_preview(
         if source_day is not None else None
     )
     if source_day is not None and range_snapshot is None:
+        if saved_occurrence is not None and event_date == source_day:
+            plan = registry.get_schedule_plan(service["id"], source_day.strftime("%Y-%m"))
+            if plan and plan["approved"] is not None and source_day.isoformat() not in plan["approved"]:
+                return _withdrawn_reminder(source_day, source_day.strftime("%d.%m.%Y"))
         raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
     display_date = event_date.strftime("%d.%m.%Y")
     period_label = None
@@ -1570,13 +1586,7 @@ async def get_group_reminder_preview(
             not task_is_informational(info) and task_assignment_names(info)
             for info in assignments.values()
         ):
-            result["event_date"] = event_date.isoformat()
-            result["assignment_removed"] = True
-            result["text"] = (
-                f"График на {date_text} изменился. "
-                "Назначение из этого напоминания больше не действует."
-            )
-            return result
+            return _withdrawn_reminder(event_date, date_text)
 
     if not event_found:
         result["error"] = f"Нет данных из графика на {date_text}."

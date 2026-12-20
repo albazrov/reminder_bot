@@ -278,6 +278,31 @@ class EditReminderTest(unittest.TestCase):
         self.assertIn("Alice", edit["text"])
         self.bot.send_message.assert_not_called()
 
+    def test_saved_range_requires_confirmed_removal_of_its_sunday(self):
+        self.prepare_approved_reminder()
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE reminder_edit_targets SET source_sunday=event_date")
+        # A change in the range format alone does not establish removal.
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        self.r.cancel_schedule_approval("sound", "2026-12")
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        with self.r._connection(notify=False) as db:
+            self.assertTrue(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0])
+            db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", {}, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], 321)
+        self.assertIn("20.12.2026", edit["text"])
+        self.assertIn("больше не действует", edit["text"])
+        self.bot.send_message.assert_not_called()
+
     def test_missing_approval_does_not_withdraw_message(self):
         self.capture()
         self.change()
