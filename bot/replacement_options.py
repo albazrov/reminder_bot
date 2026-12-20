@@ -67,9 +67,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
     people = registry.readiness_people(service_id)
     by_key = {person["key"]: person for person in people}
     by_id = {person["telegram_id"]: person["key"] for person in people if person["telegram_id"]}
-    aliases = {member["name"]: by_id[member["telegram_id"]]
-               for member in registry.list_service_members(service_id)
-               if member["telegram_id"] in by_id}
+    aliases = registry.replacement_aliases(service_id, people)
 
     def key_for(name, role, telegram_id=None):
         if telegram_id:

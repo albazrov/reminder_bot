@@ -198,3 +198,24 @@ class EditReminderTest(unittest.TestCase):
         text = self.bot.edit_message_text.await_args.kwargs["text"]
         self.assertIn("Bob", text)
         self.assertNotIn("Alice", text)
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        text = self.bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("Alice", text)
+        self.assertNotIn("Bob", text)
+
+    def test_import_rechecks_message_sent_after_replacement(self):
+        slots = {self.day.isoformat(): {"звук": ["Alice"]}}
+        self.change()
+        self.capture()
+        self.refresh()
+        self.preview.assert_not_called()
+        self.r.import_excel_plan(
+            1001, "sound", "2026-12", dates=list(slots),
+            tasks=schedule_plan.plan_tasks(self.r, "sound"), slots=slots, days={},
+        )
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()

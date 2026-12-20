@@ -88,8 +88,9 @@ async def refresh(bot, registry, preview, today, logger):
         db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
                    (now.isoformat(), (today - timedelta(days=6)).isoformat()))
         rows = db.execute(
-            """SELECT t.*, MAX(r.revision) AS revision FROM reminder_edit_targets t
-               JOIN service_replacements r ON r.revision>t.checked_revision
+            """SELECT t.*, MAX(MAX(r.revision,r.approval_revision)) AS revision
+               FROM reminder_edit_targets t
+               JOIN service_replacements r ON MAX(r.revision,r.approval_revision)>t.checked_revision
                 AND ((r.service_id=t.service_id
                       AND (r.event_date=t.event_date OR r.source_sunday=t.event_date))
                      OR EXISTS (SELECT 1 FROM reminder_edit_sources s

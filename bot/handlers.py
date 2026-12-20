@@ -98,6 +98,7 @@ from .service_registry import (
     DEFAULT_ADMIN_REPORT_TEMPLATE,
     GENERAL_GROUP_TEMPLATE_FIELDS,
     GROUP_TEMPLATE_FIELDS,
+    NO_REPLACEMENT_PREVIEW,
     PERSONAL_TEMPLATE_FIELDS,
     READINESS_PHRASES,
     ServiceRegistry,
@@ -17154,6 +17155,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         poll_id: str, substitute: dict | None = None,
         actor_id: int | None = None,
         *, expected_together: dict | None = None,
+        old_telegram_id=NO_REPLACEMENT_PREVIEW,
     ) -> bool:
         """Итог опроса по сроку (substitute=None) или замена по /change
         (в том числе для запроса без опроса или с закрытым опросом)."""
@@ -17166,6 +17168,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             source="admin" if substitute else "poll", actor_id=actor_id,
             admin_actor_id=context.admin_id, tz=context.timezone,
             logger=debug, report_limit=TELEGRAM_TEXT_LIMIT,
+            old_telegram_id=old_telegram_id,
             **({"expected_together": expected_together} if expected_together is not None else {}),
         )
         cancel = getattr(context, "cancel_replacement_close", None)
@@ -17239,6 +17242,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         actor_id: int, service_id: str, event_date, task: str,
         old_name: str, substitute: dict,
         *, expected_together: dict | None = None,
+        old_telegram_id=NO_REPLACEMENT_PREVIEW,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
@@ -17249,6 +17253,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if request is not None:
             return await close_replacement_poll(
                 request["poll_id"], substitute, actor_id, expected_together=expected_together,
+                old_telegram_id=old_telegram_id,
             )
         service = registry.get_service(service_id)
         if service is None:
@@ -17258,7 +17263,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             substitute, source="admin", actor_id=actor_id,
             admin_actor_id=context.admin_id, logger=debug,
             report_limit=TELEGRAM_TEXT_LIMIT, expect_current=True,
-            expected_together=expected_together,
+            expected_together=expected_together, old_telegram_id=old_telegram_id,
         ):
             return False
         interaction.info(
@@ -18014,6 +18019,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     done = await admin_assign_replacement(
                         actor_id, service_id, event.event_date, pending["task"],
                         pending["old_name"], substitute, expected_together=together.revisions,
+                        old_telegram_id=changes[0]["old_telegram_id"],
                     )
                 notice = ("✅ Замена назначена\n" + replacement_summary(option) if done else
                           "ℹ️ Назначения изменились или эту замену уже назначили. Проверьте график.")
