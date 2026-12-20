@@ -1344,6 +1344,7 @@ class ServiceRegistry:
                 ("service_members", "month_max", "INTEGER"),
                 ("readiness_settings", "month_min", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_settings", "month_max", "INTEGER"),
+                ("schedule_plans", "reminder_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "republish", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "publication_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "days_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -1383,6 +1384,7 @@ class ServiceRegistry:
                 ("service_replacements", "revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("service_replacements", "approval_revision", "INTEGER NOT NULL DEFAULT 0"),
                 # Existing dev targets recheck legacy replacements (revision 0) once.
+                ("reminder_edit_targets", "assignment_weeks", "TEXT"),
                 ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "run_date", "TEXT"),
@@ -5490,7 +5492,9 @@ class ServiceRegistry:
                         entry["names"].add(assignment.name)
         return blocks
 
-    def replacement_date_reapproved(self, reminder: dict, event_date: date) -> bool:
+    def replacement_date_reapproved(
+        self, reminder: dict, event_date: date, saved_weeks: tuple[list[str], int] | None = None,
+    ) -> bool:
         """A shifted task date can disappear entirely from its Sunday's plan."""
         service_id = reminder["service_id"]
         period = {**reminder, "task_day": None}
@@ -5501,6 +5505,18 @@ class ServiceRegistry:
         eligible = {day for day in sundays if in_reminder_period(date.fromisoformat(day), period)}
         possible_months = {sunday[:7] for sunday in sundays}
         with self._connection(notify=False) as connection:
+            if saved_weeks is not None:
+                sources, assigned_revision = saved_weeks
+                if not sources or not set(sources) <= eligible:
+                    return False
+                return all(
+                    connection.execute(
+                        "SELECT 1 FROM schedule_plans WHERE service_id=? AND month=? "
+                        "AND approved_json IS NOT NULL AND reminder_revision>?",
+                        (service_id, month, assigned_revision),
+                    ).fetchone() is not None
+                    for month in {source[:7] for source in sources}
+                )
             rows = connection.execute(
                 "SELECT source_sunday, revision, approval_revision, created_at FROM service_replacements "
                 "WHERE service_id=? AND event_date=? AND task=?",
@@ -10294,6 +10310,12 @@ class ServiceRegistry:
         connection.execute(
             "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
             "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
+        connection.execute(
+            "UPDATE schedule_plans SET reminder_revision="
+            "(SELECT next_value FROM runtime_counters WHERE name='replacement_revision') "
+            "WHERE service_id=? AND month=?",
+            (service_id, month),
         )
         connection.execute(
             "UPDATE service_replacements SET approval_revision="

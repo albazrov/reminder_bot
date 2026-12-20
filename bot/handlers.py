@@ -4607,6 +4607,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "snapshot": snapshot,
                 "event_date": result.get("event_date"),
                 "source_sunday": result.get("source_sunday"),
+                "assignment_weeks": result.get("assignment_weeks"),
                 "assignment_source_sunday": result.get(
                     "assignment_source_sunday", result.get("source_sunday"),
                 ),
@@ -12783,6 +12784,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             registry, route, reminder, message_refs, prepared["event_date"],
                             prepared.get("source_sunday"), started.astimezone(context.timezone).date(),
                             ttl_hours, started, debug, prepared.get("assignment_state"),
+                            assignment_weeks=prepared.get("assignment_weeks"),
                         )
                 except Exception:  # noqa: BLE001
                     if ttl_hours is not None and message_refs:

@@ -52,7 +52,7 @@ def _fingerprint(registry, service, reminder):
 
 
 def remember(registry, service, reminder, refs, event_date, source_sunday, sent_day,
-             ttl_hours, started_at, logger, assignment_state=None):
+             ttl_hours, started_at, logger, assignment_state=None, *, assignment_weeks=None):
     if len(refs) != 1 or not event_date:
         return
     chat, message = refs[0]
@@ -70,20 +70,27 @@ def remember(registry, service, reminder, refs, event_date, source_sunday, sent_
             inserted = db.execute(
                 "INSERT OR IGNORE INTO reminder_edit_targets "
                 "(service_id,reminder_id,chat_id,message_id,event_date,source_sunday,sent_day,"
-                "expires_at,fingerprint,checked_at,checked_revision) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "expires_at,fingerprint,checked_at,checked_revision,assignment_weeks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (service["id"], reminder["id"], chat, message, str(event_date),
                  str(source_sunday) if source_sunday else None, str(sent_day),
                  until.isoformat() if until else None, _fingerprint(registry, service, reminder),
-                 started_at.isoformat(), service.get("checked_revision", 0)),
+                 started_at.isoformat(), service.get("checked_revision", 0),
+                 json.dumps([sorted(assignment_weeks), service.get("checked_revision", 0)]) if assignment_weeks else None),
             )
             if inserted.rowcount and assignment_state:
-                sunday, _, states = assignment_state
-                db.executemany(
-                    "INSERT OR IGNORE INTO reminder_edit_sources VALUES (?,?,?,?)",
-                    [(chat, message, key[0], sunday) for key, *_ in states],
-                )
+                _save_sources(db, (chat, message), assignment_state)
     except Exception:
         logger.exception("Не удалось сохранить ссылку для обновления напоминания")
+
+
+def _save_sources(db, key, state):
+    db.execute("DELETE FROM reminder_edit_sources WHERE chat_id=? AND message_id=?", key)
+    if state:
+        sunday, _, states = state
+        db.executemany(
+            "INSERT OR IGNORE INTO reminder_edit_sources VALUES (?,?,?,?)",
+            [(*key, field[0], sunday) for field, *_ in states],
+        )
 
 
 def _current(registry, row):
@@ -101,7 +108,8 @@ async def refresh(bot, registry, preview, today, logger):
         db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
                    (now.isoformat(), (today - timedelta(days=6)).isoformat()))
         rows = db.execute(
-            """SELECT t.*, MAX(MAX(r.revision,r.approval_revision)) AS revision
+            """WITH changes AS (
+               SELECT t.chat_id,t.message_id,MAX(r.revision,r.approval_revision) AS revision
                FROM reminder_edit_targets t
                JOIN service_replacements r ON MAX(r.revision,r.approval_revision)>t.checked_revision
                 AND ((r.service_id=t.service_id
@@ -110,6 +118,20 @@ async def refresh(bot, registry, preview, today, logger):
                                 WHERE s.chat_id=t.chat_id AND s.message_id=t.message_id
                                 AND s.service_id=r.service_id
                                 AND s.sunday=COALESCE(r.source_sunday,r.event_date)))
+               UNION ALL
+               SELECT t.chat_id,t.message_id,p.reminder_revision
+               FROM reminder_edit_targets t
+               JOIN schedule_plans p ON p.reminder_revision>t.checked_revision
+                AND p.reminder_revision>0 AND p.approved_json IS NOT NULL
+                AND ((p.service_id=t.service_id AND p.month IN (
+                         strftime('%Y-%m', t.event_date, 'weekday 0'),
+                         strftime('%Y-%m', t.event_date, '-6 days', 'weekday 0')))
+                     OR EXISTS (SELECT 1 FROM reminder_edit_sources s
+                                WHERE s.chat_id=t.chat_id AND s.message_id=t.message_id
+                                AND s.service_id=p.service_id AND substr(s.sunday,1,7)=p.month))
+               )
+               SELECT t.*, MAX(c.revision) AS revision
+               FROM reminder_edit_targets t JOIN changes c USING (chat_id,message_id)
                WHERE t.retry_after<=?
                GROUP BY t.chat_id,t.message_id ORDER BY t.retry_after,t.checked_revision LIMIT 20""",
             (now.isoformat(),),
@@ -117,19 +139,28 @@ async def refresh(bot, registry, preview, today, logger):
     for row in rows:
         key = row["chat_id"], row["message_id"]
         remove = False
+        sources = None
+        weeks = row["assignment_weeks"]
         try:
             if not _current(registry, row):
                 remove = True
             else:
                 day = date.fromisoformat(row["event_date"])
                 source = date.fromisoformat(row["source_sunday"]) if row["source_sunday"] else None
-                result = await preview(row["reminder_id"], (day, date.fromisoformat(row["sent_day"]), source))
+                occurrence = (day, date.fromisoformat(row["sent_day"]), source)
+                context = {"saved_weeks": json.loads(weeks)} if weeks else {}
+                result = await preview(row["reminder_id"], occurrence, **context)
                 withdrawn = result.get("assignment_removed", False)
                 if (not result.get("has_data") and not withdrawn) or result.get("event_date") != row["event_date"]:
                     raise ValueError("Нет подтверждённых данных для обновления")
                 if not _current(registry, row):
                     remove = True
                 else:
+                    if not withdrawn:
+                        sources = result.get("assignment_state")
+                        if "assignment_weeks" in result:
+                            updated = result["assignment_weeks"]
+                            weeks = json.dumps([updated, row["revision"]]) if updated else None
                     await bot.edit_message_text(
                         chat_id=key[0], message_id=key[1], text=_edit_text(result["text"], day),
                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -151,5 +182,7 @@ async def refresh(bot, registry, preview, today, logger):
                 # A withdrawal is an edit too. Keep tracking the message until
                 # expiry so a later reapproval can restore the same assignment.
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
-                           "checked_at=?,retry_after='' WHERE chat_id=? AND message_id=?",
-                           (row["revision"], now.isoformat(), *key))
+                           "checked_at=?,assignment_weeks=?,retry_after='' WHERE chat_id=? AND message_id=?",
+                           (row["revision"], now.isoformat(), weeks, *key))
+                if sources is not None:
+                    _save_sources(db, key, sources)

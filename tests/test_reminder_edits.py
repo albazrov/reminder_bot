@@ -195,11 +195,11 @@ class EditReminderTest(unittest.TestCase):
         self.preview.assert_awaited_once()
         self.bot.edit_message_text.assert_not_called()
 
-    async def saved_preview(self, rule, occurrence):
+    async def saved_preview(self, rule, occurrence, *, saved_weeks=None):
         return await app.get_group_reminder_preview(
             rule, MagicMock(admin_tg_id=1001, yandex_public_url=""),
             self.r.path.parent, timezone.utc, self.r, self.logger,
-            saved_occurrence=occurrence,
+            saved_occurrence=occurrence, saved_weeks=saved_weeks,
         )
 
     def prepare_approved_reminder(self):
@@ -303,21 +303,54 @@ class EditReminderTest(unittest.TestCase):
         self.assertIn("Alice", edit["text"])
         self.bot.send_message.assert_not_called()
 
-    def test_saved_range_requires_confirmed_removal_of_its_sunday(self):
-        self.prepare_approved_reminder()
-        with self.r._connection(notify=False) as db:
-            db.execute("UPDATE reminder_edit_targets SET source_sunday=event_date")
-        # A change in the range format alone does not establish removal.
-        self.refresh()
-        self.bot.edit_message_text.assert_not_called()
+    def prepare_saved_range(self):
+        slots = {self.day.isoformat(): {"звук": ["Alice"]}}
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": "звук", "window": [-4, 0]}], slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.assertIsNotNone(schedule_plan.approved_range_week(self.r, "sound", self.day))
+        reminder_edits.remember(
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule,
+            [(-111, 321)], self.day, self.day, self.sent, None, datetime.now(timezone.utc), self.logger,
+        )
+        self.change()
+        self.preview = self.saved_preview
+
+    def test_saved_range_retries_without_approval_then_uses_ordinary_sunday(self):
+        self.prepare_saved_range()
         self.r.cancel_schedule_approval("sound", "2026-12")
-        with self.r._connection(notify=False) as db:
-            db.execute("UPDATE reminder_edit_targets SET retry_after=''")
         self.refresh()
         self.bot.edit_message_text.assert_not_called()
         with self.r._connection(notify=False) as db:
             self.assertTrue(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0])
             db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+        self.r.import_excel_plan(
+            1001, "sound", "2026-12", dates=[self.day.isoformat()],
+            tasks=schedule_plan.plan_tasks(self.r, "sound"),
+            slots={self.day.isoformat(): {"звук": ["Clara"]}}, days={},
+        )
+        self.assertIsNone(schedule_plan.approved_range_week(self.r, "sound", self.day))
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], 321)
+        self.assertIn("20.12.2026", edit["text"])
+        self.assertIn("Clara", edit["text"])
+        self.assertNotIn("Bob", edit["text"])
+        self.r.approve_schedule_plan(
+            1001, "sound", "2026-12", {self.day.isoformat(): {}}, chat_id=None, message_id=None,
+        )
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertIn("больше не действует", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.bot.send_message.assert_not_called()
+
+    def test_saved_range_withdrawn_when_approved_sunday_disappears(self):
+        self.prepare_saved_range()
         self.r.approve_schedule_plan(1001, "sound", "2026-12", {}, chat_id=None, message_id=None)
         self.refresh()
         self.refresh()
@@ -364,6 +397,39 @@ class EditReminderTest(unittest.TestCase):
         self.assertIn("Alice", text)
         self.assertNotIn("Bob", text)
 
+    def test_reapproval_without_replacement_edits_existing_message_once(self):
+        slots = {self.day.isoformat(): {"звук": ["Alice"]}}
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(slots),
+            tasks=schedule_plan.plan_tasks(self.r, "sound"), slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.capture()
+        self.preview = self.saved_preview
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        slots[self.day.isoformat()]["звук"] = ["Clara"]
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertIn("Clara", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.assertFalse(self.r.list_replacements("sound", self.day.isoformat()))
+
+    def test_updated_source_week_is_used_for_future_replacements(self):
+        self.capture()
+        self.change()
+        self.preview.return_value["assignment_state"] = (
+            "2026-12-27", self.sent.isoformat(), ((("order", None, False), "approved"),),
+        )
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE service_replacements SET service_id='order', "
+                       "event_date='2026-12-27', source_sunday='2026-12-27', revision=revision+1")
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+
     def test_import_rechecks_message_sent_after_replacement(self):
         slots = {self.day.isoformat(): {"звук": ["Alice"]}}
         self.change()
@@ -378,7 +444,7 @@ class EditReminderTest(unittest.TestCase):
         self.refresh()
         self.bot.edit_message_text.assert_awaited_once()
 
-    def prepare_shifted_task(self, sunday, *, legacy=False):
+    def prepare_shifted_task(self, sunday, *, legacy=False, direct=False):
         self.day = sunday - timedelta(days=4)
         self.sent = self.day - timedelta(days=1)
         rule_id = self.r.add_group_reminder(1001, "sound", 1, "12:00", task="звук")
@@ -393,16 +459,46 @@ class EditReminderTest(unittest.TestCase):
             1001, "sound", month, slots, chat_id=None, message_id=None,
             approved_slot_days={sunday.isoformat(): {"звук": {"Alice": -4}}},
         )
-        self.capture()
-        self.change()
         self.preview = self.saved_preview
-        self.refresh()
-        self.assertIn("Bob", self.bot.edit_message_text.await_args.kwargs["text"])
-        self.bot.edit_message_text.reset_mock()
+        if direct:
+            reminder_edits.remember(
+                self.r, reminder_edits.delivery_route(self.r, self.service), self.rule,
+                [(-111, 321)], self.day, None, self.sent, None, datetime.now(timezone.utc),
+                self.logger, assignment_weeks=[sunday.isoformat()],
+            )
+        else:
+            self.capture()
+            self.change()
+            self.refresh()
+            self.assertIn("Bob", self.bot.edit_message_text.await_args.kwargs["text"])
+            self.bot.edit_message_text.reset_mock()
         if legacy:
             with self.r._connection(notify=False) as db:
                 db.execute("UPDATE service_replacements SET source_sunday=NULL")
+                db.execute("UPDATE reminder_edit_targets SET assignment_weeks=NULL")
         self.r.approve_schedule_plan(1001, "sound", month, {}, chat_id=None, message_id=None)
+
+    def test_removed_weekday_without_replacement_uses_saved_weeks(self):
+        self.prepare_shifted_task(date(2026, 12, 20), direct=True)
+        self.assertFalse(self.r.list_replacements("sound", self.day.isoformat()))
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        text = self.bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("16.12.2026", text)
+        self.assertIn("больше не действует", text)
+
+    def test_other_month_after_withdrawal_does_not_restart_retry_loop(self):
+        self.prepare_shifted_task(date(2026, 11, 1), direct=True)
+        self.refresh()
+        self.r.import_excel_plan(
+            1001, "sound", "2026-10", dates=["2026-10-25"],
+            tasks=schedule_plan.plan_tasks(self.r, "sound"),
+            slots={"2026-10-25": {"сборка": ["Clara"]}}, days={},
+        )
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0], "")
 
     def test_removed_weekday_belongs_to_reapproved_sunday_across_months(self):
         self.prepare_shifted_task(date(2026, 11, 1))
@@ -467,12 +563,13 @@ class EditReminderTest(unittest.TestCase):
         self.refresh()
         self.assertIn("больше не действует", self.bot.edit_message_text.await_args.kwargs["text"])
 
-    def prepare_overlapping_task_weeks(self):
+    def prepare_overlapping_task_weeks(self, *, both=False):
         sunday = date(2026, 12, 20)
         self.day = date(2026, 12, 16)
         self.sent = self.day - timedelta(days=1)
         rule_id = self.r.add_group_reminder(1001, "sound", 1, "12:00", task="звук")
-        self.r.set_group_reminder_period(1001, rule_id, sunday, sunday, today=self.sent)
+        if not both:
+            self.r.set_group_reminder_period(1001, rule_id, sunday, sunday, today=self.sent)
         self.rule = self.r.get_group_reminder(rule_id)
         self.preview = self.saved_preview
         slots = {"2026-12-13": {"звук": ["Clara"]}, "2026-12-20": {"звук": ["Alice"]}}
@@ -488,6 +585,20 @@ class EditReminderTest(unittest.TestCase):
             },
         )
         self.capture()
+
+    def test_both_source_weeks_removed_without_replacements(self):
+        self.prepare_overlapping_task_weeks(both=True)
+        result = asyncio.run(self.saved_preview(self.rule["id"], (self.day, self.sent, None)))
+        self.assertEqual(result["assignment_weeks"], ["2026-12-13", "2026-12-20"])
+        reminder_edits.remember(
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule,
+            [(-111, 322)], self.day, None, self.sent, None, datetime.now(timezone.utc),
+            self.logger, assignment_weeks=result["assignment_weeks"],
+        )
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", {}, chat_id=None, message_id=None)
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 322)
 
     def remove_in_period_week(self):
         self.r.approve_schedule_plan(
