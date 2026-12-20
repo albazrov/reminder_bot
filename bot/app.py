@@ -1496,11 +1496,11 @@ async def get_group_reminder_preview(
         if source_day is not None else None
     )
     if source_day is not None and range_snapshot is None:
-        if saved_occurrence is not None and event_date == source_day:
-            plan = registry.get_schedule_plan(service["id"], source_day.strftime("%Y-%m"))
-            if plan and plan["approved"] is not None and source_day.isoformat() not in plan["approved"]:
-                return _withdrawn_reminder(source_day, source_day.strftime("%d.%m.%Y"))
-        raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
+        if saved_occurrence is None or event_date != source_day or source_day.weekday() != 6:
+            raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
+        # A saved range can become an ordinary Sunday. The ordinary loader
+        # distinguishes an approved empty date from a missing approval.
+        source_day = None
     display_date = event_date.strftime("%d.%m.%Y")
     period_label = None
     if range_snapshot is not None:

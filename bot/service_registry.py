@@ -1344,6 +1344,7 @@ class ServiceRegistry:
                 ("service_members", "month_max", "INTEGER"),
                 ("readiness_settings", "month_min", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_settings", "month_max", "INTEGER"),
+                ("schedule_plans", "reminder_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "republish", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "publication_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "days_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -10294,6 +10295,12 @@ class ServiceRegistry:
         connection.execute(
             "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
             "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
+        connection.execute(
+            "UPDATE schedule_plans SET reminder_revision="
+            "(SELECT next_value FROM runtime_counters WHERE name='replacement_revision') "
+            "WHERE service_id=? AND month=?",
+            (service_id, month),
         )
         connection.execute(
             "UPDATE service_replacements SET approval_revision="

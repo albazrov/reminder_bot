@@ -303,21 +303,54 @@ class EditReminderTest(unittest.TestCase):
         self.assertIn("Alice", edit["text"])
         self.bot.send_message.assert_not_called()
 
-    def test_saved_range_requires_confirmed_removal_of_its_sunday(self):
-        self.prepare_approved_reminder()
-        with self.r._connection(notify=False) as db:
-            db.execute("UPDATE reminder_edit_targets SET source_sunday=event_date")
-        # A change in the range format alone does not establish removal.
-        self.refresh()
-        self.bot.edit_message_text.assert_not_called()
+    def prepare_saved_range(self):
+        slots = {self.day.isoformat(): {"звук": ["Alice"]}}
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(slots),
+            tasks=[{"name": "звук", "window": [-4, 0]}], slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.assertIsNotNone(schedule_plan.approved_range_week(self.r, "sound", self.day))
+        reminder_edits.remember(
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule,
+            [(-111, 321)], self.day, self.day, self.sent, None, datetime.now(timezone.utc), self.logger,
+        )
+        self.change()
+        self.preview = self.saved_preview
+
+    def test_saved_range_retries_without_approval_then_uses_ordinary_sunday(self):
+        self.prepare_saved_range()
         self.r.cancel_schedule_approval("sound", "2026-12")
-        with self.r._connection(notify=False) as db:
-            db.execute("UPDATE reminder_edit_targets SET retry_after=''")
         self.refresh()
         self.bot.edit_message_text.assert_not_called()
         with self.r._connection(notify=False) as db:
             self.assertTrue(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0])
             db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+        self.r.import_excel_plan(
+            1001, "sound", "2026-12", dates=[self.day.isoformat()],
+            tasks=schedule_plan.plan_tasks(self.r, "sound"),
+            slots={self.day.isoformat(): {"звук": ["Clara"]}}, days={},
+        )
+        self.assertIsNone(schedule_plan.approved_range_week(self.r, "sound", self.day))
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], 321)
+        self.assertIn("20.12.2026", edit["text"])
+        self.assertIn("Clara", edit["text"])
+        self.assertNotIn("Bob", edit["text"])
+        self.r.approve_schedule_plan(
+            1001, "sound", "2026-12", {self.day.isoformat(): {}}, chat_id=None, message_id=None,
+        )
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertIn("больше не действует", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.bot.send_message.assert_not_called()
+
+    def test_saved_range_withdrawn_when_approved_sunday_disappears(self):
+        self.prepare_saved_range()
         self.r.approve_schedule_plan(1001, "sound", "2026-12", {}, chat_id=None, message_id=None)
         self.refresh()
         self.refresh()
@@ -363,6 +396,39 @@ class EditReminderTest(unittest.TestCase):
         text = self.bot.edit_message_text.await_args.kwargs["text"]
         self.assertIn("Alice", text)
         self.assertNotIn("Bob", text)
+
+    def test_reapproval_without_replacement_edits_existing_message_once(self):
+        slots = {self.day.isoformat(): {"звук": ["Alice"]}}
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(slots),
+            tasks=schedule_plan.plan_tasks(self.r, "sound"), slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.capture()
+        self.preview = self.saved_preview
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        slots[self.day.isoformat()]["звук"] = ["Clara"]
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertIn("Clara", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.assertFalse(self.r.list_replacements("sound", self.day.isoformat()))
+
+    def test_updated_source_week_is_used_for_future_replacements(self):
+        self.capture()
+        self.change()
+        self.preview.return_value["assignment_state"] = (
+            "2026-12-27", self.sent.isoformat(), ((("order", None, False), "approved"),),
+        )
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE service_replacements SET service_id='order', "
+                       "event_date='2026-12-27', source_sunday='2026-12-27', revision=revision+1")
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
 
     def test_import_rechecks_message_sent_after_replacement(self):
         slots = {self.day.isoformat(): {"звук": ["Alice"]}}
