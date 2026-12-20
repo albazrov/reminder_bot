@@ -52,7 +52,7 @@ def _fingerprint(registry, service, reminder):
 
 
 def remember(registry, service, reminder, refs, event_date, source_sunday, sent_day,
-             ttl_hours, started_at, logger, assignment_state=None):
+             ttl_hours, started_at, logger, assignment_state=None, *, assignment_weeks=None):
     if len(refs) != 1 or not event_date:
         return
     chat, message = refs[0]
@@ -70,11 +70,12 @@ def remember(registry, service, reminder, refs, event_date, source_sunday, sent_
             inserted = db.execute(
                 "INSERT OR IGNORE INTO reminder_edit_targets "
                 "(service_id,reminder_id,chat_id,message_id,event_date,source_sunday,sent_day,"
-                "expires_at,fingerprint,checked_at,checked_revision) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "expires_at,fingerprint,checked_at,checked_revision,assignment_weeks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (service["id"], reminder["id"], chat, message, str(event_date),
                  str(source_sunday) if source_sunday else None, str(sent_day),
                  until.isoformat() if until else None, _fingerprint(registry, service, reminder),
-                 started_at.isoformat(), service.get("checked_revision", 0)),
+                 started_at.isoformat(), service.get("checked_revision", 0),
+                 json.dumps([sorted(assignment_weeks), service.get("checked_revision", 0)]) if assignment_weeks else None),
             )
             if inserted.rowcount and assignment_state:
                 _save_sources(db, (chat, message), assignment_state)
@@ -139,13 +140,16 @@ async def refresh(bot, registry, preview, today, logger):
         key = row["chat_id"], row["message_id"]
         remove = False
         sources = None
+        weeks = row["assignment_weeks"]
         try:
             if not _current(registry, row):
                 remove = True
             else:
                 day = date.fromisoformat(row["event_date"])
                 source = date.fromisoformat(row["source_sunday"]) if row["source_sunday"] else None
-                result = await preview(row["reminder_id"], (day, date.fromisoformat(row["sent_day"]), source))
+                occurrence = (day, date.fromisoformat(row["sent_day"]), source)
+                context = {"saved_weeks": json.loads(weeks)} if weeks else {}
+                result = await preview(row["reminder_id"], occurrence, **context)
                 withdrawn = result.get("assignment_removed", False)
                 if (not result.get("has_data") and not withdrawn) or result.get("event_date") != row["event_date"]:
                     raise ValueError("Нет подтверждённых данных для обновления")
@@ -154,6 +158,9 @@ async def refresh(bot, registry, preview, today, logger):
                 else:
                     if not withdrawn:
                         sources = result.get("assignment_state")
+                        if "assignment_weeks" in result:
+                            updated = result["assignment_weeks"]
+                            weeks = json.dumps([updated, row["revision"]]) if updated else None
                     await bot.edit_message_text(
                         chat_id=key[0], message_id=key[1], text=_edit_text(result["text"], day),
                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
@@ -175,7 +182,7 @@ async def refresh(bot, registry, preview, today, logger):
                 # A withdrawal is an edit too. Keep tracking the message until
                 # expiry so a later reapproval can restore the same assignment.
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
-                           "checked_at=?,retry_after='' WHERE chat_id=? AND message_id=?",
-                           (row["revision"], now.isoformat(), *key))
+                           "checked_at=?,assignment_weeks=?,retry_after='' WHERE chat_id=? AND message_id=?",
+                           (row["revision"], now.isoformat(), weeks, *key))
                 if sources is not None:
                     _save_sources(db, key, sources)

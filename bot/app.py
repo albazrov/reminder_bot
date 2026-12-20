@@ -1467,6 +1467,7 @@ async def get_group_reminder_preview(
     body: str | None = None,
     manual: bool = False,
     saved_occurrence: tuple[date, date, date | None] | None = None,
+    saved_weeks: tuple[list[str], int] | None = None,
     backup_manager: BackupManager | None = None,
 ) -> dict:
     """Готовит предпросмотр; body подменяет текст напоминания (объединение)."""
@@ -1524,6 +1525,7 @@ async def get_group_reminder_preview(
         "has_data": False,
         "error": None,
     }
+    task_sources = set()
     assignment_source_sunday = source_day.isoformat() if source_day else None
     try:
         if range_snapshot is not None:
@@ -1565,7 +1567,9 @@ async def get_group_reminder_preview(
                 saved_occurrence is not None and reminder.get("task")
                 and event_date.weekday() != 6 and _reminder_task_names(reminder, assignments) == []
             ):
-                event_found = not task_sources and registry.replacement_date_reapproved(reminder, event_date)
+                event_found = not task_sources and registry.replacement_date_reapproved(
+                    reminder, event_date, saved_weeks,
+                )
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
         result["error"] = str(exc)
@@ -1617,6 +1621,7 @@ async def get_group_reminder_preview(
     result["event_date"] = event_date.isoformat()
     result["source_sunday"] = source_day.isoformat() if source_day else None
     result["assignment_source_sunday"] = assignment_source_sunday
+    result["assignment_weeks"] = sorted(task_sources)
     result["period"] = period_label
     source_context = {"source_sunday": assignment_source_sunday} if assignment_source_sunday else {}
     try:
@@ -2603,6 +2608,7 @@ async def _process_service_reminder(
                 reminder_edits.remember(
                     registry, route, reminder, message_refs, event_date, event_date if range_week else None,
                     started.astimezone(tz).date(), ttl_hours, started, debug_logger, field_values.state,
+                    assignment_weeks=ordinary_sources if not range_week else None,
                 )
                 if ttl_hours is not None and message_refs:
                     try:
@@ -4437,10 +4443,10 @@ async def _run_locked(args: CliArgs) -> None:
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
 
-            async def render_saved_reminder(reminder_id, occurrence):
+            async def render_saved_reminder(reminder_id, occurrence, *, saved_weeks=None):
                 return await get_group_reminder_preview(
                     reminder_id, credentials, shm_dir, tz, service_registry, debug_logger,
-                    saved_occurrence=occurrence, backup_manager=backup_manager,
+                    saved_occurrence=occurrence, saved_weeks=saved_weeks, backup_manager=backup_manager,
                 )
 
             async def retry_replacement_notices():
