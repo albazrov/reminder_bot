@@ -1536,7 +1536,7 @@ async def get_group_reminder_preview(
         else:
             selected_sources = None
             if reminder.get("task"):
-                all_task_sources, task_sources = _ordinary_task_sources(
+                _, task_sources = _ordinary_task_sources(
                     registry, service["id"], reminder, event_date,
                 )
                 if len(task_sources) == 1:
@@ -1565,9 +1565,7 @@ async def get_group_reminder_preview(
                 saved_occurrence is not None and reminder.get("task")
                 and event_date.weekday() != 6 and _reminder_task_names(reminder, assignments) == []
             ):
-                event_found = not all_task_sources and registry.replacement_date_reapproved(
-                    service["id"], event_date, reminder["task"],
-                )
+                event_found = not task_sources and registry.replacement_date_reapproved(reminder, event_date)
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
         result["error"] = str(exc)
