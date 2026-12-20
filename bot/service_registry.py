@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from .presentation import apply_replacements, is_replaced, task_assignment_names
-from .scheduler import periods_overlap, reminder_day_offset
+from .scheduler import in_reminder_period, periods_overlap, reminder_day_offset
 from .secure_fs import open_private_directory
 from .services import (
     SERVICES,
@@ -5490,29 +5490,37 @@ class ServiceRegistry:
                         entry["names"].add(assignment.name)
         return blocks
 
-    def replacement_date_reapproved(self, service_id: str, event_date: date, task: str) -> bool:
+    def replacement_date_reapproved(self, reminder: dict, event_date: date) -> bool:
         """A shifted task date can disappear entirely from its Sunday's plan."""
+        service_id = reminder["service_id"]
+        period = {**reminder, "task_day": None}
         sundays = {
             (event_date + timedelta(days=offset)).isoformat()
             for offset in range(-6, 7) if (event_date.weekday() + offset) % 7 == 6
         }
+        eligible = {day for day in sundays if in_reminder_period(date.fromisoformat(day), period)}
         possible_months = {sunday[:7] for sunday in sundays}
         with self._connection(notify=False) as connection:
             rows = connection.execute(
                 "SELECT source_sunday, revision, approval_revision, created_at FROM service_replacements "
                 "WHERE service_id=? AND event_date=? AND task=?",
-                (service_id, event_date.isoformat(), task),
+                (service_id, event_date.isoformat(), reminder["task"]),
             ).fetchall()
             plans = {}
             for row in rows:
-                if row["approval_revision"] <= row["revision"]:
-                    return False
                 source = row["source_sunday"]
-                if source in sundays:
-                    month = source[:7]
-                elif source is None and len(possible_months) == 1:
+                if source is None:
+                    # A legacy row cannot establish which week was in scope.
+                    if eligible != sundays:
+                        continue
+                    if len(possible_months) != 1:
+                        return False
                     month = next(iter(possible_months))
+                elif source not in eligible:
+                    continue
                 else:
+                    month = source[:7]
+                if row["approval_revision"] <= row["revision"]:
                     return False
                 if month not in plans:
                     plans[month] = self.get_schedule_plan(service_id, month, connection=connection)
@@ -5525,7 +5533,7 @@ class ServiceRegistry:
                     not plan["approved_at"] or _timestamp_after(row["created_at"], plan["approved_at"])
                 ):
                     return False
-            return bool(rows)
+            return bool(plans)
 
     def list_replacements(self, service_id: str, event_date: str, *,
                           connection=None, source_sunday: str | None = None,

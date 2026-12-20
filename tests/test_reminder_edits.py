@@ -235,7 +235,9 @@ class EditReminderTest(unittest.TestCase):
         self.assertNotIn("Clara", edit["text"])
         self.bot.send_message.assert_not_called()
         with self.r._connection(notify=False) as db:
-            self.assertIsNone(db.execute("SELECT 1 FROM reminder_edit_targets").fetchone())
+            target = db.execute("SELECT * FROM reminder_edit_targets").fetchone()
+            self.assertGreater(target["checked_revision"], 0)
+            self.assertEqual(target["retry_after"], "")
 
     def test_reapproved_empty_day_retries_withdrawal_until_telegram_confirms(self):
         self.prepare_approved_reminder()
@@ -255,7 +257,30 @@ class EditReminderTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
         with self.r._connection(notify=False) as db:
-            self.assertIsNone(db.execute("SELECT 1 FROM reminder_edit_targets").fetchone())
+            target = db.execute("SELECT * FROM reminder_edit_targets").fetchone()
+            self.assertGreater(target["checked_revision"], 0)
+            self.assertEqual(target["retry_after"], "")
+
+    def test_restore_after_completed_withdrawal_and_stop_at_expiry(self):
+        slots = self.prepare_approved_reminder()
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", {}, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertIn("больше не действует", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.r.approve_schedule_plan(1001, "sound", "2026-12", slots, chat_id=None, message_id=None)
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["message_id"], 321)
+        self.assertIn("Alice", edit["text"])
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE reminder_edit_targets SET expires_at='2000-01-01'")
+        self.change()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.bot.send_message.assert_not_called()
 
     def test_restore_during_withdrawal_updates_same_message_again(self):
         slots = self.prepare_approved_reminder()
@@ -441,3 +466,67 @@ class EditReminderTest(unittest.TestCase):
         approve_empty("2026-11-08")
         self.refresh()
         self.assertIn("больше не действует", self.bot.edit_message_text.await_args.kwargs["text"])
+
+    def prepare_overlapping_task_weeks(self):
+        sunday = date(2026, 12, 20)
+        self.day = date(2026, 12, 16)
+        self.sent = self.day - timedelta(days=1)
+        rule_id = self.r.add_group_reminder(1001, "sound", 1, "12:00", task="звук")
+        self.r.set_group_reminder_period(1001, rule_id, sunday, sunday, today=self.sent)
+        self.rule = self.r.get_group_reminder(rule_id)
+        self.preview = self.saved_preview
+        slots = {"2026-12-13": {"звук": ["Clara"]}, "2026-12-20": {"звук": ["Alice"]}}
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=list(slots),
+            tasks=schedule_plan.plan_tasks(self.r, "sound"), slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(
+            1001, "sound", "2026-12", slots, chat_id=None, message_id=None,
+            approved_slot_days={
+                "2026-12-13": {"звук": {"Clara": 3}},
+                "2026-12-20": {"звук": {"Alice": -4}},
+            },
+        )
+        self.capture()
+
+    def remove_in_period_week(self):
+        self.r.approve_schedule_plan(
+            1001, "sound", "2026-12", {"2026-12-13": {"звук": ["Clara"]}},
+            chat_id=None, message_id=None, approved_slot_days={"2026-12-13": {"звук": {"Clara": 3}}},
+        )
+
+    def test_out_of_period_assignment_and_replacement_do_not_block_withdrawal(self):
+        self.prepare_overlapping_task_weeks()
+        self.change()
+        self.refresh()
+        self.assertIn("Bob", self.bot.edit_message_text.await_args.kwargs["text"])
+        self.bot.edit_message_text.reset_mock()
+        self.remove_in_period_week()
+        self.change("Clara", "Alice", 501)
+        self.refresh()
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        text = self.bot.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("16.12.2026", text)
+        self.assertIn("больше не действует", text)
+        self.assertNotIn("Clara", text)
+
+    def test_out_of_period_reapproval_alone_does_not_confirm_withdrawal(self):
+        self.prepare_overlapping_task_weeks()
+        self.change("Clara", "Bob", 502)
+        self.remove_in_period_week()
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        with self.r._connection(notify=False) as db:
+            self.assertTrue(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0])
+
+    def test_legacy_replacement_cannot_confirm_which_week_is_in_period(self):
+        self.prepare_overlapping_task_weeks()
+        self.change("Clara", "Bob", 502)
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE service_replacements SET source_sunday=NULL")
+        self.remove_in_period_week()
+        self.refresh()
+        self.bot.edit_message_text.assert_not_called()
+        with self.r._connection(notify=False) as db:
+            self.assertTrue(db.execute("SELECT retry_after FROM reminder_edit_targets").fetchone()[0])
