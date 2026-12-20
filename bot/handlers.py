@@ -8436,10 +8436,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         message: Message, actor_id: int, notice: str | None = None,
     ) -> None:
         """Вернуться к экрану задачи даты после выбора в Telegram."""
-        pending = pending_inputs.get(actor_id) or {}
+        pending = pending_inputs.get(actor_id)
+        if not pending or "service_id" not in pending or "month" not in pending:
+            return
+        screen = (nav_state.get(actor_id) or {}).get("screen")
         registry = service_registry()
         service = registry.get_service(pending.get("service_id", ""))
         run, plan = await load_plan(pending["service_id"], pending["month"])
+        if (pending_inputs.get(actor_id) is not pending
+                or (nav_state.get(actor_id) or {}).get("screen") != screen):
+            return
         task = next(
             (item for item in (plan or {}).get("tasks", [])
              if item["name"] == pending.get("task")),
@@ -8463,6 +8469,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def on_plan_user_shared(message: Message, share: tuple) -> None:
         """«➕ Другой человек из Telegram»: в состав на задачу и в дату."""
         actor_id = message.from_user.id
+        screen = (nav_state.get(actor_id) or {}).get("screen")
+
+        def owns_screen():
+            return (nav_state.get(actor_id) or {}).get("screen") == screen
+
         pending = pending_inputs.get(actor_id)
         if (
             pending is None
@@ -8696,9 +8707,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         except sqlite3.Error:
             if quick_saved:
                 debug.exception("Назначение сохранено, экран дня недоступен")
+                if not owns_screen():
+                    return
                 await _send_dialog(
                     message, "✅ Назначение сохранено. Для просмотра откройте график заново.",
-                    reply_markup=ReplyKeyboardRemove(), parse_mode=None,
+                    reply_markup=ReplyKeyboardRemove(), parse_mode=None, _dialog_guard=owns_screen,
                 )
                 return
             debug.exception("Не удалось добавить пользователя в график")
@@ -8758,9 +8771,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await reshow_plan_slot(message, actor_id, notice)
         except sqlite3.Error:
             debug.exception("Не удалось обновить экран задачи после выбора участника")
+            if not owns_screen():
+                return
             await _send_dialog(
                 message, (notice or "Откройте график заново.") + "\nНе удалось обновить экран задачи.",
-                reply_markup=ReplyKeyboardRemove(), parse_mode=None,
+                reply_markup=ReplyKeyboardRemove(), parse_mode=None, _dialog_guard=owns_screen,
             )
 
     def owns_plan_screen(actor_id, owner) -> bool:

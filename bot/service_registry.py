@@ -10025,7 +10025,8 @@ class ServiceRegistry:
                     service_id, month,
                 ),
             )
-        return self.get_schedule_plan(service_id, month)
+            # Read back before commit so a failed read rolls back both writes.
+            return self.get_schedule_plan(service_id, month, connection=connection)
 
     @staticmethod
     def schedule_plan_version(plan: dict | None) -> str:

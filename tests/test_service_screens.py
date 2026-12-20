@@ -977,6 +977,59 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_slot_readback_failure_rolls_back_new_member_and_assignment(self):
+        self.registry.add_service_task(1001, "sound", "Микшер")
+        day = "2026-11-15"
+        slots = {day: {"Микшер": []}}
+        self.plan(slots, tasks=[{"name": "Микшер", "needed": 1, "max": 1}])
+        member = dict(name="Анна", telegram_id=3001, username="", day=day, task="Микшер")
+        with patch.object(self.registry, "get_schedule_plan", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.registry.set_schedule_slots(
+                    1001, "sound", "2026-11", {day: {"Микшер": ["Анна"]}}, new_members=[member],
+                )
+        self.assertIsNone(self.registry.service_person("sound", 3001))
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"], slots)
+
+    def test_post_save_error_does_not_replace_newer_screen(self):
+        self.registry.add_service_task(1001, "sound", "Микшер")
+        self.plan(
+            {"2026-11-15": {"Микшер": []}},
+            tasks=[{"name": "Микшер", "needed": 1, "max": 1}],
+        )
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            day = await self.press(next(
+                b.callback_data for b in self.buttons(dates)
+                if b.callback_data.startswith("rdy:pdate:")
+            ))
+            slot = await self.press(next(
+                b.callback_data for b in self.buttons(day)
+                if b.callback_data.startswith("rdy:ptask:")
+            ))
+            original = asyncio.to_thread
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def delay(func, *args, **kwargs):
+                if func is schedule_plan.plan_summary and not started.is_set() and self.registry.service_person("sound", 3001):
+                    started.set()
+                    await release.wait()
+                    raise sqlite3.OperationalError("summary unavailable")
+                return await original(func, *args, **kwargs)
+
+            with patch("bot.handlers.asyncio.to_thread", side_effect=delay):
+                old = asyncio.create_task(self.share_new_plan_user(slot))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                newer = await self.press("rdy:pedit:sound:202611")
+                release.set()
+                stale = await old
+            self.assertIn("Выберите дату", self.text(newer))
+            stale.message.answer.assert_not_awaited()
+            self.assertEqual(self.registry.service_person("sound", 3001)["name"], "Анна")
+
+        asyncio.run(run())
+
     def test_quick_telegram_add_rolls_back_on_write_failure_and_can_retry(self):
         self.registry.add_service_task(1001, "sound", "Микшер")
         slots = {"2026-11-15": {"Микшер": []}}
