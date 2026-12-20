@@ -707,6 +707,44 @@ class TogetherPlannerTest(unittest.TestCase):
         self.assertEqual(result["S"].slots[(day, "Duty")], ["D"])
         self.assertTrue(_valid(result["S"], data))
 
+    def test_pair_repair_keeps_only_preferred_duty_holder_free_for_duty(self):
+        from dataclasses import replace
+        from bot.member_together import _reserved_plan, _valid, coordinate
+        from bot.schedule_planner import Plan
+
+        data = self.data(
+            {"T": [0, 1], "D": [0, 1], "P": [0, 1], "X": [0], "Y": [1]},
+            needed={"Team": 1, "Other": 1, "Duty": 1},
+            tasks={"T": ["Team"], "D": ["Duty", "Other"], "P": ["Other"],
+                   "X": ["Other"], "Y": ["Other"]},
+        )
+        data = replace(data, dependencies={"Duty": ("Team",)}, dependency_modes={"Duty": "preferred"})
+        first, second = data.dates
+        baseline = Plan({
+            (first, "Team"): ["T"], (first, "Other"): ["X"], (first, "Duty"): ["D"],
+            (second, "Team"): ["T"], (second, "Other"): ["P"], (second, "Duty"): ["D"],
+        }, data.needed)
+        unchanged = _reserved_plan(data, baseline, {})
+        self.assertEqual(unchanged.slots, baseline.slots)
+        reserved = _reserved_plan(data, baseline, {"P": [(first, "Other")]})
+        self.assertIsNotNone(reserved)
+        self.assertEqual(reserved.covered_required(), 6)
+        self.assertTrue(_valid(reserved, data))
+        self.assertEqual(reserved.slots, {
+            **baseline.slots, (first, "Other"): ["P"], (second, "Other"): ["Y"],
+        })
+
+        peer = self.data({"A": [0], "B": [1]})
+        plans, failures = coordinate(
+            {"S": baseline, "Peer": Plan({(first, "Task"): ["A"], (second, "Task"): ["B"]}, peer.needed)},
+            {"S": data, "Peer": peer}, [(("S", "P"), ("Peer", "A"))],
+        )
+        self.assertFalse(failures)
+        self.assertEqual(plans["S"].slots, reserved.slots)
+        self.assertEqual(baseline.slots[second, "Other"], ["P"])
+        unavailable = replace(data, free={**data.free, "Y": frozenset()})
+        self.assertIsNone(_reserved_plan(unavailable, baseline, {"P": [(first, "Other")]}))
+
     def test_frozen_peer_dates_override_changed_live_personal_day(self):
         from bot.schedule_planner import Plan
         from bot.member_together import coordinate, assigned_days

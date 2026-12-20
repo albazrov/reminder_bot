@@ -1646,7 +1646,7 @@ def _apply_assignment_replacements(
     def person_key(
         name: str, task: str, telegram_id: int | None = None,
         assigned: Sequence[str] = (), *, require_unique: bool = False,
-        username: str = "",
+        username: str = "", alias_key: str | None = None,
     ) -> str:
         if telegram_id:
             matches = [person["key"] for person in people
@@ -1654,6 +1654,9 @@ def _apply_assignment_replacements(
         else:
             matches = [key for key in assigned
                        if by_key.get(key, {}).get("name", key) == name]
+            # A saved alias can also be the roster name of a different assignee.
+            if not matches and alias_key in assigned:
+                return alias_key
             if not matches:
                 matches = [person["key"] for person in people
                            if person["name"] == name and task in person["tasks"]]
@@ -1694,11 +1697,11 @@ def _apply_assignment_replacements(
     replacement_keys = {}
     for replacement in replacements:
         task = replacement["task"]
-        previous_key = replacement_keys.pop((task, replacement["old_name"]), None)
         item = {
             **replacement,
-            "old_name": previous_key or person_key(
+            "old_name": person_key(
                 replacement["old_name"], task,
+                alias_key=replacement_keys.pop((task, replacement["old_name"]), None),
                 assigned=tuple(dict.fromkeys(
                     [*current.get(task, ()), *others.get(task, ())],
                 )),

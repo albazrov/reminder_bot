@@ -2512,7 +2512,7 @@ async def _process_service_reminder(
                 ttl_hours = service.get("group_reminder_ttl_hours")
             message_refs: list[tuple[int, int]] = []
 
-            route = dict(service)
+            route = reminder_edits.delivery_route(registry, service)
             started = datetime.now(timezone.utc)
             try:
                 await send_to_service_group(

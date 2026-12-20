@@ -9477,6 +9477,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 "Добавлен(а): Сергей Новый (@sergey_new)",
                 shared.answer.await_args_list[-1].args[0],
             )
+            self.assertIsNone(self.registry.service_person("sound", 777))
             save = next(
                 button.callback_data
                 for row in shared.answer.await_args_list[-1].kwargs[

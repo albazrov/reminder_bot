@@ -18,7 +18,7 @@ from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
 from .presentation import apply_replacements, is_replaced  # noqa: F401
 from .service_registry import MaxScheduleNeedsRepublish, StaleReplacementRequest, StaleTogetherConfirmation
-from .ui import plain_text, send_telegram_screen, user_link, visible_units
+from .ui import plain_text, screen_text_chunks, send_telegram_screen, user_link, visible_units
 
 POLL_COLLECT = timedelta(hours=12)
 # Ответы собираются не позже чем за 12 часов до начала дня события.
@@ -508,8 +508,9 @@ async def assign_replacement_batch(
     if service.get("group_chat_id") and service.get("enabled", True):
         notices.append(_notice(service_id, service["group_chat_id"], summary, "чат служения",
                                group=True, thread_id=service.get("group_thread_id")))
+    admin_parts = screen_text_chunks(f"{service['name']}\n{plain_text(summary)}", limit=4096)
     for recipient in report_recipients(registry, service_id, admin_actor_id):
-        notices.append(_notice(service_id, recipient, f"{service['name']}\n{plain_text(summary)}", "админы"))
+        notices.extend(_notice(service_id, recipient, part, "админы") for part in admin_parts)
     max_errors, max_messages = [], []
     try:
         polls = registry.set_replacement_batch(

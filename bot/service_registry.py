@@ -264,6 +264,11 @@ class ReplacementResolutionError(ValueError):
     """Невозможно безопасно сопоставить замену с утверждённым графиком."""
 
 
+_REPLACEMENT_NAME_CONFLICT = (
+    "На эту задачу уже назначен другой человек с таким именем. Уточните имя в составе."
+)
+
+
 class StaleReplacementRequest(ValueError):
     """Запрос замены создан до изменения потенциально связанного графика."""
 
@@ -731,6 +736,7 @@ class ServiceRegistry:
                     expires_at TEXT,
                     fingerprint TEXT NOT NULL,
                     checked_at TEXT NOT NULL,
+                    checked_revision INTEGER NOT NULL DEFAULT 0,
                     retry_after TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, message_id)
                 );
@@ -1372,6 +1378,9 @@ class ServiceRegistry:
                 ("event_notes", "draft_send_at", "TEXT"),
                 ("event_notes", "published_send_at", "TEXT"),
                 ("service_replacements", "source_sunday", "TEXT"),
+                ("service_replacements", "revision", "INTEGER NOT NULL DEFAULT 0"),
+                # Existing dev targets recheck legacy replacements (revision 0) once.
+                ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "run_date", "TEXT"),
                 ("max_group_reminder_parts", "ordinary_only", "INTEGER NOT NULL DEFAULT 0"),
@@ -2740,13 +2749,33 @@ class ServiceRegistry:
         *, connection=None, telegram_id: int | None = None,
     ) -> list[str]:
         tasks = self.assignment_tasks(service_id, event_date, connection=connection)
-        if not dependent_tasks(tasks):
+        people = self.readiness_people(service_id, connection=connection)
+        # A poll answer may use another assignee's roster name as its
+        # Telegram display name. Name-only schedules cannot represent both.
+        namesakes = {
+            person["key"] for person in people if telegram_id is not None
+            and person["name"] == new_name and person["telegram_id"] != telegram_id
+        }
+        displayed = self.effective_assignments(service_id, event_date, connection=connection, keyed=False)
+        if new_name in displayed.get(task, ()):
+            # A previous replacement may already display this spelling for
+            # another ID, even though its roster key has a different name.
+            rows = self.list_replacements(service_id, event_date, connection=connection)
+            existing = next((row for row in reversed(rows)
+                             if row["task"] == task and row["new_name"] == new_name), None)
+            if existing is not None and existing["telegram_id"] != telegram_id:
+                return [_REPLACEMENT_NAME_CONFLICT]
+        rules = dependent_tasks(tasks)
+        if not rules and not namesakes:
             return []
         assigned = self.effective_assignments(
             service_id, event_date, connection=connection, keyed=True,
         )
-        people = self.readiness_people(service_id, connection=connection)
         current = assigned.get(task, [])
+        if namesakes.intersection(current):
+            return [_REPLACEMENT_NAME_CONFLICT]
+        if not rules:
+            return []
         old_keys = [
             key for key in current
             if key == old_name or any(
@@ -2784,7 +2813,7 @@ class ServiceRegistry:
             tasks, {event_date: changed}, skills, complete=False,
         )
         # A newly chosen duty holder needs approval even if the warning text is unchanged.
-        if task in dependent_tasks(tasks):
+        if task in rules:
             previous_warnings = []
         return errors + [warning for warning in warnings if warning not in previous_warnings]
 
@@ -4921,6 +4950,8 @@ class ServiceRegistry:
                 service_id, event_date, task, old_name, new_name,
                 connection=connection, telegram_id=telegram_id,
             )
+            if _REPLACEMENT_NAME_CONFLICT in errors:
+                raise ValueError(_REPLACEMENT_NAME_CONFLICT)
             if errors:
                 raise ValueError(
                     "\n".join(errors)
@@ -4988,6 +5019,7 @@ class ServiceRegistry:
         for day, entries in by_day.items():
             tasks = self.assignment_tasks(service_id, day, connection=connection)
             before = self.effective_assignments(service_id, day, connection=connection, keyed=True)
+            displayed = self.effective_assignments(service_id, day, connection=connection, keyed=False)
             replaced_ids = {
                 (row["task"], row["new_name"]): row["telegram_id"]
                 for row in self.list_replacements(service_id, day, connection=connection)
@@ -5028,6 +5060,11 @@ class ServiceRegistry:
                 key = matches[0]
                 if old_name == substitute["name"] or key in before[task]:
                     raise ValueError(f"{day} · {task}: участник уже назначен на эту задачу.")
+                if substitute["name"] in displayed.get(task, ()) or any(
+                    by_key.get(current, {}).get("name", current) == substitute["name"]
+                    for current in before[task]
+                ):
+                    raise ValueError(f"{day} · {task}: {_REPLACEMENT_NAME_CONFLICT}")
                 incoming[task] = key
                 after[task] = [key if person == old_keys[0] else person for person in before[task]]
             errors, warnings = assignment_issues(tasks, {day: after}, skills, complete=False)
@@ -5188,12 +5225,19 @@ class ServiceRegistry:
             "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
             (service_id, event_date, task, old_name),
         )
+        # Allocate in the same transaction, including when a previous
+        # replacement is overwritten. Clock changes must not reorder a chain.
+        connection.execute(
+            "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
+            "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
         connection.execute(
             """
             INSERT INTO service_replacements (
                 service_id, event_date, task, old_name, new_name,
-                telegram_id, username, source, created_by, created_at, source_sunday
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                telegram_id, username, source, created_by, created_at, source_sunday, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      (SELECT next_value FROM runtime_counters WHERE name='replacement_revision'))
             ON CONFLICT(service_id, event_date, task, old_name)
             DO UPDATE SET new_name = excluded.new_name,
                           telegram_id = excluded.telegram_id,
@@ -5201,7 +5245,8 @@ class ServiceRegistry:
                           source = excluded.source,
                           created_by = excluded.created_by,
                           created_at = excluded.created_at,
-                          source_sunday = excluded.source_sunday
+                          source_sunday = excluded.source_sunday,
+                          revision = excluded.revision
             """,
             (
                 service_id, event_date, task, old_name, new_name,
@@ -5369,7 +5414,7 @@ class ServiceRegistry:
                 "SELECT task, old_name, new_name, telegram_id, username, "
                 "source, created_at, source_sunday FROM service_replacements "
                 "WHERE service_id = ? AND event_date = ? "
-                "ORDER BY created_at, rowid",
+                "ORDER BY revision, created_at, rowid",
                 (service_id, event_date),
             ).fetchall()
             if not rows:
@@ -7072,6 +7117,7 @@ class ServiceRegistry:
         tasks=(),
         *,
         from_readiness: bool = False,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         """Привязывает Telegram к человеку служения во всех его задачах.
 
@@ -7090,8 +7136,9 @@ class ServiceRegistry:
         if not name or "\x00" in name:
             raise ValueError("Имя участника обязательно.")
         username = username.strip().lstrip("@")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
@@ -9893,10 +9940,11 @@ class ServiceRegistry:
 
     def set_schedule_slots(
         self, actor_id: int, service_id: str, month: str, slots: dict,
-        *, validate_new_people: bool = False,
+        *, validate_new_people: bool = False, new_members: Sequence[dict] = (),
     ) -> dict:
         """Ручная правка графика админом служения («✏️ Изменить»). Разовые
-        дни убранных из даты людей отбрасываются."""
+        дни убранных из даты людей отбрасываются. Привязки новых участников
+        из Telegram сохраняются только вместе с их назначениями."""
         _validate_positive_id(actor_id, "actor_id")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -9909,7 +9957,24 @@ class ServiceRegistry:
             if row is None:
                 raise ValueError("График не найден — откройте его заново.")
             old_slots = json.loads(row["slots_json"])
-            if validate_new_people:
+            for member in new_members:
+                day, task, name = member["day"], member["task"], member["name"]
+                telegram_id = member["telegram_id"]
+                if (name not in slots.get(day, {}).get(task, ())
+                        or name in old_slots.get(day, {}).get(task, ())
+                        or connection.execute(
+                            "SELECT 1 FROM service_members WHERE service_id=? "
+                            "AND (name=? OR telegram_id=?) UNION ALL "
+                            "SELECT 1 FROM responsible_contacts WHERE service_id=? "
+                            "AND (name=? OR telegram_id=?) LIMIT 1",
+                            (service_id, name, telegram_id, service_id, name, telegram_id),
+                        ).fetchone()):
+                    raise ValueError("Состав изменился — выберите участника заново.")
+                self.bind_service_member(
+                    actor_id, service_id, name, telegram_id, member["username"],
+                    tasks=[task], from_readiness=True, connection=connection,
+                )
+            if validate_new_people or new_members:
                 eligible = {
                     person["key"]: set(person["tasks"])
                     for person in self.readiness_people(

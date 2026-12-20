@@ -8330,8 +8330,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     ) -> tuple:
         """Правка задачи даты (padd / prem / pclear) на свежем графике под
         блокировкой; → (опрос, график, № даты, № задачи, пояснение).
-        new_member — добавить человека в состав (→ его ключ) под той же
-        блокировкой, только если место в задаче есть."""
+        new_member — данные новой привязки для записи вместе с назначением."""
         registry = service_registry()
         day_index, task_index = pending["day_index"], pending["task_index"]
         notice = None
@@ -8373,7 +8372,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 latest = registry.get_schedule_plan(service_id, key)
                 if not latest or schedule_plan.revision(latest) != pending["revision"]:
                     raise ValueError("График изменился — откройте его заново.")
-                person = new_member()
+                person = new_member["name"]
             if action == "pclear":
                 changed = bool(people)
                 people.clear()
@@ -8404,21 +8403,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 else:
                     people.append(person)
                     changed = True
-                    if new_member is not None:
-                        # Не отдаём управление между привязкой и сохранением:
-                        # отмена не должна оставить участника без назначения.
-                        summary = schedule_plan.plan_summary(registry, plan, run)
-                    else:
+                    if new_member is None:
                         summary = await asyncio.to_thread(
                             schedule_plan.plan_summary, registry, plan, run
                         )
-                    require_plan_editor(actor_id, pending, token)
-                    names = {
-                        item["key"]: item["name"] for item in summary.people
-                    }
-                    plan_view = {**plan, "slots": slots}
+                        require_plan_editor(actor_id, pending, token)
+            if changed:
+                plan = registry.set_schedule_slots(
+                    actor_id, service_id, key, slots,
+                    new_members=[new_member] if new_member is not None else (),
+                )
+                if action == "padd":
+                    if new_member is not None:
+                        summary = schedule_plan.plan_summary(registry, plan, run)
+                    names = {item["key"]: item["name"] for item in summary.people}
                     notes = schedule_plan.choice_notes(
-                        plan_view, summary, person, day, task["name"]
+                        plan, summary, person, day, task["name"]
                     )
                     notice = "\n".join(
                         [f"✅ Поставлен(а): {names.get(person, person)}"
@@ -8426,10 +8426,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             if replaced else "")]
                         + notes
                     )
-            if changed:
-                plan = registry.set_schedule_slots(
-                    actor_id, service_id, key, slots
-                )
         return run, plan, day_index, task_index, notice
 
     async def reshow_plan_slot(
@@ -8501,7 +8497,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     for person in registry.readiness_people(service_id)
                     if person["telegram_id"] == user.user_id
                 ),
-                None,
+                pending.get("new_members", {}).get(user.user_id, {}).get("name"),
             )
 
         try:
@@ -8520,7 +8516,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 } | {
                     member["name"]
                     for member in registry.list_service_members(service_id)
-                }
+                } | {member["name"] for member in pending.get("new_members", {}).values()}
                 name = name[:60]
                 if name in taken:
                     unique = (
@@ -8534,19 +8530,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                     name = unique
 
-            def add_member() -> str:
-                # В состав — под блокировкой графика, когда место проверено.
-                registry.bind_service_member(
-                    actor_id, service_id, name, user.user_id, username,
-                    tasks=[pending["task"]], from_readiness=True,
-                )
-                added = person_key()
-                if added is None:
-                    raise ValueError(
-                        "Не удалось добавить пользователя в состав — "
-                        "попробуйте через «👥 Ответственные»."
-                    )
-                return added
+            new_member = {
+                "name": name, "telegram_id": user.user_id, "username": username,
+                "day": pending["day"], "task": pending["task"],
+            } if key is None else None
 
             if pending.get("bulk_editor"):
                 async with readiness.service_lock(service_id):
@@ -8576,7 +8563,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             "Сначала выберите задачу для добавления."
                         )
                     day = pending["day"]
-                    working = pending["working_slots"]
+                    working = copy_plan_slots(pending["working_slots"])
                     task = next(
                         (item for item in plan["tasks"]
                          if item["name"] == pending["task"]),
@@ -8586,7 +8573,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError(
                             "Задача больше не найдена — откройте график заново."
                         )
-                    key = person_key()
+                    if person_key() != key:
+                        raise ValueError("Состав изменился — выберите участника заново.")
                     if task.get("requires_any") and working.get(day, {}).get(task["name"]):
                         raise ValueError("Ответственный уже назначен. Сначала уберите его с задачи.")
                     if task.get("dependency_mode") == "required" and not any(
@@ -8597,8 +8585,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError(
                             "Этот участник уже назначен на выбранную неделю."
                         )
-                    if key is None:
-                        key = add_member()
+                    if new_member is not None:
+                        key = new_member["name"]
                     elif task.get("requires_any") and key not in pending.get("candidate_keys", []):
                         raise ValueError("Выберите участника с допуском к этой задаче.")
                     working.setdefault(day, {}).setdefault(
@@ -8608,6 +8596,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, pending["month"], working,
                             validate_new_people=True,
+                            new_members=[new_member] if new_member is not None else (),
                         )
                         pending_inputs.pop(actor_id, None)
                         names = {
@@ -8619,6 +8608,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             plan["dates"].index(day), names,
                         )
                         return
+                    pending["working_slots"] = working
+                    if new_member is not None:
+                        pending.setdefault("new_members", {})[user.user_id] = new_member
                     pending["stage"] = "add"
                     pending["step"] = "plan_add_numbers"
                     pending["selected"] = []
@@ -8639,7 +8631,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             run, plan, _, _, notice = await change_slot(
                 actor_id, service_id, pending["month"], pending, "padd", key,
                 token,
-                new_member=add_member if key is None else None,
+                new_member=new_member,
             )
         except PlanEditorStale:
             await message.answer(
@@ -9166,6 +9158,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         task_people[:] = [
                             person for person in task_people if person not in selected
                         ]
+                    pending["new_members"] = {
+                        uid: member for uid, member in pending.get("new_members", {}).items()
+                        if member["name"] not in selected
+                    }
                     pending["stage"] = "task"
                     pending["selected"] = []
                     pending["selected_keys"] = []
@@ -9279,6 +9275,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, key, pending["working_slots"],
                             validate_new_people=True,
+                            new_members=list(pending.get("new_members", {}).values()),
                         )
                     else:
                         plan = fresh_plan
@@ -12730,7 +12727,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             debug.exception("Не удалось поставить ручное напоминание MAX в очередь")
                         max_status = "MAX: в очереди." if max_queued else "⚠️ MAX: не добавлено в очередь."
                     if service.get("group_chat_id"):
-                        route = dict(service)
+                        route = reminder_edits.delivery_route(registry, service)
                         started = datetime.now(timezone.utc)
                         await send_to_service_group(
                             lambda chat_id, text, **kwargs: send_telegram_screen(

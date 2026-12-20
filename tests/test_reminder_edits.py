@@ -30,7 +30,7 @@ class EditReminderTest(unittest.TestCase):
 
     def capture(self, hours=None, elapsed=0):
         reminder_edits.remember(
-            self.r, self.service, self.rule, [(-111, 321)], self.day, None, self.sent,
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule, [(-111, 321)], self.day, None, self.sent,
             hours, datetime.now(timezone.utc) - timedelta(hours=elapsed), self.logger,
         )
 
@@ -88,6 +88,65 @@ class EditReminderTest(unittest.TestCase):
             db.execute("UPDATE service_replacements SET service_id='order'")
         self.refresh()
         self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 17)
+
+    def test_closed_topic_keeps_configured_route_and_rejects_later_move(self):
+        self.r.set_group_thread(1001, "sound", -111, 12)
+        route = reminder_edits.delivery_route(self.r, self.r.get_service("sound"))
+        refs = []
+        reminder_edits.capture(refs, route, MagicMock(message_id=321), -111, None)
+        self.change()
+        reminder_edits.remember(
+            self.r, route, self.rule, refs, self.day, None, self.sent,
+            None, datetime.now(timezone.utc), self.logger,
+        )
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+        self.r.set_group_thread(1001, "sound", -111, 13)
+        self.change("Bob", "Clara", 503)
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
+
+    def test_clock_rollback_and_concurrent_replacement(self):
+        self.capture()
+        self.change()
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE service_replacements SET created_at='2001-01-01T00:00:00+00:00'")
+
+        async def edit(**kwargs):
+            self.change("Bob", "Clara", 503)
+        self.bot.edit_message_text.side_effect = edit
+        self.refresh()
+        self.bot.edit_message_text.side_effect = None
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+
+    def test_chain_order_is_independent_of_wall_clock(self):
+        self.change()
+        self.change("Bob", "Clara", 503)
+        with self.r._connection(notify=False) as db:
+            db.execute("UPDATE service_replacements SET created_at='2001-01-01T00:00:00+00:00' "
+                       "WHERE old_name='Bob'")
+        rows = self.r.list_replacements("sound", self.day.isoformat())
+        self.assertEqual([row["new_name"] for row in rows], ["Bob", "Clara"])
+
+    def test_previous_revision_not_replayed_for_new_message(self):
+        self.change()
+        self.capture()
+        self.refresh()
+        self.preview.assert_not_called()
+
+    def test_existing_targets_survive_revision_migration(self):
+        self.capture()
+        self.change()
+        with self.r._connection(notify=False) as db:
+            db.execute("ALTER TABLE reminder_edit_targets DROP COLUMN checked_revision")
+            db.execute("ALTER TABLE service_replacements DROP COLUMN revision")
+        self.r.initialize(1001, -101)
+        self.refresh()
+        self.r.initialize(1001, -101)
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited_once()
 
     def test_disabled_rule(self):
         self.capture()

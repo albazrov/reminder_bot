@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from bot import readiness, replacement, replacement_options, schedule_plan
 from bot.excel_parser import RosterMember
 from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
+from bot.ui import visible_units
 
 ADMIN = 1001
 SERVICE = "kitchen"
@@ -113,6 +114,89 @@ class BatchReplacementTest(unittest.TestCase):
         self.bot.send_message.assert_not_awaited()
         self.assertTrue(self.assign(changes[:3]))
         self.assertEqual(self.registry.effective_assignments(SERVICE, "2026-12-06")[DUTY], ["B"])
+
+    def test_admin_service_heading_overflows_but_group_still_gets_one_message(self):
+        self.approve("preferred")
+        prefix = f"✅ Замены в графике\n\n{FIRST:%d.%m.%Y}\n{MAIN}: "
+        count, remainder = divmod(4092 - visible_units(prefix + " вместо A"), 2)
+        alias = "🌿" * count + "B" * remainder
+        self.registry.bind_service_member(ADMIN, SERVICE, "B", IDS["B"], tasks=[MAIN, DUTY])
+        self.registry.bind_service_member(ADMIN, SERVICE, alias, IDS["B"], tasks=[MAIN, DUTY])
+        change = self.change(FIRST, MAIN, "A", "B")
+        change["substitute"]["name"] = alias
+        self.assertTrue(self.assign([change]))
+        sent = self.bot.send_message.await_args_list
+        self.assertEqual(sum(call.args[0] == CHAT for call in sent), 1)
+        parts = [call.args[1] for call in sent if call.args[0] == ADMIN]
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(visible_units(part) <= 4096 for part in parts))
+        heading = self.registry.get_service(SERVICE)["name"]
+        self.assertEqual("\n".join(parts), f"{heading}\n{prefix}{alias} вместо A")
+        self.assertEqual(self.registry.pending_replacement_notices(), [])
+
+    def test_assigned_roster_name_precedes_another_persons_saved_alias(self):
+        people = [{"key": name, "name": name, "tasks": [MAIN], "telegram_id": number}
+                  for number, name in enumerate(("A", "B", "X", "C"), 501)]
+        chain = [
+            {"task": MAIN, "old_name": "A", "new_name": "B", "telegram_id": 503},
+            {"task": MAIN, "old_name": "B", "new_name": "C", "telegram_id": 504},
+        ]
+        for original, expected in ((["A", "B"], ["X", "C"]), (["A"], ["C"])):
+            with self.subTest(original=original):
+                result = schedule_plan._apply_assignment_replacements(
+                    {MAIN: original}, chain, people, keyed=True,
+                )
+                self.assertEqual(result[MAIN], expected)
+
+    def approve_sound(self, assigned):
+        service, task, day = "sound", "звук", FIRST.isoformat()
+        for name in IDS:
+            self.registry.bind_service_member(ADMIN, service, name, IDS[name], tasks=[task])
+        slots = {day: {task: assigned}}
+        self.registry.save_schedule_draft(
+            service, day[:7], run_id=None, dates=[day], tasks=self.registry.plan_tasks(service),
+            slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(ADMIN, service, day[:7], slots, chat_id=None, message_id=None)
+        return service, task, day
+
+    def test_roster_name_cannot_shadow_another_assignees_saved_alias(self):
+        service, task, day = self.approve_sound(["A", "D"])
+        self.registry.set_replacement(service, day, task, "A", "B", IDS["C"], "", "admin", ADMIN)
+        self.assertEqual(self.registry.effective_assignments(service, day)[task], ["B", "D"])
+        self.assertEqual(self.registry.effective_assignments(service, day, keyed=True)[task], ["C", "D"])
+        change = {"event_date": FIRST, "task": task, "old_name": "D",
+                  "substitute": {"name": "B", "telegram_id": IDS["B"]}}
+        self.assertTrue(self.registry.replacement_assignment_errors(
+            service, day, task, "D", "B", telegram_id=IDS["B"],
+        ))
+        with self.assertRaisesRegex(ValueError, "другой человек"):
+            self.registry.set_replacement_batch(service, [change], actor_id=ADMIN)
+        with self.assertRaisesRegex(ValueError, "другой человек"):
+            self.registry.set_replacement(service, day, task, "D", "B", IDS["B"], "", "admin", ADMIN)
+        self.assertEqual(len(self.registry.list_replacements(service, day)), 1)
+
+    def test_poll_and_single_writer_cannot_shadow_another_assignees_roster_name(self):
+        service, task, day = self.approve_sound(["A", "B"])
+        poll = {"poll_id": "test", "service_id": service, "task": task, "event_date": day,
+                "old_name": "A", "old_telegram_id": IDS["A"]}
+        outsider = {"telegram_id": 599, "can": True, "full_name": "B", "username": ""}
+        with patch.object(self.registry, "list_poll_answers", return_value=[outsider]):
+            self.assertIsNone(replacement.choose_volunteer(self.registry, poll))
+        with self.assertRaisesRegex(ValueError, "другой человек"):
+            self.registry.set_replacement(service, day, task, "A", "B", IDS["C"], "", "admin", ADMIN)
+        # A legacy per-task binding can still have a different name from
+        # the roster. A registered alias must not displace another assignee.
+        with self.registry._connection() as db:
+            db.execute("DELETE FROM responsible_contacts WHERE service_id=? AND task=? AND name='C'",
+                       (service, task))
+            db.execute("UPDATE responsible_contacts SET telegram_id=? "
+                       "WHERE service_id=? AND task=? AND name='B'", (IDS["C"], service, task))
+        change = {"event_date": FIRST, "task": task, "old_name": "A",
+                  "substitute": {"name": "B", "telegram_id": IDS["C"]}}
+        with self.assertRaisesRegex(ValueError, "другой человек"):
+            self.registry.set_replacement_batch(service, [change], actor_id=ADMIN)
+        self.assertEqual(self.registry.list_replacements(service, day), [])
 
     def test_existing_replacement_spelling_resolves_to_roster_key_in_next_exchange(self):
         self.approve("preferred")

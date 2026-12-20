@@ -13,11 +13,21 @@ from .notifier import TELEGRAM_TEXT_LIMIT
 from .ui import render_edit_screen
 
 
+def delivery_route(registry, service):
+    # Take the watermark before awaiting Telegram so in-flight changes are retried.
+    with registry._connection(notify=False) as db:
+        row = db.execute(
+            "SELECT next_value FROM runtime_counters WHERE name='replacement_revision'"
+        ).fetchone()
+        revision = row[0] if row else 0
+    return dict(service, checked_revision=revision)
+
+
 def capture(refs, route, message, chat_id, thread_id):
     reference = group_message_reference(message, chat_id)
     if reference is not None:
         refs.append(reference)
-        route["group_thread_id"] = thread_id
+        route["delivery_thread_id"] = thread_id
 
 
 def _fingerprint(registry, service, reminder):
@@ -36,16 +46,22 @@ def remember(registry, service, reminder, refs, event_date, source_sunday, sent_
     if chat != service.get("group_chat_id"):
         return
     try:
+        # A closed topic stays configured. Only a deleted topic is reset by
+        # send_to_service_group. Never adopt a different newly configured topic.
+        if service.get("group_thread_id") and service.get("delivery_thread_id") is None:
+            current = registry.get_service(service["id"])
+            if current and current.get("group_thread_id") is None:
+                service = dict(service, group_thread_id=None)
         until = started_at + timedelta(hours=ttl_hours) if ttl_hours else None
         with registry._connection(notify=False) as db:
             inserted = db.execute(
                 "INSERT OR IGNORE INTO reminder_edit_targets "
                 "(service_id,reminder_id,chat_id,message_id,event_date,source_sunday,sent_day,"
-                "expires_at,fingerprint,checked_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "expires_at,fingerprint,checked_at,checked_revision) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (service["id"], reminder["id"], chat, message, str(event_date),
                  str(source_sunday) if source_sunday else None, str(sent_day),
                  until.isoformat() if until else None, _fingerprint(registry, service, reminder),
-                 started_at.isoformat()),
+                 started_at.isoformat(), service.get("checked_revision", 0)),
             )
             if inserted.rowcount and assignment_state:
                 sunday, _, states = assignment_state
@@ -72,8 +88,8 @@ async def refresh(bot, registry, preview, today, logger):
         db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
                    (now.isoformat(), (today - timedelta(days=6)).isoformat()))
         rows = db.execute(
-            """SELECT t.*, MAX(r.created_at) AS revision FROM reminder_edit_targets t
-               JOIN service_replacements r ON r.created_at>t.checked_at
+            """SELECT t.*, MAX(r.revision) AS revision FROM reminder_edit_targets t
+               JOIN service_replacements r ON r.revision>t.checked_revision
                 AND ((r.service_id=t.service_id
                       AND (r.event_date=t.event_date OR r.source_sunday=t.event_date))
                      OR EXISTS (SELECT 1 FROM reminder_edit_sources s
@@ -81,7 +97,7 @@ async def refresh(bot, registry, preview, today, logger):
                                 AND s.service_id=r.service_id
                                 AND s.sunday=COALESCE(r.source_sunday,r.event_date)))
                WHERE t.retry_after<=?
-               GROUP BY t.chat_id,t.message_id ORDER BY t.retry_after,t.checked_at LIMIT 20""",
+               GROUP BY t.chat_id,t.message_id ORDER BY t.retry_after,t.checked_revision LIMIT 20""",
             (now.isoformat(),),
         ).fetchall()
     for row in rows:
@@ -117,5 +133,6 @@ async def refresh(bot, registry, preview, today, logger):
             if remove:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             else:
-                db.execute("UPDATE reminder_edit_targets SET checked_at=?,retry_after='' "
-                           "WHERE chat_id=? AND message_id=?", (row["revision"], *key))
+                db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
+                           "checked_at=?,retry_after='' WHERE chat_id=? AND message_id=?",
+                           (row["revision"], now.isoformat(), *key))
