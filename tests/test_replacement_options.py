@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import date
@@ -166,6 +167,109 @@ class ReplacementOptionsTest(unittest.TestCase):
         self.assertEqual(group[0]["changes"][1]["old_name"], "Подмена")
         self.assertEqual(group[0]["changes"][1]["old_key"], "C")
         self.assertIsNone(group[0]["error"])
+
+    def test_approved_roster_alias_keeps_saved_spelling_through_exchange(self):
+        self.save("A", "B", mode="required")
+        self.r.bind_service_member(1001, "kitchen", "A-old", 501, tasks=[HEAD, DUTY])
+        slots = {FIRST.isoformat(): {HEAD: ["A-old"], DUTY: ["A-old"]},
+                 SECOND.isoformat(): {HEAD: ["B"], DUTY: ["B"]}}
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_json=? WHERE service_id=? AND month=?",
+                       (json.dumps(slots), "kitchen", "2026-12"))
+        self.events = schedule_plan.plan_events(
+            self.r.get_schedule_plan("kitchen", "2026-12"), self.r.readiness_people("kitchen"),
+        )
+        option = self.options(old="A-old")[-1]
+        self.assertIsNone(option["error"])
+        self.assertEqual(len(option["changes"]), 4)
+        change = option["changes"][0]
+        self.assertEqual((change["old_name"], change["old_key"], change["old_telegram_id"]),
+                         ("A-old", "A", 501))
+        self.r.set_replacement_batch("kitchen", option["changes"], actor_id=1001)
+        rows = self.r.list_replacements("kitchen", FIRST.isoformat())
+        self.assertEqual([row["old_name"] for row in rows], ["A-old", "A-old"])
+        for keyed in (False, True):
+            assigned = self.r.effective_assignments("kitchen", FIRST.isoformat(), keyed=keyed)
+            self.assertEqual(assigned, {HEAD: ["B"], DUTY: ["B"]})
+
+    def test_single_replacement_of_merged_roster_alias_checks_current_account(self):
+        task = self.r.list_service_tasks("sound")[0]["name"]
+        self.r.set_service_task_day(1001, "sound", task, 0)
+        for name, account in (("Ivan", 111), ("IvanOld", 111), ("Other", 333)):
+            self.r.bind_service_member(1001, "sound", name, account, tasks=[task])
+        self.approve("sound", {FIRST.isoformat(): {task: ["IvanOld"]}})
+        events = schedule_plan.plan_events(
+            self.r.get_schedule_plan("sound", "2026-12"), self.r.readiness_people("sound"),
+        )
+        option, = build_options(self.r, "sound", FIRST, task, "IvanOld",
+                                {"name": "Other", "telegram_id": 333}, events)
+        self.assertIsNone(option["error"])
+        change, = option["changes"]
+        self.assertEqual((change["old_key"], change["old_telegram_id"]), ("Ivan", 111))
+        self.assertTrue(self.r.set_replacement(
+            "sound", FIRST.isoformat(), task, change["old_name"], "Other", 333, "", "admin", 1001,
+            expect_current=True, old_telegram_id=change["old_telegram_id"],
+        ))
+        self.assertEqual(self.r.list_replacements("sound", FIRST.isoformat())[0]["old_name"], "IvanOld")
+        self.assertEqual(self.r.effective_assignments("sound", FIRST.isoformat(), keyed=True)[task], ["Other"])
+
+    def test_external_replacement_does_not_inherit_roster_alias(self):
+        task = self.r.list_service_tasks("sound")[0]["name"]
+        self.r.set_service_task_day(1001, "sound", task, 0)
+        for name, account in (("A", 111), ("A-old", 111), ("B", 222), ("C", 333)):
+            self.r.bind_service_member(1001, "sound", name, account, tasks=[task])
+        day = FIRST.isoformat()
+        self.approve("sound", {day: {task: ["B"]}})
+        self.r.set_replacement("sound", day, task, "B", "A-old", 999, "", "admin", 1001)
+        self.assertEqual(self.r.effective_assignments("sound", day, keyed=True)[task], ["A-old"])
+        events = [ServiceEvent("sound", FIRST, (ServiceAssignment(task, "A-old"),))]
+        option, = build_options(self.r, "sound", FIRST, task, "A-old",
+                                {"name": "C", "telegram_id": 333}, events)
+        self.assertIsNone(option["error"])
+        self.assertEqual(option["changes"][0]["old_telegram_id"], 999)
+        args = ("sound", day, task, "A-old", "C", 333, "", "admin", 1001)
+        self.assertFalse(self.r.set_replacement(*args, expect_current=True, old_telegram_id=111))
+        self.assertTrue(self.r.set_replacement(*args, expect_current=True, old_telegram_id=999))
+        self.assertEqual(self.r.effective_assignments("sound", day, keyed=True)[task], ["C"])
+
+    def test_next_single_replacement_resolves_active_duty_alias_by_account(self):
+        self.save("A", "B")
+        self.r.bind_service_member(1001, "kitchen", "B-alt", 502, tasks=[HEAD, DUTY])
+        day = FIRST.isoformat()
+        self.r.set_replacement("kitchen", day, DUTY, "A", "B-alt", 502, "", "admin", 1001)
+        self.assertEqual(self.r.effective_assignments("kitchen", day)[DUTY], ["B-alt"])
+        self.assertEqual(self.r.effective_assignments("kitchen", day, keyed=True)[DUTY], ["B"])
+        self.assertEqual(self.r.replacement_assignment_errors(
+            "kitchen", day, DUTY, "B-alt", "C", telegram_id=503,
+        ), [])
+        self.assertTrue(self.r.replacement_assignment_errors(
+            "kitchen", day, DUTY, "B", "C", telegram_id=503,
+        ))
+        self.assertTrue(self.r.set_replacement(
+            "kitchen", day, DUTY, "B-alt", "C", 503, "", "admin", 1001, expect_current=True,
+        ))
+        self.assertEqual(self.r.effective_assignments("kitchen", day, keyed=True)[DUTY], ["C"])
+        self.assertTrue(self.r.replacement_assignment_errors(
+            "kitchen", day, DUTY, "B-alt", "D", telegram_id=504,
+        ))
+
+    def test_existing_alias_colliding_with_an_assigned_namesake_is_ambiguous(self):
+        self.save("A", "B")
+        day = FIRST.isoformat()
+        self.r.set_replacement("kitchen", day, HEAD, "A", "B", 503, "", "admin", 1001)
+        # A legacy approval can contain both the previous substitute's
+        # display name and a different participant with that roster name.
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_json=? WHERE service_id=? AND month=?",
+                       (json.dumps({day: {HEAD: ["A", "B"], DUTY: ["A"]}}), "kitchen", "2026-12"))
+        self.assertEqual(self.r.effective_assignments("kitchen", day, keyed=True)[HEAD], ["C", "B"])
+        self.assertTrue(self.r.replacement_assignment_errors(
+            "kitchen", day, HEAD, "B", "D", telegram_id=504,
+        ))
+        self.assertFalse(self.r.set_replacement(
+            "kitchen", day, HEAD, "B", "D", 504, "", "admin", 1001,
+            expect_current=True, old_telegram_id=503,
+        ))
 
     def test_second_month_uses_its_approved_rules_and_allows_multiple_choices(self):
         self.save("A", "B")

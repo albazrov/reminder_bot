@@ -175,6 +175,8 @@ DEFAULT_TASK_TEMPLATE = (
     "{task}: {task_responsibles}"
 )
 _UNSET = object()
+# An unbound participant (None) is a real snapshot, unlike a command without a preview.
+NO_REPLACEMENT_PREVIEW = object()
 # Напоминание служения и свой день его задачи (task_day: спевка — вс −4;
 # NULL — отсчёт от воскресенья).
 _GROUP_REMINDER_COLUMNS = (
@@ -1379,6 +1381,7 @@ class ServiceRegistry:
                 ("event_notes", "published_send_at", "TEXT"),
                 ("service_replacements", "source_sunday", "TEXT"),
                 ("service_replacements", "revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("service_replacements", "approval_revision", "INTEGER NOT NULL DEFAULT 0"),
                 # Existing dev targets recheck legacy replacements (revision 0) once.
                 ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
@@ -2717,6 +2720,19 @@ class ServiceRegistry:
             raise AssignmentWarnings(warnings)
         return warnings
 
+    def replacement_aliases(self, service_id, people, *, connection=None) -> dict[str, str]:
+        """Map alternate roster spellings to the one key kept for each Telegram account."""
+        by_id = {p["telegram_id"]: p["key"] for p in people if p["telegram_id"]}
+        keys = {p["key"] for p in people}
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            return {
+                row["name"]: by_id[row["telegram_id"]]
+                for row in db.execute(
+                    "SELECT name, telegram_id FROM service_members WHERE service_id=?", (service_id,),
+                )
+                if row["name"] not in keys and row["telegram_id"] in by_id
+            }
+
     def effective_assignments(self, service_id: str, event_date: str, *,
                               connection=None, keyed: bool = False) -> dict[str, list[str]]:
         from .schedule_plan import _apply_assignment_replacements, plan_events
@@ -2734,6 +2750,7 @@ class ServiceRegistry:
             replacements = self.list_replacements(
                 service_id, event_date, connection=connection,
             )
+            aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed else {}
         for row in rows:
             plan = self._schedule_plan(row)
             for event in plan_events(plan, people, keyed=keyed):
@@ -2742,7 +2759,65 @@ class ServiceRegistry:
                         names = result.setdefault(assignment.task, [])
                         if assignment.name not in names:
                             names.append(assignment.name)
-        return _apply_assignment_replacements(result, replacements, people, keyed=keyed)
+        effective = _apply_assignment_replacements(result, replacements, people, keyed=keyed)
+        # Replay against the spelling saved in the approved plan. Only then
+        # merge legacy keys, so a replacement of an alias still finds its slot.
+        if aliases:
+            # Explicit replacements were resolved by Telegram ID during replay.
+            # An external volunteer's display name is not a roster alias.
+            explicit = {(r["task"], r["new_name"]) for r in replacements if r["telegram_id"]}
+            return {
+                task: [key if (task, key) in explicit else aliases.get(key, key) for key in keys]
+                for task, keys in effective.items()
+            }
+        return effective
+
+    def replacement_old_keys(
+        self, service_id, event_date, task, old_name, *, connection=None, people=None,
+        assigned=None, displayed=None, allow_unscheduled=False,
+        expected_id=NO_REPLACEMENT_PREVIEW,
+    ) -> list[str]:
+        """Resolve the outgoing assignment without guessing between namesakes."""
+        if people is None:
+            people = self.readiness_people(service_id, connection=connection)
+        if assigned is None:
+            assigned = self.effective_assignments(service_id, event_date, connection=connection, keyed=True)
+        unscheduled = allow_unscheduled and not assigned
+        if not unscheduled:
+            if displayed is None:
+                displayed = self.effective_assignments(service_id, event_date, connection=connection)
+            if old_name not in displayed.get(task, ()):
+                return []
+        rows = self.list_replacements(service_id, event_date, connection=connection)
+        if is_replaced(rows, task, old_name):
+            return []
+        saved_id = next((row["telegram_id"] for row in reversed(rows)
+                         if row["task"] == task and row["new_name"] == old_name), None)
+        current = assigned.get(task, ())
+        candidates = [
+            person for person in people
+            if (task in person["tasks"] if unscheduled else person["key"] in current)
+        ]
+        keys = {p["key"] for p in candidates if p["name"] == old_name}
+        if saved_id is not None:
+            # A saved Telegram name need not coincide with any roster spelling.
+            # Reject conflicting identities instead of silently choosing one.
+            linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
+            if not linked and not any(p["name"] == old_name or p["key"] == old_name for p in people):
+                linked.add(old_name)  # A previous volunteer outside the roster.
+            if keys - linked:
+                return []
+            keys = linked
+        elif not keys:
+            aliases = self.replacement_aliases(service_id, people, connection=connection)
+            key = aliases.get(old_name, old_name)
+            if unscheduled or key in current:
+                keys.add(key)
+        if expected_id is not NO_REPLACEMENT_PREVIEW and len(keys) == 1:
+            account = saved_id or next((p["telegram_id"] for p in people if p["key"] in keys), None)
+            if account != expected_id:
+                return []
+        return list(keys) if unscheduled else [key for key in current if key in keys]
 
     def replacement_assignment_errors(
         self, service_id: str, event_date: str, task: str, old_name: str, new_name: str,
@@ -2776,12 +2851,10 @@ class ServiceRegistry:
             return [_REPLACEMENT_NAME_CONFLICT]
         if not rules:
             return []
-        old_keys = [
-            key for key in current
-            if key == old_name or any(
-                person["key"] == key and person["name"] == old_name for person in people
-            )
-        ]
+        old_keys = self.replacement_old_keys(
+            service_id, event_date, task, old_name, connection=connection,
+            people=people, assigned=assigned, displayed=displayed,
+        )
         if len(old_keys) != 1:
             return ["Назначение изменилось — откройте график заново."]
         candidates = [
@@ -4910,6 +4983,7 @@ class ServiceRegistry:
         claim_request: bool = False,
         confirm_substitute: bool = False,
         notices=(),
+        old_telegram_id=NO_REPLACEMENT_PREVIEW,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4946,6 +5020,14 @@ class ServiceRegistry:
             if resolved is None:
                 return False
             source_sunday, matched, active = resolved
+            if old_telegram_id is not NO_REPLACEMENT_PREVIEW:
+                people = self.readiness_people(service_id, connection=connection)
+                keys = self.replacement_old_keys(
+                    service_id, event_date, task, old_name, connection=connection,
+                    people=people, allow_unscheduled=True, expected_id=old_telegram_id,
+                )
+                if len(keys) != 1:
+                    return False
             errors = self.replacement_assignment_errors(
                 service_id, event_date, task, old_name, new_name,
                 connection=connection, telegram_id=telegram_id,
@@ -4999,7 +5081,6 @@ class ServiceRegistry:
                 return self.validate_replacement_batch(service_id, changes, connection=db)
         people = self.readiness_people(service_id, connection=connection)
         by_key = {person["key"]: person for person in people}
-        by_id = {person["telegram_id"]: person["key"] for person in people if person["telegram_id"]}
         skills = {person["key"]: set(person["tasks"]) for person in people}
         # A task contact may have another name than the one readiness_people
         # keeps when it merges several bindings to the same Telegram account.
@@ -5020,27 +5101,20 @@ class ServiceRegistry:
             tasks = self.assignment_tasks(service_id, day, connection=connection)
             before = self.effective_assignments(service_id, day, connection=connection, keyed=True)
             displayed = self.effective_assignments(service_id, day, connection=connection, keyed=False)
-            replaced_ids = {
-                (row["task"], row["new_name"]): row["telegram_id"]
-                for row in self.list_replacements(service_id, day, connection=connection)
-            }
             after = before.copy()
             incoming = {}
             for entry in entries:
                 task, old_name, substitute = entry["task"], entry["old_name"], entry["substitute"]
                 if task in incoming:
                     raise ValueError(f"{day} · {task}: задача выбрана дважды.")
-                old_id = replaced_ids.get((task, old_name))
-                old_keys = [
-                    key for key in before.get(task, ())
-                    if (key == by_id.get(old_id) if old_id
-                        else by_key.get(key, {}).get("name", key) == old_name)
-                ]
+                old_keys = self.replacement_old_keys(
+                    service_id, day, task, old_name, connection=connection,
+                    people=people, assigned=before, displayed=displayed,
+                    expected_id=entry.get("old_telegram_id", NO_REPLACEMENT_PREVIEW),
+                )
                 if (entry.get("expected_tasks", tasks) != tasks
                         or entry.get("expected_assignments", before) != before
-                        or len(old_keys) != 1 or entry.get("old_key", old_keys[0]) != old_keys[0]
-                        or ("old_telegram_id" in entry and entry["old_telegram_id"]
-                            != by_key.get(old_keys[0], {}).get("telegram_id"))):
+                        or len(old_keys) != 1 or entry.get("old_key", old_keys[0]) != old_keys[0]):
                     raise StaleReplacementRequest("Назначения или правила изменились. Проверьте график заново.")
                 telegram_id = substitute.get("telegram_id")
                 if telegram_id is not None:
@@ -10156,6 +10230,23 @@ class ServiceRegistry:
                     (service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
                 )
 
+    @staticmethod
+    def _refresh_replaced_reminders(connection, service_id, month):
+        # Reapproval retires earlier replacements. Never change their replay
+        # order. For legacy rows the Sunday may be up to six days away.
+        connection.execute(
+            "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
+            "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
+        connection.execute(
+            "UPDATE service_replacements SET approval_revision="
+            "(SELECT next_value FROM runtime_counters WHERE name='replacement_revision') "
+            "WHERE service_id=? AND (substr(source_sunday,1,7)=? OR "
+            "(source_sunday IS NULL AND event_date BETWEEN date(?,'-6 days') "
+            "AND date(?,'+1 month','+5 days')))",
+            (service_id, month, month + "-01", month + "-01"),
+        )
+
     def import_excel_plan(
         self, actor_id: int, service_id: str, month: str, *,
         dates: list[str], tasks: list[dict], slots: dict, days: dict,
@@ -10294,6 +10385,7 @@ class ServiceRegistry:
                     now,
                 ),
             )
+            self._refresh_replaced_reminders(connection, service_id, month)
             self._audit(
                 connection, actor_id, "schedule_plan_excel", service_id,
                 {"month": month, "warnings": warnings},
@@ -10455,6 +10547,7 @@ class ServiceRegistry:
             )
             self._consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids,
                                            additional_publication)
+            self._refresh_replaced_reminders(connection, service_id, month)
             self._audit(
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},

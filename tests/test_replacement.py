@@ -1050,6 +1050,60 @@ class DirectChangeTest(HandlersTest):
         kwargs = self.context.load_upcoming_service_events.await_args.kwargs
         self.assertIn("until", kwargs)
 
+    def test_single_confirmation_checks_old_account_before_saving(self):
+        from bot import schedule_plan
+
+        self.day += timedelta(days=(6 - self.day.weekday()) % 7)
+        month = self.day.strftime("%Y-%m")
+        slots = {self.day.isoformat(): {"звук": ["Алексей"]}}
+        self.registry.save_schedule_draft(
+            "sound", month, run_id=None, dates=list(slots), tasks=self.registry.plan_tasks("sound"),
+            slots=slots, last_served={},
+        )
+        plan = self.registry.approve_schedule_plan(
+            SUPER, "sound", month, slots, chat_id=None, message_id=None,
+        )
+        self.events[:] = schedule_plan.plan_events(plan, self.registry.readiness_people("sound"))
+        self._confirm_after_rebinding(with_poll=False)
+
+    def test_stale_single_confirmation_leaves_open_poll_usable(self):
+        self._confirm_after_rebinding(with_poll=True)
+
+    def _confirm_after_rebinding(self, *, with_poll):
+        async def run():
+            if with_poll:
+                await start_replacement_search(
+                    self.bot, self.registry, "sound", self.day, "звук", "Алексей", OLD,
+                    admin_actor_id=SUPER, tz=TZ, logger=MagicMock(),
+                    schedule_close=self.schedule_close,
+                )
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
+            candidates = await self._press(week, "звук ·")
+            confirm = await self._press(candidates, "Борис")
+            self.bot.send_message.reset_mock()
+            self.registry.set_responsible_contact(SUPER, "sound", "звук", "Алексей", OUTSIDER)
+            result = await self._press(confirm, "Назначить")
+            self.assertIn("Назначения изменились", result.answer.await_args.args[0])
+            self.assertEqual(self.registry.list_replacements("sound", self.day.isoformat()), [])
+            self.bot.send_message.assert_not_awaited()
+            if with_poll:
+                request = self.registry.find_active_replacement_request(
+                    "sound", self.day.isoformat(), "звук", "Алексей",
+                )
+                self.assertEqual((request["status"], request["filled"]), ("open", 0))
+                self.bot.stop_poll.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_single_confirmation_distinguishes_unbound_from_no_preview(self):
+        args = ("sound", self.day.isoformat(), "звук", "Алексей", "Борис",
+                MEMBER, "boris_b", "admin", SUPER)
+        self.assertFalse(self.registry.set_replacement(*args, old_telegram_id=None))
+        self.assertEqual(self.registry.list_replacements("sound", self.day.isoformat()), [])
+        self.assertTrue(self.registry.set_replacement(*args))
+
     def test_stale_screen_does_not_override_replacement(self):
         async def run():
             card = self._callback(SimpleNamespace(

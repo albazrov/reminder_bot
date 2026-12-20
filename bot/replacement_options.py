@@ -18,11 +18,13 @@ class _Day:
     tasks: list[dict]
     assigned: dict[str, list[str]]
     names: dict[tuple[str, str], str]
+    saved_ids: dict[tuple[str, str], int | None]
 
     def change(self, task, old_key, substitute):
         return {
             "event_date": self.day, "task": task, "old_key": old_key,
             "old_name": self.names[task, old_key], "substitute": _contact(substitute),
+            "old_telegram_id": self.saved_ids.get((task, self.names[task, old_key])),
             "expected_assignments": self.assigned, "expected_tasks": self.tasks,
         }
 
@@ -67,9 +69,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
     people = registry.readiness_people(service_id)
     by_key = {person["key"]: person for person in people}
     by_id = {person["telegram_id"]: person["key"] for person in people if person["telegram_id"]}
-    aliases = {member["name"]: by_id[member["telegram_id"]]
-               for member in registry.list_service_members(service_id)
-               if member["telegram_id"] in by_id}
+    aliases = registry.replacement_aliases(service_id, people)
 
     def key_for(name, role, telegram_id=None):
         if telegram_id:
@@ -97,7 +97,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
                         for row in registry.list_replacements(service_id, iso)}
         names = {(role, key_for(name, role, replacements.get((role, name)))): name
                  for role, name in rows.get(day, ())}
-        return _Day(day, tasks, assigned, names)
+        return _Day(day, tasks, assigned, names, replacements)
 
     first = snapshot(event_date)
     old_key = next((key for (role, key), name in first.names.items()
@@ -127,7 +127,8 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
         def option(extra):
             changes = primary + extra
             for change in changes:
-                change["old_telegram_id"] = by_key.get(change["old_key"], {}).get("telegram_id")
+                if change["old_telegram_id"] is None:
+                    change["old_telegram_id"] = by_key.get(change["old_key"], {}).get("telegram_id")
             warnings, mismatches = _warnings(days, task, changes, key_for)
             error = None
             linked = any(task == name or task in anchors
