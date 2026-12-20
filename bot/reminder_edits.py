@@ -10,7 +10,20 @@ from aiogram.types import LinkPreviewOptions
 
 from .group_send import group_message_reference
 from .notifier import TELEGRAM_TEXT_LIMIT
-from .ui import render_edit_screen
+from .ui import render_edit_screen, render_screen_chunks
+
+
+def _edit_text(text, day):
+    # A partial roster could look authoritative while omitting the replacement.
+    chunks = render_screen_chunks(text, limit=TELEGRAM_TEXT_LIMIT)
+    if len(chunks) == 1:
+        return chunks[0]
+    return render_edit_screen(
+        f"⚠️ График на {day:%d.%m.%Y} изменился.\n"
+        "Обновлённое напоминание не помещается в одно сообщение. "
+        "Проверьте назначения в графике бота.",
+        limit=TELEGRAM_TEXT_LIMIT,
+    )
 
 
 def delivery_route(registry, service):
@@ -111,13 +124,14 @@ async def refresh(bot, registry, preview, today, logger):
                 day = date.fromisoformat(row["event_date"])
                 source = date.fromisoformat(row["source_sunday"]) if row["source_sunday"] else None
                 result = await preview(row["reminder_id"], (day, date.fromisoformat(row["sent_day"]), source))
-                if not result.get("has_data") or result.get("event_date") != row["event_date"]:
+                remove = result.get("assignment_removed", False)
+                if (not result.get("has_data") and not remove) or result.get("event_date") != row["event_date"]:
                     raise ValueError("Нет подтверждённых данных для обновления")
                 if not _current(registry, row):
                     remove = True
                 else:
                     await bot.edit_message_text(
-                        chat_id=key[0], message_id=key[1], text=render_edit_screen(result["text"], limit=TELEGRAM_TEXT_LIMIT),
+                        chat_id=key[0], message_id=key[1], text=_edit_text(result["text"], day),
                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
         except (TelegramForbiddenError, TelegramBadRequest) as exc:

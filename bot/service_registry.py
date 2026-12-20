@@ -2734,7 +2734,8 @@ class ServiceRegistry:
             }
 
     def effective_assignments(self, service_id: str, event_date: str, *,
-                              connection=None, keyed: bool = False) -> dict[str, list[str]]:
+                              connection=None, keyed: bool = False,
+                              replacement_people: dict[str, dict] | None = None) -> dict[str, list[str]]:
         from .schedule_plan import _apply_assignment_replacements, plan_events
 
         target = date.fromisoformat(event_date)
@@ -2759,7 +2760,10 @@ class ServiceRegistry:
                         names = result.setdefault(assignment.task, [])
                         if assignment.name not in names:
                             names.append(assignment.name)
-        effective = _apply_assignment_replacements(result, replacements, people, keyed=keyed)
+        effective = _apply_assignment_replacements(
+            result, replacements, people, keyed=keyed,
+            replacement_people=replacement_people, replacement_day=target,
+        )
         # Replay against the spelling saved in the approved plan. Only then
         # merge legacy keys, so a replacement of an alias still finds its slot.
         if aliases:
@@ -2803,8 +2807,16 @@ class ServiceRegistry:
             # A saved Telegram name need not coincide with any roster spelling.
             # Reject conflicting identities instead of silently choosing one.
             linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
-            if not linked and not any(p["name"] == old_name or p["key"] == old_name for p in people):
-                linked.add(old_name)  # A previous volunteer outside the roster.
+            if not linked:
+                # External volunteers normally use their display name as a key.
+                # Replay with distinct external keys to see whether a roster
+                # namesake really holds a second slot under that same key.
+                if any(p["key"] == old_name for p in candidates):
+                    if unscheduled or old_name in self.effective_assignments(
+                        service_id, event_date, connection=connection, keyed=True, replacement_people={},
+                    ).get(task, ()):
+                        return []
+                linked.add(old_name)
             if keys - linked:
                 return []
             keys = linked

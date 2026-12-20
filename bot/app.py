@@ -780,6 +780,7 @@ async def _load_service_task_assignments(
     backup_manager: BackupManager | None = None,
     require_approved_plan: bool = False,
     source_sundays: set[str] | None = None,
+    include_empty_approved_date: bool = False,
 ) -> dict[str, dict[str, object]] | tuple[dict[str, dict[str, object]], bool]:
     """Назначения служения из графика; issues пополняется предупреждениями.
 
@@ -809,7 +810,9 @@ async def _load_service_task_assignments(
             event for event in planned
             if event.service_id == service_id and event.event_date == only_date
         ]
-        event_found = bool(events)
+        # A saved reminder can be withdrawn only when the approved plan
+        # covers this date, including an empty day after reapproval.
+        event_found = bool(events) or include_empty_approved_date
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
@@ -1537,6 +1540,7 @@ async def get_group_reminder_preview(
                 registry=registry,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
+                include_empty_approved_date=saved_occurrence is not None,
                 **({"source_sundays": selected_sources} if selected_sources is not None else {}),
             )
     except ReplacementResolutionError as exc:
@@ -1550,6 +1554,20 @@ async def get_group_reminder_preview(
         )
         result["error"] = "Не удалось загрузить график. Попробуйте позже."
         return result
+
+    if saved_occurrence is not None and (event_found or range_snapshot is not None):
+        names = _reminder_task_names(reminder, assignments)
+        if names == [] or not any(
+            not task_is_informational(info) and task_assignment_names(info)
+            for info in assignments.values()
+        ):
+            result["event_date"] = event_date.isoformat()
+            result["assignment_removed"] = True
+            result["text"] = (
+                f"График на {date_text} изменился. "
+                "Назначение из этого напоминания больше не действует."
+            )
+            return result
 
     if not event_found:
         result["error"] = f"Нет данных из графика на {date_text}."
