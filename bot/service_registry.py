@@ -9873,8 +9873,17 @@ class ServiceRegistry:
                 for day, tasks in slots.items()
             }
 
+        def staffing(tasks):
+            limits = {}
+            for task in tasks:
+                needed = task.get("needed", 1)
+                limits[task["name"]] = (needed, task.get("max") or needed)
+            return limits
+
+        approved_tasks = plan["approved_tasks"]
         rules_changed = plan["approved"] is not None and (
-            dependency_rules(plan["tasks"]) != dependency_rules(plan["approved_tasks"] or [])
+            dependency_rules(plan["tasks"]) != dependency_rules(approved_tasks or [])
+            or (approved_tasks is not None and staffing(plan["tasks"]) != staffing(approved_tasks))
         )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
