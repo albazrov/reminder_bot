@@ -13,13 +13,14 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
 from string import Formatter
 from dataclasses import dataclass, replace
 from typing import Callable
 
 from .presentation import apply_replacements, is_replaced, task_assignment_names
-from .scheduler import periods_overlap, reminder_day_offset
+from .scheduler import in_reminder_period, periods_overlap, reminder_day_offset
 from .secure_fs import open_private_directory
 from .services import (
     SERVICES,
@@ -30,7 +31,10 @@ from .services import (
     split_day_key,
     task_day_key,
 )
-from .task_rules import AssignmentWarnings, assignment_issues, dependent_tasks
+from .task_rules import (
+    AssignmentWarnings, assignment_issues, compatible, dependency_fields, dependency_rules,
+    dependent_tasks,
+)
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,8 @@ DEFAULT_TASK_TEMPLATE = (
     "{task}: {task_responsibles}"
 )
 _UNSET = object()
+# An unbound participant (None) is a real snapshot, unlike a command without a preview.
+NO_REPLACEMENT_PREVIEW = object()
 # Напоминание служения и свой день его задачи (task_day: спевка — вс −4;
 # NULL — отсчёт от воскресенья).
 _GROUP_REMINDER_COLUMNS = (
@@ -262,6 +268,11 @@ class MaxScheduleNeedsRepublish(ValueError):
 
 class ReplacementResolutionError(ValueError):
     """Невозможно безопасно сопоставить замену с утверждённым графиком."""
+
+
+_REPLACEMENT_NAME_CONFLICT = (
+    "На эту задачу уже назначен другой человек с таким именем. Уточните имя в составе."
+)
 
 
 class StaleReplacementRequest(ValueError):
@@ -719,6 +730,32 @@ class ServiceRegistry:
 
                 CREATE INDEX IF NOT EXISTS idx_group_reminders_service
                     ON group_reminders(service_id);
+
+                CREATE TABLE IF NOT EXISTS reminder_edit_targets (
+                    service_id TEXT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                    reminder_id INTEGER NOT NULL REFERENCES group_reminders(id) ON DELETE CASCADE,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    event_date TEXT NOT NULL,
+                    source_sunday TEXT,
+                    sent_day TEXT NOT NULL,
+                    expires_at TEXT,
+                    fingerprint TEXT NOT NULL,
+                    checked_at TEXT NOT NULL,
+                    checked_revision INTEGER NOT NULL DEFAULT 0,
+                    retry_after TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (chat_id, message_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS reminder_edit_sources (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    service_id TEXT NOT NULL,
+                    sunday TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, message_id, service_id, sunday),
+                    FOREIGN KEY (chat_id, message_id)
+                        REFERENCES reminder_edit_targets(chat_id, message_id) ON DELETE CASCADE
+                );
 
                 CREATE TABLE IF NOT EXISTS group_reminder_deliveries (
                     reminder_id INTEGER NOT NULL
@@ -1269,6 +1306,8 @@ class ServiceRegistry:
                     "INTEGER CHECK (ttl_hours BETWEEN 1 AND 47)",
                 ),
                 ("service_tasks", "people_max", "INTEGER"),
+                ("service_task_dependencies", "dependency_mode",
+                 "TEXT CHECK (dependency_mode IN ('preferred', 'required'))"),
                 ("service_admins", "display_name", "TEXT NOT NULL DEFAULT ''"),
                 ("service_tasks", "day_offset", "INTEGER"),
                 ("service_tasks", "same_week", "INTEGER NOT NULL DEFAULT 0"),
@@ -1309,6 +1348,7 @@ class ServiceRegistry:
                 ("service_members", "month_max", "INTEGER"),
                 ("readiness_settings", "month_min", "INTEGER NOT NULL DEFAULT 0"),
                 ("readiness_settings", "month_max", "INTEGER"),
+                ("schedule_plans", "reminder_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "republish", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "publication_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "days_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -1345,6 +1385,11 @@ class ServiceRegistry:
                 ("event_notes", "draft_send_at", "TEXT"),
                 ("event_notes", "published_send_at", "TEXT"),
                 ("service_replacements", "source_sunday", "TEXT"),
+                ("service_replacements", "revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("service_replacements", "approval_revision", "INTEGER NOT NULL DEFAULT 0"),
+                # Existing dev targets recheck legacy replacements (revision 0) once.
+                ("reminder_edit_targets", "assignment_weeks", "TEXT"),
+                ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "run_date", "TEXT"),
                 ("max_group_reminder_parts", "ordinary_only", "INTEGER NOT NULL DEFAULT 0"),
@@ -2150,9 +2195,13 @@ class ServiceRegistry:
                 (service_id,),
             ).fetchall()
             dependencies = {
-                row["task"]: json.loads(row["anchors_json"])
+                row["task"]: {
+                    "requires_any": json.loads(row["anchors_json"]),
+                    **({"dependency_mode": row["dependency_mode"]}
+                       if row["dependency_mode"] is not None else {}),
+                }
                 for row in connection.execute(
-                    "SELECT task, anchors_json FROM service_task_dependencies "
+                    "SELECT task, anchors_json, dependency_mode FROM service_task_dependencies "
                     "WHERE service_id = ?", (service_id,),
                 )
             }
@@ -2174,7 +2223,7 @@ class ServiceRegistry:
                 "same_week": bool(row["same_week"]),
                 "difficulty": row["difficulty"],
                 "show_schedule_label": bool(row["show_schedule_label"]),
-                "requires_any": dependencies.get(row["name"], []),
+                **dependencies.get(row["name"], {"requires_any": []}),
             }
             for row in rows
         ], service_id, name=lambda task: task["name"])
@@ -2193,15 +2242,17 @@ class ServiceRegistry:
                     "max": task["people_max"], "position": str(task["position"]),
                     "implicit": False, "day": task["day_offset"],
                     "difficulty": task["difficulty"],
-                    **({"requires_any": task["requires_any"]}
-                       if task["requires_any"] else {}),
+                    **dependency_fields(task),
                 }
                 for task in tasks if task["enabled"]
             ]
-        service = self.get_service(service_id)
-        if service is None:
-            return []
-        settings = self.get_readiness_settings(service_id)
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            service = connection.execute(
+                "SELECT name FROM services WHERE id = ? AND archived = 0", (service_id,),
+            ).fetchone()
+            if service is None:
+                return []
+            settings = self.get_readiness_settings(service_id, connection=connection)
         return [{
             "name": service["name"], "needed": settings["people_needed"],
             "max": settings["people_max"] or settings["people_needed"],
@@ -2285,6 +2336,7 @@ class ServiceRegistry:
             raise ValueError("Нужно людей: от 1 до 5, максимум — до 6.")
         stored_max = maximum if maximum > count else None
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             if count != 1 or maximum != 1:
@@ -2304,6 +2356,20 @@ class ServiceRegistry:
                 if exists is None:
                     raise ValueError(f"Задача «{task}» не найдена.")
                 return
+            now = _utc_now()
+            for row in connection.execute(
+                "SELECT month, tasks_json FROM schedule_plans WHERE service_id=? AND month>=?",
+                (service_id, _current_month()),
+            ).fetchall():
+                tasks = json.loads(row["tasks_json"])
+                saved = next((item for item in tasks if item["name"] == task), None)
+                if saved is None or (saved.get("needed"), saved.get("max")) == (count, maximum):
+                    continue
+                saved.update(needed=count, max=maximum)
+                connection.execute(
+                    "UPDATE schedule_plans SET tasks_json=?, updated_at=? WHERE service_id=? AND month=?",
+                    (json.dumps(tasks, ensure_ascii=False), now, service_id, row["month"]),
+                )
             self._audit(
                 connection, actor_id, "service_task_updated", service_id,
                 {"task": task, "people_needed": count, "people_max": maximum},
@@ -2521,8 +2587,12 @@ class ServiceRegistry:
 
     def set_task_dependency(
         self, actor_id: int, service_id: str, task: str, anchors: list[str],
+        *, mode: str | None = None, replace_duty: str | None = None,
+        expected_dependency: tuple | None = None,
     ) -> None:
         _validate_positive_id(actor_id, "actor_id")
+        if mode not in (None, "preferred", "required"):
+            raise ValueError("Выберите режим связи задач.")
         if not isinstance(anchors, list) or not all(isinstance(a, str) for a in anchors):
             raise ValueError("Выберите основные задачи из списка.")
         anchors = list(dict.fromkeys(anchors))
@@ -2537,11 +2607,22 @@ class ServiceRegistry:
             if task not in available or any(a not in available for a in anchors):
                 raise ValueError("Задача больше не существует.")
             existing = connection.execute(
-                "SELECT task FROM service_task_dependencies WHERE service_id=?",
+                "SELECT task, anchors_json, dependency_mode FROM service_task_dependencies "
+                "WHERE service_id=?",
                 (service_id,),
             ).fetchall()
+            previous = (
+                existing[0]["task"], tuple(json.loads(existing[0]["anchors_json"])),
+                existing[0]["dependency_mode"],
+            ) if existing else ()
+            if (len(existing) > 1
+                    or (expected_dependency is not None and previous != expected_dependency)
+                    or (replace_duty is not None and (
+                        not previous or previous[0] != replace_duty or not anchors
+                    ))):
+                raise ValueError("Связь задач изменилась. Откройте настройки заново.")
             if anchors:
-                if any(row["task"] != task for row in existing):
+                if previous and previous[0] != task and replace_duty is None:
                     raise ValueError("В служении пока поддерживается одна дополнительная обязанность.")
                 if task in anchors:
                     raise ValueError("Задача не может зависеть от самой себя.")
@@ -2549,10 +2630,17 @@ class ServiceRegistry:
                     raise ValueError("Сначала включите выбранные задачи.")
                 if any(available[a]["day_offset"] not in (None, 0) for a in [task, *anchors]):
                     raise ValueError("Дополнительная обязанность и смена должны быть в воскресенье.")
+                if previous:
+                    if mode is None:
+                        mode = previous[2]
+                    connection.execute(
+                        "DELETE FROM service_task_dependencies WHERE service_id=? AND task=?",
+                        (service_id, previous[0]),
+                    )
                 connection.execute(
-                    "INSERT INTO service_task_dependencies VALUES (?, ?, ?) "
-                    "ON CONFLICT(service_id, task) DO UPDATE SET anchors_json=excluded.anchors_json",
-                    (service_id, task, json.dumps(anchors, ensure_ascii=False)),
+                    "INSERT INTO service_task_dependencies "
+                    "(service_id, task, anchors_json, dependency_mode) VALUES (?, ?, ?, ?)",
+                    (service_id, task, json.dumps(anchors, ensure_ascii=False), mode),
                 )
                 connection.execute(
                     "UPDATE service_tasks SET people_needed=1, people_max=1, "
@@ -2579,23 +2667,27 @@ class ServiceRegistry:
                 (service_id, date.today().strftime("%Y-%m")),
             ).fetchall():
                 snapshot = json.loads(row["tasks_json"])
+                days_changed = False
                 for item in snapshot:
                     item.pop("requires_any", None)
+                    item.pop("dependency_mode", None)
                     current = current_tasks.get(item["name"])
-                    if current and current.get("requires_any"):
-                        item["requires_any"] = current["requires_any"]
+                    if current:
+                        item.update(dependency_fields(current))
                     if current and item["name"] in [task, *anchors]:
+                        days_changed |= item.get("day") != current["day"]
                         item.update(day=current["day"], needed=current["needed"],
                                     max=current["max"])
                 connection.execute(
                     "UPDATE schedule_plans SET tasks_json=?, updated_at=?, "
-                    "republish=CASE WHEN approved_json IS NOT NULL THEN 1 ELSE republish END "
+                    "republish=CASE WHEN approved_json IS NOT NULL AND ? THEN 1 ELSE republish END "
                     "WHERE service_id=? AND month=?",
-                    (json.dumps(snapshot, ensure_ascii=False), _utc_now(),
+                    (json.dumps(snapshot, ensure_ascii=False), _utc_now(), days_changed,
                      service_id, row["month"]),
                 )
             self._audit(connection, actor_id, "task_dependency", service_id,
-                        {"task": task, "anchors": anchors})
+                        {"task": task, "anchors": anchors, "mode": mode,
+                         "replace_duty": replace_duty})
 
     def task_assignment_warnings(
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
@@ -2654,8 +2746,22 @@ class ServiceRegistry:
             raise AssignmentWarnings(warnings)
         return warnings
 
+    def replacement_aliases(self, service_id, people, *, connection=None) -> dict[str, str]:
+        """Map alternate roster spellings to the one key kept for each Telegram account."""
+        by_id = {p["telegram_id"]: p["key"] for p in people if p["telegram_id"]}
+        keys = {p["key"] for p in people}
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            return {
+                row["name"]: by_id[row["telegram_id"]]
+                for row in db.execute(
+                    "SELECT name, telegram_id FROM service_members WHERE service_id=?", (service_id,),
+                )
+                if row["name"] not in keys and row["telegram_id"] in by_id
+            }
+
     def effective_assignments(self, service_id: str, event_date: str, *,
-                              connection=None, keyed: bool = False) -> dict[str, list[str]]:
+                              connection=None, keyed: bool = False,
+                              replacement_people: dict[str, dict] | None = None) -> dict[str, list[str]]:
         from .schedule_plan import _apply_assignment_replacements, plan_events
 
         target = date.fromisoformat(event_date)
@@ -2671,6 +2777,7 @@ class ServiceRegistry:
             replacements = self.list_replacements(
                 service_id, event_date, connection=connection,
             )
+            aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed else {}
         for row in rows:
             plan = self._schedule_plan(row)
             for event in plan_events(plan, people, keyed=keyed):
@@ -2679,26 +2786,113 @@ class ServiceRegistry:
                         names = result.setdefault(assignment.task, [])
                         if assignment.name not in names:
                             names.append(assignment.name)
-        return _apply_assignment_replacements(result, replacements, people, keyed=keyed)
+        effective = _apply_assignment_replacements(
+            result, replacements, people, keyed=keyed,
+            replacement_people=replacement_people, replacement_day=target,
+        )
+        # Replay against the spelling saved in the approved plan. Only then
+        # merge legacy keys, so a replacement of an alias still finds its slot.
+        if aliases:
+            # Explicit replacements were resolved by Telegram ID during replay.
+            # An external volunteer's display name is not a roster alias.
+            explicit = {(r["task"], r["new_name"]) for r in replacements if r["telegram_id"]}
+            return {
+                task: [key if (task, key) in explicit else aliases.get(key, key) for key in keys]
+                for task, keys in effective.items()
+            }
+        return effective
+
+    def replacement_old_keys(
+        self, service_id, event_date, task, old_name, *, connection=None, people=None,
+        assigned=None, displayed=None, allow_unscheduled=False,
+        expected_id=NO_REPLACEMENT_PREVIEW,
+    ) -> list[str]:
+        """Resolve the outgoing assignment without guessing between namesakes."""
+        if people is None:
+            people = self.readiness_people(service_id, connection=connection)
+        if assigned is None:
+            assigned = self.effective_assignments(service_id, event_date, connection=connection, keyed=True)
+        unscheduled = allow_unscheduled and not assigned
+        if not unscheduled:
+            if displayed is None:
+                displayed = self.effective_assignments(service_id, event_date, connection=connection)
+            if old_name not in displayed.get(task, ()):
+                return []
+        rows = self.list_replacements(service_id, event_date, connection=connection)
+        if is_replaced(rows, task, old_name):
+            return []
+        saved_id = next((row["telegram_id"] for row in reversed(rows)
+                         if row["task"] == task and row["new_name"] == old_name), None)
+        current = assigned.get(task, ())
+        candidates = [
+            person for person in people
+            if (task in person["tasks"] if unscheduled else person["key"] in current)
+        ]
+        keys = {p["key"] for p in candidates if p["name"] == old_name}
+        if saved_id is not None:
+            # A saved Telegram name need not coincide with any roster spelling.
+            # Reject conflicting identities instead of silently choosing one.
+            linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
+            if not linked:
+                # External volunteers normally use their display name as a key.
+                # Replay with distinct external keys to see whether a roster
+                # namesake really holds a second slot under that same key.
+                if any(p["key"] == old_name for p in candidates):
+                    if unscheduled or old_name in self.effective_assignments(
+                        service_id, event_date, connection=connection, keyed=True, replacement_people={},
+                    ).get(task, ()):
+                        return []
+                linked.add(old_name)
+            if keys - linked:
+                return []
+            keys = linked
+        elif not keys:
+            aliases = self.replacement_aliases(service_id, people, connection=connection)
+            key = aliases.get(old_name, old_name)
+            if unscheduled or key in current:
+                keys.add(key)
+        if expected_id is not NO_REPLACEMENT_PREVIEW and len(keys) == 1:
+            account = saved_id or next((p["telegram_id"] for p in people if p["key"] in keys), None)
+            if account != expected_id:
+                return []
+        return list(keys) if unscheduled else [key for key in current if key in keys]
 
     def replacement_assignment_errors(
         self, service_id: str, event_date: str, task: str, old_name: str, new_name: str,
         *, connection=None, telegram_id: int | None = None,
     ) -> list[str]:
         tasks = self.assignment_tasks(service_id, event_date, connection=connection)
-        if not dependent_tasks(tasks):
+        people = self.readiness_people(service_id, connection=connection)
+        # A poll answer may use another assignee's roster name as its
+        # Telegram display name. Name-only schedules cannot represent both.
+        namesakes = {
+            person["key"] for person in people if telegram_id is not None
+            and person["name"] == new_name and person["telegram_id"] != telegram_id
+        }
+        displayed = self.effective_assignments(service_id, event_date, connection=connection, keyed=False)
+        if new_name in displayed.get(task, ()):
+            # A previous replacement may already display this spelling for
+            # another ID, even though its roster key has a different name.
+            rows = self.list_replacements(service_id, event_date, connection=connection)
+            existing = next((row for row in reversed(rows)
+                             if row["task"] == task and row["new_name"] == new_name), None)
+            if existing is not None and existing["telegram_id"] != telegram_id:
+                return [_REPLACEMENT_NAME_CONFLICT]
+        rules = dependent_tasks(tasks)
+        if not rules and not namesakes:
             return []
         assigned = self.effective_assignments(
             service_id, event_date, connection=connection, keyed=True,
         )
-        people = self.readiness_people(service_id, connection=connection)
         current = assigned.get(task, [])
-        old_keys = [
-            key for key in current
-            if key == old_name or any(
-                person["key"] == key and person["name"] == old_name for person in people
-            )
-        ]
+        if namesakes.intersection(current):
+            return [_REPLACEMENT_NAME_CONFLICT]
+        if not rules:
+            return []
+        old_keys = self.replacement_old_keys(
+            service_id, event_date, task, old_name, connection=connection,
+            people=people, assigned=assigned, displayed=displayed,
+        )
         if len(old_keys) != 1:
             return ["Назначение изменилось — откройте график заново."]
         candidates = [
@@ -2730,7 +2924,7 @@ class ServiceRegistry:
             tasks, {event_date: changed}, skills, complete=False,
         )
         # A newly chosen duty holder needs approval even if the warning text is unchanged.
-        if task in dependent_tasks(tasks):
+        if task in rules:
             previous_warnings = []
         return errors + [warning for warning in warnings if warning not in previous_warnings]
 
@@ -2745,6 +2939,24 @@ class ServiceRegistry:
             if row and row["approved_tasks_json"] is not None:
                 return json.loads(row["approved_tasks_json"])
             return self.plan_tasks(service_id, connection=connection)
+
+    def manual_replacement_tasks(self, service_id, event_date, *, connection=None):
+        """Resolve missing modes for the interactive preview and its locked save."""
+        if connection is None:
+            with self._connection() as db:
+                db.execute("BEGIN")
+                return self.manual_replacement_tasks(service_id, event_date, connection=db)
+        tasks = self.assignment_tasks(service_id, event_date, connection=connection)
+        legacy = [t for t in tasks if t.get("requires_any") and not t.get("dependency_mode")]
+        if legacy:
+            current = {t["name"]: t for t in self.plan_tasks(service_id, connection=connection)}
+            for task in legacy:
+                rule = current.get(task["name"], {})
+                if (rule.get("dependency_mode") == "preferred"
+                        and set(rule.get("requires_any", ())) == set(task["requires_any"])
+                        and all(anchor in current for anchor in task["requires_any"])):
+                    task["dependency_mode"] = "preferred"
+        return tasks
 
     def decline_scope_tasks(
         self, service_id: str, event_date: str, task: str, telegram_id: int,
@@ -4827,6 +5039,7 @@ class ServiceRegistry:
         claim_request: bool = False,
         confirm_substitute: bool = False,
         notices=(),
+        old_telegram_id=NO_REPLACEMENT_PREVIEW,
     ) -> bool:
         """Замена на одну дату.
 
@@ -4857,61 +5070,26 @@ class ServiceRegistry:
                      "event_date": event_date, "task": task, "old_name": old_name},
                     connection=connection,
                 )
-            active = self.list_replacements(
-                service_id, event_date, connection=connection, include_source=True,
+            resolved = self._replacement_source(
+                connection, service_id, event_date, task, old_name, expect_current,
             )
-            if expect_current and is_replaced(active, task, old_name):
+            if resolved is None:
                 return False
-            blocks = self._replacement_blocks(connection, service_id, event_date)
-            candidates = {
-                sunday: entry for (name, sunday), entry in blocks.items() if name == task
-            }
-            matching = {
-                sunday for sunday, entry in candidates.items() if old_name in entry["names"]
-            }
-            matching.update(
-                row["source_sunday"] for row in active
-                if row["task"] == task and row["new_name"] == old_name
-                and row["source_sunday"] in candidates
-            )
-            if expect_current and not matching:
-                day = date.fromisoformat(event_date)
-                approved = connection.execute(
-                    "SELECT 1 FROM schedule_plans WHERE service_id=? "
-                    "AND approved_json IS NOT NULL AND month BETWEEN ? AND ? LIMIT 1",
-                    (service_id, (day - timedelta(days=6)).strftime("%Y-%m"),
-                     (day + timedelta(days=6)).strftime("%Y-%m")),
-                ).fetchone()
-                if approved:
-                    return False
-            if len(matching) > 1 or (not matching and len(candidates) > 1):
-                raise ValueError(
-                    "Не удалось определить неделю замены. Проверьте назначения "
-                    "и выберите задачу с однозначной датой."
+            source_sunday, matched, active = resolved
+            if old_telegram_id is not NO_REPLACEMENT_PREVIEW:
+                people = self.readiness_people(service_id, connection=connection)
+                keys = self.replacement_old_keys(
+                    service_id, event_date, task, old_name, connection=connection,
+                    people=people, allow_unscheduled=True, expected_id=old_telegram_id,
                 )
-            source_sunday = (
-                next(iter(matching)) if matching else
-                next(iter(candidates)) if candidates else None
-            )
-            existing = connection.execute(
-                "SELECT source_sunday, created_at FROM service_replacements "
-                "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
-                (service_id, event_date, task, old_name),
-            ).fetchone()
-            if existing and existing["source_sunday"] and existing["source_sunday"] != source_sunday:
-                old_block = candidates.get(existing["source_sunday"])
-                if old_block and (
-                    not old_block["approved_at"]
-                    or _timestamp_after(existing["created_at"], old_block["approved_at"])
-                ):
-                    raise ValueError(
-                        "Для другой недели уже существует замена этого участника. "
-                        "Уточните даты задачи перед новой заменой."
-                    )
+                if len(keys) != 1:
+                    return False
             errors = self.replacement_assignment_errors(
                 service_id, event_date, task, old_name, new_name,
                 connection=connection, telegram_id=telegram_id,
             )
+            if _REPLACEMENT_NAME_CONFLICT in errors:
+                raise ValueError(_REPLACEMENT_NAME_CONFLICT)
             if errors:
                 raise ValueError(
                     "\n".join(errors)
@@ -4927,114 +5105,364 @@ class ServiceRegistry:
                 )
                 if not claimed.rowcount:
                     return False
-            max_source = None
-            if on_max_error is not None and source_sunday in matching:
-                try:
-                    month = source_sunday[:7]
-                    previous = self.max_schedule_publication(service_id, month, connection=connection)
-                    if previous is not None:
-                        signature, _, _ = self._max_replacement_snapshot(
-                            connection, service_id, month, previous_signature=previous["signature"],
-                        )
-                        if signature == previous["signature"].partition(":")[0]:
-                            max_source = previous
-                        else:
-                            on_max_error(MaxScheduleNeedsRepublish(
-                                "График изменился. Опубликуйте утверждённый график в MAX вручную."
-                            ))
-                except Exception as exc:
-                    on_max_error(exc)
-            connection.execute(
-                "INSERT INTO service_replacement_history "
-                "SELECT service_id,event_date,task,old_name,new_name,telegram_id,"
-                "username,source,created_by,created_at,source_sunday FROM service_replacements "
-                "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
-                (service_id, event_date, task, old_name),
+            max_source = self._previous_max_schedule(
+                connection, service_id, source_sunday, on_max_error,
+            ) if matched else None
+            saved = self._store_replacement(
+                connection, service_id, event_date, task, old_name, new_name, telegram_id, username,
+                source, created_by, now, source_sunday, confirm_substitute, notices,
             )
-            connection.execute(
-                """
-                INSERT INTO service_replacements (
-                    service_id, event_date, task, old_name, new_name,
-                    telegram_id, username, source, created_by, created_at, source_sunday
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(service_id, event_date, task, old_name)
-                DO UPDATE SET new_name = excluded.new_name,
-                              telegram_id = excluded.telegram_id,
-                              username = excluded.username,
-                              source = excluded.source,
-                              created_by = excluded.created_by,
-                              created_at = excluded.created_at,
-                              source_sunday = excluded.source_sunday
-                """,
-                (
-                    service_id, event_date, task, old_name, new_name,
-                    telegram_id, username, source, created_by, now, source_sunday,
-                ),
-            )
+            self._record_replacement_notices(connection, notices, replacement=saved)
             same_assignment = any(
                 row["task"] == task and row["old_name"] == old_name
                 and row["new_name"] == new_name and row["source_sunday"] == source_sunday
                 for row in active
             )
-            known = telegram_id is not None and connection.execute(
-                "SELECT 1 FROM service_members WHERE service_id = ? "
-                "AND telegram_id = ? UNION SELECT 1 FROM responsible_contacts "
-                "WHERE service_id = ? AND telegram_id = ? LIMIT 1",
-                (service_id, telegram_id, service_id, telegram_id),
-            ).fetchone() is not None
-            if known:
-                actor = created_by or connection.execute(
-                    "SELECT telegram_id FROM super_admins "
-                    "ORDER BY created_at LIMIT 1"
-                ).fetchone()["telegram_id"]
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO responsible_contacts (
-                        service_id, task, name, telegram_id, username,
-                        updated_by, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        service_id, task, new_name, telegram_id, username,
-                        actor, now,
-                    ),
-                )
-            if confirm_substitute and telegram_id is not None:
-                try:
-                    self.set_confirmation(service_id, event_date, task, telegram_id, "confirmed",
-                                          connection=connection)
-                except (PermissionError, ValueError):
-                    pass  # A volunteer outside the roster has no personal confirmation.
-            source_kind = None
-            if notices and source_sunday:
-                from .schedule_plan import _approved_range_window
-
-                # Save provenance in the notice transaction. The approval and
-                # weekly report may both have disappeared by delivery time.
-                plan = self.get_schedule_plan(service_id, source_sunday[:7], connection=connection)
-                window = _approved_range_window(plan, date.fromisoformat(source_sunday))
-                source_kind = "range" if window is not None else "ordinary"
-            self._record_replacement_notices(connection, notices, replacement={
-                "event_date": event_date, "task": task, "old_name": old_name,
-                "new_name": new_name, "telegram_id": telegram_id,
-                "created_at": now, "source_sunday": source_sunday, "source_kind": source_kind,
-            })
             if max_source is not None and not same_assignment:
-                # Снимок MAX читает весь месяц. Ошибка на другой неделе
-                # не должна откатывать назначение или его привязку.
-                connection.execute("SAVEPOINT max_replacement_publication")
-                try:
-                    queued_id = self._record_max_replacement(
-                        connection, service_id, source_sunday[:7], event_date, task, old_name, new_name, max_source,
-                    )
-                    if queued_id is not None and on_max_queued is not None:
-                        on_max_queued(queued_id)
-                except Exception as exc:
-                    connection.execute("ROLLBACK TO max_replacement_publication")
-                    on_max_error(exc)
-                finally:
-                    connection.execute("RELEASE max_replacement_publication")
+                self._queue_max_replacement(
+                    connection, service_id, saved, max_source, on_max_error, on_max_queued,
+                )
         return True
+
+    def validate_replacement_batch(self, service_id, changes, *, connection=None):
+        """Check the final assignments for each day, never a partial exchange."""
+        from .readiness import week_bundles
+        from .schedule_plan import busy_on
+
+        if not changes:
+            raise ValueError("Нет назначений для замены.")
+        if connection is None:
+            with self._connection() as db:
+                db.execute("BEGIN")
+                return self.validate_replacement_batch(service_id, changes, connection=db)
+        people = self.readiness_people(service_id, connection=connection)
+        by_key = {person["key"]: person for person in people}
+        skills = {person["key"]: set(person["tasks"]) for person in people}
+        # A task contact may have another name than the one readiness_people
+        # keeps when it merges several bindings to the same Telegram account.
+        aliases = {
+            (row["telegram_id"], row["name"], row["task"])
+            for row in connection.execute(
+                "SELECT telegram_id, name, task FROM responsible_contacts WHERE service_id=? "
+                "UNION ALL SELECT telegram_id, name, NULL FROM service_members "
+                "WHERE service_id=? AND telegram_id IS NOT NULL", (service_id, service_id),
+            )
+        }
+        bundles = week_bundles(self, service_id, people)
+        by_day = {}
+        for change in changes:
+            by_day.setdefault(change["event_date"].isoformat(), []).append(change)
+        final = {}
+        for day, entries in by_day.items():
+            tasks = self.manual_replacement_tasks(service_id, day, connection=connection)
+            before = self.effective_assignments(service_id, day, connection=connection, keyed=True)
+            displayed = self.effective_assignments(service_id, day, connection=connection, keyed=False)
+            after = before.copy()
+            incoming = {}
+            for entry in entries:
+                task, old_name, substitute = entry["task"], entry["old_name"], entry["substitute"]
+                if task in incoming:
+                    raise ValueError(f"{day} · {task}: задача выбрана дважды.")
+                old_keys = self.replacement_old_keys(
+                    service_id, day, task, old_name, connection=connection,
+                    people=people, assigned=before, displayed=displayed,
+                    expected_id=entry.get("old_telegram_id", NO_REPLACEMENT_PREVIEW),
+                )
+                if (entry.get("expected_tasks", tasks) != tasks
+                        or entry.get("expected_assignments", before) != before
+                        or len(old_keys) != 1 or entry.get("old_key", old_keys[0]) != old_keys[0]):
+                    raise StaleReplacementRequest("Назначения или правила изменились. Проверьте график заново.")
+                telegram_id = substitute.get("telegram_id")
+                if telegram_id is not None:
+                    _validate_positive_id(telegram_id, "telegram_id")
+                matches = [
+                    person["key"] for person in people
+                    if person["telegram_id"] == telegram_id and task in person["tasks"]
+                    and (person["name"] == substitute["name"]
+                         or (telegram_id, substitute["name"], task) in aliases
+                         or (telegram_id, substitute["name"], None) in aliases)
+                ]
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"{day} · {task}: у участника нет допуска к задаче "
+                        "или изменился его аккаунт. Проверьте состав служения."
+                    )
+                key = matches[0]
+                if old_name == substitute["name"] or key in before[task]:
+                    raise ValueError(f"{day} · {task}: участник уже назначен на эту задачу.")
+                if substitute["name"] in displayed.get(task, ()) or any(
+                    by_key.get(current, {}).get("name", current) == substitute["name"]
+                    for current in before[task]
+                ):
+                    raise ValueError(f"{day} · {task}: {_REPLACEMENT_NAME_CONFLICT}")
+                incoming[task] = key
+                after[task] = [key if person == old_keys[0] else person for person in before[task]]
+            errors, warnings = assignment_issues(tasks, {day: after}, skills, complete=False)
+            # Legacy approvals could explicitly retain an out-of-team duty holder.
+            # Do not transfer that exception to a new person.
+            if warnings:
+                _, previous = assignment_issues(tasks, {day: before}, skills, complete=False)
+                if incoming.keys() & dependent_tasks(tasks).keys():
+                    previous = []
+                errors.extend(warning for warning in warnings if warning not in previous)
+            if errors:
+                raise ValueError("\n".join(errors))
+            for task, key in incoming.items():
+                busy = busy_on({"tasks": tasks, "slots": {day: after}}, day, task, bundles)
+                if key in busy:
+                    raise ValueError(f"{day} · {task}: участник занят на задаче «{busy[key]}».")
+            final[day] = after
+        return final
+
+    def set_replacement_batch(
+        self, service_id, changes, *, actor_id, expected_together=None,
+        notices=(), individual_notices=(), on_max_error=None, on_max_queued=None,
+    ) -> list[str] | None:
+        """Return polls to stop, or None if only obsolete manual requests were retired."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service(connection, service_id)
+            self._require_service_editor(connection, actor_id, service_id)
+            self.check_together_revision(service_id, expected_together, connection=connection)
+            final = self.validate_replacement_batch(service_id, changes, connection=connection)
+            previous, sources, polls, obsolete = {}, [], [], []
+            for change in changes:
+                day = change["event_date"].isoformat()
+                task, old = change["task"], change["old_name"]
+                source = self._replacement_source(connection, service_id, day, task, old, True)
+                if not source or not source[1]:
+                    raise StaleReplacementRequest("Назначение изменилось. Проверьте график заново.")
+                sunday = source[0]
+                sources.append(sunday)
+                if sunday[:7] not in previous:
+                    previous[sunday[:7]] = self._previous_max_schedule(
+                        connection, service_id, sunday, on_max_error,
+                    )
+                rows = connection.execute(
+                    "SELECT * FROM replacement_polls WHERE service_id=? AND event_date=? "
+                    "AND task=? AND old_name=? AND filled=0", (service_id, day, task, old),
+                ).fetchall()
+                for poll in rows:
+                    try:
+                        self.validate_replacement_request(poll, connection=connection)
+                    except StaleReplacementRequest:
+                        if poll["status"] != "closed" or poll["message_id"]:
+                            raise
+                        obsolete.append((poll["poll_id"],))
+                        continue
+                    polls.append(poll["poll_id"])
+            if obsolete:
+                # Manual requests have no close timer. Retire only these rows
+                # after all the checks, leaving every assignment and live poll intact.
+                connection.executemany("UPDATE replacement_polls SET filled=1 WHERE poll_id=?", obsolete)
+                return None
+            for poll_id in polls:
+                self._retain_replacement_poll_stop(connection, poll_id)
+                connection.execute(
+                    "UPDATE replacement_polls SET filled=1, status='closed' WHERE poll_id=?", (poll_id,),
+                )
+            now, saved = _utc_now(), []
+            for index, (change, sunday) in enumerate(zip(changes, sources)):
+                substitute = change["substitute"]
+                personal = individual_notices[index] if individual_notices else ()
+                row = self._store_replacement(
+                    connection, service_id, change["event_date"].isoformat(), change["task"],
+                    change["old_name"], substitute["name"], substitute.get("telegram_id"),
+                    (substitute.get("username") or "").strip().lstrip("@"),
+                    "admin", actor_id, now, sunday, True, personal,
+                )
+                self._record_replacement_notices(connection, personal, replacement=row)
+                saved.append(row)
+            for day, expected in final.items():
+                if self.effective_assignments(service_id, day, keyed=True, connection=connection) != expected:
+                    raise ValueError("Не удалось однозначно применить замены. Проверьте назначения.")
+            self._record_replacement_notices(
+                connection, [{**notice, "batch_replacements": saved[1:]} for notice in notices],
+                replacement=saved[0],
+            )
+            # MAX publishes a complete month. Compare once before the exchange,
+            # and queue only the final snapshot for each affected month.
+            for month, snapshot in previous.items():
+                if snapshot is not None:
+                    sample = next(row for row in saved if row["source_sunday"][:7] == month)
+                    self._queue_max_replacement(
+                        connection, service_id, sample, snapshot, on_max_error, on_max_queued,
+                    )
+        return polls
+
+    def _replacement_source(self, connection, service_id, event_date, task, old_name, expect_current):
+        active = self.list_replacements(
+            service_id, event_date, connection=connection, include_source=True,
+        )
+        if expect_current and is_replaced(active, task, old_name):
+            return None
+        blocks = self._replacement_blocks(connection, service_id, event_date)
+        candidates = {
+            sunday: entry for (name, sunday), entry in blocks.items() if name == task
+        }
+        matching = {
+            sunday for sunday, entry in candidates.items() if old_name in entry["names"]
+        }
+        matching.update(
+            row["source_sunday"] for row in active
+            if row["task"] == task and row["new_name"] == old_name
+            and row["source_sunday"] in candidates
+        )
+        if expect_current and not matching:
+            day = date.fromisoformat(event_date)
+            approved = connection.execute(
+                "SELECT 1 FROM schedule_plans WHERE service_id=? "
+                "AND approved_json IS NOT NULL AND month BETWEEN ? AND ? LIMIT 1",
+                (service_id, (day - timedelta(days=6)).strftime("%Y-%m"),
+                 (day + timedelta(days=6)).strftime("%Y-%m")),
+            ).fetchone()
+            if approved:
+                return None
+        if len(matching) > 1 or (not matching and len(candidates) > 1):
+            raise ValueError(
+                "Не удалось определить неделю замены. Проверьте назначения "
+                "и выберите задачу с однозначной датой."
+            )
+        source_sunday = (
+            next(iter(matching)) if matching else
+            next(iter(candidates)) if candidates else None
+        )
+        existing = connection.execute(
+            "SELECT source_sunday, created_at FROM service_replacements "
+            "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
+            (service_id, event_date, task, old_name),
+        ).fetchone()
+        if existing and existing["source_sunday"] and existing["source_sunday"] != source_sunday:
+            old_block = candidates.get(existing["source_sunday"])
+            if old_block and (
+                not old_block["approved_at"]
+                or _timestamp_after(existing["created_at"], old_block["approved_at"])
+            ):
+                raise ValueError(
+                    "Для другой недели уже существует замена этого участника. "
+                    "Уточните даты задачи перед новой заменой."
+                )
+        return source_sunday, source_sunday in matching, active
+
+    def _store_replacement(
+        self, connection, service_id, event_date, task, old_name, new_name, telegram_id,
+        username, source, created_by, now, source_sunday, confirm_substitute, notices,
+    ):
+        connection.execute(
+            "INSERT INTO service_replacement_history "
+            "SELECT service_id,event_date,task,old_name,new_name,telegram_id,"
+            "username,source,created_by,created_at,source_sunday FROM service_replacements "
+            "WHERE service_id=? AND event_date=? AND task=? AND old_name=?",
+            (service_id, event_date, task, old_name),
+        )
+        # Allocate in the same transaction, including when a previous
+        # replacement is overwritten. Clock changes must not reorder a chain.
+        connection.execute(
+            "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
+            "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
+        connection.execute(
+            """
+            INSERT INTO service_replacements (
+                service_id, event_date, task, old_name, new_name,
+                telegram_id, username, source, created_by, created_at, source_sunday, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      (SELECT next_value FROM runtime_counters WHERE name='replacement_revision'))
+            ON CONFLICT(service_id, event_date, task, old_name)
+            DO UPDATE SET new_name = excluded.new_name,
+                          telegram_id = excluded.telegram_id,
+                          username = excluded.username,
+                          source = excluded.source,
+                          created_by = excluded.created_by,
+                          created_at = excluded.created_at,
+                          source_sunday = excluded.source_sunday,
+                          revision = excluded.revision
+            """,
+            (
+                service_id, event_date, task, old_name, new_name,
+                telegram_id, username, source, created_by, now, source_sunday,
+            ),
+        )
+        known = telegram_id is not None and connection.execute(
+            "SELECT 1 FROM service_members WHERE service_id = ? "
+            "AND telegram_id = ? UNION SELECT 1 FROM responsible_contacts "
+            "WHERE service_id = ? AND telegram_id = ? LIMIT 1",
+            (service_id, telegram_id, service_id, telegram_id),
+        ).fetchone() is not None
+        if known:
+            actor = created_by or connection.execute(
+                "SELECT telegram_id FROM super_admins "
+                "ORDER BY created_at LIMIT 1"
+            ).fetchone()["telegram_id"]
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO responsible_contacts (
+                    service_id, task, name, telegram_id, username,
+                    updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    service_id, task, new_name, telegram_id, username,
+                    actor, now,
+                ),
+            )
+        if confirm_substitute and telegram_id is not None:
+            try:
+                self.set_confirmation(service_id, event_date, task, telegram_id, "confirmed",
+                                      connection=connection)
+            except (PermissionError, ValueError):
+                pass  # A volunteer outside the roster has no personal confirmation.
+        source_kind = None
+        if notices and source_sunday:
+            from .schedule_plan import _approved_range_window
+
+            # Save provenance in the notice transaction. The approval and
+            # weekly report may both have disappeared by delivery time.
+            plan = self.get_schedule_plan(service_id, source_sunday[:7], connection=connection)
+            window = _approved_range_window(plan, date.fromisoformat(source_sunday))
+            source_kind = "range" if window is not None else "ordinary"
+        return {
+            "event_date": event_date, "task": task, "old_name": old_name,
+            "new_name": new_name, "telegram_id": telegram_id,
+            "created_at": now, "source_sunday": source_sunday, "source_kind": source_kind,
+        }
+
+    def _previous_max_schedule(self, connection, service_id, source_sunday, on_max_error):
+        max_source = None
+        if on_max_error is not None:
+            try:
+                month = source_sunday[:7]
+                previous = self.max_schedule_publication(service_id, month, connection=connection)
+                if previous is not None:
+                    signature, _, _ = self._max_replacement_snapshot(
+                        connection, service_id, month, previous_signature=previous["signature"],
+                    )
+                    if signature == previous["signature"].partition(":")[0]:
+                        max_source = previous
+                    else:
+                        on_max_error(MaxScheduleNeedsRepublish(
+                            "График изменился. Опубликуйте утверждённый график в MAX вручную."
+                        ))
+            except Exception as exc:
+                on_max_error(exc)
+        return max_source
+
+    def _queue_max_replacement(self, connection, service_id, saved, max_source, on_max_error, on_max_queued):
+        # Снимок MAX читает весь месяц. Ошибка на другой неделе
+        # не должна откатывать назначение или его привязку.
+        connection.execute("SAVEPOINT max_replacement_publication")
+        try:
+            queued_id = self._record_max_replacement(
+                connection, service_id, saved["source_sunday"][:7], saved["event_date"],
+                saved["task"], saved["old_name"], saved["new_name"], max_source,
+            )
+            if queued_id is not None and on_max_queued is not None:
+                on_max_queued(queued_id)
+        except Exception as exc:
+            connection.execute("ROLLBACK TO max_replacement_publication")
+            on_max_error(exc)
+        finally:
+            connection.execute("RELEASE max_replacement_publication")
 
     def _max_replacement_snapshot(self, connection, service_id, month, *, previous_signature=None):
         from .schedule_plan import max_schedule_version, visible_schedule
@@ -5106,6 +5534,65 @@ class ServiceRegistry:
                         entry["names"].add(assignment.name)
         return blocks
 
+    def replacement_date_reapproved(
+        self, reminder: dict, event_date: date, saved_weeks: tuple[list[str], int] | None = None,
+    ) -> bool:
+        """A shifted task date can disappear entirely from its Sunday's plan."""
+        service_id = reminder["service_id"]
+        period = {**reminder, "task_day": None}
+        sundays = {
+            (event_date + timedelta(days=offset)).isoformat()
+            for offset in range(-6, 7) if (event_date.weekday() + offset) % 7 == 6
+        }
+        eligible = {day for day in sundays if in_reminder_period(date.fromisoformat(day), period)}
+        possible_months = {sunday[:7] for sunday in sundays}
+        with self._connection(notify=False) as connection:
+            if saved_weeks is not None:
+                sources, assigned_revision = saved_weeks
+                if not sources or not set(sources) <= eligible:
+                    return False
+                return all(
+                    connection.execute(
+                        "SELECT 1 FROM schedule_plans WHERE service_id=? AND month=? "
+                        "AND approved_json IS NOT NULL AND reminder_revision>?",
+                        (service_id, month, assigned_revision),
+                    ).fetchone() is not None
+                    for month in {source[:7] for source in sources}
+                )
+            rows = connection.execute(
+                "SELECT source_sunday, revision, approval_revision, created_at FROM service_replacements "
+                "WHERE service_id=? AND event_date=? AND task=?",
+                (service_id, event_date.isoformat(), reminder["task"]),
+            ).fetchall()
+            plans = {}
+            for row in rows:
+                source = row["source_sunday"]
+                if source is None:
+                    # A legacy row cannot establish which week was in scope.
+                    if eligible != sundays:
+                        continue
+                    if len(possible_months) != 1:
+                        return False
+                    month = next(iter(possible_months))
+                elif source not in eligible:
+                    continue
+                else:
+                    month = source[:7]
+                if row["approval_revision"] <= row["revision"]:
+                    return False
+                if month not in plans:
+                    plans[month] = self.get_schedule_plan(service_id, month, connection=connection)
+                plan = plans[month]
+                if not plan or plan["approved"] is None:
+                    return False
+                # Legacy rows are marked for recheck within six days of any
+                # reapproved month, even when it owns neither possible Sunday.
+                if source is None and (
+                    not plan["approved_at"] or _timestamp_after(row["created_at"], plan["approved_at"])
+                ):
+                    return False
+            return bool(plans)
+
     def list_replacements(self, service_id: str, event_date: str, *,
                           connection=None, source_sunday: str | None = None,
                           include_source: bool = False) -> list[dict]:
@@ -5116,7 +5603,7 @@ class ServiceRegistry:
                 "SELECT task, old_name, new_name, telegram_id, username, "
                 "source, created_at, source_sunday FROM service_replacements "
                 "WHERE service_id = ? AND event_date = ? "
-                "ORDER BY created_at, rowid",
+                "ORDER BY revision, created_at, rowid",
                 (service_id, event_date),
             ).fetchall()
             if not rows:
@@ -6819,6 +7306,7 @@ class ServiceRegistry:
         tasks=(),
         *,
         from_readiness: bool = False,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         """Привязывает Telegram к человеку служения во всех его задачах.
 
@@ -6837,8 +7325,9 @@ class ServiceRegistry:
         if not name or "\x00" in name:
             raise ValueError("Имя участника обязательно.")
         username = username.strip().lstrip("@")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
@@ -9402,9 +9891,21 @@ class ServiceRegistry:
                 for day, tasks in slots.items()
             }
 
+        def staffing(tasks):
+            limits = {}
+            for task in tasks:
+                needed = task.get("needed", 1)
+                limits[task["name"]] = (needed, task.get("max") or needed)
+            return limits
+
+        approved_tasks = plan["approved_tasks"]
+        rules_changed = plan["approved"] is not None and (
+            dependency_rules(plan["tasks"]) != dependency_rules(approved_tasks or [])
+            or (approved_tasks is not None and staffing(plan["tasks"]) != staffing(approved_tasks))
+        )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["dirty"] = bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
+        plan["dirty"] = rules_changed or bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None
@@ -9459,8 +9960,7 @@ class ServiceRegistry:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection() as connection:
-            if expected_updated_at is not _UNSET or expected_together is not _UNSET:
-                connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN IMMEDIATE")
             if expected_together is not _UNSET and expected_together != self.together_revision(
                 service_id, month, connection=connection,
             ):
@@ -9477,6 +9977,14 @@ class ServiceRegistry:
                 ) != expected_people:
                     raise StaleDraftRefresh("Состав изменился во время расчёта.")
             self._require_service(connection, service_id)
+            # A service without «Вместе» pairs has no together revision.
+            # Compare the calculated links and their modes in the write transaction.
+            def dependencies(catalog):
+                return {item["name"]: dependency_fields(item) for item in catalog
+                        if item.get("requires_any")}
+
+            if dependencies(tasks) != dependencies(self.list_service_tasks(service_id, connection=connection)):
+                raise StaleDraftRefresh("Связь задач изменилась во время расчёта. Пересчитайте график.")
             connection.execute(
                 "INSERT INTO schedule_plans (service_id, month, run_id, "
                 "dates_json, tasks_json, slots_json, last_served_json, note, "
@@ -9608,15 +10116,104 @@ class ServiceRegistry:
             )
         return self.get_schedule_plan(service_id, month)
 
-    def set_schedule_slots(
-        self, actor_id: int, service_id: str, month: str, slots: dict,
-        *, validate_new_people: bool = False,
+    @staticmethod
+    def _draft_edit_tasks(tasks, previous, slots):
+        """Let an editor fix an existing required link one Sunday at a time."""
+        def outside_team(schedule, duty, anchors):
+            return {
+                day for day, assigned in schedule.items()
+                if any(not any(person in assigned.get(anchor, ()) for anchor in anchors)
+                       for person in assigned.get(duty, ()))
+            }
+
+        result = []
+        for task in tasks:
+            if task.get("dependency_mode") == "required" and previous.keys() == slots.keys():
+                duty, anchors = task["name"], task["requires_any"]
+                remaining = outside_team(slots, duty, anchors)
+                if (remaining and remaining < outside_team(previous, duty, anchors)
+                        and all(slots[day] == previous[day] for day in remaining)):
+                    # Suppress only the team-membership error for unchanged dates.
+                    # All other checks and the stored rule stay in force.
+                    task = {**task, "dependency_mode": "preferred"}
+            result.append(task)
+        return result
+
+    def transfer_draft_replacements(
+        self, actor_id: int, service_id: str, month: str, expected_revision: str,
+        expected_options: list[dict], choices: dict[int, bool],
     ) -> dict:
-        """Ручная правка графика админом служения («✏️ Изменить»). Разовые
-        дни убранных из даты людей отбрасываются."""
+        """Перенести подтверждённые замены только в рабочую копию графика."""
+        from . import schedule_plan
+        from .readiness import week_bundles
+
         _validate_positive_id(actor_id, "actor_id")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            plan = self.get_schedule_plan(service_id, month, connection=connection)
+            if (plan is None or plan["approved"] is None
+                    or schedule_plan.revision(plan) != expected_revision):
+                raise StaleDraftRefresh("График изменился. Откройте перенос замен заново.")
+            options = schedule_plan.draft_replacement_options(self, plan, connection=connection)
+            if options != expected_options:
+                raise StaleDraftRefresh("Замены изменились. Откройте перенос замен заново.")
+            for option in options:
+                if option["error"]:
+                    raise ValueError(option["error"])
+            conflicts = {index for index, option in enumerate(options) if option["conflict"]}
+            if (not isinstance(choices, dict) or set(choices) != conflicts
+                    or any(type(index) is not int or type(value) is not bool
+                           for index, value in choices.items())):
+                raise ValueError("Выберите вариант для каждого расхождения.")
+
+            slots = {day: tasks.copy() for day, tasks in plan["slots"].items()}
+            task_names = {task["name"] for task in plan["tasks"]}
+            assignment_days = {}
+            incoming = {}
+            for index, option in enumerate(options):
+                if not choices.get(index, True):
+                    continue
+                day, task = option["day"], option["task"]
+                proposed = option["proposed"]
+                if (day not in plan["dates"] or task not in task_names or (day, task) in incoming
+                        or slots.get(day, {}).get(task, []) != option["current"]
+                        or len(proposed) != len(set(proposed))):
+                    raise ValueError("Проверьте даты и назначения в черновике перед переносом.")
+                slots.setdefault(day, {})[task] = proposed
+                incoming[day, task] = set(proposed) - set(option["current"])
+                for key, offset in option.get("offsets", {}).items():
+                    assignment_days[day, task, key] = offset
+            if slots == plan["slots"] and not assignment_days:
+                return plan
+
+            # Check only the final arrangement: one transfer can free the
+            # substitute for another task in the same week.
+            bundles = week_bundles(self, service_id, connection=connection)
+            result = {**plan, "slots": slots}
+            for (day, task), keys in incoming.items():
+                busy = schedule_plan.busy_on(result, day, task, bundles)
+                for key in keys:
+                    if key in busy:
+                        raise ValueError(f"{day} · {task}: участник занят на задаче «{busy[key]}».")
+            return self.set_schedule_slots(
+                actor_id, service_id, month, slots, validate_new_people=True,
+                assignment_days=assignment_days, connection=connection,
+            )
+
+    def set_schedule_slots(
+        self, actor_id: int, service_id: str, month: str, slots: dict,
+        *, validate_new_people: bool = False, new_members: Sequence[dict] = (),
+        assignment_days: dict[tuple[str, str, str], int] | None = None, connection=None,
+    ) -> dict:
+        """Ручная правка графика админом служения («✏️ Изменить»). Разовые
+        дни убранных из даты людей отбрасываются. Привязки новых участников
+        из Telegram сохраняются только вместе с их назначениями."""
+        _validate_positive_id(actor_id, "actor_id")
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
                 "SELECT days_json, slots_json FROM schedule_plans "
@@ -9625,8 +10222,31 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise ValueError("График не найден — откройте его заново.")
-            if validate_new_people:
-                old_slots = json.loads(row["slots_json"])
+            old_slots = json.loads(row["slots_json"])
+            plan_tasks = self.plan_tasks(service_id, connection=connection)
+            for member in new_members:
+                day, name = member["day"], member["name"]
+                member_tasks = member["tasks"] if "tasks" in member else [member["task"]]
+                telegram_id = member["telegram_id"]
+                if (not member_tasks or any(
+                        name not in slots.get(day, {}).get(task, ())
+                        or name in old_slots.get(day, {}).get(task, ())
+                        for task in member_tasks)
+                        or any(not compatible(plan_tasks, task, other)
+                               for task, other in combinations(member_tasks, 2))
+                        or connection.execute(
+                            "SELECT 1 FROM service_members WHERE service_id=? "
+                            "AND (name=? OR telegram_id=?) UNION ALL "
+                            "SELECT 1 FROM responsible_contacts WHERE service_id=? "
+                            "AND (name=? OR telegram_id=?) LIMIT 1",
+                            (service_id, name, telegram_id, service_id, name, telegram_id),
+                        ).fetchone()):
+                    raise ValueError("Состав изменился — выберите участника заново.")
+                self.bind_service_member(
+                    actor_id, service_id, name, telegram_id, member["username"],
+                    tasks=member_tasks, from_readiness=True, connection=connection,
+                )
+            if validate_new_people or new_members:
                 eligible = {
                     person["key"]: set(person["tasks"])
                     for person in self.readiness_people(
@@ -9663,8 +10283,14 @@ class ServiceRegistry:
                 }
                 if kept:
                     days[day] = kept
+            for (day, task, key), offset in (assignment_days or {}).items():
+                if (key not in slots.get(day, {}).get(task, ())
+                        or type(offset) is not int or not -6 <= offset <= 6):
+                    raise ValueError("Проверьте день назначения перед переносом замены.")
+                days.setdefault(day, {})[task_day_key(key, task)] = offset
             self.task_assignment_warnings(
                 service_id, slots, days=days, connection=connection,
+                tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "
@@ -9675,7 +10301,8 @@ class ServiceRegistry:
                     service_id, month,
                 ),
             )
-        return self.get_schedule_plan(service_id, month)
+            # Read back before commit so a failed read rolls back both writes.
+            return self.get_schedule_plan(service_id, month, connection=connection)
 
     @staticmethod
     def schedule_plan_version(plan: dict | None) -> str:
@@ -9805,6 +10432,29 @@ class ServiceRegistry:
                     (service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
                 )
 
+    @staticmethod
+    def _refresh_replaced_reminders(connection, service_id, month):
+        # Reapproval retires earlier replacements. Never change their replay
+        # order. For legacy rows the Sunday may be up to six days away.
+        connection.execute(
+            "INSERT INTO runtime_counters(name,next_value) VALUES ('replacement_revision',1) "
+            "ON CONFLICT(name) DO UPDATE SET next_value=next_value+1"
+        )
+        connection.execute(
+            "UPDATE schedule_plans SET reminder_revision="
+            "(SELECT next_value FROM runtime_counters WHERE name='replacement_revision') "
+            "WHERE service_id=? AND month=?",
+            (service_id, month),
+        )
+        connection.execute(
+            "UPDATE service_replacements SET approval_revision="
+            "(SELECT next_value FROM runtime_counters WHERE name='replacement_revision') "
+            "WHERE service_id=? AND (substr(source_sunday,1,7)=? OR "
+            "(source_sunday IS NULL AND event_date BETWEEN date(?,'-6 days') "
+            "AND date(?,'+1 month','+5 days')))",
+            (service_id, month, month + "-01", month + "-01"),
+        )
+
     def import_excel_plan(
         self, actor_id: int, service_id: str, month: str, *,
         dates: list[str], tasks: list[dict], slots: dict, days: dict,
@@ -9833,16 +10483,18 @@ class ServiceRegistry:
                 self.list_service_tasks(service_id, connection=connection) != expected_catalog
             ):
                 raise ValueError("Настройки задач изменились после предпросмотра — загрузите Excel заново.")
-            current_rules = dependent_tasks(self.plan_tasks(service_id, connection=connection))
+            catalog = self.plan_tasks(service_id, connection=connection)
+            current_rules = dependent_tasks(catalog)
             names = {task["name"] for task in tasks}
             if any(
                 not {duty, *anchors} <= names for duty, anchors in current_rules.items()
             ):
                 raise ValueError("В импорте отсутствуют задачи обязательной смены.")
+            rules = {task["name"]: dependency_fields(task) for task in catalog}
             tasks = [
-                {**{key: value for key, value in task.items() if key != "requires_any"},
-                 **({"requires_any": list(current_rules[task["name"]])}
-                    if task["name"] in current_rules else {})}
+                {**{key: value for key, value in task.items()
+                    if key not in ("requires_any", "dependency_mode")},
+                 **rules.get(task["name"], {})}
                 for task in tasks
             ]
             row = connection.execute(
@@ -9941,6 +10593,7 @@ class ServiceRegistry:
                     now,
                 ),
             )
+            self._refresh_replaced_reminders(connection, service_id, month)
             self._audit(
                 connection, actor_id, "schedule_plan_excel", service_id,
                 {"month": month, "warnings": warnings},
@@ -10102,6 +10755,7 @@ class ServiceRegistry:
             )
             self._consume_schedule_cleanup(connection, service_id, month, chat_id, message_ids,
                                            additional_publication)
+            self._refresh_replaced_reminders(connection, service_id, month)
             self._audit(
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},

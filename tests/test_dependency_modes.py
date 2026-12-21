@@ -1,0 +1,358 @@
+import asyncio
+import logging
+import sqlite3
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import date, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from bot import readiness, schedule_plan
+from bot.excel_parser import RosterMember
+from bot.member_together import coordinate
+from bot.schedule_planner import PlanInput, build_plan
+from bot.service_registry import ServiceRegistry, StaleDraftRefresh
+from bot.task_rules import dependency_modes, dependent_tasks
+
+
+HEAD, TEAM, DUTY = "старший", "в смене", "Скатерти"
+DAY = date(2027, 1, 3)
+
+
+class DependencyModePlannerTest(unittest.TestCase):
+    def data(self, tasks):
+        return PlanInput(
+            dates=(DAY,), needed={TEAM: 1, DUTY: 1},
+            tasks={name: frozenset(values) for name, values in tasks.items()},
+            free={name: frozenset({DAY}) for name in tasks},
+            dependencies={DUTY: (TEAM,)}, dependency_modes={DUTY: "preferred"},
+        )
+
+    def test_prefers_team_and_falls_back_only_with_permission_and_availability(self):
+        data = self.data({"A": [TEAM, DUTY], "B": [DUTY], "C": [TEAM]})
+        selected = build_plan(data)
+        self.assertEqual(selected.slots[DAY, DUTY], ["A"])
+        self.assertEqual(selected.load(), {"A": 1})
+        data = replace(data, unavailable={"A": frozenset({(DAY, DUTY)})})
+        self.assertEqual(build_plan(data).slots[DAY, DUTY], ["B"])
+        for modes in ({DUTY: "required"}, {}):
+            self.assertEqual(build_plan(replace(data, dependency_modes=modes)).slots[DAY, DUTY], [])
+        blocked = replace(data, unavailable={**data.unavailable, "B": frozenset({DAY})})
+        self.assertEqual(build_plan(blocked).slots[DAY, DUTY], [])
+
+    def test_fallback_does_not_double_book_or_lose_to_optional_seat(self):
+        data = self.data({"A": [TEAM], "B": ["Other", DUTY], "C": ["Other", DUTY]})
+        data = replace(data, needed={**data.needed, "Other": 1}, extra={"Other": 1})
+        plan = build_plan(data)
+        self.assertFalse(plan.gaps())
+        self.assertEqual(len(plan.slots[DAY, "Other"]), 1)
+        self.assertEqual(plan.load(), {"A": 1, "B": 1, "C": 1})
+        self.assertNotEqual(plan.slots[DAY, "Other"], plan.slots[DAY, DUTY])
+        blocked = replace(data, free={**data.free, "C": frozenset()})
+        self.assertEqual(build_plan(blocked).slots[DAY, DUTY], [])
+
+    def test_pair_can_include_a_duty_only_person(self):
+        data = self.data({"A": [TEAM], "B": [DUTY]})
+        plans, failures = coordinate(
+            {"K": build_plan(data)}, {"K": data}, [(("K", "A"), ("K", "B"))],
+        )
+        self.assertFalse(failures)
+        self.assertEqual(plans["K"].slots, {(DAY, TEAM): ["A"], (DAY, DUTY): ["B"]})
+
+    def test_only_fallback_candidate_can_be_freed_by_reassigning_another_role(self):
+        data = self.data({"A": [TEAM], "B": ["Other", DUTY], "C": ["Other"]})
+        data = replace(data, needed={**data.needed, "Other": 1})
+        plan = build_plan(data)
+        self.assertEqual(plan.slots[DAY, "Other"], ["C"])
+        self.assertEqual(plan.slots[DAY, DUTY], ["B"])
+
+
+class DependencyModeRegistryTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "registry.sqlite3"
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -10001)
+        self.registry.set_service_task_enabled(1001, "kitchen", "пироги", False)
+        self.registry.add_service_task(1001, "kitchen", DUTY)
+        self.registry.sync_service_rosters({"kitchen": [
+            RosterMember("A", (HEAD,)), RosterMember("B", (TEAM,)),
+            RosterMember("C", (DUTY,)),
+        ]})
+        self.run_data = schedule_plan.free_run("kitchen", 2099, 1)
+        self.slots = {
+            day: {HEAD: ["A"], TEAM: ["B"], DUTY: ["C"]}
+            for day in self.run_data["dates"]
+        }
+
+    def set_mode(self, mode, **kwargs):
+        self.registry.set_task_dependency(
+            1001, "kitchen", DUTY, [HEAD, TEAM], mode=mode, **kwargs,
+        )
+
+    def test_mode_change_requires_approval_without_claiming_days_changed(self):
+        self.set_mode("preferred")
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.set_mode("required")
+        plan = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertTrue(plan["dirty"])
+        self.assertFalse(plan["republish"])
+        self.assertEqual(schedule_plan.change_lines(plan, [], plan["approved"], {}), [])
+
+    def test_anchor_minimum_change_requires_approval_without_changing_days(self):
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+        self.set_mode("preferred")
+        original = self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 2, 2)
+        plan = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertTrue(plan["dirty"])
+        self.assertFalse(plan["republish"])
+        self.assertEqual(plan["tasks"], [
+            {**task, "needed": 2} if task["name"] == TEAM else task
+            for task in original["tasks"]
+        ])
+        for field in ("approved_tasks", "approved", "approved_days", "approved_at", "slots", "days"):
+            self.assertEqual(plan[field], original[field], field)
+        self.assertEqual(schedule_plan.change_lines(plan, [], plan["approved"], {}), [])
+        summary = readiness.summarize(self.registry, self.run_data, assume_free=True)
+        text = schedule_plan.plan_text("КУХНЯ", plan, summary, timezone.utc)
+        self.assertIn("Есть правки после утверждения", text)
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+        self.assertFalse(self.registry.get_schedule_plan("kitchen", "2099-01")["dirty"])
+
+    def test_staffing_updates_only_matching_current_and_future_working_tasks(self):
+        def draft(day, task):
+            return self.registry.save_schedule_draft(
+                "kitchen", day[:7], run_id=None, dates=[day],
+                tasks=[{"name": task, "needed": 1, "max": 1, "day": -2}],
+                slots={day: {task: ["B"]}}, days={day: {"B": 1}}, last_served={},
+            )
+
+        past = draft("2098-12-07", TEAM)
+        current = draft("2099-01-04", TEAM)
+        future = draft("2099-02-01", TEAM)
+        other = draft("2099-03-01", HEAD)
+        with patch("bot.service_registry._current_month", return_value="2099-01"):
+            self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 3)
+        for before in (past, other):
+            self.assertEqual(self.registry.get_schedule_plan("kitchen", before["month"]), before)
+        for before in (current, future):
+            actual = self.registry.get_schedule_plan("kitchen", before["month"])
+            self.assertEqual(actual["tasks"], [{**before["tasks"][0], "max": 3}])
+            self.assertEqual(actual["days"], before["days"])
+            self.assertEqual(actual["slots"], before["slots"])
+            self.assertFalse(actual["republish"])
+
+    def test_reordering_alternative_tasks_does_not_require_approval(self):
+        self.set_mode("preferred")
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.registry.set_task_dependency(
+            1001, "kitchen", DUTY, [TEAM, HEAD], mode="preferred",
+        )
+        plan = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertEqual(dependent_tasks(plan["tasks"]), {DUTY: (TEAM, HEAD)})
+        self.assertEqual(dependent_tasks(plan["approved_tasks"]), {DUTY: (HEAD, TEAM)})
+        self.assertFalse(plan["dirty"])
+        self.registry.set_task_dependency(1001, "kitchen", DUTY, [TEAM], mode="preferred")
+        self.assertTrue(self.registry.get_schedule_plan("kitchen", "2099-01")["dirty"])
+
+    def test_publish_with_max_approves_mode_and_staffing_changes_with_same_assignments(self):
+        from tests.test_max_api import mock_max
+        from tests.test_schedule_plan import fake_bot
+
+        async def run():
+            logger = logging.getLogger("test")
+            bot = fake_bot()
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.set_group_chat(1001, "kitchen", -1005555, enabled=True)
+            code = self.registry.issue_max_link_code(1001, "kitchen")
+            self.registry.redeem_max_link_code(code, -9001, "Команда")
+            await client.deliver(self.registry, logger)
+            service = self.registry.get_service("kitchen")
+            self.registry.bind_service_member(1001, "kitchen", "A", 501, tasks=[HEAD, DUTY])
+            self.set_mode("preferred")
+            draft = self.registry.save_schedule_draft(
+                "kitchen", "2099-01", run_id=None, dates=list(self.slots),
+                tasks=self.registry.plan_tasks("kitchen"),
+                slots={day: {**tasks, DUTY: ["A"]} for day, tasks in self.slots.items()},
+                last_served={},
+            )
+            first = await schedule_plan.publish(
+                bot, self.registry, service, draft, 1001, logger, 4096,
+            )
+            self.assertTrue(first["max_sent"])
+            session.request.reset_mock()
+            self.set_mode("required")
+            changed = self.registry.get_schedule_plan("kitchen", "2099-01")
+            self.assertTrue(changed["dirty"])
+            result = await schedule_plan.publish(
+                bot, self.registry, service, changed, 1001, logger, 4096,
+            )
+            saved = self.registry.get_schedule_plan("kitchen", "2099-01")
+            self.assertEqual(dependency_modes(saved["approved_tasks"]), {DUTY: "required"})
+            self.assertFalse(saved["dirty"])
+            self.assertTrue(result["max_unchanged"])
+            session.request.assert_not_called()
+
+            self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+            changed = self.registry.get_schedule_plan("kitchen", "2099-01")
+            self.assertTrue(changed["dirty"])
+            self.assertFalse(changed["republish"])
+            saved = await schedule_plan.publish(
+                bot, self.registry, service, changed, 1001, logger, 4096,
+            )
+            self.assertFalse(saved["dirty"])
+            team = next(task for task in saved["approved_tasks"] if task["name"] == TEAM)
+            self.assertEqual((team["needed"], team["max"]), (1, 2))
+
+        asyncio.run(run())
+
+    def test_legacy_rule_migrates_without_changing_warning_behavior(self):
+        self.set_mode(None)
+        with self.registry._connection() as db:
+            db.execute("ALTER TABLE service_task_dependencies DROP COLUMN dependency_mode")
+        for _ in range(2):
+            self.registry.initialize(1001, -10001)
+            self.assertEqual(dependency_modes(self.registry.plan_tasks("kitchen")), {})
+            warnings = self.registry.task_assignment_warnings("kitchen", self.slots)
+            self.assertEqual(len(warnings), len(self.slots))
+            self.assertIn("не входит в смену", warnings[0])
+
+    def test_mode_change_during_calculation_rejects_stale_draft_without_together_pairs(self):
+        self.set_mode("preferred")
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.assertIsNone(self.registry.together_revision("kitchen", "2099-01"))
+
+        def summarize_after_change(*args, **kwargs):
+            self.set_mode("required")
+            return readiness.summarize(*args, **kwargs)
+
+        with patch("bot.schedule_plan.summarize", side_effect=summarize_after_change):
+            with self.assertRaisesRegex(StaleDraftRefresh, "Связь задач"):
+                asyncio.run(schedule_plan.build_draft(
+                    self.registry, self.run_data, None, logging.getLogger("test"),
+                ))
+        plan = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertEqual(dependency_modes(plan["tasks"]), {DUTY: "required"})
+        self.assertEqual(dependency_modes(plan["approved_tasks"]), {DUTY: "preferred"})
+        self.assertEqual(plan["slots"], self.slots)
+
+    def test_change_direction_checks_prior_rule_and_rolls_back_on_error(self):
+        self.set_mode("preferred", expected_dependency=())
+        original = (DUTY, (HEAD, TEAM), "preferred")
+        for expected in ((), (DUTY, (HEAD,), "preferred"), (DUTY, (HEAD, TEAM), "required")):
+            with self.assertRaisesRegex(ValueError, "изменилась"):
+                self.set_mode("required", expected_dependency=expected)
+        with self.assertRaises(ValueError):
+            self.set_mode("invalid")
+        with self.assertRaisesRegex(ValueError, "изменилась"):
+            self.registry.set_task_dependency(
+                1001, "kitchen", HEAD, [DUTY], replace_duty=TEAM, mode="required",
+            )
+        reverse = dict(mode="required", replace_duty=DUTY, expected_dependency=original)
+        with self.registry._connection() as db:
+            db.execute(
+                "CREATE TRIGGER reject_reverse BEFORE INSERT ON service_task_dependencies "
+                "BEGIN SELECT RAISE(ABORT, 'test'); END"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.registry.set_task_dependency(1001, "kitchen", HEAD, [DUTY], **reverse)
+        with self.registry._connection() as db:
+            db.execute("DROP TRIGGER reject_reverse")
+        self.registry.set_task_dependency(1001, "kitchen", HEAD, [DUTY], **reverse)
+        tasks = self.registry.plan_tasks("kitchen")
+        self.assertEqual(dependent_tasks(tasks), {HEAD: (DUTY,)})
+        self.assertEqual(dependency_modes(tasks), {HEAD: "required"})
+        self.registry.set_task_dependency(1001, "kitchen", HEAD, [])
+        self.assertEqual(dependent_tasks(self.registry.plan_tasks("kitchen")), {})
+
+    def test_readiness_editor_and_excel_use_current_mode_and_keep_approved_snapshot(self):
+        self.set_mode("preferred")
+        catalog = schedule_plan.plan_tasks(self.registry, "kitchen")
+        self.assertEqual(dependency_modes(catalog), {DUTY: "preferred"})
+        summary = readiness.summarize(self.registry, self.run_data, assume_free=True)
+        self.assertFalse(summary.plan.gaps())
+        self.assertEqual(self.registry.task_assignment_warnings("kitchen", self.slots), [])
+        day = next(iter(self.slots))
+        plan = {"slots": {day: {**self.slots[day], DUTY: []}}, "tasks": catalog}
+        self.assertIn("C", sum(schedule_plan.candidates(plan, summary, day, DUTY), []))
+        excel = dict(
+            dates=list(self.slots), slots=self.slots, days={},
+            tasks=[{**task, "dependency_mode": "required"} for task in catalog],
+        )
+        approved = self.registry.import_excel_plan(1001, "kitchen", "2099-01", **excel)
+        self.assertEqual(dependency_modes(approved["approved_tasks"]), {DUTY: "preferred"})
+        self.set_mode("required")
+        changed = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertEqual(dependency_modes(changed["tasks"]), {DUTY: "required"})
+        self.assertEqual(changed["approved_tasks"], approved["approved_tasks"])
+        self.assertEqual(changed["approved"], self.slots)
+        plan["tasks"] = changed["tasks"]
+        self.assertNotIn("C", sum(schedule_plan.candidates(plan, summary, day, DUTY), []))
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.set_schedule_slots(1001, "kitchen", "2099-01", self.slots)
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.import_excel_plan(
+                1001, "kitchen", "2099-01", **{**excel, "tasks": catalog},
+            )
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.approve_schedule_plan(
+                1001, "kitchen", "2099-01", self.slots, chat_id=None, message_id=None,
+                acknowledged_warnings=[
+                    f"{d} · {DUTY}: ответственный не входит в смену." for d in self.slots
+                ],
+            )
+
+    def test_stricter_rule_allows_fixing_existing_draft_one_sunday_at_a_time(self):
+        self.registry.bind_service_member(1001, "kitchen", "A", 501, tasks=[HEAD, DUTY])
+        self.set_mode("preferred")
+        self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.set_mode("required")
+        first, second, third, *rest = self.slots
+
+        def fixed(slots, day, name="A"):
+            return {**slots, day: {**slots[day], DUTY: [name]}}
+
+        def edit(slots):
+            return self.registry.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+        partial = fixed(self.slots, first)
+        plan = edit(partial)
+        self.assertEqual(plan["slots"], partial)
+        self.assertEqual(plan["approved"], self.slots)
+        self.assertEqual(dependency_modes(plan["tasks"]), {DUTY: "required"})
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.approve_schedule_plan(
+                1001, "kitchen", "2099-01", partial, chat_id=None, message_id=None,
+            )
+        with self.assertRaisesRegex(ValueError, "допуска"):
+            edit(fixed(partial, second, "B"))
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit(fixed(fixed(fixed(partial, second), third), first, "C"))
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit({**fixed(partial, second), third: {**partial[third], TEAM: []}})
+        for day in [second, third, *rest]:
+            partial = fixed(partial, day)
+            self.assertEqual(edit(partial)["slots"], partial)
+        approved = self.registry.approve_schedule_plan(
+            1001, "kitchen", "2099-01", partial, chat_id=None, message_id=None,
+        )
+        self.assertEqual(approved["approved"], partial)

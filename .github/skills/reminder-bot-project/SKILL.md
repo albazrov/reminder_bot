@@ -1080,8 +1080,9 @@ Deployed environments:
 - Snapshots are environment-specific and must be fully written, validated
   (manifest/checksums and SQLite integrity), then atomically published.
   Credentials, tokens, logs, and temporary files do not belong in a snapshot.
-- Current retention is bounded to 14 validated snapshots per environment and
-  retains at least 7 recovery snapshots. Prune only older validated snapshots
+- Default retention is 14 validated snapshots per environment, minimum 7.
+  For prod with REMINDER_BOT_BACKUP_DIR, REMINDER_BOT_PROD_BACKUP_KEEP
+  (2–14) caps both limits. Debian prod with independent Pi USB archives uses 2. Prune only older validated snapshots
   after a new snapshot has been committed; do not delete invalid/unvalidated
   recovery data as if it were safely disposable.
 - Restore validates all components and environment before replacing targets,

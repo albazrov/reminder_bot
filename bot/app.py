@@ -36,6 +36,7 @@ from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from apscheduler.jobstores.base import JobLookupError
 
 if __package__:
+    from . import reminder_edits
     from .assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -65,7 +66,6 @@ if __package__:
     )
     from .admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from .event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
-    from .group_send import group_message_reference
     from .handlers import register, send_to_service_group
     from .logger import setup_loggers
     from .notifier import (
@@ -146,7 +146,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     )
     from bot.admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
-    from bot.group_send import group_message_reference
+    from bot import reminder_edits
     from bot.assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -780,6 +780,7 @@ async def _load_service_task_assignments(
     backup_manager: BackupManager | None = None,
     require_approved_plan: bool = False,
     source_sundays: set[str] | None = None,
+    include_empty_approved_date: bool = False,
 ) -> dict[str, dict[str, object]] | tuple[dict[str, dict[str, object]], bool]:
     """Назначения служения из графика; issues пополняется предупреждениями.
 
@@ -809,7 +810,9 @@ async def _load_service_task_assignments(
             event for event in planned
             if event.service_id == service_id and event.event_date == only_date
         ]
-        event_found = bool(events)
+        # A saved reminder can be withdrawn only when the approved plan
+        # covers this date, including an empty day after reapproval.
+        event_found = bool(events) or include_empty_approved_date
         notes = _saved_note_events(
             registry, credentials.yandex_public_url, only_date, only_date
         )
@@ -1441,6 +1444,18 @@ def _group_preview_state(registry, public_url: str, service_id: str,
     return state, tuple(sorted(group_task_labels(registry, service_id)))
 
 
+def _withdrawn_reminder(event_date: date, date_text: str) -> dict:
+    return {
+        "has_data": False,
+        "event_date": event_date.isoformat(),
+        "assignment_removed": True,
+        "text": (
+            f"График на {date_text} изменился. "
+            "Назначение из этого напоминания больше не действует."
+        ),
+    }
+
+
 async def get_group_reminder_preview(
     reminder_id: int,
     credentials,
@@ -1451,6 +1466,8 @@ async def get_group_reminder_preview(
     *,
     body: str | None = None,
     manual: bool = False,
+    saved_occurrence: tuple[date, date, date | None] | None = None,
+    saved_weeks: tuple[list[str], int] | None = None,
     backup_manager: BackupManager | None = None,
 ) -> dict:
     """Готовит предпросмотр; body подменяет текст напоминания (объединение)."""
@@ -1461,7 +1478,7 @@ async def get_group_reminder_preview(
     if service is None:
         raise ValueError("Служение для напоминания не найдено.")
 
-    occurrence = group_reminder_occurrence(
+    occurrence = saved_occurrence or group_reminder_occurrence(
         datetime.now(tz), reminder, registry, service["id"],
     )
     if occurrence is None:
@@ -1480,7 +1497,11 @@ async def get_group_reminder_preview(
         if source_day is not None else None
     )
     if source_day is not None and range_snapshot is None:
-        raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
+        if saved_occurrence is None or event_date != source_day or source_day.weekday() != 6:
+            raise ValueError("Утверждённый диапазон изменился. Откройте предпросмотр заново.")
+        # A saved range can become an ordinary Sunday. The ordinary loader
+        # distinguishes an approved empty date from a missing approval.
+        source_day = None
     display_date = event_date.strftime("%d.%m.%Y")
     period_label = None
     if range_snapshot is not None:
@@ -1504,6 +1525,7 @@ async def get_group_reminder_preview(
         "has_data": False,
         "error": None,
     }
+    task_sources = set()
     assignment_source_sunday = source_day.isoformat() if source_day else None
     try:
         if range_snapshot is not None:
@@ -1536,8 +1558,18 @@ async def get_group_reminder_preview(
                 registry=registry,
                 backup_manager=backup_manager,
                 require_approved_plan=True,
+                include_empty_approved_date=saved_occurrence is not None,
                 **({"source_sundays": selected_sources} if selected_sources is not None else {}),
             )
+            # A one-off weekday can vanish, or remain covered by another
+            # month's task. Only the original Sunday's plan confirms removal.
+            if (
+                saved_occurrence is not None and reminder.get("task")
+                and event_date.weekday() != 6 and _reminder_task_names(reminder, assignments) == []
+            ):
+                event_found = not task_sources and registry.replacement_date_reapproved(
+                    reminder, event_date, saved_weeks,
+                )
     except ReplacementResolutionError as exc:
         debug_logger.warning("Не удалось определить неделю замены для предпросмотра")
         result["error"] = str(exc)
@@ -1549,6 +1581,14 @@ async def get_group_reminder_preview(
         )
         result["error"] = "Не удалось загрузить график. Попробуйте позже."
         return result
+
+    if saved_occurrence is not None and (event_found or range_snapshot is not None):
+        names = _reminder_task_names(reminder, assignments)
+        if names == [] or not any(
+            not task_is_informational(info) and task_assignment_names(info)
+            for info in assignments.values()
+        ):
+            return _withdrawn_reminder(event_date, date_text)
 
     if not event_found:
         result["error"] = f"Нет данных из графика на {date_text}."
@@ -1581,6 +1621,7 @@ async def get_group_reminder_preview(
     result["event_date"] = event_date.isoformat()
     result["source_sunday"] = source_day.isoformat() if source_day else None
     result["assignment_source_sunday"] = assignment_source_sunday
+    result["assignment_weeks"] = sorted(task_sources)
     result["period"] = period_label
     source_context = {"source_sunday": assignment_source_sunday} if assignment_source_sunday else {}
     try:
@@ -2435,6 +2476,10 @@ async def _process_service_reminder(
             if range_week else _approved_assignments_state(registry, service_id, event_date)
         )
         if same_assignments and rendered_content:
+            if reminder.get("task") and not range_week:
+                _, current_sources = _ordinary_task_sources(registry, service_id, reminder, event_date)
+                if current_sources != ordinary_sources:
+                    return True, False
             same_assignments = render_options["visible_task_labels"] == group_task_labels(registry, service_id)
             if same_assignments and "{event_notes" in group_template:
                 same_assignments = current_event_note() == render_options["event_notes"]
@@ -2497,6 +2542,7 @@ async def _process_service_reminder(
             debug_logger,
         )
     elif telegram_due and current_group("group_chat_id", group_chat_id):
+        route = reminder_edits.delivery_route(registry, service)
         if not telegram_fits:
             await _notify_admin(
                 bot,
@@ -2511,19 +2557,17 @@ async def _process_service_reminder(
                 ttl_hours = service.get("group_reminder_ttl_hours")
             message_refs: list[tuple[int, int]] = []
 
-            def capture_message(message, chat_id: int) -> None:
-                reference = group_message_reference(message, chat_id)
-                if reference is not None:
-                    message_refs.append(reference)
-
+            started = datetime.now(timezone.utc)
             try:
                 await send_to_service_group(
                     lambda chat_id, text, **kwargs: send_telegram_screen(
                         bot.send_message, chat_id, text,
                         limit=TELEGRAM_TEXT_LIMIT,
                         on_message=(
-                            lambda message: capture_message(message, chat_id)
-                        ) if ttl_hours is not None else None,
+                            lambda message: reminder_edits.capture(
+                                message_refs, route, message, chat_id, kwargs.get("message_thread_id"),
+                            )
+                        ),
                         **kwargs,
                     ),
                     group_chat_id,
@@ -2565,6 +2609,11 @@ async def _process_service_reminder(
                 )
             else:
                 sent_at = datetime.now(timezone.utc)
+                reminder_edits.remember(
+                    registry, route, reminder, message_refs, event_date, event_date if range_week else None,
+                    started.astimezone(tz).date(), ttl_hours, started, debug_logger, field_values.state,
+                    assignment_weeks=ordinary_sources if not range_week else None,
+                )
                 if ttl_hours is not None and message_refs:
                     try:
                         registry.capture_group_reminder_messages(
@@ -3901,6 +3950,11 @@ async def _run_locked(args: CliArgs) -> None:
 
         context.prepare_test_previews = prepare_test_previews
         context.load_service_task_assignments = load_service_task_assignments
+        context.reminder_task_weeks = lambda reminder, event_day: sorted(
+            _ordinary_task_sources(
+                service_registry, reminder["service_id"], reminder, date.fromisoformat(event_day),
+            )[1]
+        )
         context.group_preview_state = lambda service_id, event_day, source_sunday=None: _group_preview_state(
             service_registry, credentials.yandex_public_url, service_id,
             date.fromisoformat(event_day),
@@ -4398,12 +4452,21 @@ async def _run_locked(args: CliArgs) -> None:
             context.schedule_replacement_close = schedule_replacement_close
             context.cancel_replacement_close = cancel_replacement_close
 
+            async def render_saved_reminder(reminder_id, occurrence, *, saved_weeks=None):
+                return await get_group_reminder_preview(
+                    reminder_id, credentials, shm_dir, tz, service_registry, debug_logger,
+                    saved_occurrence=occurrence, saved_weeks=saved_weeks, backup_manager=backup_manager,
+                )
+
             async def retry_replacement_notices():
                 from .replacement import deliver_replacement_notices
                 task = asyncio.current_task()
                 active_jobs.add(task)
                 try:
                     await deliver_replacement_notices(bot, service_registry, debug_logger)
+                    await reminder_edits.refresh(
+                        bot, service_registry, render_saved_reminder, datetime.now(tz).date(), debug_logger,
+                    )
                 except Exception:
                     debug_logger.exception("Не удалось повторить оповещения о заменах")
                 finally:

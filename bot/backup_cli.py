@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 from pathlib import Path
 
 from .backup import BackupManager, assert_bot_stopped, environment_name
@@ -25,11 +26,16 @@ def main(argv=None) -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
     logger = logging.getLogger("reminder_bot.backup")
+    # USB export uses fd 9. The deployment controller passes its own fd.
+    raw_fd = os.environ.get("REMINDER_BOT_EXPORT_FD", "9")
+    export_fd = int(raw_fd) if raw_fd.isascii() and raw_fd.isdigit() and len(raw_fd) <= 9 else None
     manager = BackupManager(
         environment_name(PROJECT_DIR),
         args.shm_dir,
         load_timezone(),
         logger,
+        # BackupManager verifies the inode and exclusive lock before use.
+        export_lock_fd=export_fd if args.action == "create" else None,
     )
     if args.action == "create":
         snapshot = asyncio.run(manager.create_snapshot("ручная команда"))

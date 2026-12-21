@@ -54,7 +54,13 @@ def wait_for_bot():
             time.sleep(2)
 
 
-def install(sha):
+def deployment_backup(export_fd):
+    # Only the synchronous pre-install snapshot inherits the export lock.
+    as_bot("env", f"SHM_DIR={ROOT / 'state'}", f"REMINDER_BOT_EXPORT_FD={export_fd}",
+           "/bin/bash", ROOT / "prod/manage.sh", "backup-data", pass_fds=(export_fd,))
+
+
+def install(sha, export_fd):
     marker = RELEASE / "installed"
     ensure_ci(sha)
     previous = RELEASE / "previous-installed"
@@ -81,7 +87,7 @@ def install(sha):
     tmp.replace(intent)
     run("systemctl", "stop", UNIT)
     # Capture delivery state after polling stops and before any code changes.
-    as_bot("env", f"SHM_DIR={ROOT / 'state'}", "/bin/bash", ROOT / "prod/manage.sh", "backup-data")
+    deployment_backup(export_fd)
     marker.replace(previous)
     job("install", sha)
     run("systemctl", "start", UNIT)
@@ -153,7 +159,7 @@ def main():
             if cleanup:
                 recover(sha)
             else:
-                install(sha)
+                install(sha, export_lock.fileno())
 
 
 if __name__ == "__main__":

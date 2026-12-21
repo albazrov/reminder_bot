@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine, TypeVar
 from zoneinfo import ZoneInfo
 
-from .config import backup_directory, service_registry_path
+from .config import backup_directory, prod_backup_keep, service_registry_path
 from .excel_parser import parse_people, parse_schedule
 from .secure_fs import open_private_directory
 
@@ -247,15 +247,25 @@ class BackupManager:
         require_mount: bool = True,
         debounce_seconds: int = 600,
         registry_path: Path | None = None,
+        export_lock_fd: int | None = None,
     ) -> None:
         if environment not in {"test", "prod"}:
             raise ValueError("Окружение резервирования должно быть test или prod")
         self.environment = environment
+        self._export_lock_fd = export_lock_fd
         self.shm_dir = shm_dir
         self.timezone = timezone
         self.logger = logger
         configured_directory = backup_directory() if backup_base is None else None
         self.backup_base = backup_base or configured_directory or BACKUP_BASE
+        self.max_snapshots = MAX_SNAPSHOTS_PER_ENVIRONMENT
+        if environment == "prod" and configured_directory is not None:
+            keep = prod_backup_keep()
+            if keep in {str(n) for n in range(2, MAX_SNAPSHOTS_PER_ENVIRONMENT + 1)}:
+                self.max_snapshots = int(keep)
+            elif keep is not None:
+                logger.warning("Некорректный REMINDER_BOT_PROD_BACKUP_KEEP, применены стандартные лимиты")
+        self.min_snapshots = min(MIN_RETAINED_SNAPSHOTS, self.max_snapshots)
         self.mount_point = mount_point
         self.require_mount = require_mount and configured_directory is None
         self.debounce_seconds = debounce_seconds
@@ -605,7 +615,7 @@ class BackupManager:
                 f"{'Критически мало места' if level == 'critical' else 'Мало места'} "
                 f"на носителе {path}: занято {percent:.1f}%, "
                 f"свободно {usage.free / (1024 * 1024):.0f} МиБ. "
-                f"Минимум {MIN_RETAINED_SNAPSHOTS} проверенных копий сохраняется.",
+                f"Минимальное число проверенных копий — {self.min_snapshots}.",
             )
             if kind in self._failure_notices:
                 self._storage_levels[path] = level
@@ -760,12 +770,46 @@ class BackupManager:
             shutil.rmtree(stage, ignore_errors=True)
             raise
 
+    def _export_allows_rotation(self) -> bool:
+        # Never wait under .backup.lock. The exporter may be waiting for it.
+        try:
+            fd = os.open(self.shm_dir / "export.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            self.logger.warning("Не удалось открыть блокировку экспорта", exc_info=True)
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # The exporter's backup-data child may prune before writing
+                # and after committing its own snapshot, before tar starts.
+                # A separate open of the same inode cannot acquire this lock.
+                inherited = self._export_lock_fd
+                if inherited is None or inherited == fd:
+                    return False
+                if not os.path.samestat(os.fstat(fd), os.fstat(inherited)):
+                    return False
+                fcntl.flock(inherited, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # The parent must retain its exclusive lock through tar.
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
     def _prune_old_snapshots(
         self,
         backup_dir: Path,
         committed_snapshot: Path,
         committed_manifest: dict | None = None,
     ) -> None:
+        if self.environment == "prod" and not self._export_allows_rotation():
+            self.logger.info("Блокировка экспорта недоступна, очистка снимков отложена")
+            return
+        # Still under .backup.lock: a new exporter cannot create its snapshot
+        # until this rotation finishes.
         self._prune_abandoned_stages(backup_dir)
         snapshots = []
         try:
@@ -822,7 +866,7 @@ class BackupManager:
         snapshots.sort(key=lambda item: (item[0], item[1]))
 
         pressure = self._storage_level(shutil.disk_usage(backup_dir)) != "ok"
-        if len(snapshots) <= MAX_SNAPSHOTS_PER_ENVIRONMENT and not pressure:
+        if len(snapshots) <= self.max_snapshots and not pressure:
             return
 
         validated_snapshots = []
@@ -877,8 +921,8 @@ class BackupManager:
         retained = len(validated_snapshots)
         for _, _, old_snapshot in removable:
             pressure = self._storage_level(shutil.disk_usage(backup_dir)) != "ok"
-            if retained <= MIN_RETAINED_SNAPSHOTS or (
-                retained <= MAX_SNAPSHOTS_PER_ENVIRONMENT and not pressure
+            if retained <= self.min_snapshots or (
+                retained <= self.max_snapshots and not pressure
             ):
                 break
             try:
