@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -104,6 +104,53 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.assertFalse(plan["republish"])
         self.assertEqual(schedule_plan.change_lines(plan, [], plan["approved"], {}), [])
 
+    def test_anchor_minimum_change_requires_approval_without_changing_days(self):
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+        self.set_mode("preferred")
+        original = self.registry.import_excel_plan(
+            1001, "kitchen", "2099-01", dates=list(self.slots), slots=self.slots,
+            days={}, tasks=self.registry.plan_tasks("kitchen"),
+        )
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 2, 2)
+        plan = self.registry.get_schedule_plan("kitchen", "2099-01")
+        self.assertTrue(plan["dirty"])
+        self.assertFalse(plan["republish"])
+        self.assertEqual(plan["tasks"], [
+            {**task, "needed": 2} if task["name"] == TEAM else task
+            for task in original["tasks"]
+        ])
+        for field in ("approved_tasks", "approved", "approved_days", "approved_at", "slots", "days"):
+            self.assertEqual(plan[field], original[field], field)
+        self.assertEqual(schedule_plan.change_lines(plan, [], plan["approved"], {}), [])
+        summary = readiness.summarize(self.registry, self.run_data, assume_free=True)
+        text = schedule_plan.plan_text("КУХНЯ", plan, summary, timezone.utc)
+        self.assertIn("Есть правки после утверждения", text)
+        self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+        self.assertFalse(self.registry.get_schedule_plan("kitchen", "2099-01")["dirty"])
+
+    def test_staffing_updates_only_matching_current_and_future_working_tasks(self):
+        def draft(day, task):
+            return self.registry.save_schedule_draft(
+                "kitchen", day[:7], run_id=None, dates=[day],
+                tasks=[{"name": task, "needed": 1, "max": 1, "day": -2}],
+                slots={day: {task: ["B"]}}, days={day: {"B": 1}}, last_served={},
+            )
+
+        past = draft("2098-12-07", TEAM)
+        current = draft("2099-01-04", TEAM)
+        future = draft("2099-02-01", TEAM)
+        other = draft("2099-03-01", HEAD)
+        with patch("bot.service_registry._current_month", return_value="2099-01"):
+            self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 3)
+        for before in (past, other):
+            self.assertEqual(self.registry.get_schedule_plan("kitchen", before["month"]), before)
+        for before in (current, future):
+            actual = self.registry.get_schedule_plan("kitchen", before["month"])
+            self.assertEqual(actual["tasks"], [{**before["tasks"][0], "max": 3}])
+            self.assertEqual(actual["days"], before["days"])
+            self.assertEqual(actual["slots"], before["slots"])
+            self.assertFalse(actual["republish"])
+
     def test_reordering_alternative_tasks_does_not_require_approval(self):
         self.set_mode("preferred")
         self.registry.import_excel_plan(
@@ -120,7 +167,7 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.registry.set_task_dependency(1001, "kitchen", DUTY, [TEAM], mode="preferred")
         self.assertTrue(self.registry.get_schedule_plan("kitchen", "2099-01")["dirty"])
 
-    def test_publish_with_max_approves_mode_change_without_resending_assignments(self):
+    def test_publish_with_max_approves_mode_and_staffing_changes_with_same_assignments(self):
         from tests.test_max_api import mock_max
         from tests.test_schedule_plan import fake_bot
 
@@ -158,6 +205,17 @@ class DependencyModeRegistryTest(unittest.TestCase):
             self.assertFalse(saved["dirty"])
             self.assertTrue(result["max_unchanged"])
             session.request.assert_not_called()
+
+            self.registry.set_service_task_people_needed(1001, "kitchen", TEAM, 1, 2)
+            changed = self.registry.get_schedule_plan("kitchen", "2099-01")
+            self.assertTrue(changed["dirty"])
+            self.assertFalse(changed["republish"])
+            saved = await schedule_plan.publish(
+                bot, self.registry, service, changed, 1001, logger, 4096,
+            )
+            self.assertFalse(saved["dirty"])
+            team = next(task for task in saved["approved_tasks"] if task["name"] == TEAM)
+            self.assertEqual((team["needed"], team["max"]), (1, 2))
 
         asyncio.run(run())
 

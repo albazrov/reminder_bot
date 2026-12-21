@@ -1641,6 +1641,157 @@ def plan_events(plan: dict, people: list[dict], *, keyed: bool = False) -> list[
     ]
 
 
+def _draft_replacement_keys(moments, rows, task, people, by_key):
+    """Replay saved spellings first. Only the last substitute needs a roster key."""
+    names = [by_key.get(key, {}).get("name", key) for _, key in moments]
+    changed = {}
+    for moment, replacements in rows.items():
+        indexes = [index for index, (day, _) in enumerate(moments) if day == moment]
+        source = {task: [names[i] for i in indexes]}
+        for index in indexes:
+            chain = replacements_for_assignments({task: [names[index]]}, replacements)
+            if chain:
+                changed[index] = chain[-1]
+                names[index] = chain[-1]["new_name"]
+        # A saved override can outlive its original slot. Do not lose or
+        # duplicate anyone by assigning it to an arbitrary position.
+        effective = apply_replacements(source, replacements)[task]
+        if Counter(effective) != Counter(names[i] for i in indexes):
+            raise ValueError("Не удалось однозначно определить исходное назначение замены.")
+    result = [key for _, key in moments]
+    for index, row in changed.items():
+        account = row.get("telegram_id")
+        matches = [
+            person for person in people
+            if (person["telegram_id"] == account if account else person["name"] == row["new_name"])
+        ]
+        if not matches:
+            raise ValueError(
+                f"«{row['new_name']}» нет в составе служения. Добавьте участника и проверьте его задачи."
+            )
+        if len(matches) != 1 or sum(p["key"] == matches[0]["key"] for p in people) != 1:
+            raise ValueError(f"Не удалось однозначно определить участника «{row['new_name']}».")
+        person, = matches
+        if task not in person["tasks"]:
+            raise ValueError(f"У «{person['name']}» нет допуска к задаче «{task}».")
+        result[index] = person["key"]
+    if len(set(result)) != len(result):
+        raise ValueError("Один участник получит два назначения на эту задачу. Проверьте замены.")
+    return result
+
+
+def _replacement_windows(day, keys, window, fixed):
+    """The first day alone cannot distinguish a flexible period from a fixed assignment."""
+    if not window:
+        return {}
+    sunday = date.fromisoformat(day)
+    bounds = tuple((sunday + timedelta(days=offset)).isoformat() for offset in window)
+    return {key: bounds for key in keys if key not in fixed}
+
+
+def _draft_replacement_offsets(plan, by_key, day, task, moments, proposed, current, *,
+                               source_windows, draft_window):
+    """Keep actual dates with task-specific overrides. Never narrow a flexible period."""
+    offsets = {}
+    sunday = date.fromisoformat(day)
+    for (moment, old), key in zip(moments, proposed):
+        if old == key and key in current:
+            continue
+        if key not in by_key or task not in by_key[key]["tasks"]:
+            raise ValueError(f"Проверьте состав и допуск «{key}» к задаче «{task}».")
+        expected = (moment - sunday).days
+        actual = slot_offset(plan, by_key[key], day, task) or 0
+        flexible = draft_window if specified_slot_offset(plan, by_key[key], day, task) is None else None
+        if old in source_windows:
+            target = _replacement_windows(day, [key], flexible, {})
+            if source_windows[old] != target.get(key) or actual != expected:
+                raise ValueError("Период назначения изменился. Уточните дни в черновике.")
+        elif actual != expected or flexible:
+            offsets[key] = expected
+    return offsets
+
+
+def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[dict]:
+    """One choice per source Sunday and task. Never mix conflicting task rosters."""
+    if not plan.get("approved"):
+        return []
+    if connection is None:
+        with registry._connection() as db:
+            db.execute("BEGIN")
+            return draft_replacement_options(registry, plan, connection=db)
+    service_id = plan["service_id"]
+    people = registry.readiness_people(service_id, connection=connection)
+    by_key = {person["key"]: person for person in people}
+    published = {
+        **plan, "slots": plan["approved"], "tasks": plan.get("approved_tasks") or [],
+        "days": plan.get("approved_days") or {},
+    }
+    source_tasks = {item["name"]: item for item in published["tasks"]}
+    draft_tasks = {item["name"]: item for item in plan["tasks"]}
+    fixed = plan.get("approved_fixed_days") or approved_fixed_days(published, [])
+    draft_fixed = approved_fixed_days(plan, people)
+    replacements = {}
+    options = []
+    for day, tasks in sorted(plan["approved"].items()):
+        for task, original in tasks.items():
+            moments = task_moments(published, by_key, day, task, approved=True)
+            rows = {}
+            for moment in dict.fromkeys(moment for moment, _ in moments):
+                if moment not in replacements:
+                    replacements[moment] = registry.list_replacements(
+                        service_id, moment.isoformat(), include_source=True, connection=connection,
+                    )
+                for row in replacements[moment]:
+                    if row["source_sunday"] == day and row["task"] == task:
+                        rows.setdefault(moment, []).append(row)
+            if not rows:
+                continue
+            current = list(plan["slots"].get(day, {}).get(task, []))
+            draft_moments = task_moments(plan, by_key, day, task)
+            current_dates = {key: moment.isoformat() for moment, key in draft_moments}
+            draft_window = draft_tasks.get(task, {}).get("window")
+            current_windows = _replacement_windows(
+                day, current, draft_window, draft_fixed.get(day, {}).get(task, {}),
+            )
+            source_windows = _replacement_windows(
+                day, original, source_tasks.get(task, {}).get("window"), fixed.get(day, {}).get(task, {}),
+            )
+            option = {
+                "day": day, "task": task, "current": current, "proposed": list(current),
+                "current_dates": current_dates, "proposed_dates": dict(current_dates),
+                "current_windows": current_windows, "proposed_windows": dict(current_windows),
+                "conflict": Counter(draft_moments) != Counter(moments) or current_windows != source_windows,
+                "offsets": {}, "error": "",
+            }
+            try:
+                if day not in plan["dates"] or task not in draft_tasks:
+                    raise ValueError("В черновике нет этой даты или задачи. Проверьте график.")
+                proposed = _draft_replacement_keys(moments, rows, task, people, by_key)
+                if proposed == original:
+                    continue
+                offsets = _draft_replacement_offsets(
+                    plan, by_key, day, task, moments, proposed, current,
+                    source_windows=source_windows, draft_window=draft_window,
+                )
+                if Counter(current) == Counter(proposed) and not offsets:
+                    continue
+                proposed_dates = {
+                    key: current_dates.get(key, moment.isoformat()) if old == key else moment.isoformat()
+                    for (moment, old), key in zip(moments, proposed)
+                }
+                proposed_windows = {}
+                for old, key in zip(original, proposed):
+                    windows = current_windows if old == key and key in current else source_windows
+                    if old in windows:
+                        proposed_windows[key] = windows[old]
+                option.update(proposed=proposed, proposed_dates=proposed_dates,
+                              proposed_windows=proposed_windows, offsets=offsets)
+            except ValueError as exc:
+                option["error"] = str(exc)
+            options.append(option)
+    return options
+
+
 def _apply_assignment_replacements(
     assignments: dict[str, list[str]], replacements: list[dict], people: list[dict],
     *, keyed: bool = False, other_assignments: dict[str, list[str]] | None = None,

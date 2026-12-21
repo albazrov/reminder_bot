@@ -7744,7 +7744,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return "неделю"
         return "дату или период" if "date" in kinds else "период"
 
-    async def show_plan_dates(message: Message, service: dict, plan: dict) -> None:
+    async def show_plan_dates(message: Message, service: dict, plan: dict,
+                              actor_id: int, owner, notice: str = "") -> None:
         service_id = service["id"]
         month_arg = plan["month"].replace("-", "")
         people = {p["key"]: p for p in service_registry().readiness_people(service_id)}
@@ -7759,13 +7760,136 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 f"{mark}🗓 {label}", "pdate", service_id, plan_arg(plan, index)
             ))
         rows = period_buttons(buttons, kinds)
+        lines = [f"✏️ {service_label(service)} › График › Изменить"]
+        if notice:
+            lines.append(notice)
+        if plan.get("approved") is not None:
+            try:
+                options = schedule_plan.draft_replacement_options(service_registry(), plan)
+            except ValueError as exc:
+                lines.append(f"⚠️ {exc}")
+            else:
+                if options:
+                    lines.append("🔁 Есть действующие замены")
+                    errors = list(dict.fromkeys(o["error"] for o in options if o["error"]))
+                    if errors:
+                        lines.extend(f"⚠️ {error}" for error in errors)
+                    else:
+                        token = secrets.token_urlsafe(8)
+                        pending_inputs[actor_id] = {
+                            "operation": "draft_transfer", "service_id": service_id,
+                            "month": plan["month"], "revision": schedule_plan.revision(plan),
+                            "options": options, "choices": {}, "token": token,
+                        }
+                        rows.append([readiness_button(
+                            "Перенести замены в черновик", "pxfer", service_id, token,
+                        )])
+        lines.append(f"Выберите {period_prompt(kinds)}.")
         rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
+        owner.pending = pending_inputs.get(actor_id)
         await _send_dialog(
-            message, f"✏️ {service_label(service)} › График › Изменить\nВыберите {period_prompt(kinds)}.",
+            message, "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
             parse_mode=None,
+        )
+
+    async def transfer_to_draft(callback, service, actor_id, arg, now, owner):
+        service_id = service["id"]
+        pending = pending_inputs.get(actor_id) or {}
+        token, _, choice = (arg or "").partition(".")
+        if (pending.get("operation") != "draft_transfer"
+                or pending.get("service_id") != service_id
+                or pending.get("token") != token
+                or not plan_month(pending["month"].replace("-", ""), now)
+                or (choice not in {"yes", "no"} if "index" in pending else bool(choice))):
+            await answer_quietly(callback, "⚠️ Экран устарел — откройте черновик заново.")
+            return
+        registry = service_registry()
+        source_id = getattr(callback.message, "message_id", None)
+        async with readiness.service_lock(service_id):
+            if (not owns_plan_screen(actor_id, owner) or pending.get("token") != token
+                    or (source_id is not None and source_id != owner.screen)):
+                await answer_quietly(callback, "⚠️ Экран устарел.")
+                return
+            month = pending["month"]
+            plan = registry.get_schedule_plan(service_id, month)
+            if not plan_current(registry.get_readiness_run(service_id, month), plan):
+                await answer_quietly(callback, "⚠️ Откройте график заново.")
+                return
+            options = pending["options"]
+            choices = pending["choices"]
+            if choice:
+                choices[pending["index"]] = choice == "yes"
+            index = next((i for i, o in enumerate(options)
+                          if o["conflict"] and i not in choices), None)
+            if index is None:
+                pending_inputs.pop(actor_id, None)
+                owner.pending = None
+                try:
+                    plan = registry.transfer_draft_replacements(
+                        actor_id, service_id, month, pending["revision"], options, choices,
+                    )
+                except ValueError as exc:
+                    notice = f"⚠️ {exc}"
+                    plan = registry.get_schedule_plan(service_id, month)
+                else:
+                    notice = ("✅ Замены перенесены в черновик. Проверьте и утвердите график."
+                              if any(choices.get(i, True) for i in range(len(options)))
+                              else "Черновик оставлен без изменений.")
+            else:
+                token = secrets.token_urlsafe(8)
+                pending.update(index=index, token=token)
+                item = options[index]
+                people = {p["key"]: p for p in registry.readiness_people(service_id)}
+                keys = set(item["current"]) | set(item["proposed"])
+                names = {key: people.get(key, {}).get("name", key) for key in keys}
+                duplicates = {name for name in names.values() if list(names.values()).count(name) > 1}
+                for key, name in names.items():
+                    if name in duplicates:
+                        person = people.get(key, {})
+                        account = person.get("username") or person.get("telegram_id")
+                        names[key] = f"{name} ({account or 'без привязки'})"
+
+        await _answer_callback(callback)
+        await clean_previous_menu(callback.message, debug)
+        if not owns_plan_screen(actor_id, owner) or not is_service_admin(actor_id, service_id):
+            return
+        if index is None:
+            if plan is not None:
+                await show_plan_dates(callback.message, service, plan, actor_id, owner, notice)
+            else:
+                await show_readiness(callback.message, service_id, notice)
+            return
+
+        def roster(field):
+            dates = item[field + "_dates"]
+            windows = item[field + "_windows"]
+            labels = []
+            for key in item[field]:
+                label = names.get(key, key)
+                if key in windows:
+                    period = "–".join(date.fromisoformat(d).strftime("%d.%m") for d in windows[key])
+                    label += f" ({period})"
+                elif dates.get(key) and dates[key] != item["day"]:
+                    label += f" ({date.fromisoformat(dates[key]):%d.%m})"
+                labels.append(label)
+            return ", ".join(labels) or "никого"
+
+        await _send_dialog(
+            callback.message,
+            f"✏️ {service_label(service)} › График › Изменить › Перенос замен\n"
+            f"{date.fromisoformat(item['day']):%d.%m} · {item['task']}\n"
+            f"В черновике — {roster('current')}\n"
+            f"С заменой — {roster('proposed')}",
+            _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [readiness_button("Оставить черновик", "pxfer", service_id, token + ".no"),
+                 readiness_button("Взять замену", "pxfer", service_id, token + ".yes")],
+                [readiness_button("⬅️ Назад", "pedit", service_id, month.replace("-", ""))],
+            ]), _dialog_keep_rows=True, parse_mode=None,
         )
 
     async def show_plan_day(
@@ -9081,7 +9205,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_plan(callback.message, service, run, plan, notice)
             return
         elif action == "pedit":
-            await show_plan_dates(callback.message, service, plan)
+            await show_plan_dates(callback.message, service, plan, actor_id, publication_owner)
         elif action == "pdayhelp" and len(parts) == 2 and parts[1].isdigit() and (
             int(parts[1]) < len(plan["dates"])
         ):
@@ -10044,7 +10168,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         publication_owner = SimpleNamespace(
             pending=pending_inputs.get(actor_id),
             screen=(nav_state.get(actor_id) or {}).get("screen"),
-        ) if action == "pokok" else None
+        ) if action in {"pokok", "pxfer"} else None
         publication_guard = (
             lambda: owns_plan_screen(actor_id, publication_owner)
         ) if publication_owner is not None else None
@@ -10059,6 +10183,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             tz = context.timezone
             now = datetime.now(tz)
+            if action == "pxfer":
+                await transfer_to_draft(callback, service, actor_id, arg, now, publication_owner)
+                return
             year, month = readiness.target_month(now.date())
             key = f"{year:04d}-{month:02d}"
             settings = registry.get_readiness_settings(service_id)
@@ -10127,7 +10254,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not owns_plan_screen(actor_id, publication_owner):
                     raise PlanEditorStale()
                 member_pending.pop("menu_message_id", None)
-            elif action in {"pfree", "pformat"}:
+            elif action in {"pfree", "pformat", "pedit"}:
                 publication_owner = SimpleNamespace(
                     pending=member_pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
                 )
@@ -17596,6 +17723,33 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )]
             for index, (day, task, names) in enumerate(items)
         ]
+        # A Monday can belong to the previous month's approved Sunday.
+        # Use actual task dates, including overlapping source weeks.
+        registry = service_registry()
+        service_id = pending["service_id"]
+        selected = {(moment, task) for moment, task, _ in items}
+        months = sorted({
+            (moment + timedelta(days=offset)).strftime("%Y-%m")
+            for moment, _ in selected for offset in range(-6, 7)
+            if (moment + timedelta(days=offset)).weekday() == 6
+        })
+        drafts = []
+        people = None
+        for month in months:
+            plan = registry.get_schedule_plan(service_id, month)
+            if not plan or plan.get("approved") is None or not plan.get("dirty"):
+                continue
+            if people is None:
+                people = registry.readiness_people(service_id)
+            if any((event.event_date, assignment.task) in selected
+                   for event in schedule_plan.plan_events(plan, people)
+                   for assignment in event.assignments):
+                drafts.append(month)
+        if drafts:
+            lines.insert(1, "📝 Есть неутверждённые правки")
+            for month in drafts:
+                label = "Открыть черновик" + (f" · {month}" if len(drafts) > 1 else "")
+                rows.append([readiness_button(label, "pedit", service_id, month.replace("-", ""))])
         rows.append(replace_bottom(pending, back="weeks"))
         await send_replace_screen(message, "\n".join(lines), rows)
 
@@ -18884,6 +19038,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         pending = pending_inputs.get(message.from_user.id)
         if pending is None:
+            return
+        if pending.get("operation") == "draft_transfer":
+            # Only inline choices advance a transfer. Navigation handles cancellation.
             return
         if pending.get("operation") == "service_replace":
             if pending.get("step") == "await_user":

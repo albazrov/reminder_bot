@@ -30,6 +30,23 @@ class ProdReleaseTest(unittest.TestCase):
             "parameters": {"required_status_checks": [{"context": test_release.TEST_CHECK}]},
         }]
 
+    def test_only_backup_passes_export_lock_to_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "prod").mkdir()
+            (root / "prod/manage.sh").write_text(
+                'set -eu\n[[ "$1" == backup-data ]]\n'
+                'python3 -c \'import os, fcntl; fd = int(os.environ["REMINDER_BOT_EXPORT_FD"]); '
+                'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\'\n'
+            )
+            path = root / "export.lock"
+            with path.open("wb") as owner, path.open("rb") as other, \
+                    patch.object(deploy, "ROOT", root), patch.object(deploy, "as_bot", deploy.run):
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                deploy.deployment_backup(owner.fileno())
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
     def test_running_main_workflow_needs_successful_tests_and_active_deploy_job(self):
         for conclusion, deploy_status, expected in (
             ("success", "in_progress", self.sha), ("failure", "in_progress", None),
@@ -49,7 +66,7 @@ class ProdReleaseTest(unittest.TestCase):
             with patch.object(deploy, "RELEASE", release), patch.object(deploy, "STAGING", release), \
                  patch.object(deploy, "verified_process") as health, patch.object(deploy, "ensure_ci") as ci, \
                  patch.object(deploy, "job") as job:
-                deploy.install(self.sha)
+                deploy.install(self.sha, 12)
                 ci.assert_called_once_with(self.sha)
                 health.assert_called_once()
                 job.assert_not_called()
@@ -158,7 +175,7 @@ class ProdReleaseTest(unittest.TestCase):
                  patch.object(deploy, "wait_for_bot", return_value="42"), patch.object(deploy.time, "sleep"), \
                  patch.object(deploy, "job", side_effect=job):
                 with self.assertRaises(IsADirectoryError):
-                    deploy.install(self.sha)
+                    deploy.install(self.sha, 12)
                 deploy.recover(self.sha)
             self.assertNotIn("finish", calls)
             self.assertTrue((release / "blocked").exists())
