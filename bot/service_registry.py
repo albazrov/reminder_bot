@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
 from string import Formatter
 from dataclasses import dataclass, replace
@@ -30,7 +31,9 @@ from .services import (
     split_day_key,
     task_day_key,
 )
-from .task_rules import AssignmentWarnings, assignment_issues, dependency_fields, dependent_tasks
+from .task_rules import (
+    AssignmentWarnings, assignment_issues, compatible, dependency_fields, dependent_tasks,
+)
 
 
 @dataclass(frozen=True)
@@ -10104,11 +10107,17 @@ class ServiceRegistry:
             if row is None:
                 raise ValueError("График не найден — откройте его заново.")
             old_slots = json.loads(row["slots_json"])
+            plan_tasks = self.plan_tasks(service_id, connection=connection)
             for member in new_members:
-                day, task, name = member["day"], member["task"], member["name"]
+                day, name = member["day"], member["name"]
+                member_tasks = member["tasks"] if "tasks" in member else [member["task"]]
                 telegram_id = member["telegram_id"]
-                if (name not in slots.get(day, {}).get(task, ())
+                if (not member_tasks or any(
+                        name not in slots.get(day, {}).get(task, ())
                         or name in old_slots.get(day, {}).get(task, ())
+                        for task in member_tasks)
+                        or any(not compatible(plan_tasks, task, other)
+                               for task, other in combinations(member_tasks, 2))
                         or connection.execute(
                             "SELECT 1 FROM service_members WHERE service_id=? "
                             "AND (name=? OR telegram_id=?) UNION ALL "
@@ -10119,7 +10128,7 @@ class ServiceRegistry:
                     raise ValueError("Состав изменился — выберите участника заново.")
                 self.bind_service_member(
                     actor_id, service_id, name, telegram_id, member["username"],
-                    tasks=[task], from_readiness=True, connection=connection,
+                    tasks=member_tasks, from_readiness=True, connection=connection,
                 )
             if validate_new_people or new_members:
                 eligible = {
@@ -10158,10 +10167,9 @@ class ServiceRegistry:
                 }
                 if kept:
                     days[day] = kept
-            tasks = self.plan_tasks(service_id, connection=connection)
             self.task_assignment_warnings(
                 service_id, slots, days=days, connection=connection,
-                tasks=self._draft_edit_tasks(tasks, old_slots, slots),
+                tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "

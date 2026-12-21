@@ -2513,6 +2513,28 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_send_now_rejects_same_event_moved_to_another_source_week(self):
+        async def run():
+            self.registry.set_group_chat(67890, "sound", -100555, enabled=True)
+            self.registry.add_group_reminder(67890, "sound", 1, "10:30", task="звук")
+            self.context.get_group_reminder_preview = AsyncMock(return_value={
+                "has_data": True, "text": "Исполнитель", "date": "30.12.2026",
+                "event_date": "2026-12-30", "schedule_state": ["unchanged"],
+                "assignment_weeks": ["2026-12-27"],
+            })
+            self.context.group_preview_state = MagicMock(return_value=["unchanged"])
+            self.context.reminder_task_weeks = MagicMock(return_value=["2027-01-03"])
+            root = await self._open_task_notifications("звук")
+            menu = await self._click(root.message, lambda b: b.text.startswith("⏰ Напоминания"))
+            card = await self._click(menu.message, lambda b: b.text == "1")
+            confirm = await self._click(card.message, lambda b: b.text == "📤 Отправить сейчас")
+            self.context.bot.send_message.reset_mock()
+            rejected = await self._click(confirm.message, lambda b: b.text == "✅ Отправить")
+            self.context.bot.send_message.assert_not_awaited()
+            self.assertIn("График изменился", rejected.answer.await_args.args[0])
+
+        asyncio.run(run())
+
     def test_send_now_posts_preview_to_service_chat(self):
         async def run():
             self.registry.set_group_chat(67890, "sound", -100555, enabled=True)

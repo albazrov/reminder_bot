@@ -8603,9 +8603,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError(
                             "Этот участник уже назначен на выбранную неделю."
                         )
+                    staged_member = pending.get("new_members", {}).get(user.user_id)
                     if new_member is not None:
                         key = new_member["name"]
-                    elif task.get("requires_any") and key not in pending.get("candidate_keys", []):
+                    elif (staged_member is None and task.get("requires_any")
+                          and key not in pending.get("candidate_keys", [])):
                         raise ValueError("Выберите участника с допуском к этой задаче.")
                     working.setdefault(day, {}).setdefault(
                         task["name"], []
@@ -8630,6 +8632,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     pending["working_slots"] = working
                     if new_member is not None:
                         pending.setdefault("new_members", {})[user.user_id] = new_member
+                    elif staged_member is not None:
+                        if "tasks" not in staged_member:
+                            staged_member["tasks"] = [staged_member.pop("task")]
+                        staged_member["tasks"].append(task["name"])
                     pending["stage"] = "add"
                     pending["step"] = "plan_add_numbers"
                     pending["selected"] = []
@@ -12729,6 +12735,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 message_refs: list[tuple[int, int]] = []
                 try:
                     check_state = getattr(context, "group_preview_state", None)
+                    route = reminder_edits.delivery_route(registry, service) if service.get("group_chat_id") else None
                     if check_state is not None and (
                         prepared.get("event_date") is None
                         or check_state(
@@ -12736,6 +12743,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             prepared.get("source_sunday"),
                         )
                         != prepared.get("schedule_state")
+                        or (
+                            prepared.get("assignment_weeks") is not None
+                            and prepared.get("task") and not prepared.get("source_sunday")
+                            and context.reminder_task_weeks(reminder, prepared["event_date"])
+                            != prepared["assignment_weeks"]
+                        )
                     ):
                         await _answer_callback(
                             callback, "⚠️ График изменился. Откройте предпросмотр заново."
@@ -12764,7 +12777,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             debug.exception("Не удалось поставить ручное напоминание MAX в очередь")
                         max_status = "MAX: в очереди." if max_queued else "⚠️ MAX: не добавлено в очередь."
                     if service.get("group_chat_id"):
-                        route = reminder_edits.delivery_route(registry, service)
                         started = datetime.now(timezone.utc)
                         await send_to_service_group(
                             lambda chat_id, text, **kwargs: send_telegram_screen(
