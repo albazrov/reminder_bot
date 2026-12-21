@@ -774,6 +774,29 @@ class BackupManager:
         committed_snapshot: Path,
         committed_manifest: dict | None = None,
     ) -> None:
+        # The Debian exporter holds export.lock across backup-data and tar.
+        # Never wait here: the exporter may itself be waiting for .backup.lock.
+        if self.environment == "prod":
+            try:
+                fd = os.open(self.shm_dir / "export.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self.logger.warning("Не удалось проверить блокировку экспорта, очистка отложена", exc_info=True)
+                return
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.logger.info("Выполняется экспорт, очистка снимков отложена")
+                    return
+                except OSError:
+                    self.logger.warning("Не удалось проверить блокировку экспорта, очистка отложена", exc_info=True)
+                    return
+                finally:
+                    os.close(fd)
+        # Still under .backup.lock: a new exporter cannot create its snapshot
+        # until this rotation finishes.
         self._prune_abandoned_stages(backup_dir)
         snapshots = []
         try:

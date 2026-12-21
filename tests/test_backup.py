@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
@@ -531,6 +532,21 @@ class BackupManagerTest(unittest.TestCase):
                 asyncio.run(manager.check_storage())
                 self.assertIn("проверенных копий — 2", report.await_args.args[1])
         self.assertTrue(second.exists() and third.exists() and invalid.exists())
+
+    def test_export_protects_snapshot_until_next_unlocked_rotation(self):
+        manager = self._configured_manager("prod", "2")
+        with (self.shm_dir / "export.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            exported = asyncio.run(manager.create_snapshot("export"))
+            second = asyncio.run(manager.create_snapshot("second"))
+            third = asyncio.run(manager.create_snapshot("third"))
+            usage = shutil._ntuple_diskusage(1024**3, 1000*1024**2, 24*1024**2)
+            with patch("bot.backup.shutil.disk_usage", return_value=usage):
+                manager._prune_for_space(exported.parent)
+            self.assertTrue(exported.exists())
+        fourth = asyncio.run(manager.create_snapshot("fourth"))
+        self.assertFalse(exported.exists() or second.exists())
+        self.assertTrue(third.exists() and fourth.exists())
 
     def test_local_prod_limit_is_ignored_for_test_or_invalid_values(self):
         for env, keep in (("test", "2"), ("prod", "1"), ("prod", "15"), ("prod", "x")):
