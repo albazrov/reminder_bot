@@ -7836,8 +7836,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     notice = f"⚠️ {exc}"
                     plan = registry.get_schedule_plan(service_id, month)
                 else:
+                    owner.transfer_saved = any(choices.get(i, True) for i in range(len(options)))
                     notice = ("✅ Замены перенесены в черновик. Проверьте и утвердите график."
-                              if any(choices.get(i, True) for i in range(len(options)))
+                              if owner.transfer_saved
                               else "Черновик оставлен без изменений.")
             else:
                 token = secrets.token_urlsafe(8)
@@ -10184,7 +10185,24 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             tz = context.timezone
             now = datetime.now(tz)
             if action == "pxfer":
-                await transfer_to_draft(callback, service, actor_id, arg, now, publication_owner)
+                publication_owner.transfer_saved = False
+                try:
+                    await transfer_to_draft(callback, service, actor_id, arg, now, publication_owner)
+                except Exception:
+                    if not publication_owner.transfer_saved:
+                        raise
+                    debug.exception("Не удалось обновить экран после переноса замен")
+                    # The transaction already authorized the actor. Avoid another
+                    # database lookup when the refresh itself may have lost SQLite.
+                    if publication_guard():
+                        try:
+                            await callback.message.answer(
+                                "✅ Замены перенесены в черновик, но не удалось обновить экран. "
+                                "Откройте «График → Изменить» заново.",
+                                parse_mode=None,
+                            )
+                        except Exception:
+                            debug.exception("Не удалось отправить подтверждение переноса замен")
                 return
             year, month = readiness.target_month(now.date())
             key = f"{year:04d}-{month:02d}"
