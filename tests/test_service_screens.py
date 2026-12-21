@@ -340,7 +340,8 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual([b.text for b in rows[-1]], ["⬅️ К датам", "❓ Справка"])
             help_button = rows[-1][1]
             help_screen = await self.press(help_button.callback_data, 2001)
-            for text in ("22.11", "название задачи", "со всех задач", "Добавить", "утверждения"):
+            for text in ("22.11", "название задачи", "У каждого назначения свой номер",
+                         "Добавить", "утверждения"):
                 self.assertIn(text, self.text(help_screen))
             back_button = self.buttons(help_screen)[0]
             self.assertEqual(back_button.callback_data, day_button.callback_data)
@@ -1175,26 +1176,36 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    async def remove_staged_assignments(self, numbers):
+        staged = await self.stage_linked_plan_user("Микшер", "Запись", "required", team=["Борис"])
+
+        async def press(screen, action):
+            return await self.press(next(b.callback_data for b in self.buttons(screen)
+                                         if b.callback_data.startswith(f"rdy:{action}:")))
+
+        removal = await press(await press(staged, "pbulkback"), "pbulkback")
+        for line in ("1. Борис", "2. Анна", "3. Анна", "У каждого назначения свой номер"):
+            self.assertIn(line, self.text(removal))
+        handler = next(item.callback for item in self.router.message.handlers
+                       if item.callback.__name__ == "on_service_parameter")
+        selected = self.message(text=numbers)
+        await handler(selected)
+        tasks = await press(SimpleNamespace(message=selected), "pbulkdel")
+        self.assertIsNone(self.registry.service_person("sound", 3001))
+        await press(tasks, "pbulksave")
+        return self.registry.get_schedule_plan("sound", "2026-11")["slots"]["2026-11-15"]
+
     def test_bulk_new_member_removed_from_both_tasks_is_not_registered(self):
-        async def run():
-            staged = await self.stage_linked_plan_user("Микшер", "Запись", "required", team=["Борис"])
+        slots = asyncio.run(self.remove_staged_assignments("1, 2, 3"))
+        self.assertIsNone(self.registry.service_person("sound", 3001))
+        self.assertEqual(slots, {"Микшер": [], "Запись": []})
 
-            async def press(screen, action):
-                return await self.press(next(b.callback_data for b in self.buttons(screen)
-                                             if b.callback_data.startswith(f"rdy:{action}:")))
-
-            await press(await press(staged, "pbulkback"), "pbulkback")
-            handler = next(item.callback for item in self.router.message.handlers
-                           if item.callback.__name__ == "on_service_parameter")
-            selected = self.message(text="1, 2")
-            await handler(selected)
-            tasks = await press(SimpleNamespace(message=selected), "pbulkdel")
-            await press(tasks, "pbulksave")
-            self.assertIsNone(self.registry.service_person("sound", 3001))
-            plan = self.registry.get_schedule_plan("sound", "2026-11")
-            self.assertEqual(plan["slots"]["2026-11-15"], {"Микшер": [], "Запись": []})
-
-        asyncio.run(run())
+    def test_bulk_new_member_keeps_only_the_remaining_assignment_and_contact(self):
+        slots = asyncio.run(self.remove_staged_assignments("3"))
+        self.assertEqual(slots, {"Микшер": ["Борис", "Анна"], "Запись": []})
+        contact = self.registry.get_responsible_contact("sound", "Микшер", "Анна")
+        self.assertEqual(contact["telegram_id"], 3001)
+        self.assertIsNone(self.registry.get_responsible_contact("sound", "Запись", "Анна"))
 
     def test_slot_shared_user_rejects_cancel_while_waiting_for_lock(self):
         from bot import readiness
@@ -1760,6 +1771,57 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_removal_numbers_follow_the_displayed_order_of_cleaning_dates(self):
+        day, task = "2026-11-15", "Уборка"
+        plan = {
+            "service_id": "office_cleaning", "tasks": [{"name": task, "window": (-1, 1), "needed": 2}],
+            "slots": {day: {task: ["А", "Б"]}}, "days": {day: {"А": 1, "Б": -1}},
+        }
+        assignments = []
+        lines = schedule_plan.plan_day_lines(
+            plan, day, {}, {}, (-1, 1), lambda *_: "", numbered_assignments=assignments,
+        )
+        self.assertEqual(assignments, [(task, "Б"), (task, "А")])
+        self.assertEqual([line.strip() for line in lines if "•" in line], ["• 1. Б", "• 2. А"])
+
+    def test_quick_remove_numbers_assignments_individually_and_respects_required_duty(self):
+        day = "2026-11-15"
+        head, duty = "Микшер", "Скатерти"
+        for task in (head, duty):
+            self.registry.add_service_task(1001, "sound", task)
+        self.registry.set_task_dependency(1001, "sound", duty, [head], mode="required")
+        self.registry.bind_service_member(1001, "sound", "Ольга", 3001, tasks=[head, duty])
+        slots = {day: {head: ["Анна", "Ольга"], duty: ["Ольга"]}}
+        handler = next(item.callback for item in self.router.message.handlers
+                       if item.callback.__name__ == "on_service_parameter")
+
+        async def run(numbers, expected):
+            self.plan(slots, approved=False, tasks=self.registry.plan_tasks("sound"))
+            dates = await self.press("rdy:pedit:sound:202611")
+            screen = await self.press(next(
+                b.callback_data for b in self.buttons(dates) if b.callback_data.startswith("rdy:pdate:")
+            ))
+            removal = await self.press(next(
+                b.callback_data for b in self.buttons(screen)
+                if b.callback_data.startswith("rdy:pquick:") and b.callback_data.endswith(".remove")
+            ))
+            link = '<a href="tg://user?id=3001">Ольга</a>'
+            for line in ("1. Анна", f"2. {link}", f"3. {link}", "У каждого назначения свой номер"):
+                self.assertIn(line, self.text(removal))
+            message = self.message(text=numbers)
+            await handler(message)
+            if numbers == "2":
+                self.assertIn("не входит в смену", message.answer.await_args.args[0])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"][day], expected)
+
+        for numbers, expected in (
+            ("3", {head: ["Анна", "Ольга"], duty: []}),
+            ("2, 3", {head: ["Анна"], duty: []}),
+            ("2", slots[day]),
+        ):
+            with self.subTest(numbers=numbers):
+                asyncio.run(run(numbers, expected))
+
     def test_removing_from_day_is_immediate_and_rejects_stale_input(self):
         from bot.excel_parser import RosterMember
 
@@ -1801,8 +1863,9 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Микшер", text)
             self.assertIn("Запись", text)
             self.assertIn("Пустая задача", text)
-            self.assertEqual(text.count('1. <a href="tg://user?id=3001">Анна</a>'), 2)
-            self.assertIn("2. Борис", text)
+            self.assertIn('1. <a href="tg://user?id=3001">Анна</a>', text)
+            self.assertIn('2. <a href="tg://user?id=3001">Анна</a>', text)
+            self.assertIn("3. Борис", text)
             self.assertNotIn("Анна —", text)
             handler = next(
                 item.callback for item in self.router.message.handlers
@@ -1813,7 +1876,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"], slots)
             await handler(self.message(1001, "1"))
             current = self.registry.get_schedule_plan("sound", "2026-11")
-            self.assertEqual(current["slots"]["2026-11-15"]["Микшер"], ["Борис"])
+            self.assertEqual(current["slots"]["2026-11-15"]["Микшер"], ["Анна", "Борис"])
             self.assertEqual(current["slots"]["2026-11-15"]["Запись"], [])
             self.assertEqual(current["approved"], approved)
 

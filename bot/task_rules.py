@@ -28,6 +28,14 @@ def dependent_tasks(tasks: list[dict]) -> dict[str, tuple[str, ...]]:
     }
 
 
+def dependency_rules(tasks: list[dict]) -> dict[str, tuple[str | None, frozenset[str]]]:
+    """Alternative tasks can be displayed in any order without changing the rule."""
+    return {
+        task["name"]: (task.get("dependency_mode"), frozenset(task["requires_any"]))
+        for task in tasks if task.get("requires_any")
+    }
+
+
 class AssignmentWarnings(ValueError):
     def __init__(self, warnings: list[str]):
         self.warnings = warnings

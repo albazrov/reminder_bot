@@ -123,6 +123,41 @@ class ReplacementOptionsTest(unittest.TestCase):
         options = self.options()
         self.assertTrue(all("уже назначен" in item["error"] for item in options))
 
+    def test_legacy_duty_uses_matching_preferred_mode_only_for_manual_confirmation(self):
+        self.save("C", "B", mode=None, anchors=(TEAM, HEAD), team="C")
+        # A roster member without a Telegram binding can still have the skill.
+        with self.r._connection() as db:
+            db.execute("DELETE FROM responsible_contacts WHERE service_id='kitchen' AND name='D'")
+            db.execute("UPDATE service_members SET telegram_id=NULL, in_list=1, tasks_json=? "
+                       "WHERE service_id='kitchen' AND name='D'", (json.dumps([DUTY]),))
+        self.r.set_task_dependency(1001, "kitchen", DUTY, [HEAD, TEAM], mode="preferred")
+        option, = self.options(task=DUTY, old="C", new="D")
+        self.assertIsNone(option["changes"][0]["substitute"]["telegram_id"])
+        self.assertIsNone(option["error"])
+        self.assertTrue(option["warnings"])
+        self.assertFalse(self.r.list_replacements("kitchen", FIRST.isoformat()))
+        self.r.set_replacement_batch("kitchen", option["changes"], actor_id=1001)
+        actual = self.r.effective_assignments("kitchen", FIRST.isoformat())
+        self.assertEqual(actual[DUTY], ["D"])
+        self.assertEqual(actual[TEAM], ["C"])
+        self.assertEqual(actual[HEAD], ["A"])
+        saved = self.r.get_schedule_plan("kitchen", "2026-12")["approved_tasks"]
+        self.assertNotIn("dependency_mode", next(t for t in saved if t["name"] == DUTY))
+
+    def test_changed_anchors_required_mode_and_missing_skill_cannot_be_bypassed(self):
+        self.save("A", "B", mode=None)
+        self.r.set_task_dependency(1001, "kitchen", DUTY, [TEAM], mode="preferred")
+        self.assertIn("не входит", self.options(task=DUTY, new="D")[0]["error"])
+        self.r.set_task_dependency(1001, "kitchen", DUTY, [HEAD], mode="preferred")
+        self.assertIn("допуска", self.options(task=DUTY, new="E")[0]["error"])
+        option, = self.options(task=DUTY, new="D")
+        self.assertIsNone(option["error"])
+        self.r.set_task_dependency(1001, "kitchen", DUTY, [HEAD], mode="required")
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            self.r.set_replacement_batch("kitchen", option["changes"], actor_id=1001)
+        self.assertFalse(self.r.list_replacements("kitchen", FIRST.isoformat()))
+        self.assertIn("не входит", self.options(task=DUTY, new="D")[0]["error"])
+
     def test_required_and_legacy_validate_whole_exchange(self):
         for mode in ("required", None):
             with self.subTest(mode=mode):

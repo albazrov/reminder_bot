@@ -32,7 +32,8 @@ from .services import (
     task_day_key,
 )
 from .task_rules import (
-    AssignmentWarnings, assignment_issues, compatible, dependency_fields, dependent_tasks,
+    AssignmentWarnings, assignment_issues, compatible, dependency_fields, dependency_rules,
+    dependent_tasks,
 )
 
 
@@ -2648,6 +2649,7 @@ class ServiceRegistry:
                 (service_id, date.today().strftime("%Y-%m")),
             ).fetchall():
                 snapshot = json.loads(row["tasks_json"])
+                days_changed = False
                 for item in snapshot:
                     item.pop("requires_any", None)
                     item.pop("dependency_mode", None)
@@ -2655,13 +2657,14 @@ class ServiceRegistry:
                     if current:
                         item.update(dependency_fields(current))
                     if current and item["name"] in [task, *anchors]:
+                        days_changed |= item.get("day") != current["day"]
                         item.update(day=current["day"], needed=current["needed"],
                                     max=current["max"])
                 connection.execute(
                     "UPDATE schedule_plans SET tasks_json=?, updated_at=?, "
-                    "republish=CASE WHEN approved_json IS NOT NULL THEN 1 ELSE republish END "
+                    "republish=CASE WHEN approved_json IS NOT NULL AND ? THEN 1 ELSE republish END "
                     "WHERE service_id=? AND month=?",
-                    (json.dumps(snapshot, ensure_ascii=False), _utc_now(),
+                    (json.dumps(snapshot, ensure_ascii=False), _utc_now(), days_changed,
                      service_id, row["month"]),
                 )
             self._audit(connection, actor_id, "task_dependency", service_id,
@@ -2918,6 +2921,24 @@ class ServiceRegistry:
             if row and row["approved_tasks_json"] is not None:
                 return json.loads(row["approved_tasks_json"])
             return self.plan_tasks(service_id, connection=connection)
+
+    def manual_replacement_tasks(self, service_id, event_date, *, connection=None):
+        """Resolve missing modes for the interactive preview and its locked save."""
+        if connection is None:
+            with self._connection() as db:
+                db.execute("BEGIN")
+                return self.manual_replacement_tasks(service_id, event_date, connection=db)
+        tasks = self.assignment_tasks(service_id, event_date, connection=connection)
+        legacy = [t for t in tasks if t.get("requires_any") and not t.get("dependency_mode")]
+        if legacy:
+            current = {t["name"]: t for t in self.plan_tasks(service_id, connection=connection)}
+            for task in legacy:
+                rule = current.get(task["name"], {})
+                if (rule.get("dependency_mode") == "preferred"
+                        and set(rule.get("requires_any", ())) == set(task["requires_any"])
+                        and all(anchor in current for anchor in task["requires_any"])):
+                    task["dependency_mode"] = "preferred"
+        return tasks
 
     def decline_scope_tasks(
         self, service_id: str, event_date: str, task: str, telegram_id: int,
@@ -5115,7 +5136,7 @@ class ServiceRegistry:
             by_day.setdefault(change["event_date"].isoformat(), []).append(change)
         final = {}
         for day, entries in by_day.items():
-            tasks = self.assignment_tasks(service_id, day, connection=connection)
+            tasks = self.manual_replacement_tasks(service_id, day, connection=connection)
             before = self.effective_assignments(service_id, day, connection=connection, keyed=True)
             displayed = self.effective_assignments(service_id, day, connection=connection, keyed=False)
             after = before.copy()
@@ -9852,9 +9873,12 @@ class ServiceRegistry:
                 for day, tasks in slots.items()
             }
 
+        rules_changed = plan["approved"] is not None and (
+            dependency_rules(plan["tasks"]) != dependency_rules(plan["approved_tasks"] or [])
+        )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["dirty"] = bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
+        plan["dirty"] = rules_changed or bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None
