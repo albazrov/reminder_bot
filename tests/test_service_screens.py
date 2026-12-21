@@ -523,6 +523,39 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_transfer_distinguishes_save_failure_from_refresh_failure(self):
+        self.prepare_transfer()
+
+        async def run():
+            label = "Перенести замены в черновик"
+            dates = await self.press("rdy:pedit:sound:202611")
+            with patch.object(self.registry, "transfer_draft_replacements",
+                              side_effect=sqlite3.OperationalError("write failed")):
+                failed = await self.transfer_button(dates, label)
+            self.assertIn("Не удалось выполнить действие", self.text(failed))
+            self.assertNotIn("Замены перенесены", self.text(failed))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Аня"])
+
+            dates = await self.press("rdy:pedit:sound:202611")
+            original = self.registry.readiness_people
+
+            def read(*args, **kwargs):
+                if kwargs.get("connection") is None:
+                    raise sqlite3.OperationalError("refresh failed")
+                return original(*args, **kwargs)
+
+            with patch.object(self.registry, "readiness_people", side_effect=read):
+                saved = await self.transfer_button(dates, label)
+            self.assertIn("Замены перенесены в черновик", self.text(saved))
+            self.assertIn("не удалось обновить экран", self.text(saved))
+            self.assertNotIn("Не удалось выполнить действие", self.text(saved))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Оля"])
+            self.assertEqual(plan["approved"]["2026-11-15"]["звук"], ["Аня"])
+
+        asyncio.run(run())
+
     def test_edit_with_replacements_renders_fallback_on_send_failure(self):
         self.prepare_transfer()
 
