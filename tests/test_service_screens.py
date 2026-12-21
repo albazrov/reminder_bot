@@ -1116,6 +1116,86 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    async def stage_linked_plan_user(self, first, second, mode, *, team=()):
+        for task in ("Микшер", "Запись"):
+            self.registry.add_service_task(1001, "sound", task)
+        self.registry.set_task_dependency(1001, "sound", "Запись", ["Микшер"], mode=mode)
+        slots = {"2026-11-15": {"Микшер": list(team), "Запись": []}}
+        self.plan(slots, approved=False, tasks=self.registry.plan_tasks("sound"))
+
+        def action(screen, prefix, label=""):
+            return next(b.callback_data for b in self.buttons(screen)
+                        if b.callback_data.startswith(f"rdy:{prefix}:") and label in b.text)
+
+        dates = await self.press("rdy:pedit:sound:202611")
+        day = await self.press(action(dates, "pdate"))
+        quick = next(b.callback_data for b in self.buttons(day)
+                     if b.callback_data.startswith("rdy:pquick:") and b.callback_data.endswith(".remove"))
+        removal = await self.press(quick.replace("rdy:pquick:", "rdy:pbulkinit:").removesuffix(".remove"))
+        tasks = await self.press(action(removal, "pbulkkeep"))
+        staged = await self.share_new_plan_user(await self.press(action(tasks, "pbulktask", first)))
+        tasks = await self.press(action(staged, "pbulkback"))
+        staged = await self.share_new_plan_user(await self.press(action(tasks, "pbulktask", second)))
+        self.assertIn("Добавлен(а): Анна", self.text(staged))
+        self.assertIsNone(self.registry.service_person("sound", 3001))
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"], slots)
+        return staged
+
+    def test_bulk_new_member_saves_duty_then_anchor_together(self):
+        async def run():
+            staged = await self.stage_linked_plan_user("Запись", "Микшер", "preferred")
+            await self.press(next(b.callback_data for b in self.buttons(staged)
+                                  if b.callback_data.startswith("rdy:pbulksave:")))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"], {"Микшер": ["Анна"], "Запись": ["Анна"]})
+            for task in ("Микшер", "Запись"):
+                contact = self.registry.get_responsible_contact("sound", task, "Анна")
+                self.assertEqual(contact["telegram_id"], 3001)
+
+        asyncio.run(run())
+
+    def test_bulk_new_member_rolls_back_both_contacts_when_save_fails(self):
+        async def run():
+            staged = await self.stage_linked_plan_user("Микшер", "Запись", "required")
+            with self.registry._connection() as db:
+                db.execute(
+                    "CREATE TRIGGER reject_slots BEFORE UPDATE OF slots_json ON schedule_plans "
+                    "WHEN (SELECT COUNT(*) FROM responsible_contacts "
+                    "WHERE service_id='sound' AND telegram_id=3001) = 2 "
+                    "BEGIN SELECT RAISE(ABORT, 'test'); END"
+                )
+            failed = await self.press(next(b.callback_data for b in self.buttons(staged)
+                                           if b.callback_data.startswith("rdy:pbulksave:")))
+            self.assertIn("Не удалось выполнить действие", failed.answer.await_args.args[0])
+            self.assertIsNone(self.registry.service_person("sound", 3001))
+            for task in ("Микшер", "Запись"):
+                self.assertIsNone(self.registry.get_responsible_contact("sound", task, "Анна"))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"], {"Микшер": [], "Запись": []})
+
+        asyncio.run(run())
+
+    def test_bulk_new_member_removed_from_both_tasks_is_not_registered(self):
+        async def run():
+            staged = await self.stage_linked_plan_user("Микшер", "Запись", "required", team=["Борис"])
+
+            async def press(screen, action):
+                return await self.press(next(b.callback_data for b in self.buttons(screen)
+                                             if b.callback_data.startswith(f"rdy:{action}:")))
+
+            await press(await press(staged, "pbulkback"), "pbulkback")
+            handler = next(item.callback for item in self.router.message.handlers
+                           if item.callback.__name__ == "on_service_parameter")
+            selected = self.message(text="1, 2")
+            await handler(selected)
+            tasks = await press(SimpleNamespace(message=selected), "pbulkdel")
+            await press(tasks, "pbulksave")
+            self.assertIsNone(self.registry.service_person("sound", 3001))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"], {"Микшер": [], "Запись": []})
+
+        asyncio.run(run())
+
     def test_slot_shared_user_rejects_cancel_while_waiting_for_lock(self):
         from bot import readiness
 

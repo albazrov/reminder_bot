@@ -2476,6 +2476,10 @@ async def _process_service_reminder(
             if range_week else _approved_assignments_state(registry, service_id, event_date)
         )
         if same_assignments and rendered_content:
+            if reminder.get("task") and not range_week:
+                _, current_sources = _ordinary_task_sources(registry, service_id, reminder, event_date)
+                if current_sources != ordinary_sources:
+                    return True, False
             same_assignments = render_options["visible_task_labels"] == group_task_labels(registry, service_id)
             if same_assignments and "{event_notes" in group_template:
                 same_assignments = current_event_note() == render_options["event_notes"]
@@ -2538,6 +2542,7 @@ async def _process_service_reminder(
             debug_logger,
         )
     elif telegram_due and current_group("group_chat_id", group_chat_id):
+        route = reminder_edits.delivery_route(registry, service)
         if not telegram_fits:
             await _notify_admin(
                 bot,
@@ -2552,7 +2557,6 @@ async def _process_service_reminder(
                 ttl_hours = service.get("group_reminder_ttl_hours")
             message_refs: list[tuple[int, int]] = []
 
-            route = reminder_edits.delivery_route(registry, service)
             started = datetime.now(timezone.utc)
             try:
                 await send_to_service_group(
@@ -3946,6 +3950,11 @@ async def _run_locked(args: CliArgs) -> None:
 
         context.prepare_test_previews = prepare_test_previews
         context.load_service_task_assignments = load_service_task_assignments
+        context.reminder_task_weeks = lambda reminder, event_day: sorted(
+            _ordinary_task_sources(
+                service_registry, reminder["service_id"], reminder, date.fromisoformat(event_day),
+            )[1]
+        )
         context.group_preview_state = lambda service_id, event_day, source_sunday=None: _group_preview_state(
             service_registry, credentials.yandex_public_url, service_id,
             date.fromisoformat(event_day),
