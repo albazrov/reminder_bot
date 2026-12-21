@@ -548,6 +548,29 @@ class BackupManagerTest(unittest.TestCase):
         self.assertFalse(exported.exists() or second.exists())
         self.assertTrue(third.exists() and fourth.exists())
 
+    def test_export_owner_reclaims_space_before_write_but_other_open_cannot(self):
+        manager = self._configured_manager("prod", "2")
+        first = asyncio.run(manager.create_snapshot("first"))
+        second = asyncio.run(manager.create_snapshot("second"))
+        path = self.shm_dir / "export.lock"
+        with path.open("wb") as owner, path.open("rb") as other:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            third = asyncio.run(manager.create_snapshot("third"))
+            usage = shutil._ntuple_diskusage(1024**3, 1000*1024**2, 24*1024**2)
+            with patch("bot.backup.shutil.disk_usage", return_value=usage):
+                manager._export_lock_fd = other.fileno()
+                manager._prune_for_space(first.parent)
+                self.assertTrue(first.exists())
+                manager._export_lock_fd = os.dup(owner.fileno())
+                try:
+                    manager._prune_for_space(first.parent)
+                    self.assertFalse(first.exists())
+                    self.assertTrue(second.exists() and third.exists())
+                finally:
+                    os.close(manager._export_lock_fd)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
     def test_local_prod_limit_is_ignored_for_test_or_invalid_values(self):
         for env, keep in (("test", "2"), ("prod", "1"), ("prod", "15"), ("prod", "x")):
             with self.subTest(env=env, keep=keep):

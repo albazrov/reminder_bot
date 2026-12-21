@@ -247,10 +247,12 @@ class BackupManager:
         require_mount: bool = True,
         debounce_seconds: int = 600,
         registry_path: Path | None = None,
+        export_lock_fd: int | None = None,
     ) -> None:
         if environment not in {"test", "prod"}:
             raise ValueError("Окружение резервирования должно быть test или prod")
         self.environment = environment
+        self._export_lock_fd = export_lock_fd
         self.shm_dir = shm_dir
         self.timezone = timezone
         self.logger = logger
@@ -768,33 +770,44 @@ class BackupManager:
             shutil.rmtree(stage, ignore_errors=True)
             raise
 
+    def _export_allows_rotation(self) -> bool:
+        # Never wait under .backup.lock. The exporter may be waiting for it.
+        try:
+            fd = os.open(self.shm_dir / "export.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            self.logger.warning("Не удалось открыть блокировку экспорта", exc_info=True)
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # The exporter's backup-data child may prune before writing
+                # and after committing its own snapshot, before tar starts.
+                # A separate open of the same inode cannot acquire this lock.
+                inherited = self._export_lock_fd
+                if inherited is None or inherited == fd:
+                    return False
+                if not os.path.samestat(os.fstat(fd), os.fstat(inherited)):
+                    return False
+                fcntl.flock(inherited, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # The parent must retain its exclusive lock through tar.
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+
     def _prune_old_snapshots(
         self,
         backup_dir: Path,
         committed_snapshot: Path,
         committed_manifest: dict | None = None,
     ) -> None:
-        # The Debian exporter holds export.lock across backup-data and tar.
-        # Never wait here: the exporter may itself be waiting for .backup.lock.
-        if self.environment == "prod":
-            try:
-                fd = os.open(self.shm_dir / "export.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                self.logger.warning("Не удалось проверить блокировку экспорта, очистка отложена", exc_info=True)
-                return
-            else:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    self.logger.info("Выполняется экспорт, очистка снимков отложена")
-                    return
-                except OSError:
-                    self.logger.warning("Не удалось проверить блокировку экспорта, очистка отложена", exc_info=True)
-                    return
-                finally:
-                    os.close(fd)
+        if self.environment == "prod" and not self._export_allows_rotation():
+            self.logger.info("Блокировка экспорта недоступна, очистка снимков отложена")
+            return
         # Still under .backup.lock: a new exporter cannot create its snapshot
         # until this rotation finishes.
         self._prune_abandoned_stages(backup_dir)
