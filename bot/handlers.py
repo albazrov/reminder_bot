@@ -7844,15 +7844,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None,
         )
 
-    def _day_participants(plan: dict, day: str) -> list[tuple[str, list[str]]]:
-        assignments: dict[str, list[str]] = {}
-        for task in schedule_plan.display_tasks(plan):
-            for person in schedule_plan.slot_people(plan, day, task["name"]):
-                assignments.setdefault(person, []).append(task["name"])
-        return [
-            (person, tasks)
-            for person, tasks in assignments.items()
-        ]
+    def remove_plan_assignments(
+        day_slots: dict, chosen: list[tuple[str, str]], new_members: dict | None = None,
+    ) -> None:
+        for task, key in chosen:
+            day_slots[task].remove(key)
+        if not new_members:
+            return
+        # A Telegram user added in this draft gets only the bindings that
+        # are still assigned when the editor saves.
+        for uid, member in list(new_members.items()):
+            tasks = member["tasks"] if "tasks" in member else [member["task"]]
+            remaining = [task for task in tasks if member["name"] in day_slots.get(task, ())]
+            if not remaining:
+                del new_members[uid]
+            elif "tasks" in member:
+                member["tasks"] = remaining
 
     def copy_plan_slots(slots: dict) -> dict:
         return {
@@ -7890,9 +7897,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         day = plan["dates"][day_index]
         if pending is None:
-            day_people = [
-                person for person, _ in _day_participants(plan, day)
-            ]
             pending = {
                 "operation": "readiness_plan", "step": "plan_remove_numbers",
                 "service_id": service["id"], "month": plan["month"],
@@ -7905,7 +7909,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "revision": schedule_plan.revision(plan),
                 "token": secrets.token_urlsafe(5),
                 "working_slots": copy_plan_slots(plan["slots"]),
-                "day_people": day_people, "selected": [], "selected_keys": [],
+                "day_assignments": [], "selected": [], "selected_keys": [],
                 "stage": "remove",
                 "bulk_editor": True,
             }
@@ -7930,27 +7934,24 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         staged = {**plan, "slots": pending["working_slots"]}
         token_arg = plan_arg(plan, pending["token"])
         if pending["stage"] == "remove":
-            day_people = [person for person, _ in _day_participants(staged, day)]
-            if pending["day_people"] != day_people:
-                pending["day_people"] = day_people
-                pending["selected"] = []
-                pending["selected_keys"] = []
             by_key = {person["key"]: person for person in summary.people}
-            numbered_names = {}
-            for index, key in enumerate(day_people, 1):
-                person = by_key.get(key)
-                name = (
-                    user_link(person.get("telegram_id"), display_name(person))
-                    if person else names.get(key, key)
-                )
-                numbered_names[key] = f"{index}. {name}"
+            linked_names = {
+                key: user_link(person.get("telegram_id"), display_name(person))
+                for key, person in by_key.items()
+            }
+            assignments = []
             lines = schedule_plan.plan_day_lines(
-                staged, day, by_key, numbered_names,
+                staged, day, by_key, linked_names,
                 schedule_plan.window_of(registry, service["id"]),
                 lambda person, day, task: schedule_plan.plan_person_mark(
                     staged, summary, by_key, person, day, task,
                 ),
+                numbered_assignments=assignments,
             )
+            if pending["day_assignments"] != assignments:
+                pending["day_assignments"] = assignments
+                pending["selected"] = []
+                pending["selected_keys"] = []
             if any("*" in line or "°" in line for line in lines):
                 lines += ["", "* — не ответил; ° — дата не отмечена в опросе."]
             rows = [[
@@ -7962,20 +7963,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "pbulkkeep", service["id"], token_arg,
                 ),
             ]]
+            lines += [
+                "", "Введите номера назначений через запятую.",
+                "У каждого назначения свой номер. Остальные задачи сохранятся.",
+            ]
             if pending.get("quick"):
-                lines += [
-                    "", "Введите номера через запятую, например 1, 3. "
-                    "Один номер относится ко всем задачам человека в этот день. "
-                    "Удаление снимет его со всех этих задач.",
-                ]
                 rows = []
             else:
                 lines += [
-                    "",
-                    "Чтобы заменить участника, введите его номер или номера "
-                    "через запятую (например, 1, 3), затем нажмите "
-                    "«Удалить выбранных». Один номер относится ко всем "
-                    "задачам человека в этот день; удаление снимет его со всех задач.",
+                    "Затем нажмите «Удалить выбранных».",
                     "Если удалять не нужно, нажмите кнопку перехода к добавлению. "
                     "Задачу выберете на следующем шаге.",
                 ]
@@ -8061,7 +8057,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "заново."
                     )
             pending["candidate_keys"] = candidates
-            assigned = {person for person, _ in _day_participants(staged, day)}
+            assigned = {key for people in staged["slots"].get(day, {}).values() for key in people}
             lines = [
                 f"➕ {date.fromisoformat(day):%d.%m} · «{task_name}»",
                 ("Выберите участника для этой задачи."
@@ -9096,8 +9092,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback.message,
                 f"❓ {service_label(service)} › График › Изменить › {period} › Справка\n\n"
                 "Нажмите название задачи, чтобы изменить её участников отдельно.\n\n"
-                "🗑 Удалить — выберите номера участников: они будут сняты "
-                "со всех задач этого дня.\n\n"
+                "🗑 Удалить — введите номера назначений через запятую. "
+                "У каждого назначения свой номер. Остальные задачи сохранятся.\n\n"
                 "➕ Добавить — выберите задачу, затем номера участников. "
                 "Уже назначенные участники не будут заменены.\n\n"
                 "Изменения сохраняются в рабочем графике. Действующий "
@@ -9190,21 +9186,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if pending.get("stage") != "remove":
                     notice = "⚠️ Выбор уже изменился — удаление не выполнено."
                 elif not pending["selected"]:
-                    notice = "⚠️ Сначала введите номера участников для удаления."
+                    notice = "⚠️ Сначала введите номера назначений для удаления."
                 else:
-                    selected = {
-                        pending["day_people"][index]
-                        for index in pending["selected"]
-                        if 0 <= index < len(pending["day_people"])
-                    }
-                    for task_people in pending["working_slots"].get(day, {}).values():
-                        task_people[:] = [
-                            person for person in task_people if person not in selected
-                        ]
-                    pending["new_members"] = {
-                        uid: member for uid, member in pending.get("new_members", {}).items()
-                        if member["name"] not in selected
-                    }
+                    remove_plan_assignments(
+                        pending["working_slots"][day],
+                        [pending["day_assignments"][index] for index in pending["selected"]],
+                        pending.get("new_members"),
+                    )
                     pending["stage"] = "task"
                     pending["selected"] = []
                     pending["selected_keys"] = []
@@ -17785,9 +17773,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         pending["option_approval"] = together
         pending["confirm_no"] = pending.get("confirm_no", 0) + 1
         label = "✅ Назначить" if len(changes) == 1 else "✅ Подтвердить изменения"
+        if option["outside_team"]:
+            label = "✅ Назначить вне смены"
         rows = [[replace_button("⚠️ Назначить с расхождением" if together.warnings else label,
                                 pending, "confirm", pending["confirm_no"])]]
-        if together.warnings or len(changes) > 1:
+        if option["outside_team"] or together.warnings or len(changes) > 1:
             rows.append([back])
         else:
             rows[0].append(back)
@@ -18920,7 +18910,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             }:
                 actor_id = message.from_user.id
                 numbers = (
-                    pending.get("day_people", [])
+                    pending.get("day_assignments", [])
                     if pending["step"] == "plan_remove_numbers"
                     else pending.get("candidate_keys", [])
                 )
@@ -18952,10 +18942,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             chosen = [numbers[index] for index in selected]
                             slots = copy_plan_slots(plan["slots"])
                             if pending["step"] == "plan_remove_numbers":
-                                for task_people in slots.get(day, {}).values():
-                                    task_people[:] = [
-                                        person for person in task_people if person not in chosen
-                                    ]
+                                remove_plan_assignments(slots[day], chosen)
                             else:
                                 task = pending.get("task")
                                 if task not in {item["name"] for item in plan["tasks"]}:

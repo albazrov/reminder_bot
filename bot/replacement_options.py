@@ -91,7 +91,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
 
     def snapshot(day):
         iso = day.isoformat()
-        tasks = registry.assignment_tasks(service_id, iso)
+        tasks = registry.manual_replacement_tasks(service_id, iso)
         assigned = registry.effective_assignments(service_id, iso, keyed=True)
         replacements = {(row["task"], row["new_name"]): row.get("telegram_id")
                         for row in registry.list_replacements(service_id, iso)}
@@ -130,6 +130,15 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
                 if change["old_telegram_id"] is None:
                     change["old_telegram_id"] = by_key.get(change["old_key"], {}).get("telegram_id")
             warnings, mismatches = _warnings(days, task, changes, key_for)
+            outside_team = len(changes) == 1 and mismatches > 0 and any(
+                item["name"] == task and item.get("dependency_mode") == "preferred"
+                and item.get("requires_any") for item in first.tasks
+            )
+            if outside_team:
+                warnings = [
+                    f"⚠️ {substitute['name']} не входит в смену {first.day:%d.%m}. "
+                    "Связь желательная.\nВсё равно назначить?"
+                ]
             error = None
             linked = any(task == name or task in anchors
                          for name, anchors in dependent_tasks(first.tasks).items())
@@ -145,7 +154,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
             return {
                 "changes": changes, "swap_date": days[1].day if len(days) == 2 else None,
                 "duty": duty, "duty_changed": bool(extra), "duty_before": before,
-                "warnings": warnings, "error": error,
+                "warnings": warnings, "error": error, "outside_team": outside_team,
             }, mismatches
 
         base, mismatches = option([])

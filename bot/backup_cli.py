@@ -30,6 +30,9 @@ def main(argv=None) -> int:
         args.shm_dir,
         load_timezone(),
         logger,
+        # prepare-prod-export.sh keeps fd 9 locked across backup-data and tar.
+        # BackupManager verifies the inode and exclusive lock before use.
+        export_lock_fd=9 if args.action == "create" else None,
     )
     if args.action == "create":
         snapshot = asyncio.run(manager.create_snapshot("ручная команда"))

@@ -822,7 +822,7 @@ def window_of(registry, service_id: str) -> tuple[int, int]:
     return settings["day_from"], settings["day_to"]
 
 
-def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
+def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, assignment_label,
                          empty: str) -> Iterator[list[str]]:
     task = plan["tasks"][0]
     sunday = date.fromisoformat(day)
@@ -836,7 +836,7 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
             specified_slot_offset(plan, person, day, task["name"]) if window
             else slot_offset(plan, person, day, task["name"]) or 0
         )
-        groups.setdefault(offset, []).append(names.get(key, key) + mark(key, day, task["name"]))
+        groups.setdefault(offset, []).append(key)
     if not groups:
         groups[None if window else 0] = []
     ordered = sorted(groups, key=lambda offset: start if offset is None else offset)
@@ -850,7 +850,9 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
         lines = [f"🗓 {label}"]
         if _show_task_label(plan, task["name"]):
             lines.append(f"   {task_emoji(task['name'])} {task['name']}")
-        lines.extend([f"   • {name}" for name in groups[offset]] or [f"   {empty}"])
+        lines.extend([
+            f"   • {assignment_label(key, task['name'])}" for key in groups[offset]
+        ] or [f"   {empty}"])
         if offset == ordered[-1] and 0 < len(keys) < task["needed"]:
             lines.append(f"   ⚠️ {len(keys)} из {task['needed']}")
         yield lines
@@ -858,10 +860,19 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, names: dict, mark,
 
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
-                   empty: str = "⚠️ никого") -> list[str]:
+                   empty: str = "⚠️ никого",
+                   numbered_assignments: list[tuple[str, str]] | None = None) -> list[str]:
+    def assignment_label(key: str, task: str) -> str:
+        label = names.get(key, key) + mark(key, day, task)
+        if numbered_assignments is not None:
+            # Number after grouping by day, in the order shown to the editor.
+            numbered_assignments.append((task, key))
+            return f"{len(numbered_assignments)}. {label}"
+        return label
+
     if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
         return [
-            line for block in _cleaning_day_blocks(plan, day, by_key, names, mark, empty)
+            line for block in _cleaning_day_blocks(plan, day, by_key, assignment_label, empty)
             for line in block
         ]
     if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
@@ -890,7 +901,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             f"К воскресенью {sunday:%d.%m}" if keys else interval
         )
         names_with_days = [
-            names.get(key, key) + mark(key, day, task["name"])
+            assignment_label(key, task["name"])
             + (f" — {label(key)}" if len(keys) > 1 else "")
             for key in keys
         ]
@@ -912,7 +923,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                     "  " + line for line in task_lines(
                         task["name"], task["needed"],
                         [
-                            names.get(person, person) + mark(person, day, task["name"])
+                            assignment_label(person, task["name"])
                             + week_person_day(
                                 plan, by_key.get(person) or {"key": person},
                                 day, task["name"], offset,
@@ -930,7 +941,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         lines += task_lines(
             task["name"], task["needed"],
             [
-                names.get(person, person) + mark(person, day, task["name"])
+                assignment_label(person, task["name"])
                 + ("" if shared_day else person_day(
                     by_key.get(person) or {"key": person}, day, plan, task["name"],
                 ))
@@ -2101,7 +2112,7 @@ def _range_overview_entries(
         }
         if plan["service_id"] == "office_cleaning":
             for block in _cleaning_day_blocks(
-                view_plan, sunday, people_by_key, names, lambda *_: "", "⚠️ никого",
+                view_plan, sunday, people_by_key, lambda key, _: names.get(key, key), "⚠️ никого",
             ):
                 yield source_day, block
             continue
@@ -3256,6 +3267,9 @@ async def publish(
     same_approval = (
         not approved_only and signature is not None and signature == old_signature
         and not plan.get("republish")
+        and task_rules.dependency_rules(plan["tasks"]) == task_rules.dependency_rules(
+            plan.get("approved_tasks") or [],
+        )
         and warnings == saved_warnings
     )
     max_publication = None

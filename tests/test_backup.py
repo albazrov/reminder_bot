@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
@@ -503,6 +504,78 @@ class BackupManagerTest(unittest.TestCase):
                 )
 
         asyncio.run(scenario())
+
+    def _configured_manager(self, environment, keep):
+        (self.root / "reminder_bot_credentials.env").write_text(
+            f"REMINDER_BOT_BACKUP_DIR={self.root / 'snapshots'}\n"
+            f"REMINDER_BOT_PROD_BACKUP_KEEP={keep}\n", encoding="utf-8"
+        )
+        with patch("bot.config.PROJECT_DIR", self.root):
+            return BackupManager(
+                environment, self.shm_dir, self.manager.timezone, self.manager.logger,
+                registry_path=self.database,
+            )
+
+    def test_local_prod_keeps_two_valid_snapshots_even_under_pressure(self):
+        manager = self._configured_manager("prod", "2")
+        first = asyncio.run(manager.create_snapshot("first"))
+        invalid = first.parent / "invalid"
+        shutil.copytree(first, invalid)
+        (invalid / "database.sql").write_bytes(b"corrupt")
+        second = asyncio.run(manager.create_snapshot("second"))
+        third = asyncio.run(manager.create_snapshot("third"))
+        self.assertFalse(first.exists())
+        usage = shutil._ntuple_diskusage(1024**3, 1000*1024**2, 24*1024**2)
+        with patch("bot.backup.shutil.disk_usage", return_value=usage):
+            manager._prune_for_space(first.parent)
+            with patch.object(manager, "report_failure", new_callable=AsyncMock) as report:
+                asyncio.run(manager.check_storage())
+                self.assertIn("проверенных копий — 2", report.await_args.args[1])
+        self.assertTrue(second.exists() and third.exists() and invalid.exists())
+
+    def test_export_protects_snapshot_until_next_unlocked_rotation(self):
+        manager = self._configured_manager("prod", "2")
+        with (self.shm_dir / "export.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            exported = asyncio.run(manager.create_snapshot("export"))
+            second = asyncio.run(manager.create_snapshot("second"))
+            third = asyncio.run(manager.create_snapshot("third"))
+            usage = shutil._ntuple_diskusage(1024**3, 1000*1024**2, 24*1024**2)
+            with patch("bot.backup.shutil.disk_usage", return_value=usage):
+                manager._prune_for_space(exported.parent)
+            self.assertTrue(exported.exists())
+        fourth = asyncio.run(manager.create_snapshot("fourth"))
+        self.assertFalse(exported.exists() or second.exists())
+        self.assertTrue(third.exists() and fourth.exists())
+
+    def test_export_owner_reclaims_space_before_write_but_other_open_cannot(self):
+        manager = self._configured_manager("prod", "2")
+        first = asyncio.run(manager.create_snapshot("first"))
+        second = asyncio.run(manager.create_snapshot("second"))
+        path = self.shm_dir / "export.lock"
+        with path.open("wb") as owner, path.open("rb") as other:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            third = asyncio.run(manager.create_snapshot("third"))
+            usage = shutil._ntuple_diskusage(1024**3, 1000*1024**2, 24*1024**2)
+            with patch("bot.backup.shutil.disk_usage", return_value=usage):
+                manager._export_lock_fd = other.fileno()
+                manager._prune_for_space(first.parent)
+                self.assertTrue(first.exists())
+                manager._export_lock_fd = os.dup(owner.fileno())
+                try:
+                    manager._prune_for_space(first.parent)
+                    self.assertFalse(first.exists())
+                    self.assertTrue(second.exists() and third.exists())
+                finally:
+                    os.close(manager._export_lock_fd)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def test_local_prod_limit_is_ignored_for_test_or_invalid_values(self):
+        for env, keep in (("test", "2"), ("prod", "1"), ("prod", "15"), ("prod", "x")):
+            with self.subTest(env=env, keep=keep):
+                manager = self._configured_manager(env, keep)
+                self.assertEqual((manager.min_snapshots, manager.max_snapshots), (7, 14))
 
     def test_disk_pressure_prunes_only_valid_snapshots_and_keeps_seven(self):
         snapshot = asyncio.run(self.manager.create_snapshot("seed"))

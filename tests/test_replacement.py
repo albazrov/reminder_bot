@@ -700,6 +700,44 @@ class DirectChangeTest(HandlersTest):
         await self._handler("on_replace_action")(callback)
         return callback.message
 
+    def test_legacy_duty_outside_team_requires_explicit_confirmation(self):
+        from bot import schedule_plan
+
+        day = self.day + timedelta(days=(6 - self.day.weekday()) % 7)
+        month = day.strftime("%Y-%m")
+        self.registry.set_responsible_contact(SUPER, "sound", "сборка", "Алексей", OLD)
+        self.registry.set_task_dependency(SUPER, "sound", "сборка", ["звук"])
+        slots = {day.isoformat(): {"звук": ["Алексей"], "сборка": ["Алексей"]}}
+        self.registry.save_schedule_draft(
+            "sound", month, run_id=None, dates=list(slots), tasks=self.registry.plan_tasks("sound"),
+            slots=slots, last_served={},
+        )
+        warnings = self.registry.task_assignment_warnings("sound", slots, complete=True, month=month)
+        plan = self.registry.approve_schedule_plan(
+            SUPER, "sound", month, slots, chat_id=None, message_id=None, acknowledged_warnings=warnings,
+        )
+        self.registry.set_task_dependency(SUPER, "sound", "сборка", ["звук"], mode="preferred")
+        self.events[:] = schedule_plan.plan_events(plan, self.registry.readiness_people("sound"))
+        self.bot.delete_message = AsyncMock()
+
+        async def run():
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            week = await self._press(card.message, f"🗓 {day:%d.%m}")
+            candidates = await self._press(week, "сборка ·")
+            confirm = await self._press(candidates, "Борис")
+            text = confirm.answer.await_args.args[0]
+            self.assertIn(f"Борис не входит в смену {day:%d.%m}", text)
+            self.assertIn("Всё равно назначить?", text)
+            self.assertFalse(self.registry.list_replacements("sound", day.isoformat()))
+            result = await self._press(confirm, "Назначить вне смены")
+            self.assertIn("✅ Замена назначена", result.answer.await_args.args[0])
+            actual = self.registry.effective_assignments("sound", day.isoformat())
+            self.assertEqual(actual["сборка"], ["Борис"])
+            self.assertEqual(actual["звук"], ["Алексей"])
+
+        asyncio.run(run())
+
     def test_exchange_main_and_related_assignment_in_one_confirmation(self):
         self._exchange_dates(with_link=True)
 
