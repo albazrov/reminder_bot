@@ -497,6 +497,29 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_transfer_ignores_text_and_back_cancels_the_choice(self):
+        self.prepare_transfer(conflict=True)
+        handle_text = next(
+            item.callback for item in self.router.message.handlers
+            if item.callback.__name__ == "on_service_parameter"
+        )
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            await handle_text(self.message(text="1"))
+            conflict = await self.transfer_button(dates, "Перенести замены в черновик")
+            back = await self.transfer_button(conflict, "Назад")
+            stale = await self.transfer_button(conflict, "Взять замену")
+            self.assertIn("устарел", str(stale.answer.await_args))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Мария"])
+            conflict = await self.transfer_button(back, "Перенести замены в черновик")
+            await handle_text(self.message(text="Оля"))
+            result = await self.transfer_button(conflict, "Взять замену")
+            self.assertIn("перенесены", self.text(result))
+
+        asyncio.run(run())
+
     def test_transfer_offers_conflict_and_respects_both_choices(self):
         self.prepare_transfer(conflict=True)
         for name in ("Мария", "Оля"):

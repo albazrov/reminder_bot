@@ -19036,6 +19036,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         pending = pending_inputs.get(message.from_user.id)
         if pending is None:
             return
+        if pending.get("operation") == "draft_transfer":
+            # Only inline choices advance a transfer. Navigation handles cancellation.
+            return
         if pending.get("operation") == "service_replace":
             if pending.get("step") == "await_user":
                 if message.text in {"⬅️ К дате", "⬅️ К неделе", "⬅️ К периоду"}:
