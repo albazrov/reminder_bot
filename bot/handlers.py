@@ -7745,7 +7745,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return "дату или период" if "date" in kinds else "период"
 
     async def show_plan_dates(message: Message, service: dict, plan: dict,
-                              actor_id: int, notice: str = "") -> None:
+                              actor_id: int, owner, notice: str = "") -> None:
         service_id = service["id"]
         month_arg = plan["month"].replace("-", "")
         people = {p["key"]: p for p in service_registry().readiness_people(service_id)}
@@ -7786,15 +7786,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )])
         lines.append(f"Выберите {period_prompt(kinds)}.")
         rows.append([readiness_button("⬅️ К графику", "plan", service_id, month_arg)])
+        owner.pending = pending_inputs.get(actor_id)
         await _send_dialog(
             message, "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
             parse_mode=None,
         )
 
-    async def transfer_to_draft(callback, service, actor_id, arg, now):
+    async def transfer_to_draft(callback, service, actor_id, arg, now, owner):
         service_id = service["id"]
         pending = pending_inputs.get(actor_id) or {}
         token, _, choice = (arg or "").partition(".")
@@ -7806,8 +7808,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await answer_quietly(callback, "⚠️ Экран устарел — откройте черновик заново.")
             return
         registry = service_registry()
+        source_id = getattr(callback.message, "message_id", None)
         async with readiness.service_lock(service_id):
-            if pending_inputs.get(actor_id) is not pending or pending.get("token") != token:
+            if (not owns_plan_screen(actor_id, owner) or pending.get("token") != token
+                    or (source_id is not None and source_id != owner.screen)):
                 await answer_quietly(callback, "⚠️ Экран устарел.")
                 return
             month = pending["month"]
@@ -7823,6 +7827,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                           if o["conflict"] and i not in choices), None)
             if index is None:
                 pending_inputs.pop(actor_id, None)
+                owner.pending = None
                 try:
                     plan = registry.transfer_draft_replacements(
                         actor_id, service_id, month, pending["revision"], options, choices,
@@ -7848,16 +7853,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         account = person.get("username") or person.get("telegram_id")
                         names[key] = f"{name} ({account or 'без привязки'})"
 
-        owner = SimpleNamespace(
-            pending=pending_inputs.get(actor_id), screen=(nav_state.get(actor_id) or {}).get("screen"),
-        )
         await _answer_callback(callback)
         await clean_previous_menu(callback.message, debug)
         if not owns_plan_screen(actor_id, owner) or not is_service_admin(actor_id, service_id):
             return
         if index is None:
             if plan is not None:
-                await show_plan_dates(callback.message, service, plan, actor_id, notice)
+                await show_plan_dates(callback.message, service, plan, actor_id, owner, notice)
             else:
                 await show_readiness(callback.message, service_id, notice)
             return
@@ -7882,6 +7884,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             f"{date.fromisoformat(item['day']):%d.%m} · {item['task']}\n"
             f"В черновике — {roster('current')}\n"
             f"С заменой — {roster('proposed')}",
+            _dialog_guard=lambda: owns_plan_screen(actor_id, owner),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [readiness_button("Оставить черновик", "pxfer", service_id, token + ".no"),
                  readiness_button("Взять замену", "pxfer", service_id, token + ".yes")],
@@ -9202,7 +9205,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await show_plan(callback.message, service, run, plan, notice)
             return
         elif action == "pedit":
-            await show_plan_dates(callback.message, service, plan, actor_id)
+            await show_plan_dates(callback.message, service, plan, actor_id, publication_owner)
         elif action == "pdayhelp" and len(parts) == 2 and parts[1].isdigit() and (
             int(parts[1]) < len(plan["dates"])
         ):
@@ -10165,7 +10168,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         publication_owner = SimpleNamespace(
             pending=pending_inputs.get(actor_id),
             screen=(nav_state.get(actor_id) or {}).get("screen"),
-        ) if action == "pokok" else None
+        ) if action in {"pokok", "pxfer"} else None
         publication_guard = (
             lambda: owns_plan_screen(actor_id, publication_owner)
         ) if publication_owner is not None else None
@@ -10181,7 +10184,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             tz = context.timezone
             now = datetime.now(tz)
             if action == "pxfer":
-                await transfer_to_draft(callback, service, actor_id, arg, now)
+                await transfer_to_draft(callback, service, actor_id, arg, now, publication_owner)
                 return
             year, month = readiness.target_month(now.date())
             key = f"{year:04d}-{month:02d}"
@@ -10251,7 +10254,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not owns_plan_screen(actor_id, publication_owner):
                     raise PlanEditorStale()
                 member_pending.pop("menu_message_id", None)
-            elif action in {"pfree", "pformat"}:
+            elif action in {"pfree", "pformat", "pedit"}:
                 publication_owner = SimpleNamespace(
                     pending=member_pending, screen=(nav_state.get(actor_id) or {}).get("screen"),
                 )

@@ -517,6 +517,84 @@ class ServiceScreensTest(unittest.TestCase):
             await handle_text(self.message(text="Оля"))
             result = await self.transfer_button(conflict, "Взять замену")
             self.assertIn("перенесены", self.text(result))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Оля"])
+            self.assertEqual(plan["approved"]["2026-11-15"]["звук"], ["Аня"])
+
+        asyncio.run(run())
+
+    def test_edit_with_replacements_renders_fallback_on_send_failure(self):
+        self.prepare_transfer()
+
+        async def run():
+            await self.press("rdy:month:sound:0", response_id=601)
+            message = self.message()
+            message.message_id = 601
+            message.answer.side_effect = [RuntimeError("offline"), SimpleNamespace(message_id=602)]
+            with patch.object(self, "message", return_value=message):
+                result = await self.press("rdy:pedit:sound:202611", source_id=601)
+            self.assertIn("Не удалось выполнить действие", self.text(result))
+            self.assertEqual(message.answer.await_count, 2)
+
+        asyncio.run(run())
+
+    def test_late_transfer_error_does_not_close_newer_editor(self):
+        self.prepare_transfer(conflict=True)
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611", response_id=601)
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def fail_once(*args, **kwargs):
+                if not started.is_set():
+                    started.set()
+                    await release.wait()
+                    raise RuntimeError("offline")
+
+            with patch("bot.handlers._answer_callback", side_effect=fail_once):
+                old = asyncio.create_task(self.transfer_button(dates, "Перенести замены в черновик"))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                newer = await self.press("rdy:pedit:sound:202611", response_id=602)
+                release.set()
+                stale = await old
+            stale.message.answer.assert_not_awaited()
+            conflict = await self.transfer_button(newer, "Перенести замены в черновик")
+            self.assertIn("В черновике — Мария", self.text(conflict))
+
+        asyncio.run(run())
+
+    def test_transfer_refuses_button_from_another_screen(self):
+        self.prepare_transfer()
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611", response_id=601)
+            data = next(b.callback_data for b in self.buttons(dates) if ":pxfer:" in b.callback_data)
+            stale = await self.press(data, source_id=602)
+            self.assertIn("устарел", str(stale.answer.await_args))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Аня"])
+            result = await self.press(data, source_id=601)
+            self.assertIn("перенесены", self.text(result))
+
+        asyncio.run(run())
+
+    def test_delayed_edit_cannot_replace_newer_transfer_session(self):
+        self.prepare_transfer()
+
+        async def run():
+            lock = asyncio.Lock()
+            await lock.acquire()
+            with patch("bot.handlers.readiness.service_lock", return_value=lock):
+                slow = asyncio.create_task(self.press("rdy:pedit:sound:202611"))
+                await asyncio.sleep(0)
+            try:
+                newer = await self.press("rdy:pedit:sound:202611", response_id=602)
+            finally:
+                lock.release()
+            old = await slow
+            self.assertNotIn("Перенести замены", self.text(old))
+            result = await self.transfer_button(newer, "Перенести замены в черновик")
+            self.assertIn("перенесены", self.text(result))
 
         asyncio.run(run())
 
