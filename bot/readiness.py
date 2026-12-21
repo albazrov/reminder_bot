@@ -290,14 +290,14 @@ class Summary:
     range_slots: frozenset[tuple[str, str]] = frozenset()
 
 
-def week_bundles(registry, service_id: str,
-                 people: list[dict] | None = None) -> dict[str, frozenset]:
+def week_bundles(registry, service_id: str, people: list[dict] | None = None,
+                 *, connection=None) -> dict[str, frozenset]:
     """Задачи «в одну неделю» по людям (ключ): личные (главнее) или
     отмеченные «🔗» у служения — из задач человека, от двух."""
     if people is None:
-        people = registry.readiness_people(service_id)
+        people = registry.readiness_people(service_id, connection=connection)
     linked = {
-        task["name"] for task in registry.list_service_tasks(service_id)
+        task["name"] for task in registry.list_service_tasks(service_id, connection=connection)
         if task["same_week"]
     }
     bundles = {}

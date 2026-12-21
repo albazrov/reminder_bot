@@ -2246,10 +2246,13 @@ class ServiceRegistry:
                 }
                 for task in tasks if task["enabled"]
             ]
-        service = self.get_service(service_id)
-        if service is None:
-            return []
-        settings = self.get_readiness_settings(service_id)
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            service = connection.execute(
+                "SELECT name FROM services WHERE id = ? AND archived = 0", (service_id,),
+            ).fetchone()
+            if service is None:
+                return []
+            settings = self.get_readiness_settings(service_id, connection=connection)
         return [{
             "name": service["name"], "needed": settings["people_needed"],
             "max": settings["people_max"] or settings["people_needed"],
@@ -2333,6 +2336,7 @@ class ServiceRegistry:
             raise ValueError("Нужно людей: от 1 до 5, максимум — до 6.")
         stored_max = maximum if maximum > count else None
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             if count != 1 or maximum != 1:
@@ -2352,6 +2356,20 @@ class ServiceRegistry:
                 if exists is None:
                     raise ValueError(f"Задача «{task}» не найдена.")
                 return
+            now = _utc_now()
+            for row in connection.execute(
+                "SELECT month, tasks_json FROM schedule_plans WHERE service_id=? AND month>=?",
+                (service_id, _current_month()),
+            ).fetchall():
+                tasks = json.loads(row["tasks_json"])
+                saved = next((item for item in tasks if item["name"] == task), None)
+                if saved is None or (saved.get("needed"), saved.get("max")) == (count, maximum):
+                    continue
+                saved.update(needed=count, max=maximum)
+                connection.execute(
+                    "UPDATE schedule_plans SET tasks_json=?, updated_at=? WHERE service_id=? AND month=?",
+                    (json.dumps(tasks, ensure_ascii=False), now, service_id, row["month"]),
+                )
             self._audit(
                 connection, actor_id, "service_task_updated", service_id,
                 {"task": task, "people_needed": count, "people_max": maximum},
@@ -10121,16 +10139,81 @@ class ServiceRegistry:
             result.append(task)
         return result
 
+    def transfer_draft_replacements(
+        self, actor_id: int, service_id: str, month: str, expected_revision: str,
+        expected_options: list[dict], choices: dict[int, bool],
+    ) -> dict:
+        """Перенести подтверждённые замены только в рабочую копию графика."""
+        from . import schedule_plan
+        from .readiness import week_bundles
+
+        _validate_positive_id(actor_id, "actor_id")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(connection, actor_id, service_id)
+            self._require_service(connection, service_id)
+            plan = self.get_schedule_plan(service_id, month, connection=connection)
+            if (plan is None or plan["approved"] is None
+                    or schedule_plan.revision(plan) != expected_revision):
+                raise StaleDraftRefresh("График изменился. Откройте перенос замен заново.")
+            options = schedule_plan.draft_replacement_options(self, plan, connection=connection)
+            if options != expected_options:
+                raise StaleDraftRefresh("Замены изменились. Откройте перенос замен заново.")
+            for option in options:
+                if option["error"]:
+                    raise ValueError(option["error"])
+            conflicts = {index for index, option in enumerate(options) if option["conflict"]}
+            if (not isinstance(choices, dict) or set(choices) != conflicts
+                    or any(type(index) is not int or type(value) is not bool
+                           for index, value in choices.items())):
+                raise ValueError("Выберите вариант для каждого расхождения.")
+
+            slots = {day: tasks.copy() for day, tasks in plan["slots"].items()}
+            task_names = {task["name"] for task in plan["tasks"]}
+            assignment_days = {}
+            incoming = {}
+            for index, option in enumerate(options):
+                if not choices.get(index, True):
+                    continue
+                day, task = option["day"], option["task"]
+                proposed = option["proposed"]
+                if (day not in plan["dates"] or task not in task_names or (day, task) in incoming
+                        or slots.get(day, {}).get(task, []) != option["current"]
+                        or len(proposed) != len(set(proposed))):
+                    raise ValueError("Проверьте даты и назначения в черновике перед переносом.")
+                slots.setdefault(day, {})[task] = proposed
+                incoming[day, task] = set(proposed) - set(option["current"])
+                for key, offset in option.get("offsets", {}).items():
+                    assignment_days[day, task, key] = offset
+            if slots == plan["slots"] and not assignment_days:
+                return plan
+
+            # Check only the final arrangement: one transfer can free the
+            # substitute for another task in the same week.
+            bundles = week_bundles(self, service_id, connection=connection)
+            result = {**plan, "slots": slots}
+            for (day, task), keys in incoming.items():
+                busy = schedule_plan.busy_on(result, day, task, bundles)
+                for key in keys:
+                    if key in busy:
+                        raise ValueError(f"{day} · {task}: участник занят на задаче «{busy[key]}».")
+            return self.set_schedule_slots(
+                actor_id, service_id, month, slots, validate_new_people=True,
+                assignment_days=assignment_days, connection=connection,
+            )
+
     def set_schedule_slots(
         self, actor_id: int, service_id: str, month: str, slots: dict,
         *, validate_new_people: bool = False, new_members: Sequence[dict] = (),
+        assignment_days: dict[tuple[str, str, str], int] | None = None, connection=None,
     ) -> dict:
         """Ручная правка графика админом служения («✏️ Изменить»). Разовые
         дни убранных из даты людей отбрасываются. Привязки новых участников
         из Telegram сохраняются только вместе с их назначениями."""
         _validate_positive_id(actor_id, "actor_id")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
                 "SELECT days_json, slots_json FROM schedule_plans "
@@ -10200,6 +10283,11 @@ class ServiceRegistry:
                 }
                 if kept:
                     days[day] = kept
+            for (day, task, key), offset in (assignment_days or {}).items():
+                if (key not in slots.get(day, {}).get(task, ())
+                        or type(offset) is not int or not -6 <= offset <= 6):
+                    raise ValueError("Проверьте день назначения перед переносом замены.")
+                days.setdefault(day, {})[task_day_key(key, task)] = offset
             self.task_assignment_warnings(
                 service_id, slots, days=days, connection=connection,
                 tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
