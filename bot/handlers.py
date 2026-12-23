@@ -9991,7 +9991,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         service = registry.get_service(service_id)
                         warnings = registry.task_assignment_warnings(
                             service_id, plan["slots"], complete=True, month=key,
-                            days=plan.get("days"),
+                            days=plan.get("days"), editor_override=bool(plan.get("editor_draft")),
                         )
                         together = together_approval.check_plan(registry, plan)
                         acknowledged = warnings if (
@@ -9999,8 +9999,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             and pending.get("together_warnings") == together.warnings
                             and pending.get("together_revisions") == together.revisions
                         ) else None
+                        # The editor's list includes dependency checks and replaces raw roster
+                        # keys with display names before showing the administrator.
                         all_warnings = list(dict.fromkeys([
-                            *warnings, *together.warnings, *pending.get("editor_warnings", ()),
+                            *pending.get("editor_warnings", warnings), *together.warnings,
                         ]))
                         if all_warnings and acknowledged is None:
                             token = secrets.token_hex(4)
@@ -11574,11 +11576,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 lines = [
                     f"📥 {service_label(service)} · график из Excel · "
                     f"{month_title(year, month)}",
-                    "",
-                    # Строки по воскресеньям — как в блоке «Для Excel».
-                    *schedule_plan.excel_text(
-                        registry, service, preview, people
-                    ).split("\n")[3:],
+                    *schedule_plan.excel_preview_lines(
+                        preview, people, schedule_plan.window_of(registry, service_id),
+                    ),
                 ]
                 if missing_notice:
                     lines += ["", missing_notice]

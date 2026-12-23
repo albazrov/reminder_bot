@@ -81,8 +81,8 @@ def _edit(plan, operation, by_key):
         new = operation.get("other_person" if kind == "swap" else "new_person")
 
         def check(person, target):
-            if not isinstance(person, str) or task not in by_key.get(person, {}).get("tasks", []):
-                raise ValueError(f"{target} · {task}: у участника нет допуска к задаче.")
+            if not isinstance(person, str) or not by_key.get(person, {}).get("in_roster"):
+                raise ValueError(f"{target} · {task}: участника нет в составе служения.")
             if person in plan["slots"].get(target, {}).get(task, []):
                 raise ValueError(f"{target} · {task}: участник уже назначен.")
 
@@ -254,6 +254,7 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
         dependency_warnings = registry.task_assignment_warnings(
             plan["service_id"], plan["slots"], complete=True, month=plan["month"],
             days=plan["days"], connection=db, approved_slot_days=schedule_plan.approved_slot_days(plan, people),
+            editor_override=True,
         )
         for warning in dependency_warnings:
             issue(warning)
@@ -276,11 +277,13 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
                 issue(prefix + "человек назначен дважды.", day, task, error=True)
             for key in keys:
                 person = by_key.get(key)
-                if not person or task not in person["tasks"]:
-                    issue(prefix + f"у «{key}» нет допуска к задаче.", day, task, error=True)
+                if not person or not person["in_roster"]:
+                    issue(prefix + f"«{key}» нет в составе служения.", day, task, error=True)
                     continue
+                if task not in person["tasks"]:
+                    issue(prefix + f"у «{key}» нет допуска к задаче.", day, task)
                 if key in busy:
-                    issue(prefix + f"«{key}» занят на задаче «{busy[key]}».", day, task, error=True)
+                    issue(prefix + f"«{key}» занят на задаче «{busy[key]}».", day, task)
                 answer = _answer(summary, plan, person, day, task)
                 if answer in ("Не может", "Нет ответа"):
                     issue(prefix + f"«{key}» — {answer.lower()}.", day, task)
@@ -288,7 +291,7 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
         key = person["key"]
         minimum, maximum = person["month_limit"] or (settings["month_min"], settings["month_max"])
         load = len(served.get(key, ()))
-        if person["tasks"] and (load < minimum or (maximum is not None and load > maximum)):
+        if (person["tasks"] or load) and (load < minimum or (maximum is not None and load > maximum)):
             issue(f"У «{key}» назначений за месяц вне лимита — {load}.")
     for warning in together_approval.check_plan(registry, plan).warnings:
         issue(warning)
@@ -298,10 +301,14 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
 def _people(plan, people, summary, served):
     result = []
     counts = {}
+    tasks = [role["name"] for role in plan["tasks"]]
     for person in people:
         answers = {}
+        answers_by_task = {}
         for day in plan["dates"]:
-            values = {task: _answer(summary, plan, person, day, task) for task in person["tasks"]}
+            values = {task: _answer(summary, plan, person, day, task) for task in tasks}
+            answers_by_task[day] = values
+            # Keep the daily summary for already open editor tabs.
             if values:
                 answers[day] = (next(iter(values.values())) if len(set(values.values())) == 1
                                 else ", ".join(f"{task} — {answer.lower()}" for task, answer in values.items()))
@@ -310,7 +317,8 @@ def _people(plan, people, summary, served):
         if person["key"] != name:
             name = f"{name} · №{counts[name]}"
         result.append({"key": person["key"], "name": name, "tasks": person["tasks"],
-                       "load": len(served.get(person["key"], ())), "answers": answers})
+                       "in_roster": person["in_roster"], "load": len(served.get(person["key"], ())),
+                       "answers": answers, "answers_by_task": answers_by_task})
     return result
 
 
@@ -350,7 +358,8 @@ def _execute(registry, db, actor, service_id, month, payload):
     by_key = {person["key"]: person for person in people}
     bundles = readiness.week_bundles(registry, service_id, people, connection=db)
     run = registry.get_readiness_run(service_id, month, connection=db)
-    summary = readiness.summarize(registry, run, with_plan=False) if run and run["status"] != "skipped" else None
+    summary = (readiness.summarize(registry, run, with_plan=False, include_unqualified=True)
+               if run and run["status"] != "skipped" else None)
     catalog = registry.list_service_tasks(service_id, connection=db)
 
     def version():
@@ -409,13 +418,16 @@ def _execute(registry, db, actor, service_id, month, payload):
 
     if summary and summary.reverse_poll and run["options"]:
         weeks = tuple(map(date.fromisoformat, plan["dates"]))
+        # Manual assignments can include tasks outside the person's qualifications.
+        tasks = [role["name"] for role in plan["tasks"]]
+        candidates = {key: {**person, "tasks": tasks} for key, person in by_key.items()}
         actual = {
             (week, task, key): week + timedelta(days=schedule_plan.slot_offset(
                 plan, person, week.isoformat(), task,
             ) or 0)
-            for week in weeks for key, person in by_key.items() for task in person["tasks"]
+            for week in weeks for key, person in by_key.items() for task in tasks
         }
-        summary.unavailable = readiness._excluded_slot_availability(summary, by_key, weeks, actual, run["options"])
+        summary.unavailable = readiness._excluded_slot_availability(summary, candidates, weeks, actual, run["options"])
 
     served = schedule_plan.served_days(plan, people)
     issues, dependencies = _validate(
@@ -426,7 +438,7 @@ def _execute(registry, db, actor, service_id, month, payload):
                for keys in tasks.values() for key in keys if key not in by_key}
     for key in sorted(missing):
         cards.append({"key": key, "name": key.partition(" · ")[0], "tasks": [],
-                      "load": len(served.get(key, ())), "answers": {}})
+                      "in_roster": False, "load": len(served.get(key, ())), "answers": {}})
     for card in cards:
         if card["name"] != card["key"]:
             for item in issues:
@@ -440,6 +452,10 @@ def _execute(registry, db, actor, service_id, month, payload):
             raise ValueError("Проверьте и подтвердите все предупреждения.")
 
     if action in ("create", "save", "approve"):
+        if action == "approve" and not operations and not stored["editor_draft"]:
+            # Also recheck a draft opened and approved without typing a change.
+            db.execute("UPDATE schedule_plans SET editor_draft=1 WHERE service_id=? AND month=?",
+                       (service_id, month))
         if action != "approve" or operations:
             db.execute(
                 "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, edited=1, "

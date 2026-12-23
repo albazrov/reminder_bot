@@ -327,6 +327,148 @@ class ReminderBotEntrypointTest(unittest.TestCase):
                 download.assert_not_awaited()
             self.assertIn("Микшер", registry.list_user_tasks(5005, "sound"))
 
+    def test_editor_exception_mentions_assignee_without_granting_a_permanent_task(self):
+        from bot import app, schedule_editor, schedule_plan
+        from bot.service_registry import ServiceRegistry
+
+        async def process(root, manual, late_namesake):
+            registry = ServiceRegistry(root / "registry.sqlite3")
+            registry.initialize(1001, -10001)
+            registry.set_group_chat(1001, "sound", -10055, enabled=True)
+            registry.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+            registry.bind_service_member(1001, "sound", "Борис", 5006, tasks=["звук", "сборка"])
+            registry.set_user_notifications_enabled(5006, "sound", True)
+            existing_rule = registry.add_schedule(registry.ensure_user_text(5006, "sound", "сборка"), 1, "18:00")
+            key = "Анна"
+            if manual:
+                registry.set_service_member_tasks(1001, "sound", "Анна", ["сборка"])
+
+            def bind_namesake():
+                with registry._connection() as db:
+                    registry._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+                registry.set_user_notifications_enabled(5007, "sound", True)
+                text = registry.ensure_user_text(5007, "sound", "звук")
+                return registry.add_schedule(text, 1, "18:00")
+
+            namesake_rule = None
+            if manual and not late_namesake:
+                namesake_rule = bind_namesake()
+                key = "Анна · 5005"
+            day = date(2027, 1, 3)
+            slots = {day.isoformat(): {"звук": ["Борис"], "сборка": ["Борис"]}}
+            registry.save_schedule_draft(
+                "sound", "2027-01", run_id=None, dates=list(slots), tasks=schedule_plan.plan_tasks(registry, "sound"),
+                slots=slots, last_served={},
+            )
+
+            def editor(action, **payload):
+                return schedule_editor.execute(registry, 1001, "sound", "2027-01", {"action": action, **payload})
+
+            operation = {"op": "replace", "day": day.isoformat(), "task": "звук",
+                         "person": "Борис", "new_person": key}
+            current = editor("load")
+            preview = editor("preview", operations=[operation], version=current["version"])
+            editor("approve", operations=[operation], version=current["version"],
+                   acknowledged_warnings=preview["warnings"])
+            if late_namesake:
+                namesake_rule = bind_namesake()
+                contact = registry.one_off_contacts("sound", day)["звук", "Анна"]
+                self.assertEqual(contact["telegram_id"], 5005)
+                overview = schedule_plan.month_overview(registry, 1001, "sound", day)
+                self.assertIn("LINK:5005:", overview)
+                self.assertNotIn("LINK:5007:", overview)
+                week = app.resolve_assignment_fields(registry, "sound", day, "{week_task_assignments}", day).week
+                self.assertIn("LINK:5005:", week)
+                self.assertNotIn("LINK:5007:", week)
+                self.assertEqual(registry.effective_assignments("sound", day.isoformat(), keyed=True)["звук"],
+                                 ["Анна · 5005"])
+            credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="https://example.invalid")
+            bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)))
+            logger = MagicMock()
+            reminder = registry.add_group_reminder(
+                1001, "sound", 1, "18:00", "{task_assignments}", allow_duplicate=True,
+            )
+            app._approved_service_events(registry, credentials.yandex_public_url, day, day)
+            await app._process_service_reminder(
+                bot, credentials, root, ZoneInfo("UTC"), registry, "sound", reminder, logger, logger,
+                run_date=day - timedelta(days=1),
+            )
+            group, = group_sends(bot)
+            self.assertIn("tg://user?id=5005", group.args[1])
+            self.assertNotIn("tg://user?id=5007", group.args[1])
+            self.assertNotIn("звук", registry.list_user_tasks(5005, "sound"))
+            person = next(p for p in registry.readiness_people("sound") if p["telegram_id"] == 5005)
+            self.assertEqual(person["tasks"], ["сборка"])
+            await app._process_user_reminder_schedule(
+                bot, credentials, root, ZoneInfo("UTC"), registry, existing_rule["id"], logger, logger,
+                run_date=day - timedelta(days=1),
+            )
+            self.assertTrue(any(call.args[0] == 5006 for call in bot.send_message.await_args_list))
+            self.assertTrue(registry.is_user_reminder_delivered(existing_rule["id"], day.isoformat()))
+            if namesake_rule:
+                await app._process_user_reminder_schedule(
+                    bot, credentials, root, ZoneInfo("UTC"), registry, namesake_rule["id"], logger, logger,
+                    run_date=day - timedelta(days=1),
+                )
+                self.assertFalse(any(call.args[0] == 5007 for call in bot.send_message.await_args_list))
+                self.assertFalse(registry.is_user_reminder_delivered(namesake_rule["id"], day.isoformat()))
+            if late_namesake:
+                # If only the other account remains, its regular contact is still not
+                # evidence that the approved person was replaced.
+                registry.remove_service_member(1001, "sound", "Анна")
+                registry.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+                self.assertEqual(registry.one_off_contacts("sound", day)["звук", "Анна"], {})
+                week = app.resolve_assignment_fields(registry, "sound", day, "{week_task_assignments}", day).week
+                self.assertIn("Анна", week)
+                self.assertNotIn("нет актуальной привязки", week)
+                self.assertNotIn("LINK:5007:", week)
+                registry.set_replacement("sound", day.isoformat(), "звук", "Анна", "Борис", 5006, "", "admin", 1001)
+                week = app.resolve_assignment_fields(registry, "sound", day, "{week_task_assignments}", day).week
+                self.assertNotIn("Анна", week)
+                self.assertIn("LINK:5006:", week)
+            registry.cancel_schedule_approval("sound", "2027-01")
+            self.assertEqual(registry.one_off_contacts("sound", day), {})
+
+        for manual, late in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(manual=manual, late=late), tempfile.TemporaryDirectory() as tmp_dir:
+                asyncio.run(process(Path(tmp_dir), manual, late))
+
+    def test_one_off_contact_follows_approved_day_across_months_and_expires_on_replacement(self):
+        from bot import app, schedule_editor, schedule_plan
+        from bot.service_registry import ServiceRegistry
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            registry = ServiceRegistry(Path(tmp_dir) / "registry.sqlite3")
+            registry.initialize(1001, -10001)
+            registry.set_group_chat(1001, "sound", -10055, enabled=True)
+            registry.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+            registry.bind_service_member(1001, "sound", "Борис", 5006, tasks=["звук", "сборка"])
+            registry.set_service_member_day(1001, "sound", "Анна", -4)
+            sunday, shifted, moved = "2027-01-03", date(2026, 12, 30), date(2026, 12, 31)
+            registry.save_schedule_draft(
+                "sound", "2027-01", run_id=None, dates=[sunday],
+                tasks=schedule_plan.plan_tasks(registry, "sound"),
+                slots={sunday: {"звук": ["Анна"], "сборка": ["Борис"]}}, last_served={},
+            )
+            load = schedule_editor.execute(registry, 1001, "sound", "2027-01", {"action": "load"})
+            schedule_editor.execute(registry, 1001, "sound", "2027-01", {
+                "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+            })
+            draft = registry.set_schedule_day(1001, "sound", "2027-01", sunday, "Анна", -3, task="звук")
+            original = registry.one_off_contacts("sound", shifted)
+            self.assertEqual(original["звук", "Анна"]["telegram_id"], 5005)
+            self.assertNotIn("tasks", original["звук", "Анна"])
+            self.assertEqual(registry.one_off_contacts("sound", moved), {})
+            registry.approve_schedule_without_publication(
+                1001, "sound", "2027-01", expected_version=registry.schedule_plan_version(draft),
+            )
+            self.assertEqual(registry.one_off_contacts("sound", shifted), {})
+            self.assertEqual(registry.one_off_contacts("sound", moved), original)
+            app._approved_service_events(registry, "", shifted, moved)
+            self.assertNotIn("звук", registry.list_user_tasks(5005, "sound"))
+            registry.set_replacement("sound", moved.isoformat(), "звук", "Анна", "Борис", 5006, "", "admin", 1001)
+            self.assertEqual(registry.one_off_contacts("sound", moved), {})
+
     def test_reference_refresh_changes_notes_but_not_approved_assignments(self):
         from bot import app
         from bot.service_registry import ServiceRegistry

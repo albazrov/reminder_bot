@@ -433,10 +433,10 @@ function edit(target, day, role, person) {
       option.type = "radio";
       option.name = "person";
       option.value = user.key;
-      option.disabled = !allowed;
+      option.disabled = user.in_roster === false;
       const text = el("span", user.name);
-      text.append(el("small", [allowed ? "Есть допуск" : "Нет допуска",
-        user.answers?.[day] || "Нет ответа", "За месяц — " + user.load].join(" · ")));
+      text.append(el("small", [option.disabled ? "Вне состава" : allowed ? "Есть допуск" : "Нет допуска",
+        user.answers_by_task?.[day]?.[task] || "Нет ответа", "За месяц — " + user.load].join(" · ")));
       label.append(option, text);
       choices.append(label);
     }

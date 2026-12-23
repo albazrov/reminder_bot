@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import inspect
 import sqlite3
@@ -10552,7 +10553,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.registry.bind_service_member(actor, "sound", name, user_id, tasks=["звук", "сборка"])
         self.registry.save_schedule_draft(
             "sound", month, run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(self.registry, "sound"),
-            slots={day: {"звук": ["А"], "сборка": ["Б"]}}, last_served={},
+            slots={day: {"звук": ["А"], "сборка": ["Бывший участник"]}}, last_served={},
         )
 
         def edit(*operations):
@@ -10570,11 +10571,17 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             return await self._click(callback.message, lambda b: b.text == "✅ Утвердить", actor_id=actor)
 
         async def run():
-            conflict = edit({"op": "replace", "day": day, "task": "сборка", "person": "Б", "new_person": "А"})
-            self.assertTrue(conflict["errors"])
+            self.assertTrue(edit()["errors"])
             blocked = await open_approval()
             self.assertIn("Исправьте ошибки", blocked.message.answer.await_args.args[0])
             self.assertFalse(any(data.startswith("rdy:pokok:") for data in self.callback_data_list(blocked.message)))
+            conflict = edit({"op": "replace", "day": day, "task": "сборка",
+                             "person": "Бывший участник", "new_person": "А"})
+            self.assertFalse(conflict["errors"])
+            self.assertTrue(conflict["warnings"])
+            checked = await open_approval()
+            prompt = await self._click(checked.message, lambda b: b.text == "✅ Утвердить", actor_id=actor)
+            self.assertIn("занят", prompt.message.answer.await_args.args[0])
             self.assertIsNone(self.registry.get_schedule_plan("sound", month)["approved"])
             warning = edit({"op": "remove", "day": day, "task": "сборка", "person": "А"})
             self.assertTrue(warning["warnings"])
@@ -10599,6 +10606,70 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
             asyncio.run(run())
+
+    def test_telegram_approval_of_web_exceptions_requires_confirmation_and_keeps_them_private(self):
+        from bot import schedule_editor
+
+        actor, sid, month = 67890, "kitchen", "2027-01"
+        head, team, duty = "старший", "в смене", "Скатерти"
+        r = self.registry
+        r.set_group_chat(actor, sid, -20002, enabled=True)
+        r.set_service_task_enabled(actor, sid, "пироги", False)
+        r.add_service_task(actor, sid, duty)
+        r.set_task_dependency(actor, sid, duty, [head, team], mode="required")
+        r.bind_service_member(actor, sid, "Анна", 501, tasks=[head, team, duty])
+        r.bind_service_member(actor, sid, "Борис", 502, tasks=[team])
+        # A namesake in a different role adds a Telegram ID to each internal roster key.
+        with r._connection() as db:
+            r._write_contact(db, actor, sid, head, "Борис", 503, "")
+        key = "Борис · 502"
+        dates = schedule_plan.free_run(sid, 2027, 1)["dates"]
+        slots = {day: {head: ["Анна"], team: [key], duty: ["Анна"]} for day in dates}
+        slots[dates[-1]][duty] = []
+        r.save_schedule_draft(sid, month, run_id=None, dates=dates, tasks=schedule_plan.plan_tasks(r, sid),
+                              slots=slots, last_served={})
+        load = schedule_editor.execute(r, actor, sid, month, {"action": "load"})
+        edited = schedule_editor.execute(r, actor, sid, month, {
+            "action": "save", "version": load["version"], "operations": [
+                {"op": "replace", "day": dates[0], "task": team, "person": key, "new_person": "Анна"},
+                {"op": "replace", "day": dates[0], "task": duty, "person": "Анна", "new_person": key},
+            ],
+        })
+        self.assertFalse(edited["errors"])
+        reasons = ("не входит в смену", "нет допуска", "разными людьми")
+
+        async def run():
+            callback = SimpleNamespace(
+                data="rdy:plan:kitchen:202701", from_user=SimpleNamespace(id=actor),
+                message=self.message(actor, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(callback)
+            checked = await self._click(callback.message, lambda b: b.text == "✅ Утвердить", actor_id=actor)
+            prompt = await self._click(checked.message, lambda b: b.text == "✅ Утвердить", actor_id=actor)
+            self.assertNotIn(key, prompt.message.answer.await_args.args[0])
+            for reason in reasons:
+                self.assertIn(reason, prompt.message.answer.await_args.args[0])
+            self.assertIsNone(r.get_schedule_plan(sid, month)["approved"])
+            await self._click(prompt.message, lambda b: "с предупреждениями" in b.text, actor_id=actor)
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(run())
+        saved = r.get_schedule_plan(sid, month)
+        self.assertEqual(saved["approved"], edited["slots"])
+        self.assertFalse(any(c.args[0] == -20002 for c in self.context.bot.send_message.await_args_list))
+        self.assertEqual(saved["approval_warnings"], [f"{dates[-1]} · {duty}: ответственный не назначен."])
+        preview = schedule_plan.approved_publication_preview(r, r.get_service(sid), saved)
+        self.assertNotIn(key, preview)
+        with r._connection() as db:
+            row, = db.execute("SELECT * FROM configuration_audit WHERE action='schedule_editor_exceptions'")
+        self.assertEqual((row["actor_id"], row["service_id"]), (actor, sid))
+        audit = json.loads(row["details_json"])
+        self.assertEqual(audit["month"], month)
+        self.assertEqual(audit["version"], edited["version"])
+        for reason in reasons:
+            self.assertIn(reason, "\n".join(audit["warnings"]))
+            self.assertNotIn(reason, preview)
 
     def test_editor_button_and_deep_link_keep_service_month_and_permissions(self):
         actor_id, chat_id = 24680, -20002
@@ -11921,7 +11992,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             load = callback("xls:load:sound:202611")
             await self.callback_handler("on_excel_schedule")(load)
             preview = load.message.answer.await_args.args[0]
-            self.assertIn("01.11: звук — Алексей; сборка — Пётр", preview)
+            self.assertIn("🗓 01.11", preview)
+            self.assertIn("звук\n• Алексей", preview)
+            self.assertIn("сборка\n• Пётр", preview)
+            self.assertNotIn("LINK:", preview)
             self.assertIn("Не привязаны к Telegram (напоминание не получат): Пётр",
                           preview)
             # Спевка в среду без своего дня задачи — пропущена с подсказкой.
@@ -12122,7 +12196,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_excel_schedule")(load)
             with self.subTest(stage="preview"):
                 preview = load.message.answer.await_args.args[0]
-                self.assertIn("08.11: звук — Алексей;", preview)
+                self.assertIn("🗓 08.11", preview)
+                self.assertIn("звук\n• Алексей", preview)
             confirm = next(
                 button.callback_data
                 for row in load.message.answer.await_args.kwargs[

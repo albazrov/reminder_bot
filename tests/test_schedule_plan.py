@@ -2346,6 +2346,70 @@ class SchedulePlanTest(unittest.TestCase):
                          [(date(2026, 12, 2), "Алексей")])
         self.assertIn("вт 01.12", schedule_plan.approved_publication_preview(self.registry, self.service(), draft))
 
+    def test_excel_candidate_shows_one_sunday_and_one_person_per_line(self):
+        day = "2027-01-03"
+        roles = {"старший": ["Анна"], "в смене": ["Борис", "Вера"], "скатерти": [], "пироги": ["Галина"]}
+        plan = {"service_id": "kitchen", "month": "2027-01", "dates": [day], "days": {},
+                "tasks": [{"name": task, "day": 0} for task in roles], "slots": {day: roles}}
+        lines = schedule_plan.excel_preview_lines(plan, [], (0, 0))
+        text = "\n".join(lines)
+        self.assertEqual(text.count("03.01"), 1)
+        self.assertIn("🗓 03.01", lines)
+        self.assertIn("в смене\n• Борис\n• Вера", text)
+        self.assertIn("скатерти\n• Пусто", text)
+        self.assertNotIn(";", text)
+        self.assertNotIn("утверждён", text)
+
+    def test_excel_candidate_groups_by_actual_day_even_when_task_normally_earlier(self):
+        day = "2027-01-03"
+        key = schedule_plan.task_day_key("Борис", "спевка")
+        plan = {"service_id": "sound", "month": "2027-01", "dates": [day],
+                "days": {day: {key: 0}},
+                "tasks": [{"name": "звук", "day": 0}, {"name": "спевка", "day": -4}],
+                "slots": {day: {"звук": ["Анна"], "спевка": ["Борис"]}}}
+        text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (0, 0)))
+        self.assertEqual(text.count("03.01"), 1)
+        self.assertNotIn("30.12", text)
+        self.assertIn("спевка\n• Борис", text)
+        self.assertEqual(plan["tasks"][1]["day"], -4)
+        plan["slots"][day]["спевка"].append("Вера")
+        text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (0, 0)))
+        self.assertIn("ср 30.12", text)
+        self.assertLess(text.index("• Вера"), text.index("🗓 вс 03.01"))
+        self.assertGreater(text.index("• Борис"), text.index("🗓 вс 03.01"))
+
+    def test_excel_candidate_groups_adjacent_weeks_and_preserves_empty_windows(self):
+        first, second = "2027-01-03", "2027-01-10"
+        plan = {"service_id": "sound", "month": "2027-01", "dates": [first, second],
+                "days": {first: {schedule_plan.task_day_key("Анна", "звук"): 5}},
+                "tasks": [{"name": "звук"}, {"name": "спевка", "day": -2}],
+                "slots": {first: {"звук": ["Анна"]}, second: {"спевка": ["Борис"]}}}
+        text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (-2, 1)))
+        self.assertEqual(text.count("🗓 пт 08.01\n"), 1)
+        self.assertIn("звук\n• Анна", text)
+        self.assertIn("спевка\n• Борис", text)
+        self.assertIn("пт 08.01 – пн 11.01", text)
+        self.assertNotIn("пт 01.01 – пн 04.01", text)
+
+    def test_excel_candidate_empty_cleaning_day_keeps_service_window(self):
+        day = "2027-01-10"
+        plan = {"service_id": "office_cleaning", "month": "2027-01", "dates": [day],
+                "days": {}, "tasks": [{"name": "Уборка"}], "slots": {day: {"Уборка": []}}}
+        lines = schedule_plan.excel_preview_lines(plan, [], (-4, 1))
+        self.assertIn("🗓 ср 06.01 – пн 11.01", lines)
+        self.assertIn("• Пусто", lines)
+
+    def test_excel_candidate_preserves_distinct_dates_and_sheet_boundary(self):
+        day = "2027-01-03"
+        plan = {"service_id": "sound", "month": "2027-01", "dates": [day], "days": {},
+                "tasks": [{"name": "звук", "day": 0}, {"name": "спевка", "day": -4}],
+                "slots": {day: {"звук": ["Анна"], "спевка": ["Борис"]}}}
+        text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (0, 0)))
+        self.assertIn("ср 30.12", text)
+        self.assertIn("вс 03.01", text)
+        self.assertIn("• Борис", text)
+        self.assertIn("это лист", text)
+
     def test_legacy_post_personal_day_on_excel_import(self):
         posted = self._legacy_friday_post()
         current = self.registry.import_excel_plan(
@@ -4020,6 +4084,141 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.assertEqual(result["approved_fixed_days"], {})
         self.assertEqual(result["approved"], imported["slots"])
+
+    def test_one_off_assignee_overrides_namesake_only_on_the_approved_date(self):
+        from bot import schedule_editor
+        from bot.admin_report import report_text
+        from bot.personal_reminders import personal_reminder_forecast
+
+        registry = self.registry
+        registry.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+        registry.set_service_member_tasks(1001, "sound", "Анна", [])
+        with registry._connection() as db:
+            registry._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        registry.set_user_notifications_enabled(5007, "sound", True)
+        registry.add_schedule(registry.ensure_user_text(5007, "sound", "звук"), 1, "18:00")
+        first, second = "2027-01-03", "2027-01-10"
+        slots = {
+            first: {"звук": ["Алексей"], "сборка": ["Дмитрий"]},
+            second: {"звук": ["Анна · 5007"], "сборка": ["Дмитрий"]},
+        }
+        registry.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=list(slots),
+            tasks=schedule_plan.plan_tasks(registry, "sound"), slots=slots, last_served={},
+        )
+        current = schedule_editor.execute(registry, 1001, "sound", "2027-01", {"action": "load"})
+        current = schedule_editor.execute(registry, 1001, "sound", "2027-01", {
+            "action": "save", "version": current["version"],
+            "operations": [{"op": "replace", "day": first, "task": "звук",
+                            "person": "Алексей", "new_person": "Анна · 5005"}],
+        })
+        month = date(2027, 1, 1)
+        draft = schedule_plan.month_overview(registry, 1001, "sound", month, include_load=True)
+        self.assertIn("Не утверждён", draft)
+        self.assertNotIn(" · 5005", plain_text(draft))
+        self.assertIn("LINK:5005:", draft)
+        self.assertLess(draft.index("LINK:5005:"), draft.index("LINK:5007:"))
+        schedule_editor.execute(registry, 1001, "sound", "2027-01", {
+            "action": "approve", "version": current["version"], "acknowledged_warnings": current["warnings"],
+        })
+        registry.set_confirmation("sound", first, "звук", 5007, "confirmed")
+        overview = schedule_plan.month_overview(registry, 1001, "sound", month, include_load=True)
+        for text in (draft, overview):
+            self.assertEqual(text.count("1 — Анна · интервалы"), 2)
+            self.assertNotIn("Анна · 5005", text)
+        self.assertEqual(overview.count("LINK:5005:"), 1)
+        self.assertEqual(overview.count("LINK:5007:"), 1)
+        self.assertLess(overview.index("LINK:5005:"), overview.index("LINK:5007:"))
+        report = report_text(
+            registry, self.service(), date.fromisoformat(first),
+            {"звук": {"names": ["Анна"]}}, 1001, 4096,
+        )
+        self.assertIn("LINK:5005:", report)
+        self.assertNotIn("LINK:5007:", report)
+        self.assertIn("нет ответа", report)
+        forecast = personal_reminder_forecast(
+            registry, 1001, "sound", month, datetime(2027, 1, 1, tzinfo=TZ),
+        )
+        sound = [entry for entry in forecast if "· звук · Анна" in entry]
+        self.assertEqual(len(sound), 2)
+        self.assertIn("уведомления выключены", sound[0])
+        self.assertIn("запланировано", sound[1])
+
+    def _approve_one_off_range(self, *, namesake=False):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.set_service_task_enabled(1001, "sound", "сборка", False)
+        reg.set_readiness_settings(1001, "sound", day_from=-3, day_to=1)
+        reg.bind_service_member(1001, "sound", "Анна", 5005)
+        reg.set_service_member_day(1001, "sound", "Анна", -2)
+        if namesake:
+            with reg._connection() as db:
+                reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        key = "Анна · 5005" if namesake else "Анна"
+        day = "2027-01-10"
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day],
+            tasks=[{"name": "звук", "needed": 1, "max": 1, "window": [-3, 1], "default_day": -3}],
+            slots={day: {"звук": [key]}}, last_served={},
+        )
+        current = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": current["version"], "acknowledged_warnings": current["warnings"],
+        })
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(plan["approved_fixed_days"][day]["звук"][key], -2)
+        previous = {"slots": {day: {"звук": ["Борис"]}}, "days": {}}
+        return {**plan, "message_ids": [42], "chat_id": self.service()["group_chat_id"],
+                "baseline": {**previous, "last_telegram": previous}}
+
+    def test_one_off_publications_follow_original_account_when_roster_keys_change(self):
+        plan = self._approve_one_off_range()
+        with self.registry._connection() as db:
+            self.registry._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                if removed:
+                    self.registry.remove_service_member(1001, "sound", "Анна")
+                    self.registry.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+                overview = schedule_plan.month_overview(self.registry, 1001, "sound", date(2027, 1, 1))
+                self.assertEqual(plain_text(overview).count("Анна"), 1)
+                self.assertIn("08.01 (пт)", overview)
+                for text in (overview,
+                             schedule_plan.approved_publication_preview(self.registry, self.service(), plan),
+                             schedule_plan.approved_update_notice(self.registry, self.service(), plan)):
+                    self.assertIn("Анна", plain_text(text))
+                    self.assertEqual("LINK:5005:" in text, not removed)
+                    self.assertNotIn("LINK:5007:", text)
+
+    def test_one_off_fixed_day_and_notice_keep_name_when_disambiguated_key_expires(self):
+        from bot.assignment_fields import resolve_assignment_fields
+
+        plan = self._approve_one_off_range(namesake=True)
+        self.registry.remove_service_member(1001, "sound", "Анна")
+        self.registry.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+        sunday = date(2027, 1, 10)
+        snapshot = schedule_plan.approved_range_week(self.registry, "sound", sunday)
+        self.assertEqual(schedule_plan.range_assignment_roles(self.registry, "sound", sunday, snapshot),
+                         {(date(2027, 1, 8), "Анна"): (True,)})
+        previous = schedule_plan.telegram_schedule_snapshot(plan)
+        changed = {**plan, "approved": {sunday.isoformat(): {"звук": ["Алексей"]}},
+                   "approved_one_off": [], "baseline": {**previous, "last_telegram": previous}}
+        for text in (schedule_plan.approved_publication_preview(self.registry, self.service(), plan),
+                     schedule_plan.approved_update_notice(self.registry, self.service(), plan),
+                     schedule_plan.approved_update_notice(self.registry, self.service(), changed)):
+            self.assertIn("Анна", plain_text(text))
+            self.assertNotIn(" · 5005", text)
+            self.assertNotIn("LINK:5007:", text)
+        friday = date(2027, 1, 8)
+        self.registry.set_replacement(
+            "sound", friday.isoformat(), "звук", "Анна", "Борис", 502, "", "admin", 1001,
+        )
+        fields = resolve_assignment_fields(
+            self.registry, "sound", friday, "{week_task_assignments}", friday, source_sunday=sunday.isoformat(),
+        )
+        self.assertEqual(fields.coverage, {("sound", "звук", "Борис", friday, friday)})
+        self.assertIn("LINK:502:", fields.week)
 
     def test_month_overview_uses_published_range_and_fixed_day(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)

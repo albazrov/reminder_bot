@@ -13,7 +13,7 @@ from bot.excel_parser import RosterMember
 from bot.member_together import coordinate
 from bot.schedule_planner import PlanInput, build_plan
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
-from bot.task_rules import dependency_modes, dependent_tasks
+from bot.task_rules import AssignmentWarnings, dependency_modes, dependent_tasks
 
 
 HEAD, TEAM, DUTY = "старший", "в смене", "Скатерти"
@@ -91,6 +91,49 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.registry.set_task_dependency(
             1001, "kitchen", DUTY, [HEAD, TEAM], mode=mode, **kwargs,
         )
+
+    def test_only_editor_can_acknowledge_dependency_exceptions(self):
+        self.set_mode("required")
+        day = next(iter(self.slots))
+        slots = {day: {HEAD: ["A"], TEAM: ["A"], DUTY: ["B"]}}
+        warnings = self.registry.task_assignment_warnings("kitchen", slots, editor_override=True)
+        self.assertEqual(len(warnings), 3)
+        for reason in ("не входит в смену", "нет допуска", "разными людьми"):
+            self.assertIn(reason, "\n".join(warnings))
+        for acknowledgement in (None, warnings[:1]):
+            with self.assertRaises(AssignmentWarnings):
+                self.registry.validate_task_assignments(
+                    "kitchen", slots, editor_override=True, acknowledged_warnings=acknowledgement,
+                )
+        self.registry.validate_task_assignments(
+            "kitchen", slots, editor_override=True, acknowledged_warnings=warnings,
+        )
+        ordinary = self.registry.save_schedule_draft(
+            "kitchen", "2099-01", run_id=None, dates=[day], tasks=self.registry.plan_tasks("kitchen"),
+            slots=slots, last_served={},
+        )
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.approve_schedule_without_publication(
+                1001, "kitchen", "2099-01", expected_version=self.registry.schedule_plan_version(ordinary),
+                acknowledged_warnings=warnings, editor_warnings=warnings, expected_editor_version="forged",
+            )
+        self.assertIsNone(self.registry.get_schedule_plan("kitchen", "2099-01")["approved"])
+
+    def test_editor_cannot_override_invalid_assignment_structure(self):
+        self.set_mode("required")
+        day = next(iter(self.slots))
+        roles = self.slots[day]
+        tasks = [task for task in self.registry.plan_tasks("kitchen") if task["name"] != HEAD]
+        for slots, kwargs, reason in (
+            ({day: {**roles, TEAM: ["B", "B"]}}, {}, "дважды"),
+            ({day: {**roles, DUTY: ["C", "A"]}}, {}, "ровно один"),
+            ({day: roles}, {"tasks": tasks}, "отсутствует основная задача"),
+            ({"2099-01-01": roles}, {}, "в воскресенье"),
+            ({day: roles}, {"days": {day: {"A": 1}}}, "в воскресенье"),
+            ({day: roles}, {"approved_slot_days": {day: {TEAM: {"B": -2}}}}, "в воскресенье"),
+        ):
+            with self.subTest(slots=slots, kwargs=kwargs), self.assertRaisesRegex(ValueError, reason):
+                self.registry.task_assignment_warnings("kitchen", slots, editor_override=True, **kwargs)
 
     def test_mode_change_requires_approval_without_claiming_days_changed(self):
         self.set_mode("preferred")
