@@ -108,17 +108,18 @@ def personal_reminder_forecast(
     scheduled_ids = set()
     for event_date, raw_assignments in sorted(assignments_by_date.items()):
         event_iso = event_date.isoformat()
-        day_contacts = contacts
-        if event_iso in one_off_dates:
-            day_contacts = contacts | registry.one_off_contacts(service_id, event_date)
+        recipients = registry.one_off_recipients(service_id, event_date) if event_iso in one_off_dates else {}
         assignments = apply_replacements(
             raw_assignments, registry.list_replacements(service_id, event_iso)
         )
         for task, info in ordered_task_assignments(assignments, service_id):
             if task_is_informational(info):
                 continue
-            for name in sorted(task_assignment_names(info), key=str.casefold):
-                contact = day_contacts.get((task, name))
+            people_for_task = (
+                (name, contact) for name in sorted(task_assignment_names(info), key=str.casefold)
+                for contact in recipients.get((task, name), (contacts.get((task, name)),))
+            )
+            for name, contact in people_for_task:
                 person_id = contact["telegram_id"] if contact else None
                 rules = [
                     item for item in schedules

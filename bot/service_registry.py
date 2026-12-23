@@ -8448,7 +8448,14 @@ class ServiceRegistry:
         ]
 
     def one_off_contacts(self, service_id: str, day: date) -> dict:
-        """Resolve an exception by its approved roster key, never by a namesake's task."""
+        """A single mention cannot choose between simultaneous namesakes."""
+        return {
+            key: contacts[0] if len(contacts) == 1 else {}
+            for key, contacts in self.one_off_recipients(service_id, day).items()
+        }
+
+    def one_off_recipients(self, service_id: str, day: date) -> dict:
+        """Keep all assigned accounts for personal reminders, including regular namesakes."""
         with self._connection(notify=False) as db:
             db.execute("BEGIN")
             items = self._one_off_assignments(db, service_id, day)
@@ -8460,26 +8467,28 @@ class ServiceRegistry:
                 (row["source_sunday"], row["task"], row["old_name"])
                 for row in self.list_replacements(service_id, day.isoformat(), connection=db, include_source=True)
             }
-        by_id = {person["telegram_id"]: person for person in people.values() if person["telegram_id"]}
-        contacts = {}
+        recipients = {}
         for item in items:
-            key, task, name = item["key"], item["task"], item["name"]
-            keys = assigned.get(task, ())
+            task, name = item["task"], item["name"]
             if (item["sunday"], task, name) in replaced:
                 continue
-            # A new namesake changes the old plain key to "name · ID". Looking up
-            # the task by skill would select the namesake instead of the exception.
-            person = by_id.get(item["telegram_id"]) if item["telegram_id"] else people.get(key)
-            matches = [k for k in keys if people.get(k, {}).get("name", k) == name]
-            # A flat name cannot distinguish two simultaneous assignees.
-            contacts[task, name] = {}
-            if (len(matches) == 1 and person and person["name"] == name
-                    and person["in_roster"] and person["telegram_id"]):
-                contacts[task, name] = {
+            # Keyed events already resolve each exception by its approved Telegram ID.
+            contacts = recipients.setdefault((task, name), [])
+            for key in assigned.get(task, ()):
+                person = people.get(key)
+                if not person or person["name"] != name or not person["in_roster"] or not person["telegram_id"]:
+                    continue
+                contact = {
                     "task": task, "name": name, "telegram_id": person["telegram_id"],
                     "username": person["username"], "short_name": person.get("short_name"),
                 }
-        return contacts
+                if contact not in contacts:
+                    contacts.append(contact)
+            # A missing assignee must remain visible alongside any valid namesake.
+            account = item["telegram_id"] or people.get(item["key"], {}).get("telegram_id")
+            if not any(contact.get("telegram_id") == account for contact in contacts):
+                contacts.append({})
+        return recipients
 
     @staticmethod
     def _one_off_snapshot(plan, offsets, people, *, editor):

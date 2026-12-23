@@ -187,6 +187,54 @@ class PersonalReminderForecastTest(unittest.TestCase):
         self.assertIn("Алексей\nНе отправляется: нет привязки Telegram", text)
         self.assertIn("Мария\nНе отправляется: нет включённого правила", text)
 
+    def test_assigned_regular_namesake_keeps_forecast_and_delivery_alongside_one_off(self):
+        from bot import schedule_editor, schedule_plan
+        from bot.app import _process_user_reminder_schedule
+
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка", "звук"])
+        reg.set_user_notifications_enabled(5005, "sound", True)
+        old = reg.add_schedule(reg.ensure_user_text(5005, "sound", "звук"), 1, "18:00")
+        reg.set_service_member_tasks(1001, "sound", "Анна", ["сборка"])
+        self.assertIsNone(reg.get_user_reminder_schedule(old["id"]))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        reg.set_user_notifications_enabled(5007, "sound", True)
+        rule = reg.add_schedule(reg.ensure_user_text(5007, "sound", "звук"), 1, "18:00")
+        both, one = "2026-11-15", "2026-11-22"
+        slots = {both: {"звук": ["Анна · 5005", "Анна · 5007"]}, one: {"звук": ["Анна · 5005"]}}
+        reg.save_schedule_draft(
+            "sound", "2026-11", run_id=None, dates=list(slots), tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        draft = schedule_editor.execute(reg, 1001, "sound", "2026-11", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "sound", "2026-11", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        self.assertEqual(reg.one_off_contacts("sound", date.fromisoformat(both))["звук", "Анна"], {})
+        with self.assertRaisesRegex(ValueError, "не привязан"):
+            reg.ensure_user_text(5005, "sound", "звук")
+        self.assertEqual([r["schedule_id"] for r in reg.list_enabled_user_reminder_schedules()], [rule["id"]])
+        forecast = self.forecast()
+        self.assertIn("14.11.2026 18:00 — запланировано", forecast)
+        self.assertNotIn("21.11.2026 18:00", forecast)
+        self.assertEqual(forecast.count("нет включённого правила"), 2)
+        self.assertNotIn("нет назначения", forecast)
+        self.assertNotIn("5005", forecast)
+        self.assertNotIn("5007", forecast)
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)))
+        for day in (14, 14, 21):
+            asyncio.run(_process_user_reminder_schedule(
+                bot, SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused"),
+                Path(self.tmp.name), self.now.tzinfo, reg, rule["id"], MagicMock(), MagicMock(),
+                run_date=date(2026, 11, day),
+            ))
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.args[0], 5007)
+        self.assertTrue(reg.is_user_reminder_delivered(rule["id"], both))
+        self.assertFalse(reg.is_user_reminder_delivered(rule["id"], one))
+        self.assertIn("уже отправлено", self.forecast())
+
     def test_answer_without_remaining_rule_is_visible(self):
         self.registry.set_responsible_contact(
             1001, "sound", "Микшер", "Мария", 3001,

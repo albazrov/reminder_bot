@@ -1127,7 +1127,7 @@ def _approved_assignments_state(
             covered,
         ),
         tuple(event for event in events if event.event_date == event_date),
-        registry.one_off_contacts(service_id, event_date),
+        registry.one_off_recipients(service_id, event_date),
     )
 
 
@@ -3242,10 +3242,11 @@ async def _process_user_reminder_schedule(
     if reason is not None:
         debug_logger.debug("Личное расписание %s пропущено: %s", schedule_id, reason)
         return
-    one_off = registry.one_off_contacts(schedule["service_id"], event_date).get(
-        (schedule["task"], schedule["name"])
-    )
-    if one_off is not None and one_off.get("telegram_id") != schedule["actor_id"]:
+    _, _, one_off_recipients = approved_state
+    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
+    if recipients is not None and not any(
+        person.get("telegram_id") == schedule["actor_id"] for person in recipients
+    ):
         return
 
     service = registry.get_service(schedule["service_id"])

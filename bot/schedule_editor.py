@@ -130,13 +130,12 @@ def _transfer(plan, options, operation):
         _assign(plan, opt["day"], opt["task"], opt["proposed"], opt["offsets"])
 
 
-def _current_approved_keys(plan, people):
+def _approved_aliases(plan, people):
     """Rebase the editor's copy only. A new namesake can change every slot's roster key."""
-    aliases = {
+    return {
         key: person["key"] for (_, _, key), person in schedule_plan._one_off_people(plan, people).items()
         if key != person["key"]
     }
-    return schedule_plan.rekey_assignments(plan, aliases)
 
 
 def _approved(registry, db, plan, people):
@@ -144,9 +143,17 @@ def _approved(registry, db, plan, people):
               "days": deepcopy(plan["approved_days"]), "dates": sorted(plan.get("approved") or {}),
               "tasks": plan["approved_tasks"] or plan["tasks"]}
     options = _options(registry, db, source)
+    aliases = _approved_aliases(source, people)
+    source = schedule_plan.rekey_assignments(source, aliases)
     for opt in options.values():
         if not opt["error"]:
-            _assign(source, opt["day"], opt["task"], opt["proposed"], opt["offsets"])
+            # Rebase only retained assignees. Substitutes already have current
+            # roster keys, even when a departed member used to own that key.
+            proposed = [
+                aliases.get(key, key) if key == old else key
+                for old, key in zip(opt["current"], opt["proposed"], strict=True)
+            ]
+            _assign(source, opt["day"], opt["task"], proposed, opt["offsets"])
             continue
         # A substitute outside the roster is still on the effective schedule.
         # Transfer rules may reject that person, but the original assignee is no longer serving.
@@ -157,7 +164,7 @@ def _approved(registry, db, plan, people):
         dates = {key: (moment - date.fromisoformat(day)).days
                  for moment, tasks in effective.items() for key in tasks.get(task, [])}
         _assign(source, day, task, list(dates), dates)
-    return _current_approved_keys(source, people), [opt["error"] for opt in options.values() if opt["error"]]
+    return source, [opt["error"] for opt in options.values() if opt["error"]]
 
 
 def publication_status(registry, service, month, plan, *, connection=None):

@@ -1871,6 +1871,14 @@ def _publication_view(plan, people, previous):
     # independently of either approval when a namesake joins or leaves.
     accounts = {item["telegram_id"]: item["key"] for item in plan.get("approved_one_off", ())
                 if item["telegram_id"]}
+    # A newly qualified person drops out of approved_one_off. Resolve all
+    # retained slots first, even if an earlier occurrence was removed.
+    for (day, task, key), person in old_people.items():
+        account = person["telegram_id"]
+        if (account and account not in accounts and key not in by_key
+                and key in plan["approved"].get(day, {}).get(task, ())):
+            accounts[account] = key
+            by_key[key] = {**person, "key": key}
     aliases = {}
     for index, item in enumerate(previous["approved_one_off"]):
         day, task, key = item["sunday"], item["task"], item["key"]
@@ -1935,9 +1943,9 @@ def plan_events(plan: dict, people: list[dict], *, keyed: bool = False) -> list[
     ]
 
 
-def _draft_replacement_keys(moments, rows, task, people, by_key):
+def _draft_replacement_keys(moments, rows, task, people, source_names):
     """Replay saved spellings first. Only the last substitute needs a roster key."""
-    names = [by_key.get(key, {}).get("name", key) for _, key in moments]
+    names = [source_names.get(key, key) for _, key in moments]
     changed = {}
     for moment, replacements in rows.items():
         indexes = [index for index, (day, _) in enumerate(moments) if day == moment]
@@ -2016,6 +2024,10 @@ def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[
     service_id = plan["service_id"]
     people = registry.readiness_people(service_id, connection=connection)
     by_key = {person["key"]: person for person in people}
+    # Replacement chains store plain names. An approved one-off's key may
+    # no longer exist in the roster after a namesake leaves.
+    source_names = _names(people)
+    source_names.update(_names(plan.get("approved_one_off", ())))
     published = {
         **plan, "slots": plan["approved"], "tasks": plan.get("approved_tasks") or [],
         "days": plan.get("approved_days") or {},
@@ -2060,7 +2072,7 @@ def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[
             try:
                 if day not in plan["dates"] or task not in draft_tasks:
                     raise ValueError("В черновике нет этой даты или задачи. Проверьте график.")
-                proposed = _draft_replacement_keys(moments, rows, task, people, by_key)
+                proposed = _draft_replacement_keys(moments, rows, task, people, source_names)
                 if proposed == original:
                     continue
                 offsets = _draft_replacement_offsets(

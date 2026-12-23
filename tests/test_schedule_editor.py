@@ -185,6 +185,23 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
         self.assertEqual(self.stored()["approved_slot_days"][ONE][ROLE], {key: -3})
 
+    def test_approved_replacements_keep_the_new_owner_of_an_old_roster_key(self):
+        self.slots[ONE] = {ROLE: ["D"], OTHER: ["A"]}
+        self.slots[TWO][OTHER] = ["A"]
+        self.draft()
+        loaded = self.call()
+        self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE])
+        self.r.set_replacement("sound", ONE, ROLE, "D", "C", 113, "", "admin", ADMIN)
+        self.r.set_replacement("sound", TWO, ROLE, "B", "D", 515, "", "admin", ADMIN)
+        approved = self.call()
+        self.assertEqual(approved["slots"][ONE][ROLE], ["C"])
+        self.assertEqual(approved["slots"][TWO][ROLE], ["D"])
+        draft = self.call("create", approved)
+        self.assertEqual(draft["slots"], approved["slots"])
+        self.assertEqual(draft["errors"], [])
+        self.assertEqual(self.stored()["approved"][ONE][ROLE], ["D"])
+
     def test_create_does_not_transfer_departed_person_to_new_owner_of_same_name(self):
         saved = self.call("save", self.call(), operations=[self.replace("D")])
         self.call("approve", saved, acknowledged_warnings=saved["warnings"])

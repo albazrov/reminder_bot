@@ -4173,6 +4173,26 @@ class SchedulePlanTest(unittest.TestCase):
         return {**plan, "message_ids": [42], "chat_id": self.service()["group_chat_id"],
                 "baseline": {**previous, "last_telegram": previous}}
 
+    def test_one_off_replacement_uses_saved_name_after_namesake_leaves(self):
+        from bot import schedule_editor
+
+        reg = self.registry
+        self._approve_one_off_range(namesake=True)
+        reg.set_responsible_contact(1001, "sound", "звук", "Анна", 5005)
+        reg.set_replacement("sound", "2027-01-08", "звук", "Анна", "Борис", 502, "", "admin", 1001)
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        option, = schedule_plan.draft_replacement_options(reg, plan)
+        self.assertEqual(option["error"], "")
+        self.assertEqual(option["proposed"], ["Борис"])
+        self.assertEqual(option["proposed_dates"], {"Борис": "2027-01-08"})
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        self.assertEqual(load["errors"], [])
+        draft = schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "create", "version": load["version"],
+        })
+        self.assertEqual(draft["slots"]["2027-01-10"]["звук"], ["Борис"])
+        self.assertEqual(draft["days"], load["days"])
+
     def test_one_off_publications_follow_original_account_when_roster_keys_change(self):
         plan = self._approve_one_off_range()
         with self.registry._connection() as db:
@@ -4215,6 +4235,49 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIsNone(schedule_plan.approved_update_notice(reg, self.service(), current))
         preview = schedule_plan.approved_publication_preview(reg, self.service(), current)
         self.assertEqual(plain_text(preview).count("Анна"), 1)
+
+    def test_new_namesake_after_qualification_preserves_approved_key_and_real_day_changes(self):
+        reg = self.registry
+        self._approve_one_off_range()
+        original = reg.get_schedule_plan("sound", "2027-01")
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), original, 1001, LOG, 4096, approved_only=True,
+        ))
+        reg.set_service_member_tasks(1001, "sound", "Анна", ["звук"])
+
+        def approve(day):
+            draft = reg.set_schedule_day(1001, "sound", "2027-01", "2027-01-10", "Анна", day, task="звук")
+            return reg.approve_schedule_without_publication(
+                1001, "sound", "2027-01", expected_version=reg.schedule_plan_version(draft),
+            )
+
+        unchanged = approve(None)
+        moved = approve(-1)
+        self.assertEqual(unchanged["approved_one_off"], [])
+        self.assertEqual(unchanged["approved"], original["approved"])
+        self.assertEqual(unchanged["approved_slot_days"], original["approved_slot_days"])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        self.assertIsNone(schedule_plan.approved_update_notice(reg, self.service(), unchanged))
+        preview = schedule_plan.approved_publication_preview(reg, self.service(), unchanged)
+        self.assertEqual(plain_text(preview).count("Анна"), 1)
+        self.assertIn("LINK:5005:", preview)
+        self.assertNotIn("LINK:5007:", preview)
+        # A removal earlier in the month must not rekey the retained assignment.
+        prior = unchanged["baseline"]["last_telegram"]
+        earlier = {**prior["approved_one_off"][0], "sunday": "2027-01-03", "date": "2027-01-01"}
+        history = {**prior, "slots": {"2027-01-03": {"звук": ["Анна"]}, **prior["slots"]},
+                   "approved_one_off": [earlier, *prior["approved_one_off"]]}
+        removed = {**unchanged, "baseline": {**unchanged["baseline"], "last_telegram": history}}
+        removal = schedule_plan.approved_update_notice(reg, self.service(), removed)
+        self.assertIn("03.01", removal)
+        self.assertNotIn("10.01", removal)
+        self.assertEqual(removal.count("LINK:5005:"), 1)
+        notice = schedule_plan.approved_update_notice(reg, self.service(), moved)
+        self.assertIn("сб 09.01", notice)
+        self.assertEqual(notice.count("LINK:5005:"), 1)
+        self.assertNotIn("LINK:5007:", notice)
+        self.assertNotIn(" → ", notice)
 
     def test_removed_one_off_does_not_mention_a_namesake_who_reuses_the_key(self):
         from bot import schedule_editor
