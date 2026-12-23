@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 
 from . import readiness, schedule_plan, together_approval
+from .assignment_fields import AssignmentFieldResolutionError
 from .service_registry import _utc_now
 from .services import split_day_key, task_day_key
 
@@ -158,9 +159,14 @@ def _approved(registry, db, plan, people):
         # A substitute outside the roster is still on the effective schedule.
         # Transfer rules may reject that person, but the original assignee is no longer serving.
         day, task = opt["day"], opt["task"]
-        effective = schedule_plan._effective_plan_assignments(
-            registry, plan, people, keyed=True, source_sunday=day, connection=db,
-        )
+        try:
+            effective = schedule_plan._effective_plan_assignments(
+                registry, plan, people, keyed=True, source_sunday=day, connection=db,
+            )
+        except AssignmentFieldResolutionError:
+            # Keep the approved slot visible. The option error blocks copying
+            # this ambiguous replacement into a new draft.
+            continue
         dates = {key: (moment - date.fromisoformat(day)).days
                  for moment, tasks in effective.items() for key in tasks.get(task, [])}
         _assign(source, day, task, list(dates), dates)

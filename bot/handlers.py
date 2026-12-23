@@ -11677,7 +11677,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 task_warnings = registry.task_assignment_warnings(
                     service_id, loaded["slots"], tasks=loaded["tasks"],
                     complete=True, month=pending["month"], days=loaded["days"],
-                    approved_slot_days=approved_days, excel_roster_changes=changes,
+                    approved_slot_days=approved_days, excel_roster_changes=changes, reuse_approved=False,
                 )
                 candidate = {**(registry.get_schedule_plan(service_id, pending["month"]) or {}),
                              **loaded, "service_id": service_id, "month": pending["month"]}

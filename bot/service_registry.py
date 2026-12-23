@@ -1409,6 +1409,7 @@ class ServiceRegistry:
                 ("max_messages", "schedule_approved_at", "TEXT"),
                 ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "approved_one_off_json", "TEXT"),
+                ("schedule_plans", "approved_exceptions_json", "TEXT"),
                 ("schedule_plans", "telegram_approved_at", "TEXT"),
                 ("schedule_plans", "max_approved_at", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
@@ -2714,6 +2715,7 @@ class ServiceRegistry:
         complete: bool = False, month: str | None = None, days: dict | None = None,
         connection=None, approved_slot_days: dict | None = None,
         excel_roster_changes: Sequence[dict] = (), editor_override: bool = False,
+        reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
     ) -> list[str]:
         tasks = self.plan_tasks(service_id, connection=connection) if tasks is None else tasks
         if not dependent_tasks(tasks):
@@ -2726,8 +2728,32 @@ class ServiceRegistry:
         for change in excel_roster_changes:
             if change["kind"] == "assignment":
                 skills.setdefault(change["key"], set()).add(change["task"])
+        approved = []
+        if month and reuse_approved and not editor_override:
+            with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+                row = db.execute(
+                    "SELECT approved_exceptions_json FROM schedule_plans WHERE service_id=? AND month=? "
+                    "AND approved_json IS NOT NULL", (service_id, month),
+                ).fetchone()
+            if row and row[0]:
+                approved = json.loads(row[0])
+        accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
+
+        def accept_exception(issue):
+            # A matching name alone cannot authorize a different account. Only
+            # violations still present in this approval survive into the next.
+            if issue["person"] not in accounts:
+                return False
+            issue = {**issue, "telegram_id": accounts[issue["person"]]}
+            if not editor_override and issue not in approved:
+                return False
+            if exception_snapshot is not None:
+                exception_snapshot.append(issue)
+            return True
+
         errors, warnings = assignment_issues(
             tasks, slots, skills, complete=complete, editor_override=editor_override,
+            accept_exception=accept_exception,
         )
         if complete and month:
             first = date.fromisoformat(month + "-01")
@@ -2759,11 +2785,12 @@ class ServiceRegistry:
         complete: bool = False, month: str | None = None, days: dict | None = None,
         connection=None, approved_slot_days: dict | None = None,
         acknowledged_warnings: list[str] | None = None, editor_override: bool = False,
+        reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
     ) -> list[str]:
         warnings = self.task_assignment_warnings(
             service_id, slots, tasks=tasks, complete=complete, month=month,
             days=days, connection=connection, approved_slot_days=approved_slot_days,
-            editor_override=editor_override,
+            editor_override=editor_override, reuse_approved=reuse_approved, exception_snapshot=exception_snapshot,
         )
         if warnings and warnings != acknowledged_warnings:
             raise AssignmentWarnings(warnings)
@@ -10311,6 +10338,7 @@ class ServiceRegistry:
             plan.pop("approval_warnings_json", None) or "[]"
         )
         plan["approved_one_off"] = json.loads(plan.pop("approved_one_off_json", None) or "[]")
+        plan["approved_exceptions"] = json.loads(plan.pop("approved_exceptions_json", None) or "[]")
         legacy_warnings = plan.pop("max_legacy_warnings_json", None)
         plan["max_legacy_warnings"] = json.loads(legacy_warnings) if legacy_warnings else None
         message_ids = plan.pop("message_ids_json", None)
@@ -10557,7 +10585,7 @@ class ServiceRegistry:
             if not days.get(day):
                 days.pop(day, None)
             self.task_assignment_warnings(
-                service_id, json.loads(row["slots_json"]), days=days,
+                service_id, json.loads(row["slots_json"]), days=days, month=month,
                 connection=connection,
             )
             connection.execute(
@@ -10743,7 +10771,7 @@ class ServiceRegistry:
                     raise ValueError("Проверьте день назначения перед переносом замены.")
                 days.setdefault(day, {})[task_day_key(key, task)] = offset
             self.task_assignment_warnings(
-                service_id, slots, days=days, connection=connection,
+                service_id, slots, days=days, month=month, connection=connection,
                 tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
             )
             connection.execute(
@@ -11019,7 +11047,7 @@ class ServiceRegistry:
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, tasks=tasks, approved_slot_days=approved_slot_days,
-                acknowledged_warnings=acknowledged_warnings,
+                acknowledged_warnings=acknowledged_warnings, reuse_approved=False,
             )
 
             def assignments_by_slot(assignments):
@@ -11074,6 +11102,7 @@ class ServiceRegistry:
                 "approved_slot_days_json = excluded.approved_slot_days_json, "
                 "approved_fixed_days_json = NULL, "
                 "approval_warnings_json = excluded.approval_warnings_json, approved_one_off_json = NULL, "
+                "approved_exceptions_json = NULL, "
                 "updated_at = excluded.updated_at",
                 (
                     service_id, month, values[0], values[1], values[2],
@@ -11117,6 +11146,7 @@ class ServiceRegistry:
                 "served_offsets_json = NULL, approved_slot_days_json = NULL, "
                 "approved_fixed_days_json = NULL, "
                 "approval_warnings_json = NULL, approved_one_off_json = NULL, "
+                "approved_exceptions_json = NULL, "
                 "baseline_json = NULL, "
                 # Загруженный из Excel перестаёт быть итоговым: дальше
                 # график — по новому опросу.
@@ -11193,10 +11223,11 @@ class ServiceRegistry:
             people = self.readiness_people(service_id, connection=db)
             offsets = schedule_plan.approved_slot_days(plan, people)
             self._remember_telegram_schedule(db, plan, people=people)
+            snapshot = []
             warnings = self.validate_task_assignments(
                 service_id, plan["slots"], complete=True, month=month, days=plan["days"],
                 connection=db, approved_slot_days=offsets, acknowledged_warnings=acknowledged_warnings,
-                editor_override=checked is not None,
+                editor_override=checked is not None, exception_snapshot=snapshot,
             )
             one_off = self._one_off_snapshot(plan, offsets, people, editor=checked is not None)
             if checked is not None:
@@ -11211,11 +11242,13 @@ class ServiceRegistry:
                 "UPDATE schedule_plans SET approved_json=slots_json, approved_tasks_json=tasks_json, "
                 "approved_days_json=days_json, approved_by=?, approved_at=?, served_offsets_json=?, "
                 "approved_slot_days_json=?, approved_fixed_days_json=?, approval_warnings_json=?, "
-                "approved_one_off_json=?, editor_draft=0, republish=0, publication_stale=(message_id IS NOT NULL) "
+                "approved_one_off_json=?, approved_exceptions_json=?, editor_draft=0, republish=0, "
+                "publication_stale=(message_id IS NOT NULL) "
                 "WHERE service_id=? AND month=?",
                 (actor_id, _utc_now(), json.dumps(schedule_plan.served_offsets(plan, people)),
                  json.dumps(offsets), json.dumps(schedule_plan.approved_fixed_days(plan, people)),
-                 json.dumps(warnings, ensure_ascii=False), one_off, service_id, month),
+                 json.dumps(warnings, ensure_ascii=False), one_off,
+                 json.dumps(snapshot, ensure_ascii=False) if snapshot else None, service_id, month),
             )
             self._refresh_replaced_reminders(db, service_id, month)
             self._audit(db, actor_id, "schedule_plan_approved", service_id, {
@@ -11268,11 +11301,21 @@ class ServiceRegistry:
             self.check_together_revision(service_id, expected_together, connection=connection)
             previous = self.get_schedule_plan(service_id, month, connection=connection)
             self.check_schedule_draft(previous, expected_draft, connection=connection)
+            snapshot = []
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
-                acknowledged_warnings=acknowledged_warnings,
+                acknowledged_warnings=acknowledged_warnings, exception_snapshot=snapshot,
             )
+            one_off = None
+            if previous and previous["approved_one_off"]:
+                from . import schedule_plan
+
+                people = self.readiness_people(service_id, connection=connection)
+                offsets = approved_slot_days or schedule_plan.approved_slot_days(
+                    {**previous, "slots": slots, "days": days or {}}, people,
+                )
+                one_off = self._one_off_snapshot(previous, offsets, people, editor=False)
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
@@ -11283,7 +11326,7 @@ class ServiceRegistry:
                 "approved_days_json = ?, served_offsets_json = ?, "
                 "approved_slot_days_json = ?, "
                 "approved_fixed_days_json = ?, "
-                "approval_warnings_json = ?, approved_one_off_json = NULL, "
+                "approval_warnings_json = ?, approved_one_off_json = ?, approved_exceptions_json = ?, "
                 "republish = CASE WHEN ? IS NULL OR updated_at = ? THEN 0 "
                 "ELSE republish END, publication_stale = CASE WHEN ? THEN 1 WHEN ? IS NULL OR updated_at = ? "
                 "THEN 0 ELSE publication_stale END "
@@ -11300,7 +11343,8 @@ class ServiceRegistry:
                     json.dumps(served_offsets or {}, ensure_ascii=False),
                     json.dumps(approved_slot_days or {}, ensure_ascii=False),
                     json.dumps(approved_fixed_days or {}, ensure_ascii=False),
-                    json.dumps(warnings, ensure_ascii=False),
+                    json.dumps(warnings, ensure_ascii=False), one_off,
+                    json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
                     updated_at, updated_at, telegram_pending, updated_at, updated_at, service_id, month,
                 ),
             )

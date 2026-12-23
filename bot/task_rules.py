@@ -1,7 +1,7 @@
 """Rules for an additional duty performed by a member of the day's team."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 
 def dependency_fields(task: dict) -> dict:
@@ -49,16 +49,20 @@ class EditorAssignmentWarning(str):
 def assignment_issues(
     tasks: list[dict], slots: Mapping[str, Mapping[str, list[str]]],
     skills: Mapping[str, set[str]], *, complete: bool, editor_override: bool = False,
+    accept_exception: Callable[[dict], bool] | None = None,
 ) -> tuple[list[str], list[str]]:
     rules = dependent_tasks(tasks)
     modes = dependency_modes(tasks)
     errors = []
     warnings = []
 
-    def report_exception(message: str) -> None:
+    def report_exception(message: str, kind: str, person: str, roles=()) -> None:
+        accepted = accept_exception and accept_exception({
+            "day": day, "task": task, "kind": kind, "person": person, "roles": sorted(roles),
+        })
         if editor_override:
             warnings.append(EditorAssignmentWarning(message))
-        else:
+        elif not accepted:
             errors.append(message)
 
     known = {task["name"] for task in tasks}
@@ -93,18 +97,19 @@ def assignment_issues(
                 if person not in team and modes.get(task) != "preferred":
                     message = f"{day} · {task}: ответственный не входит в смену."
                     if modes.get(task) == "required":
-                        report_exception(message)
+                        report_exception(message, "required", person, anchors)
                     else:
                         warnings.append(message)
                 if task not in skills.get(person, set()):
                     who = f"«{person}»" if editor_override else "человека"
-                    report_exception(f"{day} · {task}: у {who} нет допуска к задаче.")
-            for anchor in anchors:
-                for person in assigned.get(anchor, []):
-                    if sum(person in assigned.get(other, []) for other in anchors) > 1:
-                        report_exception(
-                            f"{day}: старший и участник смены должны быть разными людьми."
-                        )
+                    report_exception(f"{day} · {task}: у {who} нет допуска к задаче.", "qualification", person)
+            for person in sorted(team):
+                overlap = [anchor for anchor in anchors if person in assigned.get(anchor, [])]
+                if len(overlap) > 1:
+                    report_exception(
+                        f"{day}: старший и участник смены должны быть разными людьми.",
+                        "overlap", person, overlap,
+                    )
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))
 
 

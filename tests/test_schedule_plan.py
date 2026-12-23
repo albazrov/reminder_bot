@@ -4193,6 +4193,37 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(draft["slots"]["2027-01-10"]["звук"], ["Борис"])
         self.assertEqual(draft["days"], load["days"])
 
+    def test_one_off_replacement_rejects_two_assignees_with_same_name_and_date(self):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        day = "2027-01-10"
+        slots = {day: {"звук": ["Анна · 5005", "Анна · 5007"], "сборка": ["Дмитрий"]}}
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+        })
+        reg.set_replacement("sound", day, "звук", "Анна", "Борис", 502, "", "admin", 1001)
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        option, = schedule_plan.draft_replacement_options(reg, plan)
+        self.assertIn("с одинаковым именем", option["error"])
+        self.assertEqual(option["proposed"], slots[day]["звук"])
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        self.assertIn(option["error"], load["errors"])
+        self.assertEqual(load["slots"], slots)
+        with self.assertRaisesRegex(ValueError, "с одинаковым именем"):
+            schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+                "action": "create", "version": load["version"],
+            })
+        self.assertEqual(reg.get_schedule_plan("sound", "2027-01")["approved"], slots)
+
     def test_one_off_publications_follow_original_account_when_roster_keys_change(self):
         plan = self._approve_one_off_range()
         with self.registry._connection() as db:
@@ -4252,6 +4283,9 @@ class SchedulePlanTest(unittest.TestCase):
             )
 
         unchanged = approve(None)
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), unchanged, 1001, LOG, 4096, approved_only=True,
+        ))
         moved = approve(-1)
         self.assertEqual(unchanged["approved_one_off"], [])
         self.assertEqual(unchanged["approved"], original["approved"])
@@ -4278,6 +4312,25 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(notice.count("LINK:5005:"), 1)
         self.assertNotIn("LINK:5007:", notice)
         self.assertNotIn(" → ", notice)
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), moved, 1001, LOG, 4096, approved_only=True,
+        ))
+        published = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(published["approved_one_off"], [])
+        saved, = published["baseline"]["last_telegram"]["approved_one_off"]
+        self.assertEqual((saved["telegram_id"], saved["date"]), (5005, "2027-01-09"))
+        # A roster change alone must not reassign the published approval.
+        reg.remove_service_member(1001, "sound", "Анна")
+        reg.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+        preview = schedule_plan.approved_publication_preview(reg, self.service(), published)
+        self.assertNotIn("LINK:5007:", preview)
+        self.assertIsNone(schedule_plan.approved_update_notice(reg, self.service(), published))
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), published, 1001, LOG, 4096,
+            approved_only=True, expected_text=preview,
+        ))
+        repeated = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(repeated["baseline"]["last_telegram"]["approved_one_off"], [saved])
 
     def test_removed_one_off_does_not_mention_a_namesake_who_reuses_the_key(self):
         from bot import schedule_editor

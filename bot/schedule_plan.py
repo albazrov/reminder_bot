@@ -1565,6 +1565,39 @@ def update_notice(service: dict, plan: dict, people: list[dict],
     )
 
 
+def _telegram_identities(plan, people):
+    """Keep the original account for a retained assignment after qualification."""
+    current = list(plan.get("approved_one_off", ()))
+    baseline = plan.get("baseline") or {}
+    previous = baseline.get("last_telegram") or baseline
+    if not previous.get("approved_one_off"):
+        return current
+    if (plan.get("telegram_approved_at") and plan["telegram_approved_at"] == plan.get("approved_at")
+            and previous["slots"] == plan["approved"]):
+        # A repost of the same approval cannot assign a departed member's
+        # place to the new owner of the plain roster key.
+        return previous["approved_one_off"]
+    if not people:
+        return current
+    owners = {person["key"]: person.get("telegram_id") for person in people}
+    old_people = _one_off_people(previous, people)
+    saved = {(item["sunday"], item["task"], item["key"]) for item in current}
+    for item in previous["approved_one_off"]:
+        day, task, old = item["sunday"], item["task"], item["key"]
+        person = old_people[day, task, old]
+        if not item["telegram_id"] or not person["telegram_id"]:
+            continue
+        keys = plan["approved"].get(day, {}).get(task, ())
+        key = person["key"] if person["key"] in keys else old
+        if (key not in keys or (day, task, key) in saved
+                or owners.get(key, item["telegram_id"]) != item["telegram_id"]):
+            continue
+        offset = (plan.get("approved_slot_days") or {}).get(day, {}).get(task, {}).get(key)
+        actual = item["date"] if offset is None else (date.fromisoformat(day) + timedelta(days=offset)).isoformat()
+        current.append({**item, "key": key, "date": actual})
+    return current
+
+
 def telegram_schedule_snapshot(plan, people=None):
     """Keep the dates on the approved post independent of later personal and task settings."""
     snapshot = {
@@ -1580,12 +1613,13 @@ def telegram_schedule_snapshot(plan, people=None):
         # legacy approvals without a frozen assignment-day snapshot.
         offsets = approved_slot_days(snapshot, [] if plan.get("approved_slot_days") else people or [])
         for day, tasks in (plan.get("approved_slot_days") or {}).items():
-            for task, people in tasks.items():
-                offsets.setdefault(day, {}).setdefault(task, {}).update(people)
+            for task, entries in tasks.items():
+                offsets.setdefault(day, {}).setdefault(task, {}).update(entries)
+    identities = _telegram_identities(plan, people)
     return {
         "slots": snapshot["slots"], "days": snapshot["days"], "slot_days": offsets,
         "window": snapshot["tasks"][0]["window"] if ranged else None,
-        **({"approved_one_off": plan["approved_one_off"]} if plan.get("approved_one_off") else {}),
+        **({"approved_one_off": identities} if identities else {}),
     }
 
 
@@ -1859,26 +1893,18 @@ def rekey_assignments(plan, aliases):
 
 def _publication_view(plan, people, previous):
     """Keep distinct identities in the comparison when a roster key is reused."""
-    if not plan.get("approved_one_off") and not previous.get("approved_one_off"):
+    identities = _telegram_identities(plan, people)
+    if not identities and not previous.get("approved_one_off"):
         return people, previous
     by_key = {person["key"]: person for person in people}
-    for (_, _, key), person in _one_off_people(plan, people).items():
+    for (_, _, key), person in _one_off_people({"approved_one_off": identities}, people).items():
         by_key[key] = {**person, "key": key}
     old_people = _one_off_people(previous, people)
     if not old_people:
         return list(by_key.values()), previous
     # Prefer the key in the current approval. A live roster key can change
     # independently of either approval when a namesake joins or leaves.
-    accounts = {item["telegram_id"]: item["key"] for item in plan.get("approved_one_off", ())
-                if item["telegram_id"]}
-    # A newly qualified person drops out of approved_one_off. Resolve all
-    # retained slots first, even if an earlier occurrence was removed.
-    for (day, task, key), person in old_people.items():
-        account = person["telegram_id"]
-        if (account and account not in accounts and key not in by_key
-                and key in plan["approved"].get(day, {}).get(task, ())):
-            accounts[account] = key
-            by_key[key] = {**person, "key": key}
+    accounts = {item["telegram_id"]: item["key"] for item in identities if item["telegram_id"]}
     aliases = {}
     for index, item in enumerate(previous["approved_one_off"]):
         day, task, key = item["sunday"], item["task"], item["key"]
@@ -1950,6 +1976,9 @@ def _draft_replacement_keys(moments, rows, task, people, source_names):
     for moment, replacements in rows.items():
         indexes = [index for index, (day, _) in enumerate(moments) if day == moment]
         source = {task: [names[i] for i in indexes]}
+        counts = Counter(source[task])
+        if any(counts[row["old_name"]] > 1 for row in replacements):
+            raise ValueError("Замена относится к нескольким назначениям с одинаковым именем. Уточните замену.")
         for index in indexes:
             chain = replacements_for_assignments({task: [names[index]]}, replacements)
             if chain:
@@ -3563,7 +3592,7 @@ def _max_publication(
 
 
 def approved_publication_preview(
-    registry, service: dict, plan: dict | None, *, extra_text: str = "",
+    registry, service: dict, plan: dict | None, *, extra_text: str = "", people=None,
 ) -> str:
     """Render the approved month without applying the working copy."""
     if plan is None or not plan.get("approved"):
@@ -3579,7 +3608,8 @@ def approved_publication_preview(
         "dates": sorted(plan["approved"]), "days": plan.get("approved_days") or {},
         "republish": False,
     }
-    people = registry.readiness_people(service["id"])
+    if people is None:
+        people = registry.readiness_people(service["id"])
     ranged = len(tasks) == 1 and "window" in tasks[0]
     offsets = plan.get("approved_fixed_days" if ranged else "approved_slot_days") or {}
     # Older approvals can contain exact dates only in approved_days.
@@ -3800,14 +3830,11 @@ async def publish(
             media=BufferedInputFile(png_data, filename=f"{service['id']}-{plan['month']}.png"),
             caption=caption, parse_mode=None,
         )
-    people = None
+    people = registry.readiness_people(service["id"])
     saved_warnings = plan.get("approval_warnings") or []
     if approved_only:
-        text = approved_publication_preview(registry, service, plan, extra_text=extra_text)
-        if not plan.get("approved_slot_days"):
-            people = registry.readiness_people(service["id"])
+        text = approved_publication_preview(registry, service, plan, extra_text=extra_text, people=people)
     else:
-        people = registry.readiness_people(service["id"])
         warnings = registry.validate_task_assignments(
             service["id"], plan["slots"], complete=True, month=plan["month"],
             days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
@@ -3854,7 +3881,7 @@ async def publish(
         try:
             max_publication = _max_publication(
                 registry, service, plan, approved_only=approved_only, same_approval=same_approval,
-                people=people if people is not None else registry.readiness_people(service["id"]),
+                people=people,
                 settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
                 extra_text=extra_text, title_signature=title_signature, previewed=expected_text is not None,
             )

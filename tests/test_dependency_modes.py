@@ -92,6 +92,125 @@ class DependencyModeRegistryTest(unittest.TestCase):
             1001, "kitchen", DUTY, [HEAD, TEAM], mode=mode, **kwargs,
         )
 
+    def approve_editor_exceptions(self):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.set_group_chat(1001, "kitchen", -1005555, enabled=True)
+        self.set_mode("required")
+        for key, account, tasks in (("A", 501, [HEAD]), ("B", 502, [TEAM]),
+                                    ("C", 503, [DUTY, TEAM]), ("D", 504, [HEAD])):
+            reg.bind_service_member(1001, "kitchen", key, account, tasks=tasks)
+        first = next(iter(self.slots))
+        slots = {day: {HEAD: ["A"], TEAM: ["C"], DUTY: ["C"]} for day in self.slots}
+        slots[first] = {HEAD: ["A"], TEAM: ["A"], DUTY: ["B"]}
+        reg.save_schedule_draft(
+            "kitchen", "2099-01", run_id=None, dates=list(slots), tasks=reg.plan_tasks("kitchen"),
+            slots=slots, last_served={},
+        )
+        draft = schedule_editor.execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "kitchen", "2099-01", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        return reg.get_schedule_plan("kitchen", "2099-01")
+
+    def test_confirmed_exceptions_survive_telegram_edit_approval_and_publication(self):
+        from tests.test_schedule_plan import fake_bot
+
+        original = self.approve_editor_exceptions()
+        self.assertEqual({issue["kind"] for issue in original["approved_exceptions"]},
+                         {"qualification", "required", "overlap"})
+        self.assertEqual(original["approval_warnings"], [])
+        reg = ServiceRegistry(self.path)
+        reg.initialize(1001, -10001)
+        first, second, third, *_ = self.slots
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        draft = reg.set_schedule_day(1001, "kitchen", "2099-01", second, "D", None)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, complete=True, month="2099-01"), [])
+        saved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(saved["approved"], changed)
+        self.assertEqual(saved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(saved["approved_exceptions"], original["approved_exceptions"])
+        bot = fake_bot()
+        service = reg.get_service("kitchen")
+        with patch.object(reg, "validate_task_assignments", side_effect=AssertionError):
+            asyncio.run(schedule_plan.publish(
+                bot, reg, service, saved, 1001, logging.getLogger("test"), 4096, approved_only=True,
+            ))
+        bot.send_message.assert_awaited_once()
+        for text in ("нет допуска", "разными людьми", "не входит в смену"):
+            self.assertNotIn(text, bot.send_message.await_args.args[1])
+        changed[third] = {**slots[third], HEAD: ["D"]}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+        published = asyncio.run(schedule_plan.publish(
+            bot, reg, service, draft, 1001, logging.getLogger("test"), 4096,
+        ))
+        self.assertEqual(published["approved"], changed)
+        self.assertEqual(published["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(published["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(published["approval_warnings"], [])
+        changed[first] = slots[second]
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+        fixed = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(fixed["approved_exceptions"], [])
+        self.assertEqual(fixed["approved_one_off"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_confirmed_exceptions_do_not_transfer_to_new_people_dates_or_accounts(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions()
+        first, second, *_ = self.slots
+        slots = original["slots"]
+        for day, role, reason in (
+            (second, slots[first], "нет допуска"),
+            (first, {**slots[first], DUTY: ["D"]}, "нет допуска"),
+            (first, {**slots[first], DUTY: ["C"]}, "не входит в смену"),
+            (first, {**slots[first], HEAD: ["D"], TEAM: ["D"]}, "разными людьми"),
+            (first, {**slots[first], DUTY: ["B", "C"]}, "ровно один"),
+        ):
+            changed = {**slots, day: role}
+            with self.subTest(day=day, role=role):
+                with self.assertRaisesRegex(ValueError, reason):
+                    reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+                with self.assertRaisesRegex(ValueError, reason):
+                    reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None)
+        with self.assertRaisesRegex(ValueError, "в воскресенье"):
+            reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 1)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01"), original)
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_new_excel_import_neither_inherits_nor_preserves_editor_exceptions(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions()
+        first, second, *_ = self.slots
+        slots = original["slots"]
+        params = dict(dates=list(slots), days={}, tasks=original["tasks"])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.import_excel_plan(1001, "kitchen", "2099-01", slots=slots, **params)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01"), original)
+        loaded = reg.import_excel_plan(
+            1001, "kitchen", "2099-01", slots={**slots, first: slots[second]}, **params,
+        )
+        self.assertEqual(loaded["approved_exceptions"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_cancel_clears_editor_exceptions(self):
+        original = self.approve_editor_exceptions()
+        self.registry.cancel_schedule_approval("kitchen", "2099-01")
+        self.assertEqual(self.registry.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            self.registry.set_schedule_slots(1001, "kitchen", "2099-01", original["slots"])
+
     def test_only_editor_can_acknowledge_dependency_exceptions(self):
         self.set_mode("required")
         day = next(iter(self.slots))
