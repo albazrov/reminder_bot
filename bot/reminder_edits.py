@@ -182,8 +182,6 @@ async def refresh(bot, registry, preview, today, logger):
             if remove:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             else:
-                if edited is not None:
-                    edited_telegram(db, key, edited, now)
                 # A withdrawal is an edit too. Keep tracking the message until
                 # expiry so a later reapproval can restore the same assignment.
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
@@ -191,3 +189,11 @@ async def refresh(bot, registry, preview, today, logger):
                            (row["revision"], now.isoformat(), weeks, *key))
                 if sources is not None:
                     _save_sources(db, key, sources)
+        if not remove and edited is not None:
+            # A journal rollback must not undo the confirmed Telegram revision.
+            try:
+                with registry._connection(notify=False) as db:
+                    edited_telegram(db, key, edited, now)
+            except Exception as exc:
+                logger.warning("Не удалось записать правку напоминания %s в журнал (%s)",
+                               row["reminder_id"], type(exc).__name__)

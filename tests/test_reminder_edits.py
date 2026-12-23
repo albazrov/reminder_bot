@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
 
-from bot import app, reminder_edits, schedule_plan
+from bot import app, reminder_edits, reminder_journal, schedule_plan
 from bot.service_registry import ServiceRegistry
 
 
@@ -30,9 +30,10 @@ class EditReminderTest(unittest.TestCase):
         for i, name in enumerate(("Alice", "Bob", "Clara"), 501):
             self.r.set_responsible_contact(1001, "sound", "звук", name, i)
 
-    def capture(self, hours=None, elapsed=0):
+    def capture(self, hours=None, elapsed=0, *, message_id=321):
         reminder_edits.remember(
-            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule, [(-111, 321)], self.day, None, self.sent,
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule, [(-111, message_id)],
+            self.day, None, self.sent,
             hours, datetime.now(timezone.utc) - timedelta(hours=elapsed), self.logger,
         )
 
@@ -59,6 +60,37 @@ class EditReminderTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
         self.bot.send_message.assert_not_called()
+
+    def test_journal_rollback_does_not_repeat_confirmed_edits_or_stop_the_batch(self):
+        for message_id in (321, 322):
+            self.capture(message_id=message_id)
+            with self.r._connection(notify=False) as db:
+                delivery = reminder_journal.enqueue(
+                    db, "sound", self.rule["id"], self.day, "telegram", "manual", None,
+                )
+                reminder_journal.set_body(db, delivery, "Original")
+                reminder_journal.sent(db, delivery, -111, message_id)
+        with self.r._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER fail_edit_history BEFORE INSERT ON reminder_journal_events
+                          WHEN NEW.status='edited' BEGIN SELECT RAISE(ROLLBACK, 'PRIVATE'); END""")
+        self.change()
+        self.bot.edit_message_text.side_effect = [
+            True, TelegramBadRequest(method=None, message="message is not modified"),
+        ]
+        self.refresh()
+        self.assertCountEqual(
+            [call.kwargs["message_id"] for call in self.bot.edit_message_text.await_args_list],
+            [321, 322],
+        )
+        self.assertEqual(self.logger.warning.call_count, 2)
+        self.assertNotIn("PRIVATE", str(self.logger.mock_calls))
+        with self.r._connection(notify=False) as db:
+            revisions = db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchall()
+            self.assertEqual(len(revisions), 2)
+            self.assertTrue(all(row[0] > 0 for row in revisions))
+            self.assertEqual(db.execute("SELECT count(*) FROM reminder_journal WHERE body='Original'").fetchone()[0], 2)
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
 
     def test_oversized_update_replaces_stale_list_once_and_allows_next_edit(self):
         self.capture()

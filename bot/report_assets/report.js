@@ -114,9 +114,7 @@ function history(row, start) {
     list.append(item);
   }
 
-  let sendAttempts = 0;
-  let deleteAttempts = 0;
-  for (const { status, reason, at } of row.events.slice().reverse()) {
+  for (const { status, reason, at, retry } of row.events.slice().reverse()) {
     if (reason === "imported") {
       add(at, "Запись перенесена из прежнего журнала");
     } else if (reason === "queue_cancelled") {
@@ -124,17 +122,15 @@ function history(row, start) {
     } else if (reason === "interrupted") {
       add(at, interrupted);
     } else if (status === "send_retry" || status === "send_failed") {
-      const action = sendAttempts ? "Повтор " + sendAttempts : "Отправка";
+      const action = retry ? "Повтор " + retry : "Отправка";
       add(at, action + " · " + failure(reason));
-      sendAttempts++;
     } else if (status === "delete_retry" || status === "delete_failed") {
-      const action = deleteAttempts ? "Повтор " + deleteAttempts : "Удаление";
+      const action = retry ? "Повтор " + retry : "Удаление";
       add(at, action + " · " + failure(reason));
-      deleteAttempts++;
     } else if (status === "sent") {
-      add(at, sendAttempts ? "Повтор " + sendAttempts + " · отправлено" : "Отправлено");
-    } else if (status === "deleted" && deleteAttempts) {
-      add(at, "Повтор " + deleteAttempts + " · удалено");
+      add(at, retry ? "Повтор " + retry + " · отправлено" : "Отправлено");
+    } else if (status === "deleted" && retry) {
+      add(at, "Повтор " + retry + " · удалено");
     } else if (status === "untracked") {
       add(at, "Не удалось отследить сообщение. Проверьте его в чате.");
     } else if (status !== "delete_pending") {

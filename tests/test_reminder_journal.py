@@ -1,13 +1,14 @@
 import hashlib
 import hmac
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -55,6 +56,47 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x["status"] for x in reversed(row["events"])],
                          ["queued", "sent", "delete_pending", "delete_retry", "missing"])
         self.assertNotIn("secret", str(row))
+
+    async def test_history_failure_keeps_receipt_and_does_not_repeat_send_on_restart(self):
+        send = AsyncMock(return_value=SimpleNamespace(message_id=72))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual", 2, MagicMock())
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_sent BEFORE INSERT ON reminder_journal_events
+                          WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT,'history unavailable'); END""")
+        await tracked(-99999, "Example")
+        row, = self.rows()
+        self.assertEqual(row["status"], "delete_pending")
+        self.registry.record_group_reminder_messages("sound", 1, "2026-12-27", ((-99999, 72),), 2)
+        with self.registry._connection(notify=False) as db:
+            db.execute("DROP TRIGGER reject_sent")
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        journal.recover_interrupted(self.registry)
+        repaired, = self.rows()
+        self.assertEqual(row["id"], repaired["id"])
+        self.assertEqual([e["status"] for e in repaired["events"]], ["delete_pending", "sent", "queued"])
+        receipt = message_body(self.path, row["id"])
+        self.assertEqual(datetime.fromisoformat(receipt["body_until"]) -
+                         datetime.fromisoformat(receipt["sent_at"]), timedelta(days=7))
+        send.assert_awaited_once()
+
+    async def test_retry_accepted_metadata_merges_expiry_capture(self):
+        send = AsyncMock(return_value=SimpleNamespace(message_id=75))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual", 2, MagicMock())
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            await tracked(-99999, "Example")
+        initial, = self.rows()
+        self.registry.record_group_reminder_messages("sound", 1, "2026-12-27", ((-99999, 75),), 2)
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["id"], initial["id"])
+        self.assertEqual(row["status"], "delete_pending")
+        self.assertFalse(self.registry.pending_telegram_receipts)
+        self.assertEqual(len(self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3))), 1)
+        send.assert_awaited_once()
 
     async def test_legacy_import_idempotent(self):
         with self.registry._connection(notify=False) as db:

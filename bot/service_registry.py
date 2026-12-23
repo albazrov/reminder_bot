@@ -294,6 +294,7 @@ class ServiceRegistry:
         self.path = path
         self.on_change = on_change
         self.max_client = None
+        self.pending_telegram_receipts = {}
 
     def initialize(self, super_admin_id: int, assembly_group_chat_id: int) -> None:
         if super_admin_id <= 0:
@@ -3698,15 +3699,30 @@ class ServiceRegistry:
             return True
 
     @staticmethod
-    def _record_max_receipt(connection, key, chat_id, mid, sent_at):
+    def _record_max_receipt(connection, key, chat_id, mid, sent_at) -> int | None:
         from . import reminder_journal
 
         row = connection.execute(
             "SELECT id FROM reminder_journal WHERE delivery_key=?", (key,),
         ).fetchone()
         # Manual items queued before this migration have no reminder metadata.
-        if row:
-            reminder_journal.sent(connection, row["id"], chat_id, mid, sent_at)
+        if not row:
+            return None
+        reminder_journal._accept(connection, row["id"], chat_id, mid, sent_at or datetime.now(timezone.utc))
+        return row["id"]
+
+    def _finish_max_receipt(self, delivery_id: int | None) -> None:
+        """Append history only after committing the receipt and the queue cursor."""
+        if delivery_id is None:
+            return
+        from . import reminder_journal
+
+        try:
+            with self._connection(notify=False) as connection:
+                reminder_journal._finish_receipt(connection, delivery_id)
+        except sqlite3.Error:
+            # The minute job reconciles receipt_pending without another POST.
+            logging.getLogger(__name__).warning("Повтор записи истории MAX №%s отложен", delivery_id)
 
     @staticmethod
     def _fail_max_parts(connection, key, reason, *, retry=False):
@@ -3723,11 +3739,23 @@ class ServiceRegistry:
         with self._connection(notify=False) as connection:
             self._fail_max_parts(connection, f"max:manual:{message_id}:{index}", reason, retry=True)
 
-    def close_obsolete_max_journal_entries(self) -> None:
-        """Close superseded versions, including queues removed by foreign-key cascades."""
+    def close_obsolete_max_journal_entries(self, today: date | None = None) -> None:
+        """Close obsolete jobs, including paused ones that cannot reach the retry worker."""
         from . import reminder_journal
 
         with self._connection(notify=False) as connection:
+            if today is not None:
+                # Active ranges are rechecked against the current approved schedule
+                # by the retry worker. Its deadline may have been extended.
+                connection.execute(
+                    "DELETE FROM max_group_reminder_parts AS p "
+                    "WHERE COALESCE(p.last_day,p.event_date) < ? AND ("
+                    "p.ordinary_only=1 OR date(p.event_date,'+6 days') < ? OR p.run_date IS NULL "
+                    "OR NOT EXISTS (SELECT 1 FROM group_reminders r JOIN services s ON s.id=r.service_id "
+                    "JOIN max_group_chats c ON c.service_id=s.id AND c.chat_id=p.chat_id "
+                    "WHERE r.id=p.reminder_id AND r.enabled=1 AND s.enabled=1 AND s.archived=0))",
+                    (today.isoformat(), today.isoformat()),
+                )
             rows = connection.execute(
                 "SELECT j.id FROM reminder_journal j "
                 "WHERE j.channel='max' AND j.status IN ('queued','send_retry') AND ("
@@ -3800,18 +3828,17 @@ class ServiceRegistry:
         self, message_id: int, *, index: int | None = None, mid: str | None = None,
         sent_at: datetime | None = None,
     ) -> None:
+        delivery_id = None
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT parts_json, next_part, chat_id FROM max_messages WHERE id=?",
                 (message_id,),
             ).fetchone()
             if row and index is not None:
-                self._record_max_receipt(
+                delivery_id = self._record_max_receipt(
                     connection, f"max:manual:{message_id}:{index}", row["chat_id"], mid, sent_at,
                 )
-                if row["next_part"] != index:
-                    return
-            if row and row["parts_json"] is not None:
+            if row and row["parts_json"] is not None and (index is None or row["next_part"] == index):
                 next_part = row["next_part"] + 1
                 connection.execute(
                     "DELETE FROM max_publication_images WHERE message_id=? AND part=?",
@@ -3825,6 +3852,7 @@ class ServiceRegistry:
                     (next_part, json.dumps(parts, ensure_ascii=False) if next_part < len(parts)
                      else None, message_id),
                 )
+        self._finish_max_receipt(delivery_id)
 
     def reject_max_message(self, message_id: int, *, reason: str = "max_rejected") -> None:
         """Pause delivery while keeping the acknowledged parts for an explicit retry."""
@@ -6350,7 +6378,7 @@ class ServiceRegistry:
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
         run_date: date, ordinary_only: bool, last_day: date | None = None, grouped_text: bool = False,
-        cancellation: bool = False,
+        cancellation: bool = False, planned_at: datetime | None = None,
     ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
@@ -6363,7 +6391,9 @@ class ServiceRegistry:
         deadline = (last_day or date.fromisoformat(event_date)).isoformat()
         with self._connection() as connection:
             def queued(items, first, generation):
-                self._enqueue_max_parts(connection, reminder_id, event_date, generation, first, items)
+                self._enqueue_max_parts(
+                    connection, reminder_id, event_date, generation, first, items, planned_at=planned_at,
+                )
                 return items, first, generation
 
             connection.execute("BEGIN IMMEDIATE")
@@ -6389,6 +6419,15 @@ class ServiceRegistry:
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
                 )
                 return [], 0, None
+            # A retry may render a new generation after the rule changed. Only
+            # inherit the plan of this queue, never another send for the same date.
+            previous = connection.execute(
+                "SELECT planned_at FROM reminder_journal "
+                "WHERE delivery_key GLOB ? AND planned_at IS NOT NULL LIMIT 1",
+                (f"max:auto:{row['generation']}:*",),
+            ).fetchone()
+            if previous:
+                planned_at = datetime.fromisoformat(previous["planned_at"])
             if row["last_day"] != deadline:
                 connection.execute(
                     "UPDATE max_group_reminder_parts SET last_day=? "
@@ -6534,28 +6573,29 @@ class ServiceRegistry:
         cancellation: bool = False,
         mid: str | None = None, sent_at: datetime | None = None,
     ) -> bool:
+        delivery_id = None
         with self._connection() as connection:
-            if sent_at is not None:
+            if sent_at is not None or mid is not None:
                 # Even a queue replaced during the POST can have an accepted message to delete.
-                self._record_max_receipt(
+                delivery_id = self._record_max_receipt(
                     connection, f"max:auto:{generation}:{index}", chat_id, mid, sent_at,
                 )
             key = (reminder_id, event_date, chat_id, generation, index)
             match = "WHERE reminder_id=? AND event_date=? AND chat_id=? AND generation=? AND next_part=?"
             if complete:
-                deleted = connection.execute("DELETE FROM max_group_reminder_parts " + match, key)
-                if not deleted.rowcount:
-                    return False
-                if not cancellation:
+                advanced = bool(connection.execute("DELETE FROM max_group_reminder_parts " + match, key).rowcount)
+                if advanced and not cancellation:
                     connection.execute(
                         "INSERT OR IGNORE INTO group_reminder_deliveries "
                         "(reminder_id, event_date, recipient_key, delivered_at) VALUES (?, ?, ?, ?)",
                         (reminder_id, event_date, f"max:{chat_id}", _utc_now()),
                     )
-                return True
-            return bool(connection.execute(
-                "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
-            ).rowcount)
+            else:
+                advanced = bool(connection.execute(
+                    "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
+                ).rowcount)
+        self._finish_max_receipt(delivery_id)
+        return advanced
 
     def is_group_reminder_delivered(
         self,
@@ -6593,6 +6633,9 @@ class ServiceRegistry:
         else:
             captured_at = None
             message_refs_json = None
+        if self.pending_telegram_receipts:
+            from . import reminder_journal
+            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT service_id FROM group_reminders WHERE id = ?",
@@ -6673,6 +6716,9 @@ class ServiceRegistry:
     ) -> None:
         _validate_positive_id(reminder_id, "reminder_id")
         self._validate_group_reminder_ttl(ttl_hours)
+        if self.pending_telegram_receipts:
+            from . import reminder_journal
+            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             if connection.execute(
                 "SELECT 1 FROM services WHERE id = ?", (service_id,)
@@ -6719,6 +6765,9 @@ class ServiceRegistry:
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise ValueError("Время отправки должно содержать часовой пояс.")
         refs_json = json.dumps(message_refs, separators=(",", ":"))
+        if self.pending_telegram_receipts:
+            from . import reminder_journal
+            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             if connection.execute(
                 "SELECT 1 FROM services WHERE id = ?", (service_id,)

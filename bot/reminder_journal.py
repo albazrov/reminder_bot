@@ -1,7 +1,9 @@
 """Delivery history for group reminders. Keep visible text for seven days, never store raw API errors."""
 import asyncio
 import html
+import logging
 import re
+import sqlite3
 from datetime import datetime, time, timedelta, timezone
 
 
@@ -32,6 +34,9 @@ def initialize(db):
     for name in ("body", "body_until", "dispatch_key", "planned_at"):
         if name not in columns:
             db.execute(f"ALTER TABLE reminder_journal ADD COLUMN {name} TEXT")
+    if "receipt_pending" not in columns:
+        db.execute("ALTER TABLE reminder_journal ADD COLUMN receipt_pending INTEGER NOT NULL DEFAULT 0")
+    db.execute("CREATE INDEX IF NOT EXISTS journal_receipts ON reminder_journal(id) WHERE receipt_pending=1")
     db.execute("CREATE INDEX IF NOT EXISTS journal_body_expiry ON reminder_journal(body_until) "
                "WHERE body IS NOT NULL")
     db.execute("""CREATE TABLE IF NOT EXISTS reminder_journal_events (
@@ -73,6 +78,7 @@ def edited_telegram(db, key, text, now):
 
 
 def recover_interrupted(registry):
+    reconcile_telegram(registry)
     # Only the bot that acquired the PID lock can conclude the old worker is gone.
     with registry._connection(notify=False) as db:
         rows = db.execute("SELECT id FROM reminder_journal "
@@ -84,6 +90,7 @@ def recover_interrupted(registry):
 
 
 def prune_bodies(registry, now):
+    reconcile_telegram(registry)
     with registry._connection(notify=False) as db:
         db.execute("UPDATE reminder_journal SET body=NULL WHERE body IS NOT NULL AND body_until<=?",
                    (stamp(now),))
@@ -98,54 +105,115 @@ def event(db, delivery, status, reason=None, at=None):
 
 
 def enqueue(db, service_id, reminder_id, event_date, channel, source, ttl_hours, *, key=None, request_id=None, planned_at=None):
-    if key is not None:
-        existing = db.execute("SELECT id FROM reminder_journal WHERE delivery_key=?", (key,)).fetchone()
-        if existing:
-            return existing[0]
-    now = datetime.now(timezone.utc)
-    # Match the scheduler's delivery identity. Each manual confirmation has its own nonce.
+    # A time change can trigger a second send for the same event. Keep retries,
+    # channels and parts of one scheduled occurrence on the same report card.
+    planned = stamp(planned_at) if planned_at else None
     dispatch = None
     if source == "manual" and request_id:
         dispatch = f"manual:{service_id}:{reminder_id}:{request_id}"
     elif source == "auto" and event_date:
         dispatch = f"auto:{service_id}:{reminder_id}:{event_date}"
+        if planned:
+            dispatch += f":{planned}"
+    if key is not None:
+        existing = db.execute("SELECT id,planned_at FROM reminder_journal WHERE delivery_key=?", (key,)).fetchone()
+        if existing:
+            if planned and not existing[1] and source == "auto":
+                db.execute("UPDATE reminder_journal SET planned_at=?,dispatch_key=? "
+                           "WHERE id=? AND status IN ('queued','send_retry')", (planned, dispatch, existing[0]))
+            return existing[0]
+    now = datetime.now(timezone.utc)
     delivery = db.execute("""INSERT INTO reminder_journal
         (service_id,reminder_id,event_date,channel,source,ttl_hours,status,queued_at,delivery_key,dispatch_key,planned_at)
         VALUES(?,?,?,?,?,?,'queued',?,?,?,?)""",
         (service_id, reminder_id, str(event_date) if event_date else None, channel, source,
-         ttl_hours, stamp(now), key, dispatch, stamp(planned_at) if planned_at else None)).lastrowid
+         ttl_hours, stamp(now), key, dispatch, planned)).lastrowid
     event(db, delivery, "queued", at=now)
     return delivery
 
 
-def sent(db, delivery, chat_id, message_id, sent_at=None):
-    now = sent_at or datetime.now(timezone.utc)
+def _accept(db, delivery, chat_id, message_id, sent_at):
     row = db.execute("SELECT * FROM reminder_journal WHERE id=?", (delivery,)).fetchone()
     if not row or row["sent_at"]:
         return
     mid = str(message_id) if message_id else None
-    duplicate = mid and db.execute(
-        "SELECT 1 FROM reminder_journal WHERE channel=? AND chat_id=? AND message_id=?",
+    existing = mid and db.execute(
+        "SELECT * FROM reminder_journal WHERE channel=? AND chat_id=? AND message_id=?",
         (row["channel"], chat_id, mid),
     ).fetchone()
-    if duplicate:
+    if (existing and existing["source"] == "legacy" and existing["id"] > delivery
+            and existing["status"] == "delete_pending" and not existing["attempts"]
+            and all(existing[k] == row[k] for k in ("service_id", "reminder_id", "event_date"))):
+        # The independent expiry capture may have reached disk before our retry.
+        db.execute("DELETE FROM reminder_journal WHERE id=?", (existing["id"],))
+        existing = None
+    if existing:
         mid = None
     ttl = row["ttl_hours"]
+    now = sent_at.astimezone(timezone.utc)
     deadline = stamp(now + timedelta(hours=ttl)) if ttl and mid else None
-    db.execute("""UPDATE reminder_journal SET chat_id=?,message_id=?,sent_at=?,delete_at=?
-                  WHERE id=?""", (chat_id, mid, stamp(now), deadline, delivery))
-    db.execute("UPDATE reminder_journal SET body_until=? WHERE id=? AND body IS NOT NULL",
-               (stamp(now.astimezone(timezone.utc) + timedelta(days=7)), delivery))
-    event(db, delivery, "sent", at=now)
+    status = "delete_pending" if deadline else "sent"
+    reason = None
     if not mid:
-        event(db, delivery, "untracked", "duplicate_message_id" if duplicate else "no_message_id")
-    elif deadline:
-        if row["channel"] == "telegram":
-            db.execute("""INSERT OR IGNORE INTO group_reminder_message_expirations
-                (service_id,reminder_id,event_date,chat_id,message_id,delete_at)
-                VALUES(?,?,?,?,?,?)""", (row["service_id"], row["reminder_id"], row["event_date"],
-                                         chat_id, message_id, deadline))
-        event(db, delivery, "delete_pending", at=now)
+        status = "untracked"
+        reason = "duplicate_message_id" if existing else "no_message_id"
+    db.execute("""UPDATE reminder_journal SET chat_id=?,message_id=?,sent_at=?,delete_at=?,
+                  body_until=?,status=?,reason=?,receipt_pending=1 WHERE id=?""",
+               (chat_id, mid, stamp(now), deadline, stamp(now + timedelta(days=7)), status, reason, delivery))
+    if deadline and row["channel"] == "telegram":
+        db.execute("""INSERT OR IGNORE INTO group_reminder_message_expirations
+            (service_id,reminder_id,event_date,chat_id,message_id,delete_at)
+            VALUES(?,?,?,?,?,?)""", (row["service_id"], row["reminder_id"], row["event_date"],
+                                     chat_id, message_id, deadline))
+
+
+def _finish_receipt(db, delivery):
+    row = db.execute("""SELECT sent_at,delete_at,message_id,reason FROM reminder_journal
+                        WHERE id=? AND receipt_pending=1""", (delivery,)).fetchone()
+    if not row:
+        return
+    # History may be repaired after a deletion. Never revert current status.
+    events = [(delivery, row["sent_at"], "sent", None)]
+    if not row["message_id"]:
+        events.append((delivery, row["sent_at"], "untracked", row["reason"]))
+    elif row["delete_at"]:
+        events.append((delivery, row["sent_at"], "delete_pending", None))
+    db.executemany("INSERT INTO reminder_journal_events(delivery_id,at,status,reason) VALUES(?,?,?,?)", events)
+    db.execute("UPDATE reminder_journal SET receipt_pending=0 WHERE id=?", (delivery,))
+
+
+def sent(db, delivery, chat_id, message_id, sent_at=None):
+    _accept(db, delivery, chat_id, message_id, sent_at or datetime.now(timezone.utc))
+    _finish_receipt(db, delivery)
+
+
+def _save_telegram(registry, delivery):
+    receipt = registry.pending_telegram_receipts[delivery]
+    with registry._connection(notify=False) as db:
+        _accept(db, delivery, *receipt)
+    registry.pending_telegram_receipts.pop(delivery, None)
+
+
+def flush_telegram_receipts(registry):
+    logger = logging.getLogger(__name__)
+    for delivery in list(registry.pending_telegram_receipts):
+        try:
+            _save_telegram(registry, delivery)
+        except sqlite3.Error:
+            logger.warning("Повтор записи подтверждения Telegram №%s отложен", delivery)
+
+
+def reconcile_telegram(registry):
+    logger = logging.getLogger(__name__)
+    flush_telegram_receipts(registry)
+    with registry._connection(notify=False) as db:
+        rows = db.execute("SELECT id FROM reminder_journal WHERE receipt_pending=1").fetchall()
+    for row in rows:
+        try:
+            with registry._connection(notify=False) as db:
+                _finish_receipt(db, row[0])
+        except sqlite3.Error:
+            logger.warning("Повтор записи истории напоминания №%s отложен", row[0])
 
 
 def failed(db, delivery, reason, *, retry=False):
@@ -189,14 +257,20 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
                 failed(db, delivery, type(exc).__name__)
             raise
         ref = group_message_reference(result, chat_id)
+        registry.pending_telegram_receipts[delivery] = (
+            chat_id, ref[1] if ref else None, datetime.now(timezone.utc),
+        )
         try:
+            # Commit the reference, deadline and expiry job before appending history.
+            # Only receipt metadata is retained in memory while SQLite is unavailable.
+            try:
+                _save_telegram(registry, delivery)
+            except sqlite3.Error:
+                _save_telegram(registry, delivery)
             with registry._connection(notify=False) as db:
-                if isinstance(getattr(result, "text", None), str):
-                    set_body(db, delivery, result.text)
-                sent(db, delivery, chat_id, ref[1] if ref else None)
+                _finish_receipt(db, delivery)
         except Exception:
-            # Do not repeat an accepted send. The existing capture path can still schedule it.
-            logger.exception("Не удалось записать результат Telegram в журнал напоминаний")
+            logger.warning("Запись подтверждения Telegram №%s будет повторена без отправки", delivery)
         return result
     return tracked
 

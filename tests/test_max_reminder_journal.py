@@ -3,10 +3,11 @@ import asyncio
 import json
 import sqlite3
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from bot.max_api import MaxAPIError, MaxHTTPError
+from bot import app, reminder_journal
 from bot.ui import user_link
 from bot.report_server import report, message_body
 from tests import test_reminder_task_day as task_day
@@ -49,6 +50,74 @@ class MaxReminderJournalTest(unittest.TestCase):
             return [row[0] for row in db.execute(
                 "SELECT status FROM reminder_journal_events WHERE delivery_id=? ORDER BY id", (delivery,),
             )]
+
+    def reject_history(self):
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_max_sent BEFORE INSERT ON reminder_journal_events
+                          WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT,'history unavailable'); END""")
+
+    def check_recovered_history(self):
+        with self.registry._connection(notify=False) as db:
+            db.execute("DROP TRIGGER reject_max_sent")
+        for _ in range(2):
+            reminder_journal.prune_bodies(self.registry, datetime.now(timezone.utc))
+        for row in self.journal():
+            self.assertFalse(row["receipt_pending"])
+            self.assertEqual(self.history(row["id"])[-2:], ["sent", "delete_pending"])
+            self.assertEqual(self.history(row["id"]).count("sent"), 1)
+
+    def test_manual_receipt_survives_history_failure_without_reposting(self):
+        self.queue()
+        self.reject_history()
+        with self.assertLogs("bot.service_registry", level="WARNING"):
+            self.assertTrue(self.deliver())
+        self.assertTrue(self.deliver())
+        self.session.request.assert_called_once()
+        self.assertFalse(self.registry.pending_max_messages())
+        row, = self.journal()
+        self.assertEqual((row["status"], row["message_id"], row["receipt_pending"]), ("delete_pending", "m", 1))
+        self.assertTrue(row["delete_at"])
+        self.assertEqual(self.history(row["id"]), ["queued"])
+        self.check_recovered_history()
+
+    def test_auto_cursor_and_completion_survive_history_failure_without_reposting(self):
+        self.registry.set_group_chat(task_day.SUPER, "sound", None, enabled=True)
+        self.registry.set_group_reminder_ttl(task_day.SUPER, self.rule, 3)
+        self.reject_history()
+        assignments = {"спевка": [f"{i} " + "Я" * 230 for i in range(20)]}
+        with patch.object(self.client, "send_message", side_effect=["one", MaxHTTPError(503), "two"]) as send:
+            with self.assertLogs("bot.service_registry", level="WARNING"):
+                self.fixture.process(self.rule, task_day.WEDNESDAY, assignments)
+                self.fixture.process(self.rule, None, assignments)
+            self.fixture.process(self.rule, None, assignments)
+            first, second = self.journal()
+            self.assertEqual([call.args[1] for call in send.await_args_list],
+                             [first["body"], second["body"], second["body"]])
+        self.assertTrue(self.registry.is_group_reminder_delivered(
+            self.rule, task_day.WEDNESDAY.isoformat(), "max:-9001",
+        ))
+        self.assertFalse(self.registry.pending_max_group_reminders())
+        self.assertEqual([first["message_id"], second["message_id"]], ["one", "two"])
+        for row in (first, second):
+            self.assertTrue(row["delete_at"])
+            self.assertEqual(row["receipt_pending"], 1)
+        self.check_recovered_history()
+
+    def test_receipt_without_explicit_time_keeps_ttl(self):
+        self.queue()
+        item, = self.registry.pending_max_messages()
+        self.registry.advance_max_message(item["id"], index=0, mid="manual")
+        day = task_day.WEDNESDAY
+        key = self.rule, day.isoformat(), -9001
+        self.registry.set_group_reminder_ttl(task_day.SUPER, self.rule, 3)
+        _, _, generation = self.registry.prepare_max_group_reminder(
+            *key, ["Часть"], run_date=day, ordinary_only=False,
+        )
+        self.registry.advance_max_group_reminder(*key, 0, generation=generation, complete=True, mid="auto")
+        self.assertEqual([row["message_id"] for row in self.journal()], ["manual", "auto"])
+        for row in self.journal():
+            self.assertEqual(datetime.fromisoformat(row["delete_at"]) - datetime.fromisoformat(row["sent_at"]),
+                             timedelta(hours=3))
 
     def test_manual_parts_resume_from_first_failure_and_keep_the_original_ttl(self):
         self.assertTrue(self.queue(user_link(112233, "Имя") + "\n" + "Я" * 3800 + "\n" + "Б" * 300))
@@ -127,6 +196,98 @@ class MaxReminderJournalTest(unittest.TestCase):
             [(row["status"], row["body"]) for row in self.journal()],
             [("sent", "Принятая часть"), ("send_failed", "Устаревшая часть"), ("queued", rendered[first])],
         )
+
+    def test_expiry_closes_disabled_queue_after_local_deadline_and_preserves_receipts(self):
+        day = task_day.WEDNESDAY
+        deadline = day + timedelta(days=2)
+        key = self.rule, day.isoformat(), -9001
+        _, _, generation = self.registry.prepare_max_group_reminder(
+            *key, ["Принято", "Повтор", "Ожидает"], run_date=day, ordinary_only=False, last_day=deadline,
+        )
+        self.registry.advance_max_group_reminder(
+            *key, 0, generation=generation, complete=False, mid="one", sent_at=datetime.now(timezone.utc),
+        )
+        self.registry.retry_max_group_reminder(*key, "http_429", generation=generation)
+        self.registry.update_group_reminder(task_day.SUPER, self.rule, enabled=False)
+        self.assertFalse(self.registry.pending_max_group_reminders())
+        before = self.journal()
+        self.assertEqual([row["status"] for row in before], ["sent", "send_retry", "queued"])
+        midnight = datetime.combine(deadline + timedelta(days=1), time(), timezone(timedelta(hours=3)))
+
+        def expire(now):
+            asyncio.run(app._expire_group_reminder_messages(
+                MagicMock(), self.registry, task_day.SUPER, now, self.logger,
+            ))
+
+        expire(midnight - timedelta(seconds=1))
+        self.assertEqual(self.journal(), before)
+        self.assertTrue(self.registry.max_group_reminder_pending(*key))
+        expire(midnight)
+        expire(midnight)
+        self.assertFalse(self.registry.max_group_reminder_pending(*key))
+        accepted, retry, queued = self.journal()
+        self.assertEqual(accepted, before[0])
+        for row in (retry, queued):
+            self.assertEqual(row["status"], "send_failed")
+            self.assertTrue(row["body_until"])
+            self.assertEqual(self.history(row["id"]).count("send_failed"), 1)
+        reminder_journal.prune_bodies(self.registry, datetime.now(timezone.utc) + timedelta(days=8))
+        self.assertTrue(all(row["body"] is None for row in self.journal()))
+
+    def test_expiry_preserves_live_range_for_retry_after_schedule_extension(self):
+        day = task_day.SUNDAY
+        key = self.rule, day.isoformat(), -9001
+        self.registry.defer_max_group_reminder(*key, day, False, day)
+        self.registry.close_obsolete_max_journal_entries(day + timedelta(days=1))
+        self.assertTrue(self.registry.max_group_reminder_pending(*key))
+        self.registry.close_obsolete_max_journal_entries(day + timedelta(days=7))
+        self.assertFalse(self.registry.max_group_reminder_pending(*key))
+
+    def test_rescheduled_occurrences_have_separate_cards_and_share_plan_across_retries(self):
+        day = datetime.now(timezone.utc).date() + timedelta(days=3)
+        key = self.rule, day.isoformat(), -9001
+        plan = datetime.combine(day, time(10), timezone(timedelta(hours=3)))
+        later = plan + timedelta(hours=1)
+        now = datetime.now(timezone.utc)
+
+        def telegram(when, mid, body):
+            with self.registry._connection(notify=False) as db:
+                delivery = reminder_journal.enqueue(
+                    db, "sound", self.rule, day.isoformat(), "telegram", "auto", None, planned_at=when,
+                )
+                reminder_journal.set_body(db, delivery, body)
+                reminder_journal.sent(db, delivery, -20002, mid, now)
+
+        def prepare(parts):
+            return self.registry.prepare_max_group_reminder(
+                *key, parts, run_date=day, ordinary_only=False, grouped_text=True, planned_at=later,
+            )
+
+        self.registry.defer_max_group_reminder(*key, day, False, day, planned_at=plan)
+        telegram(plan.astimezone(timezone.utc), 1, "Первое")
+        _, _, generation = prepare(["Начало", "Конец"])
+        self.registry.advance_max_group_reminder(
+            *key, 0, generation=generation, complete=False, mid="one", sent_at=now,
+        )
+        self.registry.retry_max_group_reminder(*key, "http_429", generation=generation)
+        _, index, correction = prepare(["Уточнение"])
+        self.assertNotEqual(correction, generation)
+        self.assertEqual(prepare(["Уточнение"])[2], correction)
+        self.registry.advance_max_group_reminder(
+            *key, index, generation=correction, complete=True, mid="two", sent_at=now,
+        )
+        self.registry.update_group_reminder(task_day.SUPER, self.rule, time="11:00")
+        self.registry.defer_max_group_reminder(*key, day, False, day, planned_at=later)
+        telegram(later, 2, "Второе")
+        prepare(["Новая отправка"])
+        self.assertEqual([row["planned_at"] for row in self.journal()],
+                         [reminder_journal.stamp(plan)] * 3 + [reminder_journal.stamp(later)])
+        cards = report(self.registry.path, {}, timezone.utc)["cards"]
+        self.assertEqual(len(cards), 2)
+        for card, when, body in zip(cards, (later, plan), ("Второе", "Первое")):
+            self.assertEqual(card["planned_at"], reminder_journal.stamp(when))
+            self.assertEqual({row["channel"] for row in card["deliveries"]}, {"telegram", "max"})
+            self.assertEqual(message_body(self.registry.path, card["id"])["body"], body)
 
     def test_permanent_rejection_closes_unsent_parts_and_hides_api_details(self):
         self.queue("Я" * 4100)

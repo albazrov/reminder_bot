@@ -131,14 +131,44 @@ def _card(db, dispatch, channel):
     for row in rows:
         if channel and row["channel"] != channel:
             continue
-        row["events"] = [dict(event) for event in db.execute(
-            "SELECT at,status,reason FROM reminder_journal_events "
-            "WHERE delivery_id=? AND id IN (SELECT id FROM reminder_journal_events "
-            "WHERE delivery_id=? ORDER BY id DESC LIMIT 100) OR id=("
-            "SELECT min(id) FROM reminder_journal_events WHERE delivery_id=?) ORDER BY id DESC",
-            (row["id"],) * 3)]
+        row["events"] = _history(db, row["id"])
         card["deliveries"].append(row)
     return card
+
+
+def _history(db, delivery):
+    # A repaired receipt may be inserted after deletion, and timestamps can
+    # coincide or drift. Order lifecycle stages before timestamps and use the
+    # same order for retries and for selecting the first and latest 100 events.
+    return [dict(event) for event in db.execute("""
+        WITH events AS (
+            SELECT id, at, status, reason,
+                   CASE status
+                       WHEN 'queued' THEN 0
+                       WHEN 'send_retry' THEN 1
+                       WHEN 'sent' THEN 2
+                       WHEN 'delete_pending' THEN 3
+                       WHEN 'deleted' THEN 5
+                       WHEN 'missing' THEN 5
+                       ELSE 4
+                   END AS phase
+            FROM reminder_journal_events WHERE delivery_id=?
+        ), numbered AS (
+            SELECT at, status, reason, row_number() OVER chronological AS position,
+                   count(*) OVER () AS total,
+                   CASE
+                       WHEN status IN ('send_retry', 'send_failed', 'sent')
+                           THEN count(*) FILTER (WHERE status='send_retry') OVER prior
+                       WHEN status IN ('delete_retry', 'delete_failed', 'deleted', 'missing')
+                           THEN count(*) FILTER (WHERE status='delete_retry') OVER prior
+                   END AS retry
+            FROM events
+            WINDOW chronological AS (ORDER BY phase, at, id),
+                   prior AS (chronological ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+        )
+        SELECT at, status, reason, retry FROM numbered
+        WHERE position=1 OR position>total-100
+        ORDER BY position DESC""", (delivery,))]
 
 
 def message_body(path, delivery):

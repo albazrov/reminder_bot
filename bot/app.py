@@ -2816,6 +2816,7 @@ async def _process_service_reminder(
                 parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
+                    planned_at=planned_at,
                     grouped_text=layout == 2,
                     cancellation=cancel_pending,
                 )
@@ -2969,7 +2970,7 @@ async def _expire_group_reminder_messages(
     debug_logger,
 ) -> None:
     reminder_journal.prune_bodies(registry, now)
-    registry.close_obsolete_max_journal_entries()
+    registry.close_obsolete_max_journal_entries(now.date())
     for capture in registry.list_group_reminder_expiry_captures():
         try:
             registry.record_group_reminder_messages(
