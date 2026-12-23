@@ -121,12 +121,19 @@ def _queue_journal_edit(db, key, edited, now):
             WHERE r.chat_id=? AND r.message_id=? AND r.sent_at>?
             AND j.body IS NOT NULL AND j.sent_at IS NULL ORDER BY r.delivery_id LIMIT 1""",
             (*values, stamp(now - timedelta(days=7))))
+    # A newer queued edit supersedes an older fallback for this delivery.
+    db.execute("""UPDATE reminder_journal SET edit_body_due=NULL,edit_event_due=NULL
+        WHERE edit_body_due IS NOT NULL AND id IN (
+            SELECT delivery_id FROM pending_reminder_edits WHERE edited_at=?)
+        AND ((chat_id=? AND message_id=?) OR id IN (
+            SELECT delivery_id FROM telegram_pending_receipts WHERE chat_id=? AND message_id=?))""",
+        (stamp(now), *key, *key))
 
 
 def _save_edit_without_queue(db, key, edited, now):
     # The target can expire before a retry. Preserve the confirmed body on
     # its original delivery and append the event independently of the edit.
-    db.execute("""UPDATE reminder_journal SET body=?,edit_event_due=?
+    db.execute("""UPDATE reminder_journal SET edit_body_due=?,edit_event_due=?
         WHERE body IS NOT NULL AND channel='telegram' AND (
             (chat_id=? AND message_id=? AND body_until>?) OR
             id IN (SELECT delivery_id FROM telegram_pending_receipts
@@ -139,13 +146,28 @@ def _save_edit_without_queue(db, key, edited, now):
 
 
 def _reconcile_journal_edits(registry, logger):
+    # Persist the new body independently of the event log. A trigger on a
+    # single delivery must not prevent other deliveries from recovering.
     try:
         with registry._connection(notify=False) as db:
-            db.execute("""INSERT INTO reminder_journal_events(delivery_id,at,status)
-                SELECT id,edit_event_due,'edited' FROM reminder_journal WHERE edit_event_due IS NOT NULL""")
-            db.execute("UPDATE reminder_journal SET edit_event_due=NULL WHERE edit_event_due IS NOT NULL")
+            due = db.execute("SELECT id FROM reminder_journal WHERE edit_event_due IS NOT NULL").fetchall()
+        for (delivery,) in due:
+            try:
+                with registry._connection(notify=False) as db:
+                    db.execute("""UPDATE reminder_journal SET body=edit_body_due,edit_body_due=NULL
+                        WHERE id=? AND edit_body_due IS NOT NULL AND body IS NOT NULL
+                        AND (body_until>? OR id IN (SELECT delivery_id FROM telegram_pending_receipts
+                        WHERE sent_at>?))""", (delivery, stamp(), stamp(datetime.now(timezone.utc) - timedelta(days=7))))
+                with registry._connection(notify=False) as db:
+                    db.execute("""INSERT INTO reminder_journal_events(delivery_id,at,status)
+                        SELECT id,edit_event_due,'edited' FROM reminder_journal
+                        WHERE id=? AND edit_event_due IS NOT NULL AND edit_body_due IS NULL""", (delivery,))
+                    db.execute("UPDATE reminder_journal SET edit_event_due=NULL WHERE id=? AND edit_body_due IS NULL",
+                               (delivery,))
+            except sqlite3.Error as exc:
+                logger.warning("Повтор записи правки отложен (%s)", type(exc).__name__)
     except sqlite3.Error as exc:
-        logger.warning("Повтор записи события правки отложен (%s)", type(exc).__name__)
+        logger.warning("Не удалось проверить отложенные правки (%s)", type(exc).__name__)
 
     try:
         with registry._connection(notify=False) as db:
@@ -179,8 +201,8 @@ def _flush_confirmed_edits(registry, now, logger):
     # not the lifetime of the editable message, determines retention.
     for key, (text, edited_at, deadline, revision, weeks, sources) in list(registry.pending_telegram_edits.items()):
         if now >= deadline:
-            registry.pending_telegram_edits.pop(key, None)
-            continue
+            text = None
+            registry.pending_telegram_edits[key] = (None, edited_at, deadline, revision, weeks, sources)
         _commit_edit(registry, key, text, edited_at, revision, weeks, sources, logger)
 
 
@@ -192,10 +214,9 @@ def _commit_edit(registry, key, text, edited_at, revision, weeks, sources, logge
                 if text is not None:
                     save(db, key, text, edited_at)
                 updated = db.execute("""UPDATE reminder_edit_targets SET checked_revision=?,
-                    journal_retry_revision=NULL,retry_after='',assignment_weeks=?,checked_at=?
-                    WHERE chat_id=? AND message_id=? AND checked_revision<?
-                      AND (journal_retry_revision IS NULL OR journal_retry_revision<=?)""",
-                    (revision, weeks, edited_at.isoformat(), *key, revision, revision))
+                    retry_after='',assignment_weeks=?,checked_at=?
+                    WHERE chat_id=? AND message_id=? AND checked_revision<?""",
+                    (revision, weeks, edited_at.isoformat(), *key, revision))
                 if updated.rowcount and sources is not None:
                     _save_sources(db, key, sources)
             registry.pending_telegram_edits.pop(key, None)
@@ -211,17 +232,6 @@ async def refresh(bot, registry, preview, today, logger):
     with registry._connection(notify=False) as db:
         db.execute("DELETE FROM reminder_edit_targets WHERE expires_at<=? OR event_date<?",
                    (now.isoformat(), (today - timedelta(days=6)).isoformat()))
-        # Expired retry markers acknowledge only the already applied edit.
-        # A newer appointment must still update Telegram, even after day seven.
-        db.execute("""UPDATE reminder_edit_targets AS t
-            SET checked_revision=MAX(checked_revision,journal_retry_revision),
-                journal_retry_revision=NULL,retry_after=''
-            WHERE journal_retry_revision IS NOT NULL AND (
-                EXISTS (SELECT 1 FROM reminder_journal j WHERE j.channel='telegram'
-                    AND j.chat_id=t.chat_id AND j.message_id=t.message_id AND j.body_until<=?)
-                OR EXISTS (SELECT 1 FROM telegram_pending_receipts r WHERE r.chat_id=t.chat_id
-                    AND r.message_id=t.message_id AND r.sent_at<=?))""",
-            (stamp(now), stamp(now - timedelta(days=7))))
         rows = db.execute(
             """WITH changes AS (
                SELECT t.chat_id,t.message_id,MAX(r.revision,r.approval_revision) AS revision
@@ -302,15 +312,15 @@ async def refresh(bot, registry, preview, today, logger):
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             continue
         if not _commit_edit(registry, key, edited, now, row["revision"], weeks, sources, logger):
-            if edited is not None and row["retention_end"] and row["retention_end"] > stamp(now):
-                registry.pending_telegram_edits[key] = (
-                    edited, now, datetime.fromisoformat(row["retention_end"]), row["revision"], weeks, sources,
-                )
+            deadline = datetime.fromisoformat(row["retention_end"]) if row["retention_end"] else now
+            registry.pending_telegram_edits[key] = (
+                edited if deadline > now else None, now, deadline, row["revision"], weeks, sources,
+            )
             try:
                 with registry._connection(notify=False) as db:
-                    db.execute("UPDATE reminder_edit_targets SET retry_after=?,journal_retry_revision=? "
+                    db.execute("UPDATE reminder_edit_targets SET retry_after=? "
                                "WHERE chat_id=? AND message_id=?",
-                               ((now + timedelta(minutes=5)).isoformat(), row["revision"], *key))
+                               ((now + timedelta(minutes=5)).isoformat(), *key))
             except sqlite3.Error:
                 logger.warning("Повтор записи правки отложен до следующего прохода")
     _reconcile_journal_edits(registry, logger)

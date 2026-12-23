@@ -37,7 +37,7 @@ def initialize(db):
         delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE,
         chat_id INTEGER NOT NULL, message_id TEXT, sent_at TEXT NOT NULL)""")
     columns = {row[1] for row in db.execute("PRAGMA table_info(reminder_journal)")}
-    for name in ("body", "body_until", "dispatch_key", "planned_at", "edit_event_due"):
+    for name in ("body", "body_until", "dispatch_key", "planned_at", "edit_event_due", "edit_body_due"):
         if name not in columns:
             db.execute(f"ALTER TABLE reminder_journal ADD COLUMN {name} TEXT")
     if "receipt_pending" not in columns:
@@ -52,6 +52,9 @@ def initialize(db):
     db.execute("""CREATE TRIGGER IF NOT EXISTS prune_pending_reminder_edits
         AFTER UPDATE OF body ON reminder_journal WHEN NEW.body IS NULL
         BEGIN DELETE FROM pending_reminder_edits WHERE delivery_id=NEW.id; END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS prune_deferred_edit
+        AFTER UPDATE OF body ON reminder_journal WHEN NEW.body IS NULL AND NEW.edit_body_due IS NOT NULL
+        BEGIN UPDATE reminder_journal SET edit_body_due=NULL,edit_event_due=NULL WHERE id=NEW.id; END""")
     db.execute("""CREATE TABLE IF NOT EXISTS reminder_journal_events (
         id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES reminder_journal(id)
         ON DELETE CASCADE, at TEXT NOT NULL, status TEXT NOT NULL, reason TEXT)""")

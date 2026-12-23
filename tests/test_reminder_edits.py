@@ -264,9 +264,11 @@ class EditReminderTest(unittest.TestCase):
         self.capture_journal()
         self.change()
         with self.r._connection(notify=False) as db:
+            db.execute("UPDATE reminder_journal SET body=NULL,body_until='2001-01-01T00:00:00+00:00'")
             db.execute("""CREATE TRIGGER fail_target BEFORE UPDATE ON reminder_edit_targets
                           BEGIN SELECT RAISE(ROLLBACK, 'busy'); END""")
         self.refresh()
+        self.assertIsNone(self.r.pending_telegram_edits[(-111, 321)][0])
         with self.r._connection(notify=False) as db:
             db.execute("DROP TRIGGER fail_target")
         self.refresh()
@@ -288,6 +290,26 @@ class EditReminderTest(unittest.TestCase):
         with self.r._connection(notify=False) as db:
             self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Updated")
 
+    def test_expired_edit_text_does_not_discard_new_assignment_sources(self):
+        self.capture_journal()
+        self.change()
+        self.preview.return_value["assignment_state"] = (
+            "2026-12-27", self.sent.isoformat(), ((("order", None, False), "approved"),),
+        )
+        self.preview.return_value["assignment_weeks"] = ["2026-12-27"]
+        with patch.object(reminder_edits, "_queue_journal_edit", side_effect=sqlite3.OperationalError()), \
+                patch.object(reminder_edits, "_save_edit_without_queue", side_effect=sqlite3.OperationalError()):
+            self.refresh()
+        reminder_edits._flush_confirmed_edits(self.r, datetime.now(timezone.utc) + timedelta(days=8), self.logger)
+        with self.r._connection(notify=False) as db:
+            self.assertIn("2026-12-27", db.execute("SELECT assignment_weeks FROM reminder_edit_targets").fetchone()[0])
+            self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Original")
+            db.execute("UPDATE service_replacements SET service_id='order', "
+                       "event_date='2026-12-27', source_sunday='2026-12-27', revision=revision+1")
+        self.refresh()
+        self.bot.edit_message_text.assert_awaited()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+
     def test_double_write_failure_replays_only_unexpired_revision_after_restart(self):
         self.capture_journal(321)
         self.capture_journal(322)
@@ -307,17 +329,16 @@ class EditReminderTest(unittest.TestCase):
             db.execute("DROP TRIGGER fail_queue")
             db.execute("DROP TRIGGER fail_body")
             db.execute("DROP TRIGGER fail_edit_history")
-            db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+            db.execute("DELETE FROM reminder_edit_targets")
             db.execute("UPDATE reminder_journal SET body=NULL,body_until='2001-01-01' WHERE message_id='322'")
         self.bot.edit_message_text.side_effect = TelegramBadRequest(method=None, message="message is not modified")
         self.refresh()
         self.refresh()
-        self.assertEqual(self.bot.edit_message_text.await_count, 3)
-        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["message_id"], 321)
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
         with self.r._connection(notify=False) as db:
             self.assertEqual(dict(db.execute("SELECT message_id,body FROM reminder_journal")),
                              {"321": "Updated", "322": None})
-            self.assertFalse(db.execute("SELECT 1 FROM reminder_edit_targets WHERE journal_retry_revision IS NOT NULL").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM reminder_journal WHERE edit_body_due IS NOT NULL").fetchone())
         self.assertNotIn("PRIVATE", str(self.logger.mock_calls))
 
     def test_rollback_of_pending_queue_does_not_undo_confirmed_revision(self):
