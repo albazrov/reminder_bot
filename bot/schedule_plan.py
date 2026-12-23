@@ -2,8 +2,8 @@
 
 По сроку опроса бот распределяет отметившихся (`readiness.summarize`)
 с учётом прошлого месяца и сохраняет предложение в `schedule_plans`.
-Админ служения правит его («✏️ Изменить»), пересчитывает и утверждает:
-график публикуется в чат служения, админу — блок для переноса в Excel.
+Админ служения правит его («✏️ Изменить»), пересчитывает и утверждает.
+Для публикации в чат требуется отдельное подтверждение.
 
 Слоты графика: дата (ISO) → задача → ключи людей (`readiness_people`).
 """
@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections import Counter
 from functools import wraps
 from collections.abc import Callable, Iterator, Sequence
@@ -991,18 +992,12 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
     source_mode = plan_source_mode(plan)
     if plan["approved"] is None:
         status = "📝 Черновик — ещё не утверждён"
-    elif plan.get("moved") and not plan.get("republish") and (
-        plan["approved"] == plan["slots"]
-    ):
-        status = (
-            "📍 Сменился чат или тема служения — «✅ Утвердить изменения» "
-            "опубликует график там"
-        )
-    elif plan["dirty"]:
-        status = (
-            "✏️ Есть правки после утверждения — «✅ Утвердить» опубликует "
-            "обновление"
-        )
+    elif plan.get("draft_changed", plan["dirty"]):
+        status = "✏️ Есть правки после утверждения. Отправка в чат — отдельным шагом."
+    elif plan.get("moved"):
+        status = "📍 Сменился чат или тема служения. Для публикации нажмите «📤 Отправить»."
+    elif plan.get("publication_stale"):
+        status = "✅ График утверждён. В Telegram осталась предыдущая версия."
     else:
         status = f"✅ Утверждён {local_text(plan['approved_at'], tz)}"
     if status_override is not None:
@@ -1237,6 +1232,25 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
     return lines
 
 
+def validate_common_template(text: str) -> str:
+    if not isinstance(text, str) or len(text) > 800:
+        raise ValueError("Общее сообщение должно содержать не более 800 символов.")
+    text = text.replace("\r\n", "\n").strip()
+    if re.search(r"[{}]", re.sub(r"\{(?:service_name|month)\}", "", text)):
+        raise ValueError("Допустимы только поля {service_name} и {month}.")
+    if any(ord(ch) < 32 and ch not in "\n\t" or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("В сообщении есть недопустимые символы.")
+    return text
+
+
+def common_message(service: dict, month: str, settings: dict | None) -> str:
+    template = validate_common_template((settings or {}).get("plan_common_template") or "")
+    if not template:
+        return ""
+    return render_template(template, service_name=service["name"],
+                           month=month_title(*map(int, month.split("-"))), clean_empty_people_line=False)
+
+
 def publication_title(service: dict, month: str, update: bool,
                       settings: dict | None = None) -> str:
     """Заголовок графика в чате служения: при первой публикации или при
@@ -1245,11 +1259,13 @@ def publication_title(service: dict, month: str, update: bool,
     template = (settings or {}).get(
         "plan_update_template" if update else "plan_title_template"
     ) or (DEFAULT_PLAN_UPDATE_TITLE if update else DEFAULT_PLAN_TITLE)
-    return render_template(
+    heading = render_template(
         template,
         service_name=service["name"],
         month=month_title(year, month_number),
     )
+    common = common_message(service, month, settings)
+    return heading + ("\n\n" + common if common else "")
 
 
 def published_baseline(plan: dict) -> dict:
@@ -1260,6 +1276,15 @@ def published_baseline(plan: dict) -> dict:
         "slots": plan.get("approved") or {},
         "days": plan.get("approved_days") or {},
     }
+
+
+def _change_date(day: str, offset, settings=None) -> str:
+    if offset is None:
+        return phrase(settings, "usual_day")
+    sunday = date.fromisoformat(day)
+    if isinstance(offset, tuple):
+        return " – ".join(_weekday_date(sunday + timedelta(days=n)) for n in offset)
+    return _weekday_date(sunday + timedelta(days=offset))
 
 
 def change_lines(plan: dict, people: list[dict], old_slots: dict,
@@ -1293,12 +1318,7 @@ def change_lines(plan: dict, people: list[dict], old_slots: dict,
                 f"• {_short(day)} "
                 + (show(person) if show else names.get(person, person))
                 + (f" ({task})" if task else "") + ": "
-                + (
-                    _weekday_date(
-                        date.fromisoformat(day) + timedelta(days=offset)
-                    ) if offset is not None
-                    else phrase(settings, "usual_day")
-                )
+                + _change_date(day, offset, settings)
             )
     if plan.get("republish") if days_changed is None else days_changed:
         changes.append(phrase(settings, "days_changed"))
@@ -1453,6 +1473,104 @@ def update_notice(service: dict, plan: dict, people: list[dict],
     return "\n".join(
         [publication_title(service, plan["month"], True, settings), ""]
         + changes
+    )
+
+
+def telegram_schedule_snapshot(plan, people=None):
+    """Keep the dates on the approved post independent of later personal and task settings."""
+    snapshot = {
+        "slots": plan["approved"], "days": plan.get("approved_days") or {},
+        "tasks": plan.get("approved_tasks") or plan["tasks"],
+    }
+    ranged = len(snapshot["tasks"]) == 1 and "window" in snapshot["tasks"][0]
+    if ranged:
+        # A flexible period does not become an assignment on its first day.
+        offsets = plan.get("approved_fixed_days") or approved_fixed_days(snapshot, [])
+    else:
+        # Like approved_publication_preview, consult live personal days only for
+        # legacy approvals without a frozen assignment-day snapshot.
+        offsets = approved_slot_days(snapshot, [] if plan.get("approved_slot_days") else people or [])
+        for day, tasks in (plan.get("approved_slot_days") or {}).items():
+            for task, people in tasks.items():
+                offsets.setdefault(day, {}).setdefault(task, {}).update(people)
+    return {
+        "slots": snapshot["slots"], "days": snapshot["days"], "slot_days": offsets,
+        "window": snapshot["tasks"][0]["window"] if ranged else None,
+    }
+
+
+def _notice_period(snapshot, day, task, key):
+    offset = snapshot["slot_days"].get(day, {}).get(task, {}).get(key)
+    if offset is not None or not snapshot.get("window"):
+        return offset
+    start, end = snapshot["window"]
+    return start if start == end else (start, end)
+
+
+def _notice_days(previous, current):
+    if "slot_days" not in previous:
+        return previous["days"], current["days"]
+    before, after = {}, {}
+    for day, tasks in current["slots"].items():
+        explicit = current["days"].get(day, {})
+        for task, keys in tasks.items():
+            former = previous["slots"].get(day, {}).get(task, [])
+            for key in keys:
+                task_key = task_day_key(key, task)
+                if key not in former:
+                    # Preserve a one-off date accompanying a new assignment.
+                    override = task_key if task_key in explicit else key
+                    if override in explicit:
+                        after.setdefault(day, {})[override] = explicit[override]
+                    continue
+                for source, target in ((previous, before), (current, after)):
+                    offset = _notice_period(source, day, task, key)
+                    if offset is not None:
+                        target.setdefault(day, {})[task_key] = offset
+    return before, after
+
+
+def approval_window_changes(current, draft, people):
+    """Assignment lists are keyed by start date, so compare flexible periods separately."""
+    previous_tasks = current.get("approved_tasks") or current["tasks"]
+    if not any(len(tasks) == 1 and tasks[0].get("window") for tasks in (previous_tasks, draft["tasks"])):
+        return []
+    previous = telegram_schedule_snapshot(current, people)
+    proposed = telegram_schedule_snapshot({
+        "approved": draft["slots"], "approved_days": draft["days"], "tasks": draft["tasks"],
+        "approved_fixed_days": approved_fixed_days(draft, people),
+        "approved_slot_days": approved_slot_days(draft, people),
+    })
+    before, after = _notice_days(previous, proposed)
+    names = _names(people)
+    changes = []
+    for day, assignments in before.items():
+        for key, old in assignments.items():
+            new = after.get(day, {}).get(key)
+            if old != new and (isinstance(old, tuple) or isinstance(new, tuple)):
+                person, task = split_day_key(key)
+                changes.append(
+                    f"• {_short(day)} «{task}» {names.get(person, person)} — "
+                    f"{_change_date(day, old)} → {_change_date(day, new)}"
+                )
+    return changes
+
+
+def approved_update_notice(registry, service, plan, *, replacement_text=None):
+    """Compare the approved month to the last Telegram post, ignoring newer drafts."""
+    previous = (plan.get("baseline") or {}).get("last_telegram")
+    if not previous or not publication_in_current_chat(service, plan):
+        return None
+    people = registry.readiness_people(service["id"])
+    before, after = _notice_days(previous, telegram_schedule_snapshot(plan, people))
+    snapshot = visible_schedule(registry, {
+        **plan, "slots": plan["approved"], "days": after,
+        "dates": sorted(plan["approved"]), "tasks": plan.get("approved_tasks") or plan["tasks"],
+        "approved": previous["slots"], "approved_days": before, "republish": False,
+    })
+    return update_notice(
+        service, snapshot, people,
+        registry.get_readiness_settings(service["id"]), replacement_text=replacement_text,
     )
 
 
@@ -2295,8 +2413,10 @@ def month_overview(
         status = "📝 Не утверждён.\nНапоминания по этому графику не отправляются."
     else:
         status = "✅ Утверждённый график с актуальными заменами."
-        if selected["dirty"]:
-            status += "\nЕсть неутверждённые правки; ниже действует прежний график."
+        if selected.get("draft_changed", selected["dirty"]):
+            status += "\nЕсть неутверждённые правки. Ниже действует прежний график."
+        if selected.get("publication_stale"):
+            status += "\nВ Telegram осталась предыдущая версия."
         if selected.get("approval_warnings"):
             status += "\n\n⚠️ При утверждении приняты предупреждения:\n" + "\n".join(
                 selected["approval_warnings"]
@@ -3012,6 +3132,9 @@ def max_publication_payload(
     published = previous is not None
     baseline = previous["assignments"] if published else None
     title = max_publication_title(service, month, published or updated)
+    common = common_message(service, month, settings)
+    if common:
+        title += "\n\n" + common
     names = registry.service_display_names(service_id)
     if text is None:
         text = max_assignment_body(service_id, assignments, names)
@@ -3108,6 +3231,9 @@ def _max_publication(
         registry, display_plan, people, draft=not use_approved,
         previous_signature=previous_signature,
     )
+    common = common_message(service, month, settings)
+    if common:
+        signature += ":common:" + hashlib.sha256(common.encode()).hexdigest()
     image_part = 0
     if "png" in modes:
         signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
@@ -3123,6 +3249,11 @@ def _max_publication(
                 if use_approved else
                 publication_text(preview_service, display_plan, people, window_of(registry, service_id), settings)
             )
+            # MAX adds the common paragraph itself, even with multiline headings.
+            if common:
+                heading = publication_title(preview_service, month, False, settings)
+                if preview.startswith(heading + "\n"):
+                    preview = heading.removesuffix("\n\n" + common) + preview[len(heading):]
             text = preview.partition("\n")[2]
         elif use_approved:
             text = max_approved_range_text(registry, display_plan, people)
@@ -3310,6 +3441,7 @@ async def publish(
     expected_text: str | None = None,
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
+    expected_notice: str | None = None,
     mode: str | None = None,
     expected_together: dict | None = None,
 ) -> dict:
@@ -3369,15 +3501,14 @@ async def publish(
     media = None
     continuation = ""
     settings = registry.get_readiness_settings(service["id"])
-    update_policy, switch, show_changes = publication_policy(service)
-    title = ""
+    _, switch, show_changes = publication_policy(service)
+    update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
+    title = publication_title(service, plan["month"], update and show_changes, settings)
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
         if len(png_data) > 50_000_000:
             raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
-        update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
-        title = publication_title(service, plan["month"], update and show_changes, settings)
         if expected_png_title is not None and title != expected_png_title:
             raise ValueError("Заголовок изменился. Откройте предпросмотр заново.")
         caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
@@ -3391,6 +3522,8 @@ async def publish(
     saved_warnings = plan.get("approval_warnings") or []
     if approved_only:
         text = approved_publication_preview(registry, service, plan)
+        if not plan.get("approved_slot_days"):
+            people = registry.readiness_people(service["id"])
     else:
         people = registry.readiness_people(service["id"])
         warnings = registry.validate_task_assignments(
@@ -3404,6 +3537,15 @@ async def publish(
         )
     if expected_text is not None and text != expected_text:
         raise ValueError("График изменился. Откройте предпросмотр заново.")
+    if approved_only and expected_notice is not None and (
+        not show_changes or expected_notice != approved_update_notice(registry, service, plan)
+    ):
+        raise ValueError("Уведомление изменилось. Откройте предпросмотр заново.")
+    # Decide from the confirmed content before Telegram awaits or the baseline advances.
+    covered_notice = (
+        approved_only and expected_notice is not None and "text" in modes
+        and approved_update_notice(registry, service, plan, replacement_text=text) is None
+    )
     old_signature = signature = None
     if max_chat_id:
         if plan["approved"] is not None:
@@ -3513,16 +3655,26 @@ async def publish(
         max_unchanged = False
     telegram_signature = None
     if signature is not None:
-        # The heading and change notice depend on whether this is a retry.
-        # Compare the schedule body and image actually selected for publication.
-        body = text.partition("\n")[2] if "text" in modes else ""
+        # A retry switches to the update heading. Compare both templates so that
+        # a real change is still delivered, preserving signatures for default headings.
+        custom = settings.get("plan_title_template") or settings.get("plan_update_template")
+        if custom:
+            headings = [
+                publication_title(service, plan["month"], False, settings),
+                publication_title(service, plan["month"], True, settings) if show_changes else None,
+            ]
+            signature += ":title:" + hashlib.sha256(json.dumps(headings).encode()).hexdigest()
+        if "text" in modes:
+            body = text.removeprefix(title).removeprefix("\n") if custom else text.partition("\n")[2]
+        else:
+            body = common_message(service, plan["month"], settings)
         image_digest = hashlib.sha256(png_data).hexdigest() if "png" in modes else ""
         telegram_signature = hashlib.sha256(json.dumps(
             [signature, modes, body, image_digest], ensure_ascii=False,
         ).encode()).hexdigest()
     telegram_already_sent = bool(
         (same_approval or (
-            approved_only and update_policy == "new" and old_signature is not None
+            approved_only and old_signature is not None
             and telegram_signature == plan.get("telegram_publication_signature")
             and mode == plan.get("publication_format")
             and max_chat_id is not None
@@ -3641,6 +3793,9 @@ async def publish(
             **(baseline or plan["baseline"]), "days_changed": True,
         }
 
+    if approved_only and telegram_sent:
+        baseline = {**published_baseline(plan), "last_telegram": telegram_schedule_snapshot(plan, people)}
+
     def committed_publication():
         # A save may commit and then fail in postcommit code. Never treat its
         # known approved Telegram IDs as rejected publication fragments.
@@ -3758,13 +3913,17 @@ async def publish(
                 logger.warning("Не удалось прочитать очередь открепления прежних графиков", exc_info=True)
 
     unsent_notice = None
-    if (telegram_sent and not approved_only and show_changes
+    if (telegram_sent and show_changes
             and (len(edited_modes) == len(modes)
+                 or (approved_only and expected_notice is not None)
                  or (expected_together is not None and old_publications))):
-        notice = update_notice(
-            service, display_plan, people, settings,
-            replacement_text=text if "text" in modes and "text" not in edited_modes else None,
-        )
+        replacement_text = text if "text" in modes and "text" not in edited_modes else None
+        if approved_only:
+            notice = None if replacement_text is not None and covered_notice else expected_notice
+        else:
+            notice = update_notice(
+                service, display_plan, people, settings, replacement_text=replacement_text,
+            )
         if notice:
             try:
                 await send_to_service_group(

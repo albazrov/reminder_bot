@@ -36,7 +36,7 @@ from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from apscheduler.jobstores.base import JobLookupError
 
 if __package__:
-    from . import reminder_edits
+    from . import reminder_edits, reminder_journal
     from .assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -146,7 +146,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     )
     from bot.admin_report import ordinary_report_approval, pending_report_sends, report_text, send_admin_reports
     from bot.event_notes import EventNoteResolutionError, _source_sundays_for_event, resolve_event_note, send_scheduled_event_notes, source_sunday_for_event
-    from bot import reminder_edits
+    from bot import reminder_edits, reminder_journal
     from bot.assignment_fields import (
         AssignmentFields, AssignmentFieldResolutionError, resolve_assignment_fields,
     )
@@ -2400,6 +2400,7 @@ async def _process_service_reminder(
     )
     max_due = (
         max_chat_id is not None and (not empty_group_text or cancel_pending)
+        and (reminder_id, event_iso, max_chat_id) not in registry.pending_group_max_receipts
         and not registry.is_group_reminder_delivered(reminder["id"], event_iso, max_recipient)
     )
     telegram_fits = not telegram_due or visible_units(group_text) <= TELEGRAM_TEXT_LIMIT
@@ -2526,10 +2527,12 @@ async def _process_service_reminder(
             )
         return same_assignments
 
+    planned_at = reminder_journal.planned_time(run_date, reminder["reminder_time"], tz)
     if max_due:
         try:
             registry.defer_max_group_reminder(
                 reminder_id, event_iso, max_chat_id, run_date, _ordinary_only, last_max_day,
+                planned_at=planned_at,
             )
         except sqlite3.Error:
             debug_logger.exception("Не удалось сохранить задание повтора MAX для напоминания %s", reminder_id)
@@ -2559,9 +2562,13 @@ async def _process_service_reminder(
 
             started = datetime.now(timezone.utc)
             try:
+                tracked_send = reminder_journal.telegram_sender(
+                    registry, bot.send_message, service_id, reminder_id,
+                    event_date, "auto", ttl_hours, debug_logger, planned_at=planned_at,
+                )
                 await send_to_service_group(
                     lambda chat_id, text, **kwargs: send_telegram_screen(
-                        bot.send_message, chat_id, text,
+                        tracked_send, chat_id, text,
                         limit=TELEGRAM_TEXT_LIMIT,
                         on_message=(
                             lambda message: reminder_edits.capture(
@@ -2613,6 +2620,7 @@ async def _process_service_reminder(
                     registry, route, reminder, message_refs, event_date, event_date if range_week else None,
                     started.astimezone(tz).date(), ttl_hours, started, debug_logger, field_values.state,
                     assignment_weeks=ordinary_sources if not range_week else None,
+                    delivered_at=getattr(tracked_send, "accepted_at", None),
                 )
                 if ttl_hours is not None and message_refs:
                     try:
@@ -2696,9 +2704,10 @@ async def _process_service_reminder(
                     event_date,
                 )
     if max_due and current_group("max_chat_id", max_chat_id):
-        try:
-            from .max_api import MaxAPIError, message_parts, reminder_message_parts
+        from .max_api import MaxAPIError, max_failure_reason, message_parts, reminder_message_parts
 
+        generation = None
+        try:
             client = registry.max_client
             if max_preparation_failed:
                 raise MaxAPIError("Не удалось проверить замены для MAX")
@@ -2810,6 +2819,7 @@ async def _process_service_reminder(
                 parts, next_part, generation = registry.prepare_max_group_reminder(
                     reminder_id, event_iso, max_chat_id, desired_parts,
                     run_date=run_date, ordinary_only=_ordinary_only, last_day=last_max_day,
+                    planned_at=planned_at,
                     grouped_text=layout == 2,
                     cancellation=cancel_pending,
                 )
@@ -2824,13 +2834,19 @@ async def _process_service_reminder(
                             generation=generation, complete=True, cancellation=cancel_pending,
                         )
                     for index in range(next_part, len(parts)):
-                        if not await client.send_message(
+                        receipt = await client.send_message(
                             max_chat_id, parts[index],
                             is_current=lambda index=index: current_max_reminder() and registry.max_group_reminder_pending(
                                 reminder_id, event_iso, max_chat_id, generation=generation, index=index,
                             ),
-                        ):
+                        )
+                        if not receipt:
                             break
+                        sent_at = datetime.now(timezone.utc)
+                        mid = receipt if isinstance(receipt, str) else None
+                        registry.pending_group_max_receipts[reminder_id, event_iso, max_chat_id] = (
+                            generation, index, mid, sent_at,
+                        )
                         # MAX мог принять сообщение, пока правило редактировали.
                         for attempt in range(3):
                             try:
@@ -2839,21 +2855,31 @@ async def _process_service_reminder(
                                     try:
                                         complete = current_max_render()
                                     except Exception:
-                                        debug_logger.exception("Не удалось подтвердить актуальность принятой части MAX")
+                                        debug_logger.error("Не удалось подтвердить актуальность принятой части MAX")
                                         complete = False
                                 advanced = registry.advance_max_group_reminder(
                                     reminder_id, event_iso, max_chat_id, index,
                                     generation=generation, complete=complete, cancellation=cancel_pending,
+                                    mid=mid, sent_at=sent_at,
                                 )
                                 break
-                            except sqlite3.OperationalError:
-                                if attempt == 2:
-                                    raise
+                            except sqlite3.Error as exc:
+                                if attempt == 2 or not isinstance(exc, sqlite3.OperationalError):
+                                    debug_logger.warning("Запись подтверждения плановой отправки MAX отложена")
+                                    advanced = False
+                                    break
                                 await asyncio.sleep(0.1 * (attempt + 1))
                         if not advanced:
                             break
-        except Exception:
-            debug_logger.exception("Групповое напоминание %s не доставлено в MAX", reminder["id"])
+        except Exception as exc:
+            reason = max_failure_reason(exc)
+            try:
+                registry.retry_max_group_reminder(
+                    reminder_id, event_iso, max_chat_id, reason, generation=generation,
+                )
+            except sqlite3.Error:
+                debug_logger.error("Не удалось сохранить ошибку отправки MAX для напоминания %s", reminder_id)
+            debug_logger.error("Групповое напоминание %s не доставлено в MAX (%s)", reminder_id, reason)
             await notify_admin(f"⚠️ Напоминание «{service['name']}» на {date_text} не доставлено в MAX.")
     if _max_retry is not None or (cancel_pending and (not empty_group_text or range_week)):
         return
@@ -2952,6 +2978,8 @@ async def _expire_group_reminder_messages(
     now: datetime,
     debug_logger,
 ) -> None:
+    reminder_journal.prune_bodies(registry, now)
+    registry.close_obsolete_max_journal_entries(now.date())
     for capture in registry.list_group_reminder_expiry_captures():
         try:
             registry.record_group_reminder_messages(
@@ -2967,7 +2995,7 @@ async def _expire_group_reminder_messages(
                 "Не удалось повторно запланировать удаление напоминания %s",
                 capture["reminder_id"],
             )
-    for item in registry.list_due_group_reminder_messages(now):
+    async def expire_telegram(item):
         try:
             deleted = await bot.delete_message(
                 item["chat_id"], item["message_id"]
@@ -2984,11 +3012,11 @@ async def _expire_group_reminder_messages(
                     "напоминания %s в чате %s",
                     item["reminder_id"], item["chat_id"],
                 )
-                continue
+                return
         except TelegramBadRequest as exc:
             if "message to delete not found" in str(exc).lower():
-                registry.complete_group_reminder_message_deletion(item["id"])
-                continue
+                registry.complete_group_reminder_message_deletion(item["id"], missing=True)
+                return
             warning = (
                 f"Не удалось удалить групповое напоминание служения "
                 f"«{item['service_id']}» на {item['event_date']}. "
@@ -3047,11 +3075,21 @@ async def _expire_group_reminder_messages(
             )
         else:
             registry.complete_group_reminder_message_deletion(item["id"])
+
+    for item in registry.list_due_group_reminder_messages(now):
+        try:
+            await expire_telegram(item)
+        except sqlite3.Error:
+            debug_logger.exception("Не удалось сохранить результат удаления Telegram №%s", item["id"])
     for warning in registry.list_group_reminder_expiry_warnings():
         if await _notify_admin(bot, admin_id, warning["message"], debug_logger):
             registry.complete_group_reminder_expiry_warning(
                 warning["expiration_id"]
             )
+    await reminder_journal.expire_max(
+        registry, now, debug_logger,
+        lambda text: _notify_admin(bot, admin_id, text, debug_logger),
+    )
 
 
 async def _process_user_reminder_schedule(
@@ -3869,6 +3907,7 @@ async def _run_locked(args: CliArgs) -> None:
             confirmation_locks={},
             service_registry=service_registry,
             system_info=system_info,
+            report_url=getattr(credentials, "report_url", None),
             schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
         if service_registry is not None:
@@ -4510,6 +4549,9 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger.error(message)
             raise FileExistsError(message) from exc
 
+        if service_registry is not None:
+            reminder_journal.recover_interrupted(service_registry)
+
         # Меню команд обновляется в фоне: после перезагрузки сервера DNS
         # бывает недоступен минутами, а manage.sh ждёт PID-файл лишь 30 с.
         if callable(getattr(bot, "set_my_commands", None)):
@@ -4732,7 +4774,10 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger.info("Остановка до подключения к Telegram")
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
-        await dp.start_polling(bot, close_bot_session=False)
+        from .editor_bridge import editor_bridge
+        editor_enabled = service_registry is not None and bool(getattr(credentials, "report_url", None))
+        async with editor_bridge(service_registry, bot, credentials.bot_token, tz, editor_enabled):
+            await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;
         # backup close may still outlive manage.sh's external 35-second limit.

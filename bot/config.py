@@ -61,6 +61,21 @@ class Credentials:
     max_webhook_port: str = "8091"
     max_update_mode: str = "webhook"
     max_ca_file: str | None = None
+    report_url: str | None = None
+
+
+def _report_url(value: str | None) -> str | None:
+    """An invalid optional report URL must not break bot startup."""
+    if not value or any(c.isspace() or ord(c) < 32 or c in "\\?#@" for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and url.hostname and url.path == "/reports/"
+                and url.port != 0 and url.netloc.isascii() and "%" not in url.netloc):
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
@@ -116,6 +131,7 @@ def load_credentials() -> Credentials:
 
     return Credentials(
         bot_token=token,
+        report_url=_report_url(get("REMINDER_REPORT_URL")),
         max_bot_token=get("MAX_BOT_TOKEN"),
         max_webhook_secret=get("MAX_WEBHOOK_SECRET"),
         max_ca_file=get("MAX_CA_FILE"),

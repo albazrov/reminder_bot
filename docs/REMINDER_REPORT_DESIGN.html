@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Журнал напоминаний · Макет</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f8;color:#172d42;font:15px/1.45 system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:28px 20px}header,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:clamp(22px,4vw,32px);line-height:1.15;letter-spacing:-.7px;margin:6px 0}
+small,label,.meta,footer{color:#51697b;font-size:13px}strong{font-size:17px}
+nav{font-size:12px;font-weight:700;color:#116c72;letter-spacing:1px;text-transform:uppercase}
+.filters,.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:18px 0}
+select,button{font:inherit;font-weight:550;border-radius:10px;padding:10px;background:white;border:1px solid #ccd9e1;color:inherit;cursor:pointer}
+select{display:block;width:100%;margin-top:5px;font-size:14px;color:#172d42}button{background:#096974;color:white;border:0}
+.stats{border-radius:16px;background:#163447;color:white;padding:16px 18px;font-size:13px}
+.stats b{display:block;font-size:26px;font-variant-numeric:tabular-nums}.stats span{color:#d0e3ed}
+article{border:1px solid #dde6eb;background:white;border-radius:16px;padding:16px 20px;margin-top:10px}
+.tag{color:#12624c;background:#def6ec;padding:4px 9px;border-radius:8px;font-size:12px;font-weight:650}
+.s0,.s1{color:#18598a;background:#e5f1ff}.s6{background:#fff0d6;color:#894300}.s3{background:#ffebe3;color:#97330e}.s4,.s5{background:#edf1f6;color:#425870}
+.meta{margin:6px 0}.note{margin:9px 0}summary{cursor:pointer;color:#096974;font-weight:600;font-size:14px}
+details+details{margin-top:10px}.body{white-space:pre-wrap;background:#f0f6fa;padding:14px;border-radius:10px;margin:8px 0;overflow-wrap:anywhere}
+.body small{display:block;color:#17686f;margin-bottom:9px;font-weight:600}
+ol{list-style:none;padding:0;margin:10px 0 0;border-top:1px solid #e6edf2}
+li{display:flex;gap:14px;font-size:14px;margin:8px 0}time{color:#51697b;white-space:nowrap;font-variant-numeric:tabular-nums}
+footer{margin:18px 0}h2{font-size:17px;margin:0}.channel{color:#106295;font-weight:650}
+@media(max-width:660px){main{padding:18px 12px}.filters,.stats{grid-template-columns:1fr 1fr}.line{flex-wrap:wrap;gap:5px}article{padding:14px}button{font-size:13px}label{min-width:0}header{flex-wrap:wrap}li{overflow-wrap:anywhere}}
+@media print{body{background:white}article{break-inside:avoid}.stats,.stats span{background:white;color:black}button{display:none}}
+.delivery{border-top:1px solid #e1eaf0;padding:10px 0 0;margin-top:10px}
+.delivery>summary{display:flex;align-items:center;gap:6px;color:#106295;list-style:none}
+.delivery>summary::-webkit-details-marker{display:none}
+.delivery>summary::before{content:'▸'}.delivery[open]>summary::before{content:'▾'}
+.delivery .tag{margin-left:auto;text-align:right}
+.delivery .note{font-size:14px}
+</style>
+<main>
+<nav>О системе &nbsp; / &nbsp; Макет · пример данных</nav>
+<header><div><h1>Журнал напоминаний</h1><small>23 декабря 2026 · 19:05 МСК</small></div>
+<button id="reset">Сбросить</button></header>
+<div class="filters">
+<label>Период<select id="period"><option value="1">24 часа</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
+<label>Служение<select id="service"><option value="">Все служения</option><option>Кухня</option><option>Звук</option><option>Трансляция</option></select></label>
+<label>Канал<select id="channel"><option value="">Все каналы</option><option>Telegram</option><option>MAX</option></select></label>
+<label>Статус<select id="state"><option value="">Все статусы</option></select></label>
+</div>
+<small>Доставки по каналам</small><div class="stats" id="stats"></div>
+<div class="line"><h2 id="count" aria-live="polite"></h2><small>Сначала новые</small></div>
+<section id="rows"></section>
+<footer>Данные вымышлены. Макет работает автономно. В сводке считаются доставки по каналам. В списке одна карточка объединяет каналы одного напоминания. Отправка означает подтверждение API. Просмотр участниками не отслеживается.</footer>
+</main>
+<script>
+const labels=['В очереди','Ожидает удаления','Удалено','Ошибка удаления','Уже отсутствует','Без удаления','Повтор удаления'];
+const kitchen='⏳ Воскресенье 27.12.2026\n\n⭐ Старший\n• Анна\n\n👥 В смене\n• Мария\n• Ольга';
+const sound='🎚 Проверка звука\nВоскресенье 27.12.2026, 09:00\n• Сергей';
+const dispatches=[
+ {service:'Звук',day:23,plan:'Отправить 23.12 в 19:05',expiry:'Удалить 24.12 в 19:05 · срок 24 ч',text:sound,channels:[
+   ['Telegram',0,['19:05:00 В очереди']]]},
+ {service:'Кухня',day:23,plan:'Отправить 23.12 в 18:00',expiry:'Удалить 23.12 в 19:00 · срок 1 ч',text:kitchen,channels:[
+   ['Telegram',2,['18:00:00 В очереди','18:00:01 Отправлено','19:00:01 Удалено']],
+   ['MAX',6,['18:00:00 В очереди','18:00:02 Отправлено','19:00:02 Удаление · ошибка сети','19:01:02 Повтор 1 · ошибка сети','19:03:02 Повтор 2 · лимит запросов','19:07:02 Следующая попытка']]]},
+ {service:'Трансляция',day:23,plan:'Вручную 23.12 в 16:40',expiry:'Удалить 23.12 в 17:40 · срок 1 ч',text:'📹 Трансляция · 27.12.2026\n\n💻 Компьютер\n• Елена',channels:[
+   ['MAX',3,['16:40:00 В очереди','16:40:01 Отправлено','17:40:02 Отказ в доступе · проверьте права бота']]]},
+ {service:'Звук',day:23,plan:'Вручную 23.12 в 10:00',expiry:'Удалить 23.12 в 11:00 · срок 1 ч',text:sound,channels:[
+   ['Telegram',2,['10:00:00 В очереди','10:00:01 Отправлено','11:00:02 Временная ошибка','11:01:02 Удалено']],
+   ['MAX',4,['10:00:01 В очереди','10:00:02 Отправлено','11:00:03 Сообщение не найдено']]]},
+ {service:'Кухня',day:21,plan:'Отправить 21.12 в 12:00',expiry:'Без удаления',text:kitchen,channels:[
+   ['Telegram',5,['12:00:00 В очереди','12:00:01 Отправлено']]]},
+ {service:'Кухня',day:20,plan:'Отправить 20.12 в 10:00',expiry:'Удалить 20.12 в 16:00 · срок 6 ч',text:kitchen,channels:[
+   ['MAX',2,['10:00:00 В очереди','10:00:01 Отправлено','16:00:02 Удалено']]]}
+];
+const el=id=>document.getElementById(id);
+labels.forEach((v,i)=>el('state').add(new Option(v,i)));
+function card({message,channels}){
+ const {service,plan,expiry,text}=message;
+ const statuses=message.channels.map(c=>c[1]);
+ const title=statuses.every(k=>k===0)?'Предпросмотр':statuses.every(k=>k===2||k===4)?'Сохранённая копия':'Сообщение';
+ const subject=service==='Звук'?'Проверка звука':'Напоминание';
+ return `<article><strong>${service} · ${subject} на 27.12</strong>
+  <div class="meta">${plan}<br>${expiry}</div>
+  <details class="message"><summary>${title}</summary><div class="body">${text}</div></details>
+  ${channels.map(([c,k,h])=>`<details class="delivery" ${k===6?'open':''}>
+    <summary>${c}<span class="tag s${k}">${labels[k]}</span></summary>
+    <ol>${h.map(v=>'<li><time>'+v.slice(0,8)+'</time>'+v.slice(9)+'</li>').join('')}</ol>
+  </details>`).join('')}</article>`;
+}
+function render(){
+ const groups=dispatches.filter(m=>(!el('service').value||el('service').value===m.service)&&23-m.day<Number(el('period').value))
+   .map(message=>({message,channels:message.channels.filter(([c])=>!el('channel').value||el('channel').value===c)})).filter(g=>g.channels.length);
+ const all=groups.flatMap(g=>g.channels);
+ const shown=groups.filter(g=>g.channels.some(r=>!el('state').value||r[1]===Number(el('state').value)));
+ el('stats').innerHTML=['В очереди','Отправлены','Удалены ботом','Ошибки'].map((v,i)=>'<div><span>'+v+'</span><b>'+all.filter(([,k])=>[k===0,k!==0,k===2,k===3||k===6][i]).length+'</b></div>').join('');
+ el('count').textContent='Напоминания · '+shown.length+' из '+groups.length;
+ el('rows').innerHTML=shown.map(card).join('')||'<article>Нет сообщений с такими параметрами.</article>';
+}
+document.querySelectorAll('select').forEach(e=>e.onchange=render);
+el('reset').onclick=()=>{document.querySelectorAll('select').forEach(e=>e.selectedIndex=0);el('period').value=7;render()};
+render();
+</script>
+</html>
