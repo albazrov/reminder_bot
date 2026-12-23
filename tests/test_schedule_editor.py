@@ -1,0 +1,470 @@
+import json
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from bot import schedule_plan
+from bot.schedule_editor import EditorConflict, execute
+from bot.service_registry import MaxSchedulePublication, ServiceRegistry, StaleDraftRefresh
+from bot.services import task_day_key
+
+MONTH = "2027-01"
+ONE, TWO = "2027-01-03", "2027-01-10"
+ROLE, OTHER = "звук", "сборка"
+ADMIN = 1001
+
+
+class ScheduleEditorTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.r = ServiceRegistry(Path(temp.name) / "registry.sqlite3")
+        self.r.initialize(ADMIN, -10001)
+        self.r.set_group_chat(ADMIN, "sound", -10002, enabled=True)
+        for i, name in enumerate("ABCD", 111):
+            self.r.bind_service_member(ADMIN, "sound", name, i, tasks=[ROLE, OTHER] if name != "D" else [OTHER])
+        self.slots = {ONE: {ROLE: ["A"], OTHER: ["D"]}, TWO: {ROLE: ["B"], OTHER: ["D"]}}
+        self.draft()
+
+    def draft(self, *, run_id=None, days=None, tasks=None):
+        self.r.save_schedule_draft(
+            "sound", MONTH, run_id=run_id, dates=list(self.slots), tasks=tasks or schedule_plan.plan_tasks(self.r, "sound"),
+            slots=self.slots, last_served={}, days=days,
+        )
+
+    def stored(self):
+        return self.r.get_schedule_plan("sound", MONTH)
+
+    def call(self, action="load", state=None, *, actor=ADMIN, **args):
+        return execute(self.r, actor, "sound", MONTH, {
+            "action": action, "version": state["version"] if state else None, **args,
+        })
+
+    def publish(self):
+        return self.r.approve_schedule_plan(
+            ADMIN, "sound", MONTH, self.slots, chat_id=-10002, message_id=12, message_ids=[12, 13],
+        )
+
+    @staticmethod
+    def replace(name="C"):
+        return {"op": "replace", "day": ONE, "task": ROLE, "person": "A", "new_person": name}
+
+    def test_load_empty_no_writes_or_data_from_other_services(self):
+        self.r.on_change = Mock()
+        result = execute(self.r, ADMIN, "sound", "2027-02", {"action": "load"})
+        self.assertEqual((result["status"], result["people"], result["slots"]), ("empty", [], {}))
+        self.assertIsNone(self.r.get_schedule_plan("sound", "2027-02"))
+        self.r.add_service_admin(ADMIN, "kitchen", 888)
+        self.r.on_change.reset_mock()
+        with self.assertRaises(PermissionError):
+            self.call(actor=888)
+        with self.assertRaises(PermissionError):
+            self.call(actor=True)
+        self.r.on_change.assert_not_called()
+
+    def test_preview_undo_save_and_audit_only_selected_assignment(self):
+        self.r.on_change = Mock()
+        load = self.call()
+        self.assertEqual(load["source"], "auto")
+        self.assertEqual(load["status"], "draft")
+        result = self.call("preview", load, operations=[self.replace()])
+        self.assertEqual(result["slots"][ONE], {ROLE: ["C"], OTHER: ["D"]})
+        self.assertEqual(result["version"], load["version"])
+        self.assertEqual(self.call("preview", result, operations=[])["slots"], self.slots)
+        self.r.on_change.assert_not_called()
+        saved = self.call("save", result, operations=[self.replace()])
+        self.r.on_change.assert_called_once_with()
+        self.assertEqual(saved["version"], self.call()["version"])
+        self.assertIsNone(self.stored()["approved"])
+        self.assertEqual(self.stored()["slots"], result["slots"])
+        with self.r._connection() as db:
+            row = db.execute("SELECT * FROM configuration_audit WHERE action='schedule_editor_save'").fetchone()
+        self.assertEqual((row["actor_id"], row["service_id"]), (ADMIN, "sound"))
+        details = json.loads(row["details_json"])
+        self.assertEqual(details["changes"], [{"day": ONE, "task": ROLE, "before": ["A"], "after": ["C"]}])
+        self.assertEqual((details["month"], details["source"]), (MONTH, "web"))
+
+    def test_swap_is_atomic_and_does_not_transfer_another_role_or_one_off_day(self):
+        key = task_day_key("A", ROLE)
+        self.draft(days={ONE: {key: -2, "D": -1}})
+        swap = {"op": "swap", "day": ONE, "task": ROLE, "person": "A", "other_day": TWO, "other_person": "B"}
+        load = self.call()
+        self.assertEqual(load["days"][ONE][ROLE], "01.01")
+        for bad in ({"other_day": ONE}, {"other_person": "C"}, {"task": OTHER}, {"other_day": "2027-02-14"}):
+            with self.assertRaises(ValueError):
+                self.call("save", load, operations=[{**swap, **bad}])
+        self.assertEqual(self.stored()["slots"], self.slots)
+        result = self.call("save", load, operations=[swap])
+        self.assertEqual(result["slots"], {ONE: {ROLE: ["B"], OTHER: ["D"]}, TWO: {ROLE: ["A"], OTHER: ["D"]}})
+        self.assertEqual(self.stored()["days"], {ONE: {"D": -1}})
+
+    def test_minimum_limit_and_approval_require_exact_confirmation(self):
+        load = self.call()
+        add = {"op": "add", "day": ONE, "task": ROLE, "new_person": "C"}
+        remove = {"op": "remove", "day": TWO, "task": ROLE, "person": "B"}
+        for bad in (add, dict(add, over_limit=1), self.replace("D"), self.replace("A")):
+            with self.assertRaises(ValueError):
+                self.call("save", load, operations=[bad])
+        operations = [dict(add, over_limit=True), remove]
+        preview = self.call("preview", load, operations=operations)
+        self.assertEqual({issue["day"] for issue in preview["issues"]}, {ONE, TWO})
+        for warnings in ([], ["OK"], preview["warnings"][:-1]):
+            with self.assertRaisesRegex(ValueError, "предупреждения"):
+                self.call("approve", load, operations=operations, acknowledged_warnings=warnings)
+        self.assertEqual(self.stored()["slots"], self.slots)
+        approved = self.call("approve", load, operations=operations, acknowledged_warnings=preview["warnings"])
+        self.assertEqual(approved["approved"], preview["slots"])
+        self.assertEqual(self.stored()["tasks"][0]["max"], 1)
+
+    def test_allow_saving_blocked_draft_but_approval_rechecks_both_dates(self):
+        self.slots[ONE][OTHER] = ["B"]
+        self.draft()
+        swap = {"op": "swap", "day": ONE, "task": ROLE, "person": "A", "other_day": TWO, "other_person": "B"}
+        saved = self.call("save", self.call(), operations=[swap])
+        self.assertTrue(saved["errors"])
+        self.assertEqual(saved["issues"][0]["day"], ONE)
+        with self.assertRaisesRegex(ValueError, "занят"):
+            self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertIsNone(self.stored()["approved"])
+
+    def test_revoke_and_competing_writers(self):
+        self.r.add_service_admin(ADMIN, "sound", 888)
+        load = self.call(actor=888)
+        self.r.remove_service_admin(ADMIN, "sound", 888)
+        with self.assertRaises(PermissionError):
+            self.call("save", load, actor=888, operations=[self.replace()])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writes = [pool.submit(self.call, "save", load, operations=[self.replace(name)]) for name in ("B", "C")]
+        self.assertCountEqual([type(future.exception()) for future in writes], [type(None), EditorConflict])
+
+    def test_poll_answers_use_actual_day_and_change_invalidates_version(self):
+        self.r.set_service_member_day(ADMIN, "sound", "A", -1)
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO], poll_id="poll")
+        self.r.record_readiness_answer("poll", 111, "", "A", [ONE])
+        self.r.close_readiness_run(run["id"])
+        self.draft(run_id=run["id"])
+        load = self.call()
+        self.assertEqual(load["source"], "poll")
+        self.assertEqual(load["days"][ONE][ROLE], "02.01")
+        self.assertEqual(next(p for p in self.call()["people"] if p["name"] == "A")["answers"][ONE], "Может")
+        old = self.call()
+        self.r.set_service_member_day(ADMIN, "sound", "A", 0)
+        with self.assertRaises(EditorConflict):
+            self.call("approve", old, acknowledged_warnings=old["warnings"])
+
+    def test_create_from_effective_replacements_then_approval_preserves_post_and_no_delivery(self):
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(ADMIN, "sound"), -901, "Команда")
+        initial = self.publish()
+        load = self.call()
+        self.r.set_replacement("sound", ONE, ROLE, "A", "C", 113, "", "admin", ADMIN)
+        with self.assertRaises(EditorConflict):
+            self.call("create", load)
+        approved = self.call()
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["slots"][ONE][ROLE], ["C"])
+        self.assertEqual(approved["publication"]["telegram"], "Действующая версия")
+        with self.assertRaisesRegex(ValueError, "создайте"):
+            self.call("save", approved, operations=[self.replace()])
+        draft = self.call("create", approved)
+        self.assertEqual(draft["slots"], approved["slots"])
+        self.assertEqual(self.stored()["approved"], self.slots)
+        self.assertEqual(draft["changes"], [])
+        before = self.r.pending_max_messages()
+        with patch.object(self.r, "_record_max_schedule", side_effect=AssertionError):
+            result = self.call("approve", draft)
+        self.assertEqual(self.r.pending_max_messages(), before)
+        self.assertEqual(result["status"], "approved")
+        self.assertEqual(result["publication"]["telegram"], "Предыдущая версия")
+        current = self.stored()
+        self.assertEqual(current["message_ids"], [12, 13])
+        self.assertEqual(current["telegram_approved_at"], initial["approved_at"])
+        self.assertEqual(current["baseline"]["last_telegram"]["slots"], self.slots)
+        self.assertEqual(current["approved"][ONE][ROLE], ["C"])
+        self.assertEqual(result["version"], self.call()["version"])
+        with self.assertRaises(EditorConflict):
+            self.call("approve", draft)
+
+    def test_transfer_one_day_and_month_require_per_task_choices(self):
+        self.publish()
+        draft = self.call("create", self.call())
+        self.call("save", draft, operations=[self.replace("B")])
+        for day, old in ((ONE, "A"), (TWO, "B")):
+            self.r.set_replacement("sound", day, ROLE, old, "C", 113, "", "admin", ADMIN)
+        load = self.call()
+        self.assertEqual(len(load["transfers"]), 2)
+        conflict, plain = load["transfers"]
+        self.assertTrue(conflict["conflict"])
+        self.assertFalse(plain["conflict"])
+        self.assertEqual(conflict["original"], ["A"])
+        with self.assertRaisesRegex(ValueError, "расхождения"):
+            self.call("save", load, operations=[{"op": "transfer"}])
+        one = self.call("preview", load, operations=[{"op": "transfer", "day": TWO}])
+        self.assertEqual(one["slots"][ONE][ROLE], ["B"])
+        self.assertEqual(one["slots"][TWO][ROLE], ["C"])
+        for choice, name in (("keep", "B"), ("replace", "C")):
+            op = {"op": "transfer", "choices": {conflict["id"]: choice}}
+            result = self.call("preview", load, operations=[op])
+            self.assertEqual(result["slots"][ONE][ROLE], [name])
+            self.assertEqual(result["slots"][TWO][ROLE], ["C"])
+            self.assertEqual(result["slots"][ONE][OTHER], ["D"])
+
+    def test_template_is_per_service_and_does_not_save_preview(self):
+        stored = self.stored()
+        load = self.call()
+        with self.assertRaises(ValueError):
+            self.call("template", load, template="{unknown}")
+        result = self.call("template", load, template="  Привет {month}  ", operations=[self.replace()])
+        self.assertEqual(result["template"], "Привет {month}")
+        self.assertEqual(result["slots"][ONE][ROLE], ["C"])
+        self.assertEqual(result["version"], self.call()["version"])
+        self.assertEqual(self.stored(), stored)
+        with self.assertRaises(EditorConflict):
+            self.call("save", load, operations=[self.replace()])
+        self.r.set_readiness_settings(ADMIN, "sound", month_min=1)
+        self.assertEqual(self.r.get_readiness_settings("sound")["plan_common_template"], "Привет {month}")
+        self.assertEqual(self.r.get_readiness_settings("kitchen")["plan_common_template"], "")
+
+    def test_peer_approval_invalidates_confirmation_and_new_warning_must_be_acknowledged(self):
+        self.r.set_service_enabled(ADMIN, "kitchen", True)
+        self.r.bind_service_member(ADMIN, "kitchen", "Peer", 222, tasks=["старший"])
+        self.r.set_member_together(ADMIN, "sound", "A", "kitchen", "Peer")
+        old = self.call()
+        slots = {TWO: {"старший": ["Peer"]}}
+        self.r.save_schedule_draft("kitchen", MONTH, run_id=None, dates=[TWO], tasks=[{"name": "старший"}],
+                                   slots=slots, last_served={})
+        self.r.approve_schedule_plan(ADMIN, "kitchen", MONTH, slots, chat_id=None, message_id=None)
+        with self.assertRaises(EditorConflict):
+            self.call("approve", old, acknowledged_warnings=old["warnings"])
+        fresh = self.call()
+        self.assertTrue(any("Peer" in text for text in fresh["warnings"]))
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", fresh)
+        self.call("approve", fresh, acknowledged_warnings=fresh["warnings"])
+
+    def test_registry_checks_replacement_revision_and_late_max_receipt_uses_queued_version(self):
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(ADMIN, "sound"), -901, "Команда")
+        approved = self.publish()
+        version = self.r.schedule_replacement_version("sound")
+        self.r.set_replacement("sound", ONE, ROLE, "A", "C", 113, "", "admin", ADMIN)
+        with self.assertRaises(StaleDraftRefresh):
+            self.r.approve_schedule_without_publication(
+                ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
+                expected_replacements=version,
+            )
+        with self.r._connection() as db:
+            message = self.r._record_max_schedule(
+                db, "sound", MONTH, MaxSchedulePublication(-901, "v1", None, {}, parts=["one", "two"]),
+            )
+        self.assertEqual(self.call()["publication"]["max"], "В очереди")
+        self.r.advance_max_message(message)
+        self.assertIsNone(self.stored()["max_approved_at"])
+        draft = self.call("create", self.call())
+        self.call("approve", draft)
+        self.r.advance_max_message(message)
+        self.assertEqual(self.stored()["max_approved_at"], approved["approved_at"])
+        self.assertEqual(self.call()["publication"]["max"], "Предыдущая версия")
+
+    def test_change_only_personal_day_displays_original_and_proposed_dates(self):
+        self.publish()
+        self.r.set_schedule_day(ADMIN, "sound", MONTH, ONE, "A", -1, task=ROLE)
+        result = self.call()
+        self.assertEqual(result["approved_days"][ONE][ROLE], "03.01")
+        self.assertEqual(result["changes"], [{
+            "day": ONE, "task": ROLE, "before": ["A"], "after": ["A"],
+            "before_period": "03.01", "after_period": "02.01",
+        }])
+        approved = self.call("approve", result)
+        self.assertEqual(approved["changes"], [])
+        self.assertEqual(approved["approved_days"][ONE][ROLE], "02.01")
+        self.r.set_service_member_day(ADMIN, "sound", "B", 2)
+        changed = self.call()
+        self.assertEqual(changed["approved_days"][TWO][ROLE], "10.01")
+        self.assertEqual(changed["days"][TWO][ROLE], "12.01")
+
+    def test_disabled_and_archived_services_are_closed_before_writes(self):
+        load = self.call()
+        self.r.set_service_enabled(ADMIN, "sound", False)
+        with self.assertRaises(PermissionError):
+            self.call("save", load, operations=[self.replace()])
+        self.r.set_service_enabled(ADMIN, "sound", True)
+        with self.r._connection() as db:
+            db.execute("UPDATE services SET archived=1 WHERE id='sound'")
+        with self.assertRaises((ValueError, PermissionError)):
+            self.call("approve", load)
+        self.assertIsNone(self.stored()["approved"])
+
+    def test_telegram_cannot_bypass_web_errors_warnings_or_roster_version(self):
+        self.slots[ONE][OTHER] = ["C"]
+        self.draft()
+        blocked = self.call("save", self.call(), operations=[self.replace()])
+
+        def telegram(state, **kwargs):
+            return self.r.approve_schedule_without_publication(
+                ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
+                expected_editor_version=state["version"], **kwargs,
+            )
+        with self.assertRaisesRegex(ValueError, "занят"):
+            telegram(blocked, editor_warnings=blocked["warnings"])
+        cleared = self.call("save", blocked, operations=[dict(op="remove", day=ONE, task=ROLE, person="C")])
+        self.assertTrue(cleared["warnings"])
+        with self.assertRaises(StaleDraftRefresh):
+            telegram(cleared)
+        self.r.bind_service_member(ADMIN, "sound", "E", 222, tasks=[ROLE])
+        with self.assertRaises(StaleDraftRefresh):
+            telegram(cleared, editor_warnings=cleared["warnings"])
+        self.assertIsNone(self.stored()["approved"])
+        fresh = self.call()
+        self.assertIsNotNone(telegram(fresh, editor_warnings=fresh["warnings"])["approved"])
+
+    def test_strict_role_cannot_be_overfilled_and_required_link_may_only_be_saved_as_draft(self):
+        self.r.add_service_task(ADMIN, "sound", "Дежурный")
+        for i, name in enumerate("AC"):
+            self.r.set_responsible_contact(ADMIN, "sound", "Дежурный", name, 111 + 2 * i)
+        self.r.set_task_dependency(ADMIN, "sound", "Дежурный", [ROLE, OTHER], mode="required")
+        self.slots[ONE]["Дежурный"] = ["A"]
+        self.slots[TWO]["Дежурный"] = []
+        self.draft()
+        load = self.call()
+        self.assertTrue(next(t["strict_max"] for t in load["tasks"] if t["name"] == "Дежурный"))
+        with self.assertRaisesRegex(ValueError, "ровно один"):
+            self.call("save", load, operations=[{
+                "op": "add", "day": ONE, "task": "Дежурный", "new_person": "C", "over_limit": True,
+            }])
+        saved = self.call("save", load, operations=[dict(self.replace(), task="Дежурный")])
+        self.assertTrue(any("не входит" in text for text in saved["errors"]))
+        with self.assertRaisesRegex(ValueError, "не входит"):
+            self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+
+    def test_reverse_poll_overlapping_windows_respects_explicit_exclusion(self):
+        options = [
+            {"date": ONE, "task": ROLE, "weeks": [ONE], "window": [0, 6]},
+            {"date": TWO, "task": ROLE, "weeks": [TWO], "window": [-1, 0]},
+        ]
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO],
+                                          options=options, reverse_poll=True, poll_id="reverse")
+        self.draft(run_id=run["id"], days={TWO: {task_day_key("B", ROLE): -1}})
+        from bot.readiness import option_key
+        self.r.record_readiness_answer("reverse", 112, "", "B", [option_key(ONE, ROLE)])
+        self.r.close_readiness_run(run["id"])
+        result = self.call()
+        self.assertTrue(any(item["day"] == TWO and item["task"] == ROLE and "не может" in item["text"]
+                            for item in result["issues"]))
+
+    def test_excel_preserves_legacy_baseline_and_actual_source(self):
+        self.publish()
+        original = self.stored()
+        for key in ("B", "C"):
+            slots = {**self.slots, ONE: {ROLE: [key], OTHER: ["D"]}}
+            self.r.import_excel_plan(ADMIN, "sound", MONTH, dates=list(slots), tasks=original["tasks"],
+                                     slots=slots, days={})
+            self.assertEqual(self.stored()["baseline"]["last_telegram"]["slots"], self.slots)
+            self.assertEqual(self.call()["source"], "excel")
+            self.assertEqual(self.call()["status"], "approved")
+
+    def test_new_poll_hides_old_autoplan_and_stale_poll_draft_but_excel_precedes_poll(self):
+        self.publish()
+        prior = self.call()
+        self.r.cancel_schedule_approval("sound", MONTH)
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO], poll_id="new")
+        for state in (prior, self.call()):
+            with self.assertRaises(EditorConflict):
+                self.call("approve", state)
+        self.assertEqual(self.call()["status"], "empty")
+        self.assertIsNone(self.stored()["approved"])
+        self.draft(run_id=run["id"])
+        self.assertEqual(self.call()["status"], "empty")
+        slots, tasks = self.slots, self.stored()["tasks"]
+        self.r.import_excel_plan(ADMIN, "sound", MONTH, dates=list(slots), tasks=tasks, slots=slots, days={})
+        load = self.call()
+        self.assertEqual((load["status"], load["source"]), ("approved", "excel"))
+        created = self.call("create", load)
+        self.r.record_readiness_answer("new", 111, "", "A", [ONE])
+        with self.assertRaises(EditorConflict):
+            self.call("save", created, operations=[self.replace()])
+        self.r.close_readiness_run(run["id"])
+        self.draft(run_id=run["id"])
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET run_id=NULL WHERE service_id='sound'")
+        self.assertEqual(self.call()["status"], "empty")
+        with self.assertRaises(StaleDraftRefresh):
+            self.r.approve_schedule_without_publication(
+                ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
+            )
+
+    def test_load_and_monthly_limit_count_actual_days_not_sunday_blocks(self):
+        self.r.set_service_member_week_tasks(ADMIN, "sound", "A", [ROLE, OTHER])
+        self.r.set_service_member_limit(ADMIN, "sound", "A", (0, 1))
+        self.slots[ONE][OTHER] = ["A"]
+        self.draft()
+        before = self.call()
+        self.assertEqual(next(card["load"] for card in before["people"] if card["name"] == "A"), 1)
+        self.r.set_schedule_day(ADMIN, "sound", MONTH, ONE, "A", -1, task=OTHER)
+        after = self.call()
+        self.assertEqual(next(card["load"] for card in after["people"] if card["name"] == "A"), 2)
+        self.assertTrue(any("«A»" in text and "лимита" in text for text in after["warnings"]))
+
+    def test_legacy_max_delivery_and_identical_payload_republication(self):
+        self.r.redeem_max_link_code(self.r.issue_max_link_code(ADMIN, "sound"), -901, "Команда")
+        initial = self.publish()
+        with self.r._connection() as db:
+            signature, assignments, _ = self.r._max_replacement_snapshot(db, "sound", MONTH)
+            message = self.r._record_max_schedule(
+                db, "sound", MONTH, MaxSchedulePublication(-901, signature, None, assignments, parts=["part"]),
+            )
+        self.r.advance_max_message(message)
+        with self.r._connection() as db:
+            db.execute("UPDATE max_messages SET schedule_approved_at=NULL WHERE id=?", (message,))
+            db.execute("UPDATE schedule_plans SET max_approved_at=NULL WHERE service_id='sound'")
+        self.assertEqual(self.call()["publication"]["max"], "Действующая версия")
+        new = self.call("approve", self.call("create", self.call()))
+        self.assertEqual(new["status"], "approved")
+        with self.r._connection() as db:
+            self.r._record_max_schedule(
+                db, "sound", MONTH, MaxSchedulePublication(-901, signature, signature, assignments),
+            )
+        self.assertNotEqual(self.stored()["approved_at"], initial["approved_at"])
+        self.assertEqual(self.stored()["max_approved_at"], self.stored()["approved_at"])
+        with self.r._connection() as db:
+            stamp = db.execute("SELECT schedule_approved_at FROM max_messages WHERE id=?", (message,)).fetchone()[0]
+        self.assertEqual(stamp, self.stored()["approved_at"])
+
+    def test_external_substitute_is_visible_but_cannot_be_silently_transferred(self):
+        self.publish()
+        self.r.set_replacement("sound", ONE, ROLE, "A", "Гость", None, "", "admin", ADMIN)
+        result = self.call()
+        self.assertEqual(result["slots"][ONE][ROLE], ["Гость"])
+        self.assertEqual(next(p["tasks"] for p in result["people"] if p["name"] == "Гость"), [])
+        with self.assertRaisesRegex(ValueError, "состав"):
+            self.call("create", result)
+        self.assertEqual(self.stored()["approved"], self.slots)
+
+    def test_returning_to_previous_max_chat_uses_that_chats_successful_version(self):
+        def bind(chat):
+            self.r.redeem_max_link_code(self.r.issue_max_link_code(ADMIN, "sound"), chat, "Команда")
+            pending = self.r.pending_max_link(ADMIN, "sound")
+            if pending:
+                self.r.confirm_max_link(ADMIN, "sound", pending["digest"][:12])
+            self.assertEqual(self.r.get_service("sound")["max_chat_id"], chat)
+
+        def deliver(chat, signature):
+            with self.r._connection() as db:
+                message = self.r._record_max_schedule(
+                    db, "sound", MONTH, MaxSchedulePublication(chat, signature, None, {}, parts=["part"]),
+                )
+            self.assertIsNotNone(message)
+            self.r.advance_max_message(message)
+
+        bind(-901)
+        self.publish()
+        deliver(-901, "old")
+        bind(-902)
+        draft = self.call("create", self.call())
+        self.call("approve", draft, operations=[self.replace()])
+        deliver(-902, "new")
+        self.assertEqual(self.call()["publication"]["max"], "Действующая версия")
+        bind(-901)
+        self.assertEqual(self.call()["publication"]["max"], "Предыдущая версия")
+        bind(-902)
+        self.assertEqual(self.call()["publication"]["max"], "Действующая версия")

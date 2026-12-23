@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl
 from aiogram.utils.web_app import check_webapp_signature
 from aiohttp import web
 
+from . import editor_bridge
 from .config import load_credentials, load_timezone, service_registry_path
 
 PAGE_SIZE = 30
@@ -28,8 +29,8 @@ STATES = {
 }
 
 
-def authorized(raw, token, admin_id):
-    if not raw or len(raw) > 8192:
+def telegram_actor(raw, token):
+    if not isinstance(raw, str) or not raw or len(raw) > 8192:
         return False
     try:
         pairs = parse_qsl(raw, strict_parsing=True, keep_blank_values=True, max_num_fields=40)
@@ -42,11 +43,17 @@ def authorized(raw, token, admin_id):
             return False
         age = time.time() - int(values["auth_date"])
         user = json.loads(values["user"])
-        return (-30 <= age <= MAX_AGE and isinstance(user, dict)
-                and type(user.get("id")) is int and user["id"] == admin_id and admin_id > 0
-                and not user.get("is_bot"))
+        if (-30 <= age <= MAX_AGE and isinstance(user, dict)
+                and type(user.get("id")) is int and 0 < user["id"] < 2**63
+                and not user.get("is_bot")):
+            return user["id"]
+        return False
     except (ValueError, KeyError, TypeError, RecursionError):
         return False
+
+
+def authorized(raw, token, admin_id):
+    return admin_id > 0 and telegram_actor(raw, token) == admin_id
 
 
 def report(path, query, tz):
@@ -229,16 +236,19 @@ async def security(request, handler):
 
 
 def create_app(path, token, admin_id, tz):
-    app = web.Application(middlewares=[security], client_max_size=1024)
+    app = web.Application(middlewares=[security], client_max_size=editor_bridge.LIMIT)
     slots = asyncio.Semaphore(3)
 
     assets = Path(__file__).with_name("report_assets")
 
     async def asset(request):
         name = request.match_info.get("name", "index.html")
+        if name == "editor":
+            name = "editor.html"
         return web.Response(body=(assets / name).read_bytes(),
                             content_type={"index.html": "text/html", "report.css": "text/css",
-                                          "report.js": "application/javascript"}[name], charset="utf-8")
+                                          "report.js": "application/javascript", "editor.html": "text/html",
+                                          "editor.js": "application/javascript", "editor.css": "text/css"}[name], charset="utf-8")
 
     async def data(request):
         if not authorized(request.headers.get("X-Telegram-Init-Data"), token, admin_id):
@@ -257,6 +267,11 @@ def create_app(path, token, admin_id, tz):
             raise web.HTTPServiceUnavailable() from None
         return web.json_response(result)
 
+    async def editor(request):
+        return await editor_bridge.forward(request, path, token, tz, slots)
+
+    app.router.add_post("/reports/editor-api", editor)
+    app.router.add_get(r"/reports/{name:editor(?:\.(?:js|css))?}", asset)
     app.router.add_get("/reports/", asset)
     app.router.add_get(r"/reports/{name:report\.(?:js|css)}", asset)
     app.router.add_post("/reports/api", data)

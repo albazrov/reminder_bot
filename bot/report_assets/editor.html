@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Редактор графика</title>
+  <link rel="stylesheet" href="editor.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="editor.js"></script>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <b id="path">Редактор графика</b>
+      <button id="refresh" hidden>Обновить</button>
+    </div>
+  </header>
+  <main>
+    <p id="loading" role="status">Загружаем график…</p>
+    <div id="workspace" hidden>
+      <div class="row top">
+        <div>
+          <div class="sub" id="service"></div>
+          <h1 id="month"></h1>
+          <span id="status" class="tag"></span>
+          <small id="source"></small>
+        </div>
+        <div class="actions">
+          <button id="undo">↶ Отменить шаг</button>
+          <button id="template">Общее сообщение</button>
+        </div>
+      </div>
+      <div id="publication"></div>
+      <div id="transfers"></div>
+      <div class="grid">
+        <div>
+          <nav id="dates" aria-label="Перейти к дате"></nav>
+          <div class="panel sheet" id="sheet"></div>
+        </div>
+        <aside>
+          <div id="dock"></div>
+          <section class="panel pad" id="changes"></section>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <footer hidden>
+    <div class="row">
+      <span id="info" role="status"></span>
+      <div class="actions" id="buttons"></div>
+    </div>
+  </footer>
+  <dialog id="drawer" aria-label="Редактировать назначение"></dialog>
+  <dialog id="modal" aria-labelledby="modal-heading"></dialog>
+</body>
+</html>

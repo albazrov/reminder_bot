@@ -2,8 +2,8 @@
 
 По сроку опроса бот распределяет отметившихся (`readiness.summarize`)
 с учётом прошлого месяца и сохраняет предложение в `schedule_plans`.
-Админ служения правит его («✏️ Изменить»), пересчитывает и утверждает:
-график публикуется в чат служения, админу — блок для переноса в Excel.
+Админ служения правит его («✏️ Изменить»), пересчитывает и утверждает.
+Для публикации в чат требуется отдельное подтверждение.
 
 Слоты графика: дата (ISO) → задача → ключи людей (`readiness_people`).
 """
@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections import Counter
 from functools import wraps
 from collections.abc import Callable, Iterator, Sequence
@@ -991,18 +992,12 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
     source_mode = plan_source_mode(plan)
     if plan["approved"] is None:
         status = "📝 Черновик — ещё не утверждён"
-    elif plan.get("moved") and not plan.get("republish") and (
-        plan["approved"] == plan["slots"]
-    ):
-        status = (
-            "📍 Сменился чат или тема служения — «✅ Утвердить изменения» "
-            "опубликует график там"
-        )
-    elif plan["dirty"]:
-        status = (
-            "✏️ Есть правки после утверждения — «✅ Утвердить» опубликует "
-            "обновление"
-        )
+    elif plan.get("draft_changed", plan["dirty"]):
+        status = "✏️ Есть правки после утверждения. Отправка в чат — отдельным шагом."
+    elif plan.get("moved"):
+        status = "📍 Сменился чат или тема служения. Для публикации нажмите «📤 Отправить»."
+    elif plan.get("publication_stale"):
+        status = "✅ График утверждён. В Telegram осталась предыдущая версия."
     else:
         status = f"✅ Утверждён {local_text(plan['approved_at'], tz)}"
     if status_override is not None:
@@ -1237,6 +1232,25 @@ def plan_changes(old: dict, new: dict, names: dict[str, str],
     return lines
 
 
+def validate_common_template(text: str) -> str:
+    if not isinstance(text, str) or len(text) > 800:
+        raise ValueError("Общее сообщение должно содержать не более 800 символов.")
+    text = text.replace("\r\n", "\n").strip()
+    if re.search(r"[{}]", re.sub(r"\{(?:service_name|month)\}", "", text)):
+        raise ValueError("Допустимы только поля {service_name} и {month}.")
+    if any(ord(ch) < 32 and ch not in "\n\t" or 0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        raise ValueError("В сообщении есть недопустимые символы.")
+    return text
+
+
+def common_message(service: dict, month: str, settings: dict | None) -> str:
+    template = validate_common_template((settings or {}).get("plan_common_template") or "")
+    if not template:
+        return ""
+    return render_template(template, service_name=service["name"],
+                           month=month_title(*map(int, month.split("-"))), clean_empty_people_line=False)
+
+
 def publication_title(service: dict, month: str, update: bool,
                       settings: dict | None = None) -> str:
     """Заголовок графика в чате служения: при первой публикации или при
@@ -1245,11 +1259,13 @@ def publication_title(service: dict, month: str, update: bool,
     template = (settings or {}).get(
         "plan_update_template" if update else "plan_title_template"
     ) or (DEFAULT_PLAN_UPDATE_TITLE if update else DEFAULT_PLAN_TITLE)
-    return render_template(
+    heading = render_template(
         template,
         service_name=service["name"],
         month=month_title(year, month_number),
     )
+    common = common_message(service, month, settings)
+    return heading + ("\n\n" + common if common else "")
 
 
 def published_baseline(plan: dict) -> dict:
@@ -1453,6 +1469,22 @@ def update_notice(service: dict, plan: dict, people: list[dict],
     return "\n".join(
         [publication_title(service, plan["month"], True, settings), ""]
         + changes
+    )
+
+
+def approved_update_notice(registry, service, plan, *, replacement_text=None):
+    """Compare the approved month to the last Telegram post, ignoring newer drafts."""
+    previous = (plan.get("baseline") or {}).get("last_telegram")
+    if not previous or not publication_in_current_chat(service, plan):
+        return None
+    snapshot = visible_schedule(registry, {
+        **plan, "slots": plan["approved"], "days": plan.get("approved_days") or {},
+        "dates": sorted(plan["approved"]), "tasks": plan.get("approved_tasks") or plan["tasks"],
+        "approved": previous["slots"], "approved_days": previous["days"], "republish": False,
+    })
+    return update_notice(
+        service, snapshot, registry.readiness_people(service["id"]),
+        registry.get_readiness_settings(service["id"]), replacement_text=replacement_text,
     )
 
 
@@ -2295,8 +2327,10 @@ def month_overview(
         status = "📝 Не утверждён.\nНапоминания по этому графику не отправляются."
     else:
         status = "✅ Утверждённый график с актуальными заменами."
-        if selected["dirty"]:
-            status += "\nЕсть неутверждённые правки; ниже действует прежний график."
+        if selected.get("draft_changed", selected["dirty"]):
+            status += "\nЕсть неутверждённые правки. Ниже действует прежний график."
+        if selected.get("publication_stale"):
+            status += "\nВ Telegram осталась предыдущая версия."
         if selected.get("approval_warnings"):
             status += "\n\n⚠️ При утверждении приняты предупреждения:\n" + "\n".join(
                 selected["approval_warnings"]
@@ -3012,6 +3046,9 @@ def max_publication_payload(
     published = previous is not None
     baseline = previous["assignments"] if published else None
     title = max_publication_title(service, month, published or updated)
+    common = common_message(service, month, settings)
+    if common:
+        title += "\n\n" + common
     names = registry.service_display_names(service_id)
     if text is None:
         text = max_assignment_body(service_id, assignments, names)
@@ -3108,6 +3145,9 @@ def _max_publication(
         registry, display_plan, people, draft=not use_approved,
         previous_signature=previous_signature,
     )
+    common = common_message(service, month, settings)
+    if common:
+        signature += ":common:" + hashlib.sha256(common.encode()).hexdigest()
     image_part = 0
     if "png" in modes:
         signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
@@ -3123,6 +3163,11 @@ def _max_publication(
                 if use_approved else
                 publication_text(preview_service, display_plan, people, window_of(registry, service_id), settings)
             )
+            # MAX adds the common paragraph itself, even with multiline headings.
+            if common:
+                heading = publication_title(preview_service, month, False, settings)
+                if preview.startswith(heading + "\n"):
+                    preview = heading.removesuffix("\n\n" + common) + preview[len(heading):]
             text = preview.partition("\n")[2]
         elif use_approved:
             text = max_approved_range_text(registry, display_plan, people)
@@ -3310,6 +3355,7 @@ async def publish(
     expected_text: str | None = None,
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
+    expected_notice: str | None = None,
     mode: str | None = None,
     expected_together: dict | None = None,
 ) -> dict:
@@ -3404,6 +3450,10 @@ async def publish(
         )
     if expected_text is not None and text != expected_text:
         raise ValueError("График изменился. Откройте предпросмотр заново.")
+    if approved_only and expected_notice is not None and (
+        not show_changes or expected_notice != approved_update_notice(registry, service, plan)
+    ):
+        raise ValueError("Уведомление изменилось. Откройте предпросмотр заново.")
     old_signature = signature = None
     if max_chat_id:
         if plan["approved"] is not None:
@@ -3517,6 +3567,8 @@ async def publish(
         # Compare the schedule body and image actually selected for publication.
         body = text.partition("\n")[2] if "text" in modes else ""
         image_digest = hashlib.sha256(png_data).hexdigest() if "png" in modes else ""
+        if "png" in modes and "text" not in modes:
+            body = common_message(service, plan["month"], settings)
         telegram_signature = hashlib.sha256(json.dumps(
             [signature, modes, body, image_digest], ensure_ascii=False,
         ).encode()).hexdigest()
@@ -3641,6 +3693,11 @@ async def publish(
             **(baseline or plan["baseline"]), "days_changed": True,
         }
 
+    if approved_only and telegram_sent:
+        baseline = {**published_baseline(plan), "last_telegram": {
+            "slots": plan["approved"], "days": plan.get("approved_days") or {},
+        }}
+
     def committed_publication():
         # A save may commit and then fail in postcommit code. Never treat its
         # known approved Telegram IDs as rejected publication fragments.
@@ -3758,13 +3815,16 @@ async def publish(
                 logger.warning("Не удалось прочитать очередь открепления прежних графиков", exc_info=True)
 
     unsent_notice = None
-    if (telegram_sent and not approved_only and show_changes
+    if (telegram_sent and show_changes
             and (len(edited_modes) == len(modes)
                  or (expected_together is not None and old_publications))):
-        notice = update_notice(
-            service, display_plan, people, settings,
-            replacement_text=text if "text" in modes and "text" not in edited_modes else None,
-        )
+        replacement_text = text if "text" in modes and "text" not in edited_modes else None
+        if approved_only:
+            notice = expected_notice
+        else:
+            notice = update_notice(
+                service, display_plan, people, settings, replacement_text=replacement_text,
+            )
         if notice:
             try:
                 await send_to_service_group(

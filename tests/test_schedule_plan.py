@@ -1762,6 +1762,72 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertNotEqual(schedule_plan.plan_events(november, self.people()), [])
         self.bot.unpin_chat_message.assert_not_awaited()
 
+    def test_common_template_once_in_both_channels_after_multiline_heading(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            code = self.registry.issue_max_link_code(1001, "sound")
+            self.registry.redeem_max_link_code(code, -9001, "Команда")
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.registry.set_readiness_settings(
+                1001, "sound", plan_title_template="График {service_name}\nВажное",
+                plan_common_template="Сверьте даты за {month}",
+            )
+            plan = self.max_schedule_draft()
+            approved = self.registry.approve_schedule_without_publication(
+                1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(plan),
+            )
+            session.request.assert_not_called()
+            self.bot.send_message.reset_mock()
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), approved, 1001, LOG, 4096, approved_only=True,
+            )
+            for text in (session.request.call_args.kwargs["json"]["text"],
+                         self.bot.send_message.await_args.args[1]):
+                self.assertEqual(text.count("Сверьте даты за ноябрь 2026"), 1)
+                self.assertIn("Важное", text)
+                self.assertIn("Алексей", text)
+
+        asyncio.run(run())
+
+    def test_approval_is_silent_and_changes_compare_to_last_post(self):
+        def approve(plan):
+            return self.registry.approve_schedule_without_publication(
+                1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(plan),
+            )
+
+        def publish(plan, notice=None):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True, expected_notice=notice,
+            ))
+
+        self.registry.set_readiness_settings(1001, "sound", plan_common_template="Наш месяц {month}")
+        self.bot.send_message.reset_mock()
+        first = approve(self.max_schedule_draft())
+        self.bot.send_message.assert_not_awaited()
+        sent = publish(first)
+        self.assertIn("Наш месяц ноябрь 2026", self.bot.send_message.await_args.args[1])
+        self.bot.send_message.reset_mock()
+        slots = sent["slots"]
+        for day in ("2026-11-01", "2026-11-08"):
+            slots[day]["звук"] = ["Борис"]
+            current = approve(self.registry.set_schedule_slots(1001, "sound", "2026-11", slots))
+        self.bot.send_message.assert_not_awaited()
+        self.bot.edit_message_text.assert_not_awaited()
+        notice = schedule_plan.approved_update_notice(self.registry, self.service(), current)
+        for day in ("01.11", "08.11"):
+            self.assertIn(day, notice)
+        with self.assertRaisesRegex(ValueError, "Уведомление изменилось"):
+            publish(current, "старый текст")
+        self.bot.edit_message_text.assert_not_awaited()
+        published = publish(current, notice)
+        self.bot.send_message.assert_awaited_once()
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), published))
+
     def test_manual_publication_keeps_approval_and_updates_reimported_excel(self):
         from bot.ui import plain_text, render_screen_chunks
 

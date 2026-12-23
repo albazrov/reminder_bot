@@ -2292,12 +2292,14 @@ class ServiceScreensTest(unittest.TestCase):
                            if button.callback_data.startswith("xls:ok:"))
             imported = await self.press(confirm, response_id=904)
             self.assertEqual(rows(imported), [
-                ["Декабрь", "Январь"], ["Текстом", "✅ Картинкой"],
+                ["Декабрь", "Январь"], ["👁 Предпросмотр отправки"], ["Не отправлять"],
+                ["Текстом", "✅ Картинкой"],
                 ["У кого нет тг"], ["⬅️ Назад", "❓ Справка"],
             ])
             flows = [button.callback_data for button in self.buttons(imported)
                      if button.callback_data.startswith("spub:")]
-            self.assertEqual(flows, ["spub:text:sound:202701", "spub:png:sound:202701"])
+            self.assertTrue(flows[0].startswith("spub:review:sound:202701."))
+            self.assertEqual(flows[1:], ["spub:text:sound:202701", "spub:png:sound:202701"])
             help_data = self.buttons(imported)[-1].callback_data
             self.assertEqual(help_data, "xls:help:sound:202701")
             help_screen = await self.press(help_data, source_id=904, response_id=905)
@@ -2356,7 +2358,7 @@ class ServiceScreensTest(unittest.TestCase):
                 self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
             )
             imported = await import_month(910)
-            self.assertEqual(formats(imported), ["spub:text:sound:202611", "spub:png:sound:202611"])
+            self.assertEqual(formats(imported)[1:], ["spub:text:sound:202611", "spub:png:sound:202611"])
             help_screen = await self.press(self.buttons(imported)[-1].callback_data,
                                            source_id=910, response_id=911)
 

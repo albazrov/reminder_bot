@@ -1,0 +1,150 @@
+"""Private bridge from the read-only Mini App frontend to the running bot."""
+import asyncio
+import json
+import logging
+import os
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, web
+
+LIMIT = 128 * 1024
+logger = logging.getLogger(__name__)
+
+
+def socket_path(path):
+    return str(path.resolve(strict=True).with_suffix(".editor.sock"))
+
+
+def error(status, text):
+    return web.json_response({"error": text}, status=status)
+
+
+def parse_request(raw, token, tz):
+    from .report_server import telegram_actor
+
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError
+    actor = telegram_actor(obj.get("init_data"), token)
+    if not actor:
+        raise PermissionError
+    service, month, payload = obj.get("service"), obj.get("month"), obj.get("payload")
+    if not isinstance(service, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", service):
+        raise ValueError
+    if not isinstance(month, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+        raise ValueError
+    now = datetime.now(tz)
+    if not 0 <= (int(month[:4]) - now.year) * 12 + int(month[5:]) - now.month <= 2:
+        raise ValueError
+    if not isinstance(payload, dict) or not isinstance(payload.get("action"), str):
+        raise ValueError
+    return actor, service, month, payload
+
+
+async def checked_request(request, token, tz, handle):
+    if request.content_type != "application/json" or request.headers.get("Content-Encoding"):
+        raise web.HTTPUnsupportedMediaType()
+    raw = await request.read()
+    try:
+        args = parse_request(raw, token, tz)
+    except PermissionError:
+        return error(403, "Откройте редактор заново из Telegram.")
+    except (ValueError, RecursionError, OverflowError):
+        return error(400, "Проверьте служение, месяц и параметры запроса.")
+    return await handle(raw, args)
+
+
+async def forward(request, path, token, tz, slots):
+    async def proxy(raw, args):
+        try:
+            async with slots, ClientSession(
+                connector=UnixConnector(path=socket_path(path)), timeout=ClientTimeout(total=12),
+            ) as client:
+                async with client.post("http://localhost/editor", data=raw,
+                                       headers={"Content-Type": "application/json"}) as response:
+                    if response.content_type == "application/json":
+                        return web.Response(body=await response.read(), status=response.status,
+                                            content_type="application/json")
+        except (ClientError, OSError, asyncio.TimeoutError):
+            pass
+        return error(503, "Редактор временно недоступен. Обновите график перед повтором.")
+    return await checked_request(request, token, tz, proxy)
+
+
+@asynccontextmanager
+async def editor_bridge(registry, bot, token, tz, enabled):
+    if not enabled:
+        yield
+        return
+    from .schedule_editor import EditorConflict, execute
+    from .service_registry import ServiceRegistry
+    from .readiness import service_lock
+
+    loop = asyncio.get_running_loop()
+    callback = registry.on_change
+    # Backup and scheduler callbacks create tasks on the polling loop.
+    worker = ServiceRegistry(registry.path, on_change=(
+        (lambda: loop.call_soon_threadsafe(callback)) if callback else None
+    ))
+    username = (await bot.me()).username
+
+    async def run(raw, args):
+        actor, service, month, payload = args
+        try:
+            if payload["action"] in ("load", "preview"):
+                result = await asyncio.to_thread(execute, worker, actor, service, month, payload)
+            else:
+                # Only allocate per-service locks for real services and their admins.
+                def check_access():
+                    with worker._connection(notify=False) as db:
+                        worker._require_service_editor(db, actor, service)
+                        worker._require_service(db, service)
+
+                await asyncio.to_thread(check_access)
+                lock = service_lock(service)
+                if lock.locked():
+                    return error(409, "График обновляется. Повторите после завершения отправки.")
+                async with lock:
+                    task = asyncio.create_task(asyncio.to_thread(execute, worker, actor, service, month, payload))
+                    try:
+                        result = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        # Socket disconnects do not stop a running SQLite transaction.
+                        await asyncio.gather(task, return_exceptions=True)
+                        raise
+        except PermissionError:
+            return error(403, "Нет доступа к этому служению.")
+        except EditorConflict:
+            return error(409, "График изменился. Обновите данные и сравните правки.")
+        except ValueError as exc:
+            return error(400, str(exc))
+        except (KeyError, TypeError, IndexError, OverflowError):
+            return error(400, "Проверьте выбранные назначения.")
+        except Exception as exc:
+            logger.error("Ошибка редактора графика (%s)", type(exc).__name__)
+            return error(503, "Обновите график и проверьте, сохранились ли изменения.")
+        if result.get("has_approved"):
+            start = f"send_{month.replace('-', '')}_{service}"
+            if username and len(start) <= 64:
+                result["publish_url"] = f"https://t.me/{username}?start={start}"
+        return web.json_response(result)
+
+    async def endpoint(request):
+        return await checked_request(request, token, tz, run)
+
+    app = web.Application(client_max_size=LIMIT)
+    app.router.add_post("/editor", endpoint)
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
+    try:
+        await runner.setup()
+        path = socket_path(registry.path)
+        await web.UnixSite(runner, path).start()
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        logger.error("Сокет веб-редактора недоступен (%s)", type(exc).__name__)
+    try:
+        yield
+    finally:
+        await runner.cleanup()

@@ -1333,6 +1333,7 @@ class ServiceRegistry:
                 ("readiness_settings", "chat_reminder_template", "TEXT"),
                 ("readiness_settings", "question_template", "TEXT"),
                 ("readiness_settings", "plan_title_template", "TEXT"),
+                ("readiness_settings", "plan_common_template", "TEXT NOT NULL DEFAULT ''"),
                 ("readiness_settings", "plan_update_template", "TEXT"),
                 ("readiness_settings", "phrases_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("readiness_settings", "people_needed",
@@ -1404,6 +1405,10 @@ class ServiceRegistry:
                 ("max_group_reminder_parts", "layout_version", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "generation", "TEXT NOT NULL DEFAULT ''"),
                 ("max_messages", "telegram_signature", "TEXT"),
+                ("max_messages", "schedule_approved_at", "TEXT"),
+                ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
+                ("schedule_plans", "telegram_approved_at", "TEXT"),
+                ("schedule_plans", "max_approved_at", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
                 ("max_schedule_failures", "telegram_signature", "TEXT"),
                 ("pending_schedule_cleanup", "superseded", "INTEGER NOT NULL DEFAULT 0"),
@@ -1416,6 +1421,11 @@ class ServiceRegistry:
                     connection.execute(
                         f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"
                     )
+                    if column == "telegram_approved_at":
+                        connection.execute(
+                            "UPDATE schedule_plans SET telegram_approved_at=approved_at "
+                            "WHERE message_id IS NOT NULL AND publication_stale=0"
+                        )
                     if column == "max_legacy_warnings_json":
                         # Старый хеш не включал предупреждения. Запоминаем их только при миграции.
                         connection.execute(
@@ -3589,14 +3599,28 @@ class ServiceRegistry:
         if signature == publication.previous_signature:
             if publication.replacement is None:
                 # Явная повторная публикация возобновляет только последнюю версию.
-                connection.execute(
-                    "UPDATE max_messages SET rejected=0 WHERE rejected=1 "
-                    "AND (parts_json IS NOT NULL OR replacement_json IS NOT NULL) "
-                    "AND id=(SELECT MAX(id) FROM max_messages WHERE service_id=? AND chat_id=? AND event_key LIKE ?) "
+                row = connection.execute(
+                    "SELECT id, next_part, parts_json, replacement_json, rejected FROM max_messages "
+                    "WHERE service_id=? AND chat_id=? AND event_key LIKE ? "
                     "AND EXISTS (SELECT 1 FROM max_group_chats c JOIN max_schedule_publications p USING(service_id) "
-                    "WHERE c.service_id=? AND c.chat_id=? AND p.month=? AND p.signature=?)",
+                    "WHERE c.service_id=? AND c.chat_id=? AND p.month=? AND p.signature=?) "
+                    "ORDER BY id DESC LIMIT 1",
                     (service_id, chat_id, f"schedule:{month}:%", service_id, chat_id, month, signature),
-                )
+                ).fetchone()
+                pending = row and (row["parts_json"] is not None or row["replacement_json"] is not None)
+                delivered = row and not pending and row["next_part"] > 0 and not row["rejected"]
+                if pending or delivered:
+                    connection.execute(
+                        "UPDATE max_messages SET rejected=0, schedule_approved_at="
+                        "(SELECT approved_at FROM schedule_plans WHERE service_id=? AND month=?) WHERE id=?",
+                        (service_id, month, row["id"]),
+                    )
+                if delivered:
+                    # The exact same payload was delivered before reapproval.
+                    connection.execute(
+                        "UPDATE schedule_plans SET max_approved_at=approved_at WHERE service_id=? AND month=?",
+                        (service_id, month),
+                    )
             return
         cursor = connection.execute(
             "INSERT INTO max_schedule_publications (service_id, month, signature, assignments_json) "
@@ -3617,6 +3641,10 @@ class ServiceRegistry:
             )
             if message_id is None:
                 raise RuntimeError("Не удалось поставить график в очередь MAX.")
+            connection.execute(
+                "UPDATE max_messages SET schedule_approved_at=(SELECT approved_at FROM schedule_plans "
+                "WHERE service_id=? AND month=?) WHERE id=?", (service_id, month, message_id),
+            )
             self._discard_superseded_max_images(connection, service_id)
             if publication.image is not None:
                 connection.execute(
@@ -3920,6 +3948,16 @@ class ServiceRegistry:
                     (next_part, json.dumps(parts, ensure_ascii=False) if next_part < len(parts)
                      else None, message_id),
                 )
+                if next_part == len(parts):
+                    connection.execute(
+                        "UPDATE schedule_plans SET max_approved_at=m.schedule_approved_at "
+                        "FROM max_messages m JOIN max_group_chats c USING(service_id,chat_id) "
+                        "WHERE m.id=? AND m.schedule_approved_at IS NOT NULL AND m.rejected=0 "
+                        "AND schedule_plans.service_id=m.service_id "
+                        "AND m.event_key LIKE 'schedule:' || schedule_plans.month || ':%' "
+                        "AND (max_approved_at IS NULL OR max_approved_at<m.schedule_approved_at)",
+                        (message_id,),
+                    )
         if index is not None:
             self.pending_manual_max_receipts.pop(message_id, None)
         self._finish_max_receipt(delivery_id)
@@ -9554,6 +9592,7 @@ class ServiceRegistry:
         "chat_reminder_template": None,
         "question_template": None,
         "plan_title_template": None,
+        "plan_common_template": "",
         "plan_update_template": None,
         "phrases": {},
         "month_min": 0,
@@ -9574,7 +9613,7 @@ class ServiceRegistry:
                 "SELECT enabled, start_time, duration_days, deadline_time, "
                 "remind_days, enabled_at, intro_template, reminder_template, "
                 "closed_template, chat_reminder_template, question_template, "
-                "plan_title_template, plan_update_template, phrases_json, "
+                "plan_title_template, plan_common_template, plan_update_template, phrases_json, "
                 "month_min, month_max, "
                 "people_needed, people_max, day_from, day_to, reverse_poll, dates_only, "
                 "allocation_priority, hide_poll_task_names "
@@ -9615,6 +9654,9 @@ class ServiceRegistry:
             raise ValueError(f"Неизвестные настройки: {', '.join(sorted(unknown))}")
         current = self.get_readiness_settings(service_id, connection=connection)
         new = {**current, **changes}
+        if "plan_common_template" in changes:
+            from .schedule_plan import validate_common_template
+            new["plan_common_template"] = validate_common_template(changes["plan_common_template"])
         if not isinstance(new["enabled"], bool):
             raise ValueError("enabled должен быть логическим значением")
         if not isinstance(new["reverse_poll"], bool):
@@ -9763,6 +9805,11 @@ class ServiceRegistry:
                     new["allocation_priority"], int(new["hide_poll_task_names"]), now,
                 ),
             )
+            if "plan_common_template" in changes:
+                connection.execute(
+                    "UPDATE readiness_settings SET plan_common_template=? WHERE service_id=?",
+                    (new["plan_common_template"], service_id),
+                )
             if (new["day_from"], new["day_to"]) != (
                 current["day_from"], current["day_to"]
             ):
@@ -9945,8 +9992,8 @@ class ServiceRegistry:
                     (telegram_id,),
                 )
 
-    def get_readiness_run(self, service_id: str, month: str) -> dict | None:
-        with self._connection() as connection:
+    def get_readiness_run(self, service_id: str, month: str, *, connection=None) -> dict | None:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             row = connection.execute(
                 "SELECT * FROM readiness_runs WHERE service_id = ? AND month = ?",
                 (service_id, month),
@@ -10194,12 +10241,13 @@ class ServiceRegistry:
         )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["dirty"] = rules_changed or bool(plan.get("republish") or plan.get("publication_stale")) or plan["moved"] or (
+        plan["draft_changed"] = rules_changed or bool(plan.get("editor_draft") or plan.get("republish")) or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None
             and plan["approved_days"] != plan["days"]
         )
+        plan["dirty"] = plan["draft_changed"] or bool(plan.get("publication_stale")) or plan["moved"]
         return plan
 
     def get_schedule_plan(self, service_id: str, month: str, *, connection=None) -> dict | None:
@@ -10284,7 +10332,7 @@ class ServiceRegistry:
                 "tasks_json = excluded.tasks_json, "
                 "slots_json = excluded.slots_json, "
                 "last_served_json = excluded.last_served_json, "
-                "note = excluded.note, edited = 0, days_json = '{}', "
+                "note = excluded.note, edited = 0, editor_draft = 0, days_json = '{}', "
                 "updated_at = excluded.updated_at",
                 (
                     service_id, month, run_id, json.dumps(dates),
@@ -10744,6 +10792,30 @@ class ServiceRegistry:
             (service_id, month, month + "-01", month + "-01"),
         )
 
+    def schedule_replacement_version(self, service_id: str, *, connection=None) -> str:
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            rows = db.execute(
+                "SELECT * FROM service_replacements WHERE service_id=? ORDER BY rowid", (service_id,),
+            )
+            return self.schedule_plan_version({"rows": [dict(row) for row in rows]})
+
+    def _check_schedule_replacements(self, db, service_id, expected):
+        if expected is not None and self.schedule_replacement_version(service_id, connection=db) != expected:
+            raise StaleDraftRefresh("Замены изменились. Проверьте график заново.")
+
+    @staticmethod
+    def _remember_telegram_schedule(db, plan):
+        if not plan or not plan["message_ids"] or plan["approved"] is None:
+            return
+        last = {"slots": plan["approved"], "days": plan["approved_days"]}
+        baseline = plan["baseline"] or last
+        if "last_telegram" not in baseline:
+            db.execute(
+                "UPDATE schedule_plans SET baseline_json=? WHERE service_id=? AND month=?",
+                (json.dumps({**baseline, "last_telegram": last}, ensure_ascii=False),
+                 plan["service_id"], plan["month"]),
+            )
+
     def import_excel_plan(
         self, actor_id: int, service_id: str, month: str, *,
         dates: list[str], tasks: list[dict], slots: dict, days: dict,
@@ -10756,6 +10828,7 @@ class ServiceRegistry:
         expected_roster_changes: list[dict] | None = None,
         expected_catalog: list[dict] | None = None,
         expected_together: dict | None = None,
+        expected_replacements: str | None = None,
     ) -> dict:
         """«📊 График Excel» → «✅ Подтвердить» (решение 15): график месяца
         из Excel как есть — итоговый график в боте (утверждён, без
@@ -10768,6 +10841,7 @@ class ServiceRegistry:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
+            self._check_schedule_replacements(connection, service_id, expected_replacements)
             if expected_catalog is not None and (
                 self.list_service_tasks(service_id, connection=connection) != expected_catalog
             ):
@@ -10800,6 +10874,7 @@ class ServiceRegistry:
                     "загрузите Excel заново."
                 )
 
+            self._remember_telegram_schedule(connection, current)
             if expected_roster_changes is not None:
                 changes = self.excel_roster_changes(
                     service_id, excel_new_tasks, excel_roster_assignments, connection=connection,
@@ -10862,7 +10937,7 @@ class ServiceRegistry:
                 "slots_json = excluded.slots_json, last_served_json = '{}', "
                 "note = NULL, edited = 0, approved_json = excluded.approved_json, "
                 "approved_by = excluded.approved_by, "
-                "approved_at = excluded.approved_at, republish = 0, "
+                "approved_at = excluded.approved_at, republish = 0, editor_draft = 0, "
                 "publication_stale = excluded.publication_stale, "
                 "days_json = excluded.days_json, "
                 "approved_days_json = excluded.approved_days_json, "
@@ -10957,6 +11032,61 @@ class ServiceRegistry:
                 return
         raise StaleDraftRefresh("График изменился. Откройте предпросмотр заново.")
 
+    def approve_schedule_without_publication(
+        self, actor_id: int, service_id: str, month: str, *, expected_version: str,
+        acknowledged_warnings: list[str] | None = None, expected_together: dict | None = None,
+        expected_replacements: str | None = None, expected_editor_version: str | None = None,
+        editor_warnings: list[str] | None = None, connection=None,
+    ) -> dict:
+        """Make the current draft effective without touching messages, pins or delivery queues."""
+        from . import schedule_editor, schedule_plan
+
+        _validate_positive_id(actor_id, "actor_id")
+        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            self._require_service_editor(db, actor_id, service_id)
+            self._require_service(db, service_id)
+            self.check_together_revision(service_id, expected_together, connection=db)
+            self._check_schedule_replacements(db, service_id, expected_replacements)
+            plan = self.get_schedule_plan(service_id, month, connection=db)
+            run = self.get_readiness_run(service_id, month, connection=db)
+            if not schedule_editor.plan_current(run, plan) or self.schedule_plan_version(plan) != expected_version:
+                raise StaleDraftRefresh("График изменился. Проверьте его заново.")
+            if plan["editor_draft"]:
+                # The Telegram approval path must enforce the same checks as the browser.
+                checked = schedule_editor._execute(self, db, actor_id, service_id, month, {"action": "load"})
+                if checked["errors"]:
+                    raise ValueError(checked["errors"][0])
+                if (checked["version"] != expected_editor_version
+                        or checked["warnings"] != (editor_warnings or [])):
+                    raise StaleDraftRefresh("Проверьте график и предупреждения заново.")
+            people = self.readiness_people(service_id, connection=db)
+            offsets = schedule_plan.approved_slot_days(plan, people)
+            self._remember_telegram_schedule(db, plan)
+            warnings = self.validate_task_assignments(
+                service_id, plan["slots"], complete=True, month=month, days=plan["days"],
+                connection=db, approved_slot_days=offsets, acknowledged_warnings=acknowledged_warnings,
+            )
+            db.execute(
+                "UPDATE schedule_plans SET approved_json=slots_json, approved_tasks_json=tasks_json, "
+                "approved_days_json=days_json, approved_by=?, approved_at=?, served_offsets_json=?, "
+                "approved_slot_days_json=?, approved_fixed_days_json=?, approval_warnings_json=?, "
+                "editor_draft=0, republish=0, publication_stale=(message_id IS NOT NULL) "
+                "WHERE service_id=? AND month=?",
+                (actor_id, _utc_now(), json.dumps(schedule_plan.served_offsets(plan, people)),
+                 json.dumps(offsets), json.dumps(schedule_plan.approved_fixed_days(plan, people)),
+                 json.dumps(warnings, ensure_ascii=False), service_id, month),
+            )
+            self._refresh_replaced_reminders(db, service_id, month)
+            self._audit(db, actor_id, "schedule_plan_approved", service_id, {
+                "month": month, "warnings": warnings, "publication": False,
+            })
+            result = self.get_schedule_plan(service_id, month, connection=db)
+        if connection is None:
+            self._notify_schedule_saved()
+        return result
+
     def approve_schedule_plan(
         self,
         actor_id: int,
@@ -11007,7 +11137,7 @@ class ServiceRegistry:
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
-                "approved_at = ?, chat_id = ?, message_id = ?, "
+                "approved_at = ?, chat_id = ?, message_id = ?, editor_draft = 0, "
                 "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
                 "additional_publication_json = ?, telegram_publication_signature = ?, "
                 "baseline_json = COALESCE(?, baseline_json), "
@@ -11037,6 +11167,11 @@ class ServiceRegistry:
             )
             if cursor.rowcount == 0:
                 raise ValueError("График не найден — откройте его заново.")
+            if message_id is not None and not telegram_pending:
+                connection.execute(
+                    "UPDATE schedule_plans SET telegram_approved_at=approved_at WHERE service_id=? AND month=?",
+                    (service_id, month),
+                )
             queued_max = self._try_record_max_schedule(
                 connection, service_id, month, max_publication,
                 preparation_failed_chat=max_preparation_failed_chat,
@@ -11173,7 +11308,7 @@ class ServiceRegistry:
             )
             if chat_id is not None:
                 connection.execute(
-                    "UPDATE schedule_plans SET chat_id = ?, message_id = ?, "
+                    "UPDATE schedule_plans SET chat_id = ?, message_id = ?, telegram_approved_at = approved_at, "
                     "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
                     "additional_publication_json = ?, telegram_publication_signature = ?, "
                     "baseline_json = ?, publication_stale = CASE WHEN updated_at = ? "

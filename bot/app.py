@@ -4773,7 +4773,10 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger.info("Остановка до подключения к Telegram")
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
-        await dp.start_polling(bot, close_bot_session=False)
+        from .editor_bridge import editor_bridge
+        async with editor_bridge(service_registry, bot, credentials.bot_token, tz,
+                                 bool(getattr(credentials, "report_url", None))):
+            await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;
         # backup close may still outlive manage.sh's external 35-second limit.
