@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -88,6 +89,39 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         journal.reconcile_telegram(self.registry)
         self.assertEqual(path.read_bytes(), b"untouched")
 
+    async def test_replay_stops_on_busy_but_isolates_bad_receipts(self):
+        send = AsyncMock(side_effect=[SimpleNamespace(message_id=i) for i in (121, 122, 123)])
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
+                                          None, MagicMock())
+        with patch.object(journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
+            for _ in range(3):
+                await tracked(-99999, "Example")
+        restore = journal._restore_send
+        with self.registry._connection(notify=False) as db:
+            db.execute("BEGIN IMMEDIATE")
+            with patch.object(journal, "_restore_send", wraps=restore) as replay:
+                journal._replay_sends(self.registry, MagicMock())
+                self.assertEqual(replay.call_count, 1)
+        self.assertFalse(self.rows())
+
+        def fail_one(db, row):
+            if row["mid"] == 122:
+                raise sqlite3.IntegrityError("one receipt")
+            restore(db, row)
+
+        with patch.object(journal, "_restore_send", side_effect=fail_one):
+            journal._replay_sends(self.registry, MagicMock())
+
+        def message_ids():
+            with self.registry._connection(notify=False) as db:
+                return [row[0] for row in db.execute("SELECT message_id FROM reminder_journal")]
+
+        self.assertCountEqual(message_ids(), ["121", "123"])
+        journal._replay_sends(self.registry, MagicMock())
+        journal._replay_sends(self.registry, MagicMock())
+        self.assertCountEqual(message_ids(), ["121", "122", "123"])
+        self.assertEqual(send.await_count, 3)
+
     async def test_no_ttl_receipt_replays_after_restart_without_second_send(self):
         send = AsyncMock(return_value=SimpleNamespace(message_id=126))
         tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
@@ -104,6 +138,72 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message_body(self.path, row["id"])["body"], "Example")
         self.assertEqual(journal._receipt_file(self.registry).stat().st_mode & 0o077, 0)
         send.assert_awaited_once()
+
+    async def _lock_after_enqueue(self, *, ttl=None):
+        with self.registry._connection(notify=False) as blocker:
+            async def accept(chat_id, text, **kwargs):
+                blocker.execute("BEGIN IMMEDIATE")
+                return SimpleNamespace(message_id=128)
+
+            send = AsyncMock(side_effect=accept)
+            tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
+                                              ttl, MagicMock(), request_id="once")
+            await tracked(-99999, "<b>Example</b>", parse_mode="HTML")
+            self.assertFalse(blocker.execute("SELECT 1 FROM telegram_pending_receipts").fetchone())
+            delivery, key = blocker.execute("SELECT id,delivery_key FROM reminder_journal").fetchone()
+        self.assertIn(delivery, self.registry.pending_telegram_receipts)
+        with closing(sqlite3.connect(journal._receipt_file(self.registry))) as spool:
+            self.assertEqual(spool.execute("SELECT key,mid,body FROM receipts").fetchall(), [(key, 128, "Example")])
+        send.assert_awaited_once()
+        return delivery, journal.stamp(tracked.accepted_at)
+
+    async def test_lock_after_enqueue_restores_same_delivery_before_interruption_check(self):
+        delivery, sent = await self._lock_after_enqueue()
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("locked")):
+            journal.recover_interrupted(self.registry)
+        queued, = self.rows()
+        self.assertEqual(queued["status"], "queued")
+        journal.recover_interrupted(self.registry)
+        journal.recover_interrupted(self.registry)
+        row, = self.rows()
+        self.assertEqual((row["id"], row["status"], row["sent_at"]), (delivery, "sent", sent))
+        self.assertEqual([event["status"] for event in row["events"]], ["sent", "queued"])
+        self.assertEqual(message_body(self.path, delivery)["body"], "Example")
+
+    async def test_lock_after_enqueue_replays_only_once_with_in_memory_receipt(self):
+        delivery, sent = await self._lock_after_enqueue(ttl=1)
+        journal.reconcile_telegram(self.registry)
+        journal.reconcile_telegram(self.registry)
+        self.assertFalse(self.registry.pending_telegram_receipts)
+        row, = self.rows()
+        self.assertEqual((row["id"], row["sent_at"]), (delivery, sent))
+        self.assertEqual([event["status"] for event in row["events"]], ["delete_pending", "sent", "queued"])
+        due, = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2))
+        self.assertEqual(due["message_id"], 128)
+
+    async def test_spool_locked_during_restart_repairs_provisional_interruption(self):
+        delivery, sent = await self._lock_after_enqueue()
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        with closing(sqlite3.connect(journal._receipt_file(self.registry))) as spool:
+            spool.execute("BEGIN EXCLUSIVE")
+            journal.recover_interrupted(self.registry)
+        journal.reconcile_telegram(self.registry)
+        row, = self.rows()
+        self.assertEqual((row["id"], row["status"], row["sent_at"]), (delivery, "sent", sent))
+        self.assertEqual([event["status"] for event in row["events"]], ["sent", "queued"])
+
+    async def test_accepted_in_memory_receipt_precedes_delayed_spool_replay(self):
+        delivery, sent = await self._lock_after_enqueue()
+        journal.flush_telegram_receipts(self.registry)
+        journal.reconcile_telegram(self.registry)
+        row, = self.rows()
+        self.assertEqual((row["id"], row["sent_at"]), (delivery, sent))
+        self.assertEqual([event["status"] for event in row["events"]], ["sent", "queued"])
+        with closing(sqlite3.connect(journal._receipt_file(self.registry))) as spool:
+            self.assertFalse(spool.execute("SELECT 1 FROM receipts").fetchone())
 
     async def test_deferred_send_preserves_independent_expiry_history(self):
         send = AsyncMock(return_value=SimpleNamespace(message_id=127))

@@ -95,13 +95,21 @@ class EditReminderTest(unittest.TestCase):
         with patch.object(reminder_journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
             asyncio.run(tracked(-111, "Original"))
         self.r.record_group_reminder_messages("sound", self.rule["id"], str(self.day), ((-111, 321),), 1)
-        self.capture(hours=1)
+        reminder_edits.remember(
+            self.r, reminder_edits.delivery_route(self.r, self.service), self.rule, [(-111, 321)],
+            self.day, None, self.sent, 1, tracked.accepted_at - timedelta(seconds=5), self.logger,
+            delivered_at=tracked.accepted_at,
+        )
         self.change()
         spool = sqlite3.connect(reminder_journal._receipt_file(self.r))
         self.addCleanup(spool.close)
         with spool:
             spool.execute("BEGIN EXCLUSIVE")
             self.refresh()
+            deadline = tracked.accepted_at.replace(microsecond=0) + timedelta(days=7)
+            self.assertEqual(self.r.pending_telegram_edits[-111, 321][2], deadline)
+            reminder_edits._flush_confirmed_edits(self.r, deadline - timedelta(days=1), self.logger)
+            self.assertEqual(self.r.pending_telegram_edits[-111, 321][0], "<b>Updated</b>")
         with self.r._connection(notify=False) as db:
             self.assertEqual(db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchone()[0], 0)
             db.execute("DELETE FROM reminder_edit_targets")

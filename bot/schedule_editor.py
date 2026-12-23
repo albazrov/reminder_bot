@@ -320,7 +320,10 @@ def _transfers(plan, options):
         original = plan["approved"][opt["day"]][opt["task"]]
         pair = next(((a, b) for a, b in zip(original, opt["proposed"]) if a != b), ("", ""))
         results.append({"id": key, "old": pair[0], "new": pair[1], "original": original, **{
-            field: opt[field] for field in ("day", "task", "current", "proposed", "conflict", "error")
+            field: opt[field] for field in (
+                "day", "task", "current", "proposed", "conflict", "error",
+                "current_dates", "proposed_dates", "current_windows", "proposed_windows",
+            )
         }})
     return results
 

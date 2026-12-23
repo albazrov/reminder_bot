@@ -55,7 +55,7 @@ def _fingerprint(registry, service, reminder):
 
 
 def remember(registry, service, reminder, refs, event_date, source_sunday, sent_day,
-             ttl_hours, started_at, logger, assignment_state=None, *, assignment_weeks=None):
+             ttl_hours, started_at, logger, assignment_state=None, *, assignment_weeks=None, delivered_at=None):
     if len(refs) != 1 or not event_date:
         return
     chat, message = refs[0]
@@ -73,12 +73,14 @@ def remember(registry, service, reminder, refs, event_date, source_sunday, sent_
             inserted = db.execute(
                 "INSERT OR IGNORE INTO reminder_edit_targets "
                 "(service_id,reminder_id,chat_id,message_id,event_date,source_sunday,sent_day,"
-                "expires_at,fingerprint,checked_at,checked_revision,assignment_weeks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "expires_at,fingerprint,checked_at,checked_revision,assignment_weeks,delivered_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (service["id"], reminder["id"], chat, message, str(event_date),
                  str(source_sunday) if source_sunday else None, str(sent_day),
                  until.isoformat() if until else None, _fingerprint(registry, service, reminder),
                  started_at.isoformat(), service.get("checked_revision", 0),
-                 json.dumps([sorted(assignment_weeks), service.get("checked_revision", 0)]) if assignment_weeks else None),
+                 json.dumps([sorted(assignment_weeks), service.get("checked_revision", 0)]) if assignment_weeks else None,
+                 stamp(delivered_at or started_at)),
             )
             if inserted.rowcount and assignment_state:
                 _save_sources(db, (chat, message), assignment_state)
@@ -271,7 +273,7 @@ async def refresh(bot, registry, preview, today, logger):
                )
                SELECT t.*, MAX(c.revision) AS revision,
                  COALESCE((SELECT body_until FROM reminder_journal j WHERE j.channel='telegram'
-                           AND j.chat_id=t.chat_id AND j.message_id=t.message_id AND j.body IS NOT NULL),
+                           AND j.chat_id=t.chat_id AND j.message_id=t.message_id),
                           (SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00',r.sent_at,'+7 days')
                            FROM telegram_pending_receipts r WHERE r.chat_id=t.chat_id
                            AND r.message_id=t.message_id)) AS retention_end
@@ -332,10 +334,8 @@ async def refresh(bot, registry, preview, today, logger):
         saved = _commit_edit(registry, key, edited, now, row["revision"], weeks, sources, logger)
         if not saved:
             deadline = datetime.fromisoformat(row["retention_end"]) if row["retention_end"] else now
-            if not row["retention_end"] and row["expires_at"]:
-                # TTL is at most 47 hours. Use the earliest possible send time
-                # until the receipt is accessible, even if the target expires.
-                deadline = datetime.fromisoformat(row["expires_at"]) - timedelta(hours=47) + timedelta(days=7)
+            if not row["retention_end"] and row["delivered_at"]:
+                deadline = datetime.fromisoformat(row["delivered_at"]) + timedelta(days=7)
             if saved is False or deadline > now:
                 registry.pending_telegram_edits[key] = (
                     edited if deadline > now else None, now, deadline, row["revision"], weeks, sources,

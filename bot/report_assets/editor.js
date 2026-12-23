@@ -163,6 +163,16 @@ function monthName() {
     month: "long", year: "numeric", timeZone: "UTC",
   }).replace(/\s*г\.$/, "");
 }
+function transferNames(item, field) {
+  return item[field].map(key => {
+    const bounds = item[field + "_windows"]?.[key];
+    const day = item[field + "_dates"]?.[key];
+    const period = Array.isArray(bounds) ? bounds.map(date).join("–") :
+      typeof day === "string" ? date(day) : "";
+    return nameOf(key) + (period ? " (" + period + ")" : "");
+  }).join(", ") || "Нет назначений";
+}
+
 const date = day => day.slice(8) + "." + day.slice(5, 7);
 const assignments = (slots, day, task) => slots?.[day]?.[task] ?? [];
 const nameOf = key => people.get(key)?.name || "Участник вне состава";
@@ -301,7 +311,7 @@ function transfer() {
     for (const item of plan.transfers) {
       if (scope.value && item.day !== scope.value) continue;
       rows.append(el("b", date(item.day) + " · " + item.task));
-      if (!item.error) rows.append(el("p", names(item.original) + " → " + names(item.proposed)));
+      if (!item.error) rows.append(el("p", names(item.original) + " → " + transferNames(item, "proposed")));
       if (item.error) {
         rows.append(el("p", item.error, "error"));
         if (!item.conflict) blocked = true;
@@ -309,8 +319,8 @@ function transfer() {
       if (item.conflict) {
         const choice = el("select");
         choice.dataset.id = item.id;
-        choice.append(new Option("Выберите вариант", ""), new Option("Оставить — " + names(item.current), "keep"));
-        if (!item.error) choice.append(new Option("Заменить — " + names(item.proposed), "replace"));
+        choice.append(new Option("Выберите вариант", ""), new Option("Оставить — " + transferNames(item, "current"), "keep"));
+        if (!item.error) choice.append(new Option("Заменить — " + transferNames(item, "proposed"), "replace"));
         const field = el("label", "В черновике другие назначения");
         field.append(choice);
         rows.append(field);

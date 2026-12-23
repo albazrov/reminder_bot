@@ -1395,6 +1395,7 @@ class ServiceRegistry:
                 ("service_replacements", "approval_revision", "INTEGER NOT NULL DEFAULT 0"),
                 # Existing dev targets recheck legacy replacements (revision 0) once.
                 ("reminder_edit_targets", "assignment_weeks", "TEXT"),
+                ("reminder_edit_targets", "delivered_at", "TEXT"),
                 ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "run_date", "TEXT"),
@@ -10807,9 +10808,18 @@ class ServiceRegistry:
     def _remember_telegram_schedule(db, plan):
         if not plan or not plan["message_ids"] or plan["approved"] is None:
             return
-        last = {"slots": plan["approved"], "days": plan["approved_days"]}
-        baseline = plan["baseline"] or last
-        if "last_telegram" not in baseline:
+        from .schedule_plan import telegram_schedule_snapshot
+
+        baseline = plan["baseline"] or {"slots": plan["approved"], "days": plan["approved_days"]}
+        previous = baseline.get("last_telegram")
+        # Backfill an older snapshot only while that same approval is still in the chat.
+        if previous is None or (
+            "window" not in previous and plan["telegram_approved_at"] == plan["approved_at"]
+            and previous["slots"] == plan["approved"] and previous["days"] == plan["approved_days"]
+        ):
+            last = telegram_schedule_snapshot(plan)
+            if previous and "slot_days" in previous:
+                last["slot_days"] = previous["slot_days"]
             db.execute(
                 "UPDATE schedule_plans SET baseline_json=? WHERE service_id=? AND month=?",
                 (json.dumps({**baseline, "last_telegram": last}, ensure_ascii=False),

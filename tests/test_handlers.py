@@ -8045,6 +8045,52 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_publication_review_does_not_clear_new_request_during_menu_cleanup(self):
+        actor = 67890
+        self.context.report_url = "https://example.invalid/reports/"
+        self.registry.set_group_chat(actor, "sound", -20002, enabled=True)
+        self.registry.import_excel_plan(
+            actor, "sound", "2027-01", dates=["2027-01-03"],
+            tasks=[{"name": "звук", "needed": 1}],
+            slots={"2027-01-03": {"звук": ["Анна"]}}, days={},
+        )
+        version = self.registry.schedule_plan_version(self.registry.get_schedule_plan("sound", "2027-01"))
+        handler = self.callback_handler("on_schedule_publication")
+        state = inspect.getclosurevars(handler).nonlocals
+
+        async def run(stage):
+            newer = {"operation": "schedule_publication", "token": "new-preview"}
+            state["pending_inputs"][actor] = {"menu_message_id": 41, "menu_chat_id": actor}
+            state["nav_state"][actor] = {"screen": 41, "shown": False, "helpers": []}
+
+            async def navigate(*args, **kwargs):
+                state["pending_inputs"][actor] = newer
+                if stage != "source":
+                    state["nav_state"][actor]["screen"] = 42
+
+            message = self.message(actor, "/start send_202701_sound" if stage == "start" else "")
+            message.message_id = 41
+            target = "clean_previous_message" if stage == "source" else "clean_previous_message_by_id"
+            with patch(f"bot.handlers.{target}", side_effect=navigate) as cleanup:
+                if stage == "start":
+                    await self.message_handler("on_start")(message)
+                else:
+                    cb = SimpleNamespace(
+                        data=f"spub:review:sound:202701.{version[:12]}", from_user=message.from_user,
+                        message=message, answer=AsyncMock(),
+                    )
+                    await handler(cb)
+                    cb.answer.assert_awaited_once()
+                cleanup.assert_awaited_once()
+            self.assertIs(state["pending_inputs"].get(actor), newer)
+            message.answer.assert_not_awaited()
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            for stage in ("pending", "source", "start"):
+                with self.subTest(stage=stage):
+                    asyncio.run(run(stage))
+
     def test_graph_publication_previews_approved_month_and_requires_fresh_confirmation(self):
         async def press(data, handler="on_schedule_publication", actor=67890, *, answer_errors=None, message_id=None, source_id=None):
             callback = SimpleNamespace(

@@ -1135,6 +1135,64 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_max_retry_skips_successful_edit_but_respects_template_and_format_changes(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            self.bot.edit_message_media = AsyncMock()
+            self.bot.send_photo = AsyncMock()
+            client.upload_image = AsyncMock(return_value="image-token")
+            service = {**self.service(), "schedule_publication_update": "edit"}
+            self.registry.set_readiness_settings(
+                1001, "sound", plan_title_template="График\nПервый пост",
+                plan_update_template="График\nОбновление", plan_common_template="Общий текст",
+            )
+
+            async def post(plan, **kwargs):
+                return await schedule_plan.publish(
+                    self.bot, self.registry, service, plan, 1001, LOG, 4096, approved_only=True, **kwargs,
+                )
+
+            response.status = 400
+            first = await post(self.import_max_excel_schedule("Алексей"))
+            self.assertTrue(first["max_failed"])
+            retry = await post(first)
+            self.assertTrue(retry["max_failed"])
+            self.assertEqual(session.request.call_count, 2)
+            self.bot.send_message.assert_awaited_once()
+            self.bot.edit_message_text.assert_not_awaited()
+
+            self.registry.set_readiness_settings(1001, "sound", plan_update_template="Другой заголовок")
+            edited = await post(retry)
+            self.bot.edit_message_text.assert_awaited_once()
+            self.assertIn("Другой заголовок", self.bot.edit_message_text.await_args.args[0])
+            self.registry.set_readiness_settings(1001, "sound", plan_common_template="Другой абзац")
+            edited = await post(edited)
+            self.assertEqual(self.bot.edit_message_text.await_count, 2)
+            self.assertIn("Другой абзац", self.bot.edit_message_text.await_args.args[0])
+
+            image = BytesIO()
+            Image.new("RGB", (50, 50)).save(image, format="PNG")
+            png = {"mode": "png", "png_data": image.getvalue()}
+            changed = await post(edited, **png)
+            self.assertTrue(changed["max_failed"])
+            self.bot.edit_message_media.assert_awaited_once()
+            response.status = 200
+            recovered = await post(changed, **png)
+            self.assertFalse(recovered["max_failed"])
+            self.bot.edit_message_media.assert_awaited_once()
+            self.bot.send_photo.assert_not_awaited()
+
+        asyncio.run(run())
+
     def test_republishing_resumes_rejected_max_schedule_after_confirmed_part(self):
         from tests.test_max_api import mock_max
 
@@ -1827,6 +1885,194 @@ class SchedulePlanTest(unittest.TestCase):
         published = publish(current, notice)
         self.bot.send_message.assert_awaited_once()
         self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), published))
+
+    @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
+    def test_approved_notice_uses_resolved_dates_from_the_last_telegram_post(self, _month):
+        def approve(plan):
+            return self.registry.approve_schedule_without_publication(
+                1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(plan),
+            )
+
+        def publish(plan, notice=None):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True, expected_notice=notice,
+            ))
+
+        sent = publish(approve(self.max_schedule_draft()))
+        self.registry.set_service_member_day(1001, "sound", "Алексей", -2)
+        changed = self.registry.get_schedule_plan("sound", sent["month"])
+        self.assertTrue(changed["republish"])
+        approved = approve(changed)
+        self.assertFalse(approved["republish"])
+        self.assertEqual(approved["approved_days"], sent["approved_days"])
+        self.assertEqual(approved["approved"], sent["approved"])
+        notice = schedule_plan.approved_update_notice(self.registry, self.service(), approved)
+        self.assertIn("пт 30.10", notice)
+        self.assertIn("LINK:501:", notice)
+        self.assertNotIn("Дмитрий", notice)
+        posted = publish(approved, notice)
+        self.assertIn("пт 30.10", self.bot.send_message.await_args.args[1])
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), posted))
+        # Making the personal Friday explicit keeps the same effective date.
+        same = approve(self.registry.set_schedule_day(
+            1001, "sound", sent["month"], "2026-11-01", "Алексей", -2, task="звук",
+        ))
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), same))
+
+    @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
+    def test_approved_notice_compares_flexible_window_but_preserves_fixed_days(self, _month):
+        day, task = "2026-11-08", "звук"
+        self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
+        self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=1)
+        draft = self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=self.run["id"], dates=[day],
+            tasks=[{"name": task, "needed": 2, "max": 2, "window": [-1, 1], "default_day": -1}],
+            slots={day: {task: ["Алексей", "Борис"]}}, last_served={}, days={day: {"Борис": -1}},
+        )
+
+        def approve(plan):
+            return self.registry.approve_schedule_without_publication(
+                1001, "sound", "2026-11", expected_version=self.registry.schedule_plan_version(plan),
+            )
+
+        def publish(plan, notice=None):
+            return asyncio.run(schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
+                approved_only=True, expected_notice=notice,
+            ))
+
+        first = publish(approve(draft))
+        self.assertEqual(first["baseline"]["last_telegram"]["window"], [-1, 1])
+        self.bot.send_message.reset_mock()
+        self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=2)
+        draft = self.registry.get_schedule_plan("sound", "2026-11")
+        changes = schedule_plan.approval_window_changes(first, draft, self.people())
+        self.assertIn("пн 09.11", changes[0])
+        self.assertIn("вт 10.11", changes[0])
+        current = approve(draft)
+        self.bot.send_message.assert_not_awaited()
+        self.bot.edit_message_text.assert_not_awaited()
+        notice = schedule_plan.approved_update_notice(self.registry, self.service(), current)
+        self.assertIn("сб 07.11 – вт 10.11", notice)
+        self.assertIn("LINK:501:", notice)
+        self.assertNotIn("LINK:502:", notice)
+        posted = publish(current, notice)
+        self.bot.send_message.assert_awaited_once()
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), posted))
+
+        # A fixed assignment on the first day of a period is still a change.
+        fixed = approve(self.registry.set_schedule_day(1001, "sound", "2026-11", day, "Алексей", -1))
+        fixed_notice = schedule_plan.approved_update_notice(self.registry, self.service(), fixed)
+        self.assertIn("сб 07.11", fixed_notice)
+        self.assertNotIn("вт 10.11", fixed_notice)
+        publish(fixed, fixed_notice)
+        self.registry.set_readiness_settings(1001, "sound", day_from=-1, day_to=3)
+        draft = self.registry.get_schedule_plan("sound", "2026-11")
+        self.assertEqual(schedule_plan.approval_window_changes(draft, draft, self.people()), [])
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), approve(draft)))
+
+    def test_excel_reapproval_remembers_resolved_dates_of_legacy_post(self):
+        plan = self.max_schedule_draft()
+        day = "2026-11-01"
+        previous = {"slots": plan["slots"], "days": {}}
+        self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=-1005555, message_id=11,
+            approved_slot_days={day: {"звук": {"Алексей": -2}}},
+            baseline={**previous, "last_telegram": previous},
+        )
+        current = self.registry.import_excel_plan(
+            1001, "sound", plan["month"], dates=plan["dates"], tasks=plan["tasks"],
+            slots=plan["slots"], days={}, approved_slot_days={day: {"звук": {"Алексей": 0}}},
+        )
+        notice = schedule_plan.approved_update_notice(self.registry, self.service(), current)
+        self.assertIn("вс 01.11", notice)
+        self.assertEqual(notice.count("LINK:501:"), 1)
+
+    def test_publishing_legacy_approval_freezes_personal_day_used_in_preview(self):
+        self.registry.set_service_member_day(1001, "sound", "Алексей", -2)
+        plan = self.max_schedule_draft()
+        legacy = self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=None, message_id=None,
+        )
+        self.assertFalse(legacy["approved_slot_days"])
+        asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), legacy, 1001, LOG, 4096, approved_only=True,
+        ))
+        self.assertIn("пт 30.10", self.bot.send_message.await_args.args[1])
+        posted = self.registry.get_schedule_plan("sound", plan["month"])
+        current = self.registry.approve_schedule_without_publication(
+            1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(posted),
+        )
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), current))
+
+    def test_notice_keeps_one_off_date_of_newly_assigned_person(self):
+        plan = self.max_schedule_draft()
+        self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=-1005555, message_id=11,
+        )
+        day = "2026-11-01"
+        plan["slots"][day]["звук"] = ["Борис"]
+        current = self.registry.import_excel_plan(
+            1001, "sound", plan["month"], dates=plan["dates"], tasks=plan["tasks"],
+            slots=plan["slots"], days={day: {"Борис": -2}},
+        )
+        notice = plain_text(schedule_plan.approved_update_notice(self.registry, self.service(), current))
+        self.assertIn("Алексей → Борис", notice)
+        self.assertIn("Борис: пт 30.10", notice)
+
+    def _replace_approved_post(self, *, keep_old_mention=False, fail_reply=False):
+        def approve(plan):
+            return self.registry.approve_schedule_without_publication(
+                1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(plan),
+            )
+
+        first = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), approve(self.max_schedule_draft()),
+            1001, LOG, 4096, approved_only=True,
+        ))
+        slots = first["slots"]
+        for day in first["dates"][:1] if keep_old_mention else first["dates"]:
+            slots[day]["звук"] = ["Борис"]
+        current = approve(self.registry.set_schedule_slots(1001, "sound", first["month"], slots))
+        notice = schedule_plan.approved_update_notice(self.registry, self.service(), current)
+        self.assertIn("LINK:501:", notice)
+        self.assertIn("LINK:502:", notice)
+        self.bot.edit_message_text.side_effect = TelegramBadRequest(
+            method=unittest.mock.MagicMock(), message="Bad Request: message to edit not found",
+        )
+        self.bot.send_message.reset_mock()
+        self.bot.send_message.side_effect = [
+            SimpleNamespace(message_id=21), RuntimeError("network") if fail_reply else SimpleNamespace(message_id=22),
+        ]
+        result = asyncio.run(schedule_plan.publish(
+            self.bot, self.registry, self.service(), current, 1001, LOG, 4096,
+            approved_only=True, expected_notice=notice,
+        ))
+        self.bot.edit_message_text.assert_awaited_once()
+        self.assertEqual(result["message_ids"], [21])
+        self.assertIn("Алексей → Борис", self.bot.send_message.await_args_list[0].args[1])
+        return result, notice
+
+    def test_approved_replacement_replies_to_new_post_if_original_mention_missing(self):
+        result, _ = self._replace_approved_post()
+        self.assertIsNone(result["unsent_notice"])
+        post, reply = self.bot.send_message.await_args_list
+        self.assertNotIn("tg://user?id=501", post.args[1])
+        self.assertEqual(reply.kwargs["reply_parameters"].message_id, 21)
+        self.assertIn("tg://user?id=501", reply.args[1])
+        self.assertIn("tg://user?id=502", reply.args[1])
+
+    def test_approved_replacement_keeps_unsent_notice_for_private_fallback(self):
+        result, notice = self._replace_approved_post(fail_reply=True)
+        self.assertEqual(result["unsent_notice"], plain_text(notice))
+
+    def test_approved_replacement_skips_duplicate_if_lines_and_mentions_already_in_post(self):
+        result, _ = self._replace_approved_post(keep_old_mention=True)
+        self.assertIsNone(result["unsent_notice"])
+        self.bot.send_message.assert_awaited_once()
+        for user in (501, 502):
+            self.assertIn(f"tg://user?id={user}", self.bot.send_message.await_args.args[1])
 
     def test_manual_publication_keeps_approval_and_updates_reimported_excel(self):
         from bot.ui import plain_text, render_screen_chunks

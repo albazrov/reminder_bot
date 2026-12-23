@@ -186,6 +186,18 @@ class ScheduleEditorTest(unittest.TestCase):
         with self.assertRaises(EditorConflict):
             self.call("approve", draft)
 
+    def test_transfer_distinguishes_same_person_on_two_dates(self):
+        self.publish()
+        draft = self.call("create", self.call())
+        self.call("save", draft, operations=[self.replace("C")])
+        self.r.set_schedule_day(ADMIN, "sound", MONTH, ONE, "C", -1, task=ROLE)
+        self.r.set_replacement("sound", ONE, ROLE, "A", "C", 113, "", "admin", ADMIN)
+        conflict, = self.call()["transfers"]
+        self.assertTrue(conflict["conflict"])
+        self.assertEqual(conflict["current"], conflict["proposed"])
+        self.assertEqual(conflict["current_dates"], {"C": "2027-01-02"})
+        self.assertEqual(conflict["proposed_dates"], {"C": ONE})
+
     def test_transfer_one_day_and_month_require_per_task_choices(self):
         self.publish()
         draft = self.call("create", self.call())

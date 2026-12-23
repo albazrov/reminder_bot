@@ -2620,6 +2620,7 @@ async def _process_service_reminder(
                     registry, route, reminder, message_refs, event_date, event_date if range_week else None,
                     started.astimezone(tz).date(), ttl_hours, started, debug_logger, field_values.state,
                     assignment_weeks=ordinary_sources if not range_week else None,
+                    delivered_at=getattr(tracked_send, "accepted_at", None),
                 )
                 if ttl_hours is not None and message_refs:
                     try:
@@ -4774,8 +4775,8 @@ async def _run_locked(args: CliArgs) -> None:
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .editor_bridge import editor_bridge
-        async with editor_bridge(service_registry, bot, credentials.bot_token, tz,
-                                 bool(getattr(credentials, "report_url", None))):
+        editor_enabled = service_registry is not None and bool(getattr(credentials, "report_url", None))
+        async with editor_bridge(service_registry, bot, credentials.bot_token, tz, editor_enabled):
             await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;

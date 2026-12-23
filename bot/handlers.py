@@ -2096,6 +2096,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 schedule_plan._max_schedule_assignments(registry, draft, people, draft=True),
                 registry.service_display_names(service_id), service_id=service_id,
             )
+            changes += schedule_plan.approval_window_changes(current, draft, people)
             lines += ["Изменения относительно действующего графика с заменами",
                       *(changes or ["Назначения не изменились."]), ""]
         common = schedule_plan.common_message(
@@ -6658,6 +6659,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         def publication_preview_is_current() -> bool:
             return pending_inputs.get(actor_id) is pending and publication_screen_is_current()
 
+        async def clear_publication_screen() -> bool:
+            nonlocal pending
+            if not await clean_and_clear_pending_actor(actor_id, owns_screen=publication_preview_is_current):
+                return False
+            pending = None
+            await clean_previous_menu(message, debug)
+            return publication_preview_is_current()
+
         source_id = getattr(message, "message_id", None)
         if action == "review" and source_id is not None and source_id != publication_screen:
             await _answer_callback(callback, "⚠️ Откройте график заново.")
@@ -6707,7 +6716,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 heading = f"{service_label(service)} › График"
                 if action in {"settings", "set", "changes", "policy", "policyset"}:
                     async with dialog_locks.setdefault(actor_id, asyncio.Lock()):
-                        if not publication_screen_is_current():
+                        if not publication_preview_is_current():
                             await _answer_callback(callback, "⚠️ Откройте настройки отправки заново.")
                             return
                         if not is_service_admin(actor_id, service_id):
@@ -6724,9 +6733,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         elif action == "policyset":
                             setting, _, value = mode_arg.partition(".")
                             registry.set_schedule_publication_policy(actor_id, service_id, setting, value)
-                        await clean_and_clear_pending_actor(actor_id)
-                        await clean_previous_menu(message, debug)
-                        if not publication_screen_is_current():
+                        if not await clear_publication_screen():
                             await _answer_callback(callback, "⚠️ Откройте настройки отправки заново.")
                             return
                         service = registry.get_service(service_id)
@@ -6752,7 +6759,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 message, f"⚙️ {heading} › Вид отправки › {title}",
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                                 _dialog_keep_rows=True, _dialog_add_button_icons=False,
-                                _dialog_guard=publication_screen_is_current,
+                                _dialog_guard=publication_preview_is_current,
                             )
                             await _answer_callback(callback)
                             return
@@ -6781,7 +6788,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             "Выберите формат и способ обновления.",
                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                             _dialog_keep_rows=True, _dialog_add_button_icons=False,
-                            _dialog_guard=publication_screen_is_current,
+                            _dialog_guard=publication_preview_is_current,
                             _dialog_keyboard_limit=7,
                         )
                         await _answer_callback(callback)
@@ -6789,8 +6796,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 mode = service.get("schedule_publication_format", "text")
                 if mode not in formats:
                     mode = formats[0]
-                await clean_and_clear_pending_actor(actor_id)
-                await clean_previous_menu(message, debug)
+                if not await clear_publication_screen():
+                    await _answer_callback(callback, "⚠️ Откройте график заново.")
+                    return
                 if action == "months":
                     if (month.year, month.month) not in months:
                         months.append((month.year, month.month))
@@ -6811,6 +6819,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "Выберите месяц.",
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                         _dialog_keep_rows=True, _dialog_add_button_icons=False,
+                        _dialog_guard=publication_preview_is_current,
                     )
                     await _answer_callback(callback)
                     return
@@ -6838,6 +6847,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                             publication_button("⬅️ Назад", mode_arg, service_id, month_with_origin),
                         ]]),
+                        _dialog_guard=publication_preview_is_current,
                     )
                     await _answer_callback(callback)
                     return
@@ -12940,6 +12950,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             prepared.get("source_sunday"), started.astimezone(context.timezone).date(),
                             ttl_hours, started, debug, prepared.get("assignment_state"),
                             assignment_weeks=prepared.get("assignment_weeks"),
+                            delivered_at=getattr(tracked_send, "accepted_at", None),
                         )
                 except Exception:  # noqa: BLE001
                     if ttl_hours is not None and message_refs:
@@ -15092,21 +15103,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def open_editor_publication(message, payload):
         actor_id = message.from_user.id
-        match = re.fullmatch(r"send_([0-9]{6})_([a-zA-Z0-9_-]+)", payload)
-        await clean_and_clear_pending_actor(actor_id)
-        if not match or len(payload) > 64 or not getattr(context, "report_url", None):
-            await _send_dialog(message, "⚠️ Ссылка устарела. Откройте график в служении.")
-            return
-        month_arg, service_id = match.groups()
-        pending = {}
-        pending_inputs[actor_id] = pending
+        pending = pending_inputs.get(actor_id)
         screen = (nav_state.get(actor_id) or {}).get("screen")
 
         def owns_screen():
             return (pending_inputs.get(actor_id) is pending
                     and (nav_state.get(actor_id) or {}).get("screen") == screen)
 
+        if not await clean_and_clear_pending_actor(actor_id, owns_screen=owns_screen):
+            return
+        pending = {}
+        pending_inputs[actor_id] = pending
         try:
+            match = re.fullmatch(r"send_([0-9]{6})_([a-zA-Z0-9_-]+)", payload)
+            if not match or len(payload) > 64 or not getattr(context, "report_url", None):
+                raise ValueError("Ссылка устарела. Откройте график в служении.")
+            month_arg, service_id = match.groups()
             if not is_service_admin(actor_id, service_id):
                 raise PermissionError("Недостаточно прав.")
             registry = service_registry()
@@ -15128,7 +15140,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             notice = "❌ Не удалось открыть предпросмотр. Вернитесь к графику и повторите."
         if owns_screen():
             pending_inputs.pop(actor_id, None)
-            await _send_dialog(message, notice)
+            pending = None
+            await _send_dialog(message, notice, _dialog_guard=owns_screen)
 
     async def show_start(message: Message, user: Any) -> None:
         actor_id = user.id

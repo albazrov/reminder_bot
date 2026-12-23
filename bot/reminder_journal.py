@@ -102,13 +102,13 @@ def recover_interrupted(registry):
                 row["chat_id"], row["message_id"], datetime.fromisoformat(row["sent_at"]),
             )
     registry.flush_max_receipts()
-    reconcile_telegram(registry)
+    deferred = reconcile_telegram(registry)
     # Only the bot that acquired the PID lock can conclude the old worker is gone.
     with registry._connection(notify=False) as db:
-        rows = db.execute("SELECT id FROM reminder_journal "
+        rows = db.execute("SELECT id,delivery_key FROM reminder_journal "
                           "WHERE channel='telegram' AND status='queued'").fetchall()
         for row in rows:
-            if row[0] not in registry.pending_telegram_receipts:
+            if row[0] not in registry.pending_telegram_receipts and row[1] not in deferred:
                 failed(db, row[0], "interrupted")
         db.execute("""UPDATE max_messages SET parts_json=NULL
                       WHERE rejected=1 AND event_key LIKE 'manual:%' AND parts_json IS NOT NULL""")
@@ -231,6 +231,7 @@ def sent(db, delivery, chat_id, message_id, sent_at=None):
 def _save_telegram(registry, delivery):
     receipt = registry.pending_telegram_receipts[delivery]
     with registry._connection(notify=False) as db:
+        db.execute("PRAGMA busy_timeout=0")
         _accept(db, delivery, *receipt)
         db.execute("DELETE FROM telegram_pending_receipts WHERE delivery_id=?", (delivery,))
     registry.pending_telegram_receipts.pop(delivery, None)
@@ -274,32 +275,51 @@ def update_deferred_send(registry, key, text, now):
 
 
 def _replay_sends(registry, logger, now=None):
+    deferred = set()
     try:
         path = _receipt_file(registry)
         if not path.exists():
-            return
+            return deferred
         registry._ensure_private_database_file(path)
-        with closing(sqlite3.connect(path, timeout=1)) as spool:
+        with closing(sqlite3.connect(path, timeout=0)) as spool:
             spool.row_factory = sqlite3.Row
             with spool:
                 spool.execute("UPDATE receipts SET body=NULL WHERE sent<=? AND body IS NOT NULL",
                               (stamp((now or datetime.now(timezone.utc)) - timedelta(days=7)),))
-            for row in spool.execute("SELECT * FROM receipts ORDER BY rowid").fetchall():
+            rows = spool.execute("SELECT * FROM receipts ORDER BY rowid").fetchall()
+            deferred.update(row["key"] for row in rows)
+            for row in rows:
                 try:
                     with registry._connection(notify=False) as db:
+                        db.execute("PRAGMA busy_timeout=0")
                         _restore_send(db, row)
                     # A crash between commits is safe: the delivery key is unique.
                     with spool:
                         spool.execute("DELETE FROM receipts WHERE key=?", (row["key"],))
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
                     logger.warning("Восстановление квитанции отправки Telegram отложено")
+                    # Python < 3.11 does not expose SQLite result codes.
+                    code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                    if code in (5, 6) or str(exc).lower().startswith((
+                        "database is locked", "database is busy", "database table is locked",
+                        "database schema is locked",
+                    )):
+                        break
     except (OSError, sqlite3.Error):
         logger.warning("Не удалось прочитать резервные квитанции Telegram")
+    return deferred
 
 
 def _restore_send(db, row):
-    if db.execute("SELECT 1 FROM reminder_journal WHERE delivery_key=?", (row["key"],)).fetchone():
+    existing = db.execute("SELECT id,sent_at,reason FROM reminder_journal WHERE delivery_key=?",
+                          (row["key"],)).fetchone()
+    if existing and existing["sent_at"]:
         return
+    if existing and existing["reason"] == "interrupted":
+        # The spool itself may have been unavailable during startup.
+        db.execute("DELETE FROM reminder_journal_events WHERE delivery_id=? "
+                   "AND status='send_failed' AND reason='interrupted'", (existing["id"],))
+        db.execute("UPDATE reminder_journal SET status='queued',reason=NULL WHERE id=?", (existing["id"],))
     planned = datetime.fromisoformat(row["planned"]) if row["planned"] else None
     delivery = enqueue(db, row["service"], row["reminder"], row["day"], "telegram",
                        row["source"], row["ttl"], key=row["key"], request_id=row["request"],
@@ -332,8 +352,7 @@ def _restore_send(db, row):
 
 def reconcile_telegram(registry, *, replay=True):
     logger = logging.getLogger(__name__)
-    if replay:
-        _replay_sends(registry, logger)
+    deferred = _replay_sends(registry, logger) if replay else set()
     flush_telegram_receipts(registry)
     for delivery, (reason, at) in list(registry.pending_telegram_failures.items()):
         try:
@@ -350,6 +369,7 @@ def reconcile_telegram(registry, *, replay=True):
                 _finish_receipt(db, row[0])
         except sqlite3.Error:
             logger.warning("Повтор записи истории напоминания №%s отложен", row[0])
+    return deferred
 
 
 def failed(db, delivery, reason, *, retry=False, at=None):
@@ -389,7 +409,7 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
 
     topic_failure = None
 
-    def prepare(chat_id, text, kwargs):
+    def prepare(chat_id, text, kwargs, key):
         nonlocal topic_failure
         with registry._connection(notify=False) as db:
             if topic_failure and not kwargs.get("message_thread_id") and topic_failure[:2] == (chat_id, text):
@@ -404,7 +424,7 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
                               WHERE id=?""", (delivery,))
             else:
                 delivery = enqueue(db, service_id, reminder_id, event_date, "telegram", source, ttl,
-                                   request_id=request_id, planned_at=planned_at)
+                                   key=key, request_id=request_id, planned_at=planned_at)
                 set_body(db, delivery, visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text)
         registry.pending_telegram_failures.pop(delivery, None)
         topic_failure = None
@@ -413,8 +433,12 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
     async def tracked(chat_id, text, **kwargs):
         nonlocal topic_failure
         queued = stamp()
+        # A receipt can outlive the process, including when SQLite became
+        # unavailable between enqueue and the Telegram response.
+        key = (topic_failure[4] if topic_failure and not kwargs.get("message_thread_id")
+               and topic_failure[:2] == (chat_id, text) else "telegram:" + uuid.uuid4().hex)
         try:
-            delivery = prepare(chat_id, text, kwargs)
+            delivery = prepare(chat_id, text, kwargs, key)
         except sqlite3.Error:
             # Never include the API call in a database retry.
             logger.warning("Журнал недоступен перед отправкой Telegram")
@@ -430,23 +454,28 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
                     registry.pending_telegram_failures[delivery] = (type(exc).__name__, datetime.now(timezone.utc))
                     logger.warning("Не удалось записать ошибку отправки Telegram №%s", delivery)
                 if kwargs.get("message_thread_id") and isinstance(exc, TelegramAPIError):
-                    topic_failure = (chat_id, text, delivery, type(exc).__name__)
+                    topic_failure = (chat_id, text, delivery, type(exc).__name__, key)
             raise
         accepted = datetime.now(timezone.utc)
+        tracked.accepted_at = accepted
         ref = group_message_reference(result, chat_id)
+
+        def defer():
+            try:
+                _defer_send(registry, (
+                    key, service_id, reminder_id, str(event_date) if event_date else None,
+                    source, ttl, request_id, stamp(planned_at) if planned_at else None,
+                    chat_id, ref[1] if ref else None, queued, stamp(accepted),
+                    visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text,
+                ))
+            except (OSError, sqlite3.Error):
+                logger.error("Telegram принял сообщение, но оба хранилища квитанций недоступны")
+
         if delivery is None:
             try:
-                delivery = prepare(chat_id, text, kwargs)
+                delivery = prepare(chat_id, text, kwargs, key)
             except sqlite3.Error:
-                try:
-                    _defer_send(registry, (
-                        "telegram:recovered:" + uuid.uuid4().hex, service_id, reminder_id,
-                        str(event_date) if event_date else None, source, ttl, request_id,
-                        stamp(planned_at) if planned_at else None, chat_id, ref[1] if ref else None,
-                        queued, stamp(accepted), visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text,
-                    ))
-                except (OSError, sqlite3.Error):
-                    logger.error("Telegram принял сообщение, но оба хранилища квитанций недоступны")
+                defer()
                 return result
         registry.pending_telegram_receipts[delivery] = (
             chat_id, ref[1] if ref else None, accepted,
@@ -462,13 +491,20 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
                 _finish_receipt(db, delivery)
         except Exception:
             # A manual send without expiry has no later deletion capture.
-            if ref and delivery in registry.pending_telegram_receipts:
+            if delivery in registry.pending_telegram_receipts:
+                captured = False
                 try:
-                    with registry._connection(notify=False) as db:
-                        registry._capture_telegram_receipts(db, ((chat_id, ref[1]),))
+                    if ref:
+                        with registry._connection(notify=False) as db:
+                            db.execute("PRAGMA busy_timeout=0")
+                            registry._capture_telegram_receipts(db, ((chat_id, ref[1]),))
+                            # Capture deliberately tolerates individual INSERT failures.
+                            captured = db.execute("SELECT 1 FROM telegram_pending_receipts WHERE delivery_id=?",
+                                                  (delivery,)).fetchone() is not None
                 except sqlite3.Error:
-                    # The in-memory receipt remains available to the minute job.
-                    pass
+                    captured = False
+                if not captured:
+                    defer()
             logger.warning("Запись подтверждения Telegram №%s будет повторена без отправки", delivery)
         return result
     return tracked
