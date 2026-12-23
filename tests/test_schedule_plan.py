@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -657,6 +658,205 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_manual_max_only_heading_matches_preview_and_show_changes(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            self.registry.set_group_chat(1001, "sound", None, enabled=True)
+            await client.deliver(self.registry, LOG)
+            self.registry.set_readiness_settings(
+                1001, "sound", plan_title_template="План {month}", plan_update_template="Правки {month}",
+            )
+            plan = self.import_max_excel_schedule("Алексей")
+            for note, changes, heading in (
+                ("Первый абзац", True, "План ноябрь 2026"),
+                ("Второй абзац", True, "Правки ноябрь 2026"),
+                ("Третий абзац", False, "План ноябрь 2026"),
+            ):
+                self.registry.set_schedule_publication_show_changes(1001, "sound", changes)
+                service = self.service()
+                self.assertFalse(plan.get("message_ids"))
+                self.assertEqual(schedule_plan.publication_is_update(self.registry, service, plan),
+                                 heading.startswith("Правки"))
+                preview = schedule_plan.approved_publication_preview(self.registry, service, plan, extra_text=note)
+                prefix = f"{heading}\n\n{note}\n\n"
+                self.assertTrue(preview.startswith(prefix))
+                session.request.reset_mock()
+                plan = await schedule_plan.publish(
+                    self.bot, self.registry, service, plan, 1001, LOG, 4096,
+                    approved_only=True, extra_text=note, expected_text=preview,
+                )
+                session.request.assert_called_once()
+                self.assertTrue(session.request.call_args.kwargs["json"]["text"].startswith(prefix))
+            self.registry.set_readiness_settings(1001, "sound", plan_title_template=None, plan_update_template=None)
+            preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), plan, 1001, LOG, 4096, approved_only=True,
+                expected_text=preview,
+            )
+            self.assertEqual(preview.splitlines()[0], session.request.call_args.kwargs["json"]["text"].splitlines()[0])
+            self.assertIn("ноябрь 2026 утверждён", session.request.call_args.kwargs["json"]["text"])
+
+        asyncio.run(run())
+
+    def test_manual_note_and_multiline_title_in_both_chats(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            self.registry.set_readiness_settings(
+                1001, "sound", plan_title_template="План {service_name}\nНа {month}",
+                plan_update_template="Правки {service_name}\nНа {month}",
+            )
+            plan = self.import_max_excel_schedule("Алексей")
+            service = self.service()
+            note = "Встреча в 9:00\nЗал <А> & {month}"
+            preview = schedule_plan.approved_publication_preview(self.registry, service, plan, extra_text=note)
+            prefix = f"План Звук\nНа ноябрь 2026\n\n{note}\n\n"
+            self.assertTrue(preview.startswith(prefix))
+            with self.assertRaisesRegex(ValueError, "предпросмотр"):
+                await schedule_plan.publish(
+                    self.bot, self.registry, service, plan, 1001, LOG, 4096,
+                    approved_only=True, expected_text=preview, extra_text="Другой абзац",
+                )
+            session.request.assert_not_called()
+            self.bot.send_message.assert_not_awaited()
+
+            async def post(current, extra_text, **kwargs):
+                return await schedule_plan.publish(
+                    self.bot, self.registry, service, current, 1001, LOG, 4096,
+                    approved_only=True, extra_text=extra_text, **kwargs,
+                )
+
+            sent = await post(plan, note, expected_text=preview)
+            telegram = self.bot.send_message.await_args.args[1]
+            self.assertIn("Зал &lt;А&gt; &amp; {month}", telegram)
+            first = session.request.call_args.kwargs["json"]["text"]
+            self.assertTrue(first.startswith(prefix))
+            self.assertEqual(first.count("На ноябрь 2026"), 1)
+            self.assertEqual(first.count(note), 1)
+            self.assertIn("Алексей", first)
+            self.assertNotIn("tg://", first)
+            session.request.reset_mock()
+            repeated = await post(sent, note)
+            self.assertTrue(repeated["max_unchanged"])
+            session.request.assert_not_called()
+            changed = await post(repeated, "Обновлённое время")
+            updated = session.request.call_args.kwargs["json"]["text"]
+            self.assertTrue(updated.startswith("Правки Звук\nНа ноябрь 2026\n\nОбновлённое время\n\n"))
+            self.assertNotIn(note, updated)
+            self.assertIn("Обновлённое время", self.bot.edit_message_text.await_args.args[0])
+
+            self.registry.set_readiness_settings(1001, "sound", plan_update_template="Новый заголовок")
+            changed = await post(changed, "Обновлённое время")
+            self.assertTrue(session.request.call_args.kwargs["json"]["text"].startswith(
+                "Новый заголовок\n\nОбновлённое время\n\n",
+            ))
+            await post(changed, "")
+            final = session.request.call_args.kwargs["json"]["text"]
+            self.assertTrue(final.startswith("Новый заголовок\n\n🗓"))
+            self.assertNotIn("Обновлённое время", final)
+
+        asyncio.run(run())
+
+    def test_manual_png_note_is_checked_and_retries_only_the_failed_channel(self):
+        self.check_png_retry("new")
+
+    def test_manual_png_retry_does_not_edit_successful_telegram(self):
+        self.check_png_retry("edit")
+
+    def check_png_retry(self, policy):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, response = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_photo = AsyncMock(side_effect=[
+                SimpleNamespace(message_id=55), SimpleNamespace(message_id=56),
+            ])
+            client.upload_image = AsyncMock(return_value="image-token")
+            self.bot.edit_message_media = AsyncMock()
+            service = {**self.service(), "schedule_publication_update": policy}
+            settings = self.registry.set_readiness_settings(
+                1001, "sound", plan_common_template="Сверьте {month}",
+            )
+            plan = self.import_max_excel_schedule("Алексей")
+            image = BytesIO()
+            Image.new("RGB", (50, 50)).save(image, format="PNG")
+
+            async def post(current, note, **kwargs):
+                return await schedule_plan.publish(
+                    self.bot, self.registry, service, current, 1001, LOG, 4096,
+                    approved_only=True, mode="png", png_data=image.getvalue(), extra_text=note, **kwargs,
+                )
+
+            title = schedule_plan.publication_title(service, plan["month"], False, settings, extra_text="Встреча в 9")
+            with self.assertRaisesRegex(ValueError, "Заголовок изменился"):
+                await post(plan, "Встреча в 10", expected_png_title=title)
+            session.request.assert_not_called()
+            self.bot.send_photo.assert_not_awaited()
+            response.status = 400
+            sent = await post(plan, "Встреча в 9", expected_png_title=title)
+            self.assertTrue(sent["max_failed"])
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"], title)
+            self.assertTrue(title.endswith("\n\nСверьте ноябрь 2026\n\nВстреча в 9"))
+            self.assertEqual(title.count("Сверьте"), 1)
+            self.assertEqual(session.request.call_args.kwargs["json"]["text"], title)
+            response.status = 200
+            retried = await post(sent, "Встреча в 9")
+            self.assertFalse(retried["max_failed"])
+            self.bot.send_photo.assert_awaited_once()
+            self.bot.edit_message_media.assert_not_awaited()
+            self.assertEqual(session.request.call_args.kwargs["json"]["text"], title)
+            session.request.reset_mock()
+            service["schedule_publication_update"] = "new"
+            await post(retried, "Встреча в 10")
+            self.assertEqual(self.bot.send_photo.await_count, 2)
+            session.request.assert_called_once()
+            updated = self.bot.send_photo.await_args.kwargs["caption"]
+            self.assertTrue(updated.endswith("\n\nСверьте ноябрь 2026\n\nВстреча в 10"))
+            self.assertEqual(session.request.call_args.kwargs["json"]["text"], updated)
+
+        asyncio.run(run())
+
+    def test_approval_ignores_manual_note(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            self.registry.set_readiness_settings(1001, "sound", plan_title_template="Заголовок\nПодзаголовок")
+            await schedule_plan.publish(
+                self.bot, self.registry, self.service(), self.max_schedule_draft(), 1001, LOG, 4096,
+                extra_text="Только для ручной отправки",
+            )
+            for body in (self.bot.send_message.await_args.args[1], session.request.call_args.kwargs["json"]["text"]):
+                self.assertNotIn("Только для ручной отправки", body)
+                self.assertEqual(body.count("Подзаголовок"), 1)
+
+        asyncio.run(run())
+
     def test_both_chats_receive_the_approved_png(self):
         from tests.test_max_api import mock_max
 
@@ -1135,6 +1335,67 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_legacy_max_retry_preserves_default_signature_but_sends_changed_heading_and_note(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.bot.send_message.reset_mock()
+            service = self.service()
+            self.registry.set_readiness_settings(1001, "sound", plan_common_template="Сверьте даты")
+            plan = self.import_max_excel_schedule("Алексей")
+
+            async def post(current, note=""):
+                preview = schedule_plan.approved_publication_preview(
+                    self.registry, service, current, extra_text=note,
+                )
+                return await schedule_plan.publish(
+                    self.bot, self.registry, service, current, 1001, LOG, 4096,
+                    approved_only=True, expected_text=preview, extra_text=note,
+                )
+
+            # MAX used the schedule version, common paragraph and body without the heading.
+            version, _ = schedule_plan.max_schedule_version(
+                self.registry, schedule_plan.visible_schedule(self.registry, plan), self.people(),
+            )
+            preview = schedule_plan.approved_publication_preview(self.registry, service, plan)
+            body = preview.split("\n\nСверьте даты\n", 1)[1]
+            legacy_signature = (
+                version + ":common:" + hashlib.sha256("Сверьте даты".encode()).hexdigest()
+                + ":text:" + hashlib.sha256(body.strip().encode()).hexdigest()
+            )
+            self.bot.send_message.side_effect = OSError("Telegram offline")
+            first = await post(plan)
+            self.assertTrue(first["telegram_failed"])
+            self.assertFalse(first["max_failed"])
+            signature = self.registry.max_schedule_publication("sound", plan["month"])["signature"]
+            self.assertEqual(signature, legacy_signature)
+            self.bot.send_message.side_effect = None
+            recovered = await post(first)
+            self.assertFalse(recovered["telegram_failed"])
+            self.assertTrue(recovered["max_unchanged"])
+            self.assertEqual(session.request.call_count, 1)
+
+            self.registry.set_readiness_settings(1001, "sound", plan_update_template="Новый заголовок")
+            changed = await post(recovered)
+            self.assertEqual(session.request.call_count, 2)
+            self.assertTrue(session.request.call_args.kwargs["json"]["text"].startswith(
+                "Новый заголовок\n\nСверьте даты\n\n",
+            ))
+            await post(changed, "Начало в 9")
+            self.assertEqual(session.request.call_count, 3)
+            self.assertTrue(session.request.call_args.kwargs["json"]["text"].startswith(
+                "Новый заголовок\n\nСверьте даты\n\nНачало в 9\n\n",
+            ))
+
+        asyncio.run(run())
+
     def test_max_retry_skips_successful_edit_but_respects_template_and_format_changes(self):
         from tests.test_max_api import mock_max
 
@@ -1162,7 +1423,13 @@ class SchedulePlanTest(unittest.TestCase):
                 )
 
             response.status = 400
-            first = await post(self.import_max_excel_schedule("Алексей"))
+            # Before one-off notes, Telegram recorded the pair of rendered headings.
+            legacy = ["График\nПервый пост\n\nОбщий текст", "График\nОбновление\n\nОбщий текст"]
+            legacy_signature = ":title:" + hashlib.sha256(json.dumps(legacy).encode()).hexdigest()
+            with unittest.mock.patch.object(
+                schedule_plan, "_publication_title_signature", return_value=legacy_signature,
+            ):
+                first = await post(self.import_max_excel_schedule("Алексей"))
             self.assertTrue(first["max_failed"])
             retry = await post(first)
             self.assertTrue(retry["max_failed"])
@@ -1170,13 +1437,17 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot.send_message.assert_awaited_once()
             self.bot.edit_message_text.assert_not_awaited()
 
-            self.registry.set_readiness_settings(1001, "sound", plan_update_template="Другой заголовок")
-            edited = await post(retry)
+            edited = await post(retry, extra_text="Уточнение")
             self.bot.edit_message_text.assert_awaited_once()
+            self.assertIn("Общий текст\n\nУточнение", self.bot.edit_message_text.await_args.args[0])
+            self.assertIn("Общий текст\n\nУточнение", session.request.call_args.kwargs["json"]["text"])
+            self.registry.set_readiness_settings(1001, "sound", plan_update_template="Другой заголовок")
+            edited = await post(edited, extra_text="Уточнение")
+            self.assertEqual(self.bot.edit_message_text.await_count, 2)
             self.assertIn("Другой заголовок", self.bot.edit_message_text.await_args.args[0])
             self.registry.set_readiness_settings(1001, "sound", plan_common_template="Другой абзац")
-            edited = await post(edited)
-            self.assertEqual(self.bot.edit_message_text.await_count, 2)
+            edited = await post(edited, extra_text="Уточнение")
+            self.assertEqual(self.bot.edit_message_text.await_count, 3)
             self.assertIn("Другой абзац", self.bot.edit_message_text.await_args.args[0])
 
             image = BytesIO()
@@ -1848,6 +2119,45 @@ class SchedulePlanTest(unittest.TestCase):
                 self.assertEqual(text.count("Сверьте даты за ноябрь 2026"), 1)
                 self.assertIn("Важное", text)
                 self.assertIn("Алексей", text)
+
+        asyncio.run(run())
+
+    def test_preview_and_manual_send_keep_common_then_one_off_note_without_editing_approval(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда")
+            await client.deliver(self.registry, LOG)
+            session.request.reset_mock()
+            self.registry.set_readiness_settings(
+                1001, "sound", plan_title_template="График {service_name}\nПервая строка",
+                plan_common_template="Сверьте {month}\nОбщий абзац",
+            )
+            plan = self.max_schedule_draft()
+            self.bot.send_message.reset_mock()
+            approved = self.registry.approve_schedule_without_publication(
+                1001, "sound", plan["month"], expected_version=self.registry.schedule_plan_version(plan),
+            )
+            self.bot.send_message.assert_not_awaited()
+            session.request.assert_not_called()
+            service = self.service()
+            note = "Зал 2\nРазово {month}"
+            preview = schedule_plan.approved_publication_preview(self.registry, service, approved, extra_text=note)
+            sent = await schedule_plan.publish(
+                self.bot, self.registry, service, approved, 1001, LOG, 4096,
+                approved_only=True, expected_text=preview, extra_text=note,
+            )
+            self.assertEqual(sent["approved_at"], approved["approved_at"])
+            for body in (preview, self.bot.send_message.await_args.args[1],
+                         session.request.call_args.kwargs["json"]["text"]):
+                self.assertIn("Первая строка\n\nСверьте ноябрь 2026\nОбщий абзац\n\n" + note + "\n\n", body)
+                for fragment in ("График Звук", "Первая строка", "Общий абзац", note):
+                    self.assertEqual(body.count(fragment), 1)
+            clean = schedule_plan.approved_publication_preview(self.registry, service, sent)
+            self.assertNotIn(note, clean)
+            self.assertEqual(clean.count("Общий абзац"), 1)
 
         asyncio.run(run())
 
@@ -2578,6 +2888,9 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(plan["approved_fixed_days"], {})
         preview = schedule_plan.approved_publication_preview(self.registry, self.service(), plan)
         self.assertIn("🗓 30.10 (пт)", preview)
+        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
+        self.assertEqual(render.call_args.kwargs["style_days"], [[date(2026, 10, 30)]])
 
     def test_month_png_keeps_rehearsal_from_previous_month_in_its_own_column(self):
         day = "2026-11-01"
@@ -2653,6 +2966,8 @@ class SchedulePlanTest(unittest.TestCase):
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
             schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
         _, _, blocks = render.call_args.args
+        self.assertEqual(render.call_args.kwargs["row_days"][0][1],
+                         [date(2026, 11, 4), date(2026, 11, 4), date(2026, 11, 8)])
         self.assertEqual(blocks[0][0], ["вс 08.11", "ср 04.11\nвс 08.11"])
         self.assertEqual(
             [row[2] for row in blocks[0][1]],
@@ -2769,8 +3084,13 @@ class SchedulePlanTest(unittest.TestCase):
         approved = self.registry.get_schedule_plan(service_id, month)
         verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
         verify(schedule_plan.approved_publication_preview(self.registry, service, approved))
-        with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+        with (
+            unittest.mock.patch("bot.schedule_png.render_month_png") as render,
+            unittest.mock.patch("bot.schedule_style.load_schedule_style") as styles,
+        ):
             schedule_plan.month_png(self.registry, service_id, opened_month)
+        self.assertEqual(styles.call_args.args[1][0].layout, "single")
+        self.assertEqual(render.call_args.kwargs["style_days"], [[date(2027, 1, 7)], [date(2027, 1, 9)]])
         _, _, blocks = render.call_args.args
         self.assertEqual(blocks, [
             (["7 янв."], [["Анна"]]),

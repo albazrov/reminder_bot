@@ -2484,8 +2484,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             await client.deliver(self.r, Mock())
             session.request.reset_mock()
             started, release = asyncio.Event(), asyncio.Event()
-            async def delete(chat, message_id):
-                if chat == -100777:
+            async def delete(chat_id, message_id):
+                if chat_id == -100777:
                     started.set()
                     await release.wait()
                     raise RuntimeError("no former-chat access")
@@ -2500,7 +2500,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 self.assertIn("Отправить в чат служения?", approved.message.answer.await_args.args[0])
                 self.assertFalse(started.is_set())
                 session.request.assert_not_called()
-                preview = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+                composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+                preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
                 send = self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             publishing = asyncio.create_task(send)
             try:
@@ -2550,7 +2551,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             approved = await self.press(self.button(ask, "rdy:pokok:"))
             self.assertFalse(any(c.args[0] == -100555 for c in bot.send_message.await_args_list))
             bot.edit_message_text = AsyncMock()
-            preview = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+            composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+            preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
             self.assertIn("Текстовое уведомление об изменениях", preview.message.answer.await_args.args[0])
             await self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             posts = [call for call in bot.send_message.await_args_list if call.args[0] == -100555]

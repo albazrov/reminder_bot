@@ -247,6 +247,10 @@ function conflict(fresh) {
 }
 
 function install(result, pending = [], message = "") {
+  if (plan && result.tasks) {
+    const accents = new Map(plan.tasks.map(role => [role.name, role.color]));
+    for (const role of result.tasks) role.color ??= accents.get(role.name);
+  }
   plan = result;
   people = new Map(plan.people.map(person => [person.key, person]));
   operations = pending;

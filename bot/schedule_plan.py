@@ -17,6 +17,7 @@ import re
 from collections import Counter
 from functools import wraps
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import date, timedelta
 from io import BytesIO
 
@@ -824,7 +825,7 @@ def window_of(registry, service_id: str) -> tuple[int, int]:
 
 
 def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, assignment_label,
-                         empty: str) -> Iterator[list[str]]:
+                         empty: str) -> Iterator[tuple[date, list[str]]]:
     task = plan["tasks"][0]
     sunday = date.fromisoformat(day)
     window = task.get("window")
@@ -856,7 +857,7 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, assignment_label,
         ] or [f"   {empty}"])
         if offset == ordered[-1] and 0 < len(keys) < task["needed"]:
             lines.append(f"   ⚠️ {len(keys)} из {task['needed']}")
-        yield lines
+        yield sunday + timedelta(days=start if offset is None else offset), lines
 
 
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
@@ -873,7 +874,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
 
     if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
         return [
-            line for block in _cleaning_day_blocks(plan, day, by_key, assignment_label, empty)
+            line for _, block in _cleaning_day_blocks(plan, day, by_key, assignment_label, empty)
             for line in block
         ]
     if len(plan["tasks"]) == 1 and "window" in plan["tasks"][0]:
@@ -1251,21 +1252,52 @@ def common_message(service: dict, month: str, settings: dict | None) -> str:
                            month=month_title(*map(int, month.split("-"))), clean_empty_people_line=False)
 
 
+def _with_publication_notes(title: str, common: str, extra_text: str) -> str:
+    return "\n\n".join(part for part in (title, common, extra_text.strip()) if part)
+
+
+def publication_is_update(registry, service: dict, plan: dict | None) -> bool:
+    """Use the same manual publication heading for preview, Telegram and MAX."""
+    if not plan or not service.get("schedule_publication_show_changes", True):
+        return False
+    if plan.get("message_ids"):
+        return True
+    if not service.get("max_chat_id"):
+        return False
+    previous = registry.max_schedule_publication(service["id"], plan["month"])
+    return bool(previous and previous["queued"])
+
+
 def publication_title(service: dict, month: str, update: bool,
-                      settings: dict | None = None) -> str:
+                      settings: dict | None = None, *, extra_text: str = "") -> str:
     """Заголовок графика в чате служения: при первой публикации или при
     обновлении (шаблоны «📝 Тексты»)."""
     year, month_number = map(int, month.split("-"))
     template = (settings or {}).get(
         "plan_update_template" if update else "plan_title_template"
     ) or (DEFAULT_PLAN_UPDATE_TITLE if update else DEFAULT_PLAN_TITLE)
-    heading = render_template(
+    title = render_template(
         template,
         service_name=service["name"],
         month=month_title(year, month_number),
     )
-    common = common_message(service, month, settings)
-    return heading + ("\n\n" + common if common else "")
+    return _with_publication_notes(title, common_message(service, month, settings), extra_text)
+
+
+def _publication_title_signature(service, month, settings, extra_text):
+    # A retry can switch from the initial heading to the update heading.
+    # Keep the pre-note signature (no suffix or a pair of rendered headings)
+    # when retrying a publication that already reached Telegram.
+    if not (extra_text or settings.get("plan_title_template") or settings.get("plan_update_template")):
+        return ""
+    values = [
+        publication_title(service, month, False, settings),
+        publication_title(service, month, True, settings)
+        if service.get("schedule_publication_show_changes", True) else None,
+    ]
+    if extra_text:
+        values.append(extra_text)
+    return ":title:" + hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
 def published_baseline(plan: dict) -> dict:
@@ -1336,7 +1368,8 @@ def _people_lines(head: str, keys: list[str], indent: str, empty: str,
 def publication_text(service: dict, plan: dict, people: list[dict],
                      window: tuple[int, int] = (0, 0),
                      settings: dict | None = None, *,
-                     update: bool | None = None, display_days: dict | None = None) -> str:
+                     update: bool | None = None, display_days: dict | None = None,
+                     extra_text: str = "") -> str:
     """Утверждённый график для чата служения (с упоминаниями): дата, под
     ней задачи, под задачей — каждый человек на своей строке. При
     обновлении под графиком — все изменения с первой публикации."""
@@ -1356,7 +1389,7 @@ def publication_text(service: dict, plan: dict, people: list[dict],
         return user_link(person["telegram_id"], display_name(person))
 
     lines = [
-        publication_title(service, plan["month"], update, settings),
+        publication_title(service, plan["month"], update, settings, extra_text=extra_text),
     ]
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
@@ -2211,11 +2244,19 @@ def range_assignment_roles(
     return roles
 
 
+@dataclass(frozen=True)
+class _RangeEntry:
+    sunday: date
+    displayed_day: date
+    lines: list[str]
+    assignment_days: tuple[date, ...] = ()
+
+
 def _range_overview_entries(
     registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
     draft: bool, bounds: tuple[date, date] | None = None, connection=None,
-) -> Iterator[tuple[date, list[str]]]:
-    """Render saved weekly ranges with the same replacements for text and PNG."""
+) -> Iterator[_RangeEntry]:
+    """Yield the source Sunday, displayed start date and lines for text and PNG."""
     task = shown_tasks[0]["name"]
     window = tuple(shown_tasks[0]["window"])
     original_slots = plan["slots"] if draft else plan["approved"]
@@ -2380,14 +2421,18 @@ def _range_overview_entries(
             if key in keys
         }
         if plan["service_id"] == "office_cleaning":
-            for block in _cleaning_day_blocks(
+            for moment, block in _cleaning_day_blocks(
                 view_plan, sunday, people_by_key, lambda key, _: names.get(key, key), "⚠️ никого",
             ):
-                yield source_day, block
+                yield _RangeEntry(source_day, moment, block)
             continue
-        yield source_day, plan_day_lines(
-            view_plan, sunday, people_by_key, names, window, lambda *_: "",
-        )
+        assignment_days = []
+        for key in keys:
+            offset = specified_slot_offset(view_plan, people_by_key[key], sunday, task)
+            assignment_days.append(start if offset is None else source_day + timedelta(days=offset))
+        displayed = assignment_days[0] if len(keys) == 1 else (source_day if keys else start)
+        lines = plan_day_lines(view_plan, sunday, people_by_key, names, window, lambda *_: "")
+        yield _RangeEntry(source_day, displayed, lines, tuple(assignment_days))
 
 
 def month_overview(
@@ -2404,9 +2449,8 @@ def month_overview(
     display_names = registry.service_display_names(service_id)
     selected = registry.get_schedule_plan(service_id, first.strftime("%Y-%m"))
     if selected is None:
-        month_label = "выбранный" if include_load else "текущий"
         status = (
-            f"⚪ Графика на {month_label} месяц пока нет.\n"
+            "⚪ Графика на выбранный месяц пока нет.\n"
             "Загрузите его с диска или создайте через «Опрос» / «Авто»."
         )
     elif selected["approved"] is None:
@@ -2445,7 +2489,7 @@ def month_overview(
                 len(shown_tasks) == 1
                 and "window" in shown_tasks[0]
             ):
-                range_entries.extend(_range_overview_entries(
+                range_entries.extend((entry.sunday, entry.lines) for entry in _range_overview_entries(
                     registry, plan, people, shown_tasks, draft=draft, bounds=(first, last),
                 ))
                 cursor = (cursor + timedelta(days=32)).replace(day=1)
@@ -2665,6 +2709,7 @@ def plan_png(
     registry, plan: dict, *, working: bool = False, schedule_source_key: str | None = None,
 ) -> bytes:
     from .schedule_png import render_month_png
+    from .schedule_style import load_schedule_style
 
     plan = visible_schedule(registry, plan)
     service_id = plan["service_id"]
@@ -2699,19 +2744,30 @@ def plan_png(
     double_assignment_rows = len(task_names) == 1 or office_single_task
     title = month_title(year, month).upper()
     week_numbers = [] if office_single_task else None
+    style_days = []
+    row_days = []
+    sheet_month = date(year, month, 1)
+    style_columns = columns
+    if spans == [1] and columns[0].layout == "pairs" and not has_sheet_columns(registry, service_id):
+        style_columns = [ScheduleColumn(columns[0].headers, "single")]
     if len(shown_tasks) == 1 and "window" in shown_tasks[0]:
         blocks = []
         task = shown_tasks[0]["name"]
-        for day, lines in _range_overview_entries(
+        for entry in _range_overview_entries(
             registry, {**plan, "schedule_labels": set()}, people, shown_tasks, draft=draft,
         ):
+            day, moment, lines = entry.sunday, entry.displayed_day, entry.lines
+            moments = list(entry.assignment_days)
             rows = [[plain_text(line).strip().removeprefix("• ")] for line in lines[1:]]
             if _show_task_label(plan, task):
                 rows.insert(0, [task])
+                moments.insert(0, None)
+            row_days.append([moments])
             rows.extend(
                 [" ".join(filter(None, (f"* {label}", value)))]
                 for label, value in notes_by_day.get(day.isoformat(), ())
             )
+            style_days.append([moment])
             blocks.append(([lines[0].removeprefix("🗓 ")], rows))
             if week_numbers is not None:
                 week_numbers.append(day.isocalendar().week)
@@ -2719,6 +2775,8 @@ def plan_png(
             title, [(columns[primary].headers[0].upper(), 1)], blocks,
             double_assignment_rows=True, fit_dates_on_one_line=True,
             week_numbers=week_numbers,
+            styles=load_schedule_style(sheet_month, [style_columns[primary]]),
+            style_days=style_days, row_days=row_days,
         )
     blocks = []
     person_names = _names(people)
@@ -2737,10 +2795,15 @@ def plan_png(
         if week_numbers is not None:
             for moment, tasks in sorted(assignments.items()):
                 rows = []
+                moments = []
                 for task, values in tasks.items():
                     if _show_task_label(plan, task):
                         rows.append([task])
+                        moments.append(None)
+                    moments.extend([moment] * len(values))
                     rows.extend([png_name(name)] for name in values)
+                style_days.append([moment])
+                row_days.append([moments])
                 blocks.append(([_cleaning_date(moment)], rows or [[""]]))
                 week_numbers.append(source_day.isocalendar().week)
             continue
@@ -2750,6 +2813,8 @@ def plan_png(
             for task in tasks:
                 dates[task_columns.get(normalized_name(task), primary)].add(moment)
         cells = [[] for _ in columns]
+        dates_by_column = [[] for _ in columns]
+        row_days.append(dates_by_column)
         for moment, tasks in sorted(assignments.items()):
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
@@ -2767,7 +2832,10 @@ def plan_png(
                         suffix = f" ({moment:%d.%m})" if len(dates[index]) > 1 else ""
                     elif show_label:
                         cells[index].append([task])
+                        dates_by_column[index].append(None)
                     cells[index].extend([name + suffix] for name in names)
+                added = len(cells[index]) - len(dates_by_column[index])
+                dates_by_column[index].extend([moment] * added)
         for label, value in notes_by_day.get(day, ()):
             note = f"* {label}"
             if spans[primary] == 2:
@@ -2786,6 +2854,7 @@ def plan_png(
             "\n".join(_weekday_date(moment) for moment in sorted(days))
             for days in dates
         ]
+        style_days.append([source_day if source_day in days or not days else min(days) for days in dates])
         blocks.append((date_labels, rows))
     headers = (
         [(columns[primary].headers[0].upper(), 1)]
@@ -2803,6 +2872,7 @@ def plan_png(
         title, headers, blocks, double_assignment_rows=double_assignment_rows,
         fit_dates_on_one_line=office_single_task,
         week_numbers=week_numbers,
+        styles=load_schedule_style(sheet_month, style_columns), style_days=style_days, row_days=row_days,
     )
 
 
@@ -3124,17 +3194,24 @@ def max_text_signature(version, text):
 
 def max_publication_payload(
     registry, service, month, assignments, previous, *,
-    settings, text=None, fallback_changes=(), updated=False,
+    settings, text=None, fallback_changes=(), updated=False, extra_text="", preview_title=None,
 ):
     from .max_api import message_parts
 
     service_id = service["id"]
     published = previous is not None
     baseline = previous["assignments"] if published else None
-    title = max_publication_title(service, month, published or updated)
-    common = common_message(service, month, settings)
-    if common:
-        title += "\n\n" + common
+    update = (updated or bool(previous and previous.get("queued", True))) and service.get(
+        "schedule_publication_show_changes", True,
+    )
+    if preview_title is not None:
+        title = preview_title
+    elif settings.get("plan_update_template" if update else "plan_title_template"):
+        title = publication_title(service, month, update, settings, extra_text=extra_text)
+    else:
+        title = _with_publication_notes(
+            max_publication_title(service, month, update), common_message(service, month, settings), extra_text,
+        )
     names = registry.service_display_names(service_id)
     if text is None:
         text = max_assignment_body(service_id, assignments, names)
@@ -3169,8 +3246,8 @@ def max_approved_range_text(registry, plan, people, *, connection=None) -> str |
         return None
     snapshot = {**plan, "dates": sorted(plan["approved"])}
     return "\n\n".join(
-        "\n".join(lines)
-        for _, lines in _range_overview_entries(
+        "\n".join(entry.lines)
+        for entry in _range_overview_entries(
             registry, snapshot, people, tasks, draft=False, connection=connection,
         )
     )
@@ -3221,6 +3298,7 @@ def max_schedule_version(
 
 def _max_publication(
     registry, service, plan, *, approved_only, same_approval, people, settings, modes, png_data, title,
+    extra_text="", title_signature="", previewed=False,
 ):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
@@ -3237,6 +3315,7 @@ def _max_publication(
     image_part = 0
     if "png" in modes:
         signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
+    signature += title_signature
     parts = None
     if "text" in modes:
         text = None
@@ -3249,12 +3328,8 @@ def _max_publication(
                 if use_approved else
                 publication_text(preview_service, display_plan, people, window_of(registry, service_id), settings)
             )
-            # MAX adds the common paragraph itself, even with multiline headings.
-            if common:
-                heading = publication_title(preview_service, month, False, settings)
-                if preview.startswith(heading + "\n"):
-                    preview = heading.removesuffix("\n\n" + common) + preview[len(heading):]
-            text = preview.partition("\n")[2]
+            # MAX adds the complete heading with the common paragraph and one-off note separately.
+            text = preview.removeprefix(publication_title(preview_service, month, False, settings))
         elif use_approved:
             text = max_approved_range_text(registry, display_plan, people)
         if text is None:
@@ -3264,7 +3339,8 @@ def _max_publication(
         if signature != previous_signature:
             parts = max_publication_payload(
                 registry, service, month, assignments, previous,
-                text=text, settings=settings, updated=bool(plan.get("message_ids")),
+                text=text, settings=settings, updated=bool(plan.get("message_ids")), extra_text=extra_text,
+                preview_title=title if previewed else None,
             )
     if signature != previous_signature and "png" in modes:
         from .max_api import message_parts
@@ -3286,7 +3362,9 @@ def _max_publication(
     )
 
 
-def approved_publication_preview(registry, service: dict, plan: dict | None) -> str:
+def approved_publication_preview(
+    registry, service: dict, plan: dict | None, *, extra_text: str = "",
+) -> str:
     """Render the approved month without applying the working copy."""
     if plan is None or not plan.get("approved"):
         raise ValueError("Утверждённого графика за этот месяц нет. Сначала утвердите график.")
@@ -3319,7 +3397,7 @@ def approved_publication_preview(registry, service: dict, plan: dict | None) -> 
     return publication_text(
         service, visible_schedule(registry, snapshot), people, window_of(registry, service["id"]),
         registry.get_readiness_settings(service["id"]),
-        update=bool(plan.get("message_ids")), display_days=display_days,
+        update=publication_is_update(registry, service, plan), display_days=display_days, extra_text=extra_text,
     )
 
 
@@ -3438,6 +3516,7 @@ async def publish(
     logger: logging.Logger, text_limit: int, *,
     acknowledged_warnings: list[str] | None = None,
     approved_only: bool = False,
+    extra_text: str = "",
     expected_text: str | None = None,
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
@@ -3451,6 +3530,7 @@ async def publish(
     правится — новая публикация, закреплённая. ValueError — публиковать
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
+    extra_text = extra_text.strip() if approved_only else ""
     chat_id = _publication_chat(service)
     max_chat_id = service.get("max_chat_id")
     expected_draft = None
@@ -3502,8 +3582,8 @@ async def publish(
     continuation = ""
     settings = registry.get_readiness_settings(service["id"])
     _, switch, show_changes = publication_policy(service)
-    update = bool(plan.get("message_ids")) if approved_only else plan["approved"] is not None
-    title = publication_title(service, plan["month"], update and show_changes, settings)
+    update = publication_is_update(registry, service, plan) if approved_only else plan["approved"] is not None
+    title = publication_title(service, plan["month"], update and show_changes, settings, extra_text=extra_text)
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
@@ -3521,7 +3601,7 @@ async def publish(
     people = None
     saved_warnings = plan.get("approval_warnings") or []
     if approved_only:
-        text = approved_publication_preview(registry, service, plan)
+        text = approved_publication_preview(registry, service, plan, extra_text=extra_text)
         if not plan.get("approved_slot_days"):
             people = registry.readiness_people(service["id"])
     else:
@@ -3568,11 +3648,13 @@ async def publish(
     max_publication = None
     max_failed = False
     if max_chat_id:
+        title_signature = _publication_title_signature(service, plan["month"], settings, extra_text)
         try:
             max_publication = _max_publication(
                 registry, service, plan, approved_only=approved_only, same_approval=same_approval,
                 people=people if people is not None else registry.readiness_people(service["id"]),
                 settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
+                extra_text=extra_text, title_signature=title_signature, previewed=expected_text is not None,
             )
         except Exception:
             logger.exception("Не удалось подготовить график для MAX")
@@ -3655,22 +3737,16 @@ async def publish(
         max_unchanged = False
     telegram_signature = None
     if signature is not None:
-        # A retry switches to the update heading. Compare both templates so that
-        # a real change is still delivered, preserving signatures for default headings.
-        custom = settings.get("plan_title_template") or settings.get("plan_update_template")
-        if custom:
-            headings = [
-                publication_title(service, plan["month"], False, settings),
-                publication_title(service, plan["month"], True, settings) if show_changes else None,
-            ]
-            signature += ":title:" + hashlib.sha256(json.dumps(headings).encode()).hexdigest()
+        # The heading and change notice depend on whether this is a retry.
+        # Compare the schedule body and image actually selected for publication.
         if "text" in modes:
-            body = text.removeprefix(title).removeprefix("\n") if custom else text.partition("\n")[2]
+            # With default headings the old signature already covers the common paragraph.
+            body = text.removeprefix(title).removeprefix("\n") if title_signature else text.partition("\n")[2]
         else:
             body = common_message(service, plan["month"], settings)
         image_digest = hashlib.sha256(png_data).hexdigest() if "png" in modes else ""
         telegram_signature = hashlib.sha256(json.dumps(
-            [signature, modes, body, image_digest], ensure_ascii=False,
+            [signature + title_signature, modes, body, image_digest], ensure_ascii=False,
         ).encode()).hexdigest()
     telegram_already_sent = bool(
         (same_approval or (

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import lru_cache, partial
 from io import BytesIO
 from itertools import groupby
 from math import ceil
@@ -9,10 +10,22 @@ from operator import itemgetter
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .config import SCHEDULE_PNG_FONTS, schedule_png_font
+
 
 _PADDING = 12
 _MARGIN = 20
 _MAX_COLUMN_WIDTH = 340
+
+# Regular, bold, italic, bold italic. Only these filenames reach Pillow.
+_FONT_FILES = {
+    "Arimo": ("Arimo-Regular.ttf", "Arimo-Bold.ttf", "Arimo-Italic.ttf", "Arimo-BoldItalic.ttf"),
+    "DejaVu Sans": ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf",
+                    "DejaVuSans-BoldOblique.ttf"),
+    "Arial": ("Arial.ttf", "Arial Bold.ttf", "Arial Italic.ttf", "Arial Bold Italic.ttf"),
+    "Liberation Sans": ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf",
+                        "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf"),
+}
 
 
 def max_image_png(png: bytes) -> bytes:
@@ -33,24 +46,74 @@ def fits_telegram_photo(png: bytes) -> bool:
     return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
 
 
-def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    candidates = (
-        ("DejaVuSans-Bold.ttf", "Arial Bold.ttf") if bold
-        else ("DejaVuSans.ttf", "Arial.ttf")
-    )
+@lru_cache(maxsize=96)
+def _font(size: int, bold: bool = False, italic: bool = False, *,
+          family: str = "Arimo") -> ImageFont.FreeTypeFont:
+    """Keep the same family even when an individual face is missing."""
+    regular, heavy, slanted, both = _FONT_FILES[family]
+    if bold and italic:
+        candidates = both, heavy, slanted, regular
+    elif bold:
+        candidates = heavy, regular, both, slanted
+    elif italic:
+        candidates = slanted, regular, both, heavy
+    else:
+        candidates = regular, heavy, slanted, both
     for candidate in candidates:
         try:
             return ImageFont.truetype(candidate, size)
         except OSError:
             continue
-    raise OSError("Для графика PNG нужен кириллический шрифт DejaVu Sans или Arial.")
+    raise OSError(f"Недоступен шрифт {family}.")
+
+
+@lru_cache(maxsize=len(SCHEDULE_PNG_FONTS))
+def _font_family(preferred: str) -> str:
+    for family in dict.fromkeys((preferred, *SCHEDULE_PNG_FONTS)):
+        try:
+            _font(27, family=family)
+            return family
+        except OSError:
+            continue
+    raise OSError("Для графика PNG установите Arimo (fonts-croscore) или DejaVu Sans.")
+
+
+def _style_rows(styles, days, spans, blocks, row_days=None):
+    yield [col.header if col else None for col in styles]
+    for block, (moments, (_, assignments)) in enumerate(zip(days, blocks)):
+        keys = [col.matching_date(day) if col else None for col, day in zip(styles, moments)]
+        yield [col.dates.get(key) if col else None for col, key in zip(styles, keys)]
+        offsets = [{} for _ in styles]
+        for index in range(len(assignments)):
+            cells = []
+            for pos, (col, key, span) in enumerate(zip(styles, keys, spans)):
+                # None marks a separate task caption, not an assignment.
+                caption = False
+                if col and row_days and index < len(row_days[block][pos]):
+                    moment = row_days[block][pos][index]
+                    caption = moment is None
+                    if not caption:
+                        key = col.matching_date(moment) or key
+                rows = col.rows.get(key) if col else None
+                if not rows:
+                    cells.extend([None] * span)
+                    continue
+                offset = offsets[pos].get(key, 0)
+                if not caption:
+                    offsets[pos][key] = offset + 1
+                row = rows[min(offset, len(rows) - 1)]
+                if caption:
+                    cells.extend(row[:span] if len(row) >= span else [None] * span)
+                else:
+                    cells.extend(row[-span:] if len(row) >= span else [None] * span)
+            yield cells
 
 
 def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
     lines: list[str] = []
     for paragraph in text.split("\n"):
         remaining = paragraph.strip()
-        while font.getlength(remaining) > width:
+        while len(remaining) > 1 and font.getlength(remaining) > width:
             stop = next(
                 end - 1 for end in range(2, len(remaining) + 1)
                 if font.getlength(remaining[:end]) > width
@@ -72,6 +135,7 @@ def render_month_png(
     double_assignment_rows: bool = False,
     fit_dates_on_one_line: bool = False,
     week_numbers: Sequence[int] | None = None,
+    styles=None, style_days=None, row_days=None,
 ) -> bytes:
     """Render headings and week blocks.
 
@@ -86,11 +150,19 @@ def render_month_png(
     if week_numbers is not None and (spans != [1] or len(week_numbers) != len(blocks)):
         raise ValueError("Номер недели нужен для каждого блока графика с одной колонкой.")
     count = sum(spans)
-    normal, bold = _font(27), _font(30, True)
+    load_font = partial(_font, family=_font_family(schedule_png_font()))
+
+    def styled_font(style, fallback, size=None):
+        if style is None:
+            return fallback
+        pixels = size or max(12, min(48, round(style.size * 2.25)))
+        return load_font(pixels, style.bold, style.italic)
+
+    normal, bold = load_font(27), load_font(30, True)
     week_width = 0
     if week_numbers:
-        week_font = _font(23, True)
-        week_suffix_font = _font(17, True)
+        week_font = load_font(23, True)
+        week_suffix_font = load_font(17, True)
         week_width = ceil(max(
             max(week_font.getlength(f"{week:02d}") for week in week_numbers),
             week_suffix_font.getlength("нед"),
@@ -102,12 +174,19 @@ def render_month_png(
         rows.append((dates, spans, bold, "#FFF2CC"))
         rows.extend((row, [1] * count, normal, "#FFFFFF") for row in assignments)
 
+    if styles:
+        style_rows = list(_style_rows(styles, style_days, spans, blocks, row_days))
+    else:
+        style_rows = [[None] * len(values) for values, *_ in rows]
     widths = [2 * _PADDING + 1] * count
     for row_index, (values, row_spans, face, _) in enumerate(rows):
         merged_width = week_width if row_index == 0 else 0
         start = 0
-        for value, span in zip(values, row_spans):
-            required = ceil(max(map(face.getlength, value.split("\n")))) + 2 * _PADDING
+        for value, span, style in zip(values, row_spans, style_rows[row_index]):
+            font = styled_font(style, face)
+            required = ceil(max(map(font.getlength, value.split("\n")))) + 2 * _PADDING
+            if style and style.width and span == 1:
+                required = max(required, ceil(style.width * 14))
             current = sum(widths[start:start + span]) + merged_width
             missing = min(span * _MAX_COLUMN_WIDTH + merged_width, required) - current
             if missing > 0:
@@ -120,47 +199,55 @@ def render_month_png(
     layout = []
     for row_index, (values, row_spans, face, fill) in enumerate(rows):
         merged_width = week_width if row_index == 0 else 0
-        start = 0
+        start = height = 0
         cells = []
-        centered = fill != "#FFFFFF"
-        line_height = sum(face.getmetrics()) + 2
-        for value, span in zip(values, row_spans):
+        for value, span, style in zip(values, row_spans, style_rows[row_index]):
             width = sum(widths[start:start + span]) + merged_width
             available = width - 2 * _PADDING
-            cell_font = face
+            cell_font = styled_font(style, face)
             if fit_dates_on_one_line and fill == "#FFF2CC":
                 value = " ".join(value.splitlines())
                 while cell_font.size > 1 and cell_font.getlength(value) > available:
-                    cell_font = _font(cell_font.size - 1, bold=True)
+                    size = cell_font.size - 1
+                    cell_font = styled_font(style, face, size) if style else load_font(size, bold=True)
                 lines = [value]
             else:
-                lines = _wrap(value, face, available)
-            cells.append((width, lines, cell_font))
+                lines = _wrap(value, cell_font, available)
+            cells.append((width, lines, cell_font, style))
+            line_height = sum(cell_font.getmetrics()) + 2
+            height = max(height, len(lines) * line_height + _PADDING,
+                         min(160, ceil(style.height * 2.25)) if style and style.height else 0)
             start += span
-        height = max(len(lines) for _, lines, _ in cells) * line_height + _PADDING
-        if double_assignment_rows and not centered:
+        if double_assignment_rows and fill == "#FFFFFF":
             height *= 2
-        layout.append((cells, fill, centered, height))
+        layout.append((cells, fill, height))
 
-    title_font = _font(32, True)
+    title_font = load_font(32, True)
     width = max(sum(widths) + week_width, ceil(title_font.getlength(title)))
     header = sum(title_font.getmetrics()) + _MARGIN
-    image = Image.new("RGB", (width + 2 * _MARGIN, header + sum(
-        row[-1] for row in layout
-    ) + 2 * _MARGIN), "white")
+    image_size = (width + 2 * _MARGIN, header + sum(row[-1] for row in layout) + 2 * _MARGIN)
+    if image_size[0] * image_size[1] > 24_000_000:
+        raise ValueError("Слишком большой график PNG.")
+    image = Image.new("RGB", image_size, "white")
     draw = ImageDraw.Draw(image)
     draw.text((_MARGIN, _MARGIN), title, font=title_font, fill="black", anchor="lt")
     y = _MARGIN + header
-    for row_index, (cells, fill, centered, height) in enumerate(layout):
+    for row_index, (cells, fill, height) in enumerate(layout):
         x = _MARGIN + (week_width if row_index else 0)
-        for cell_width, lines, face in cells:
-            draw.rectangle((x, y, x + cell_width, y + height), fill=fill, outline="black", width=2)
+        for cell_width, lines, face, style in cells:
+            draw.rectangle((x, y, x + cell_width, y + height),
+                           fill=style.fill if style else fill, outline="black", width=2)
             line_height = sum(face.getmetrics()) + 2
-            text_y = y + (height - len(lines) * line_height) // 2
+            slack = height - len(lines) * line_height
+            vertical = style.vertical if style else "center"
+            offset = {"top": _PADDING // 2, "bottom": slack - _PADDING // 2}.get(vertical, slack // 2)
+            text_y = y + offset
+            align = style.align if style else ("left" if fill == "#FFFFFF" else "center")
+            anchor, dx = {"center": ("mt", cell_width // 2),
+                          "right": ("rt", cell_width - _PADDING)}.get(align, ("lt", _PADDING))
             for line in lines:
-                text_x = x + (cell_width // 2 if centered else _PADDING)
-                draw.text((text_x, text_y), line, font=face, fill="black",
-                          anchor="mt" if centered else "lt")
+                draw.text((x + dx, text_y), line, font=face,
+                          fill=style.color if style else "black", anchor=anchor)
                 text_y += line_height
             x += cell_width
         y += height

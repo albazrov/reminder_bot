@@ -106,3 +106,134 @@ class SchedulePngTest(unittest.TestCase):
         self.assertEqual(short_height, full_height)
         self.assertLess(full_width, long_width)
         self.assertGreater(long_height, full_height)
+
+
+class SpreadsheetPngTests(unittest.TestCase):
+    def setUp(self):
+        from bot.schedule_png import _font, _font_family
+        for cached in (_font, _font_family):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+
+    def test_arimo_first_for_all_variants(self):
+        from bot.schedule_png import _font
+        with patch("bot.schedule_png.ImageFont.truetype") as load:
+            for bold, italic, variant in ((False, False, "Regular"), (True, False, "Bold"),
+                                          (False, True, "Italic"), (True, True, "BoldItalic")):
+                _font(23, bold, italic)
+                load.assert_called_with(f"Arimo-{variant}.ttf", 23)
+
+    def test_style_for_date_and_replacement_keeps_current_data(self):
+        from datetime import date
+        from bot.schedule_style import CellStyle, ColumnStyle
+
+        day = date(2026, 12, 27)
+        column = ColumnStyle(
+            CellStyle(fill="#123456", bold=True, size=18, align="center"),
+            {day: CellStyle(fill="#FFCCCC", size=12, align="center")},
+            {day: [(CellStyle(), CellStyle(size=10, color="#008800", align="right"))]},
+        )
+        calls = {}
+        original = ImageDraw.ImageDraw.text
+
+        def capture(draw, position, text, **kwargs):
+            calls[text] = kwargs
+            return original(draw, position, text, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", capture):
+            png = render_month_png("ДЕКАБРЬ", [("ЗАЛ", 2)], [(["27.12"], [["Задача", "Замена"]])],
+                                   styles=[column], style_days=[[day]])
+        self.assertEqual(calls["Замена"]["anchor"], "rt")
+        self.assertEqual(calls["Замена"]["fill"], "#008800")
+        self.assertGreater(calls["ЗАЛ"]["font"].size, calls["27.12"]["font"].size)
+        self.assertGreater(calls["27.12"]["font"].size, calls["Замена"]["font"].size)
+        with Image.open(BytesIO(png)) as image:
+            colors = {color for _, color in image.getcolors(100_000)}
+            self.assertIn((18, 52, 86), colors)
+            self.assertIn((255, 204, 204), colors)
+
+    def test_missing_arimo_keeps_italic_in_fallback(self):
+        from bot.schedule_png import _font, _font_family
+
+        def available(filename, size):
+            if filename.startswith("Arimo-"):
+                raise OSError()
+            return filename
+
+        with patch("bot.schedule_png.ImageFont.truetype", side_effect=available):
+            family = _font_family("Arimo")
+            self.assertEqual(family, "DejaVu Sans")
+            self.assertEqual(_font(22, True, True, family=family), "DejaVuSans-BoldOblique.ttf")
+
+    def test_configured_family_is_used_across_png_even_if_faces_are_missing(self):
+        from datetime import date
+        from bot.schedule_png import _font, _font_family
+        from bot.schedule_style import CellStyle, ColumnStyle
+
+        # Use a locally available font to exercise actual layout and drawing.
+        local = _font(27, family=_font_family("Arimo"))
+        _font.cache_clear()
+        _font_family.cache_clear()
+        day = date(2026, 12, 27)
+        italic = CellStyle(italic=True)
+        style = ColumnStyle(italic, {day: CellStyle(bold=True)}, {day: [(italic,)]})
+        attempted = []
+
+        def regular_only(filename, size):
+            attempted.append(filename)
+            if filename != "LiberationSans-Regular.ttf":
+                raise OSError()
+            return local.font_variant(size=size)
+
+        with (
+            patch("bot.schedule_png.schedule_png_font", return_value="Liberation Sans") as setting,
+            patch("bot.schedule_png.ImageFont.truetype", side_effect=regular_only),
+        ):
+            png = render_month_png(
+                "ДЕКАБРЬ", [("КНИГИ", 1)], [(["Очень длинный период " * 3], [["Имя"]])],
+                week_numbers=[52], fit_dates_on_one_line=True,
+                styles=[style], style_days=[[day]],
+            )
+        setting.assert_called_once_with()
+        self.assertTrue(all(name.startswith("LiberationSans-") for name in attempted))
+        self.assertIn("LiberationSans-Italic.ttf", attempted)
+        self.assertIn("LiberationSans-Bold.ttf", attempted)
+        with Image.open(BytesIO(png)) as image:
+            image.verify()
+
+    def test_family_cache_is_separate_for_each_setting_and_size(self):
+        from bot.schedule_png import _font, _font_family
+        with patch("bot.schedule_png.ImageFont.truetype", side_effect=lambda name, size: name):
+            for name, file in (("Arial", "Arial.ttf"), ("Arimo", "Arimo-Regular.ttf"),
+                               ("Liberation Sans", "LiberationSans-Regular.ttf"),
+                               ("DejaVu Sans", "DejaVuSans.ttf")):
+                with self.subTest(name=name):
+                    self.assertEqual(_font(27, family=_font_family(name)), file)
+
+    def test_no_supported_font_raises_readable_error(self):
+        with patch("bot.schedule_png.ImageFont.truetype", side_effect=OSError()):
+            with self.assertRaisesRegex(OSError, "установите Arimo"):
+                render_month_png("ДЕКАБРЬ", [("КНИГИ", 1)], [])
+
+    def test_multi_day_column_uses_separate_row_styles(self):
+        from datetime import date
+        from bot.schedule_style import CellStyle, ColumnStyle
+        from bot.schedule_png import _style_rows
+        wed, sun = date(2026, 11, 4), date(2026, 11, 8)
+        colors = [CellStyle(color=color) for color in ("#ff0000", "#880000", "#0000ff")]
+        col = ColumnStyle(CellStyle(), {wed: CellStyle(), sun: CellStyle()},
+                          {wed: [(colors[0],), (colors[1],)], sun: [(colors[2],)]})
+        rows = list(_style_rows([col], [[sun]], [1], [(["Даты"], [["А"], ["Б"], ["В"]])],
+                                [[[wed, wed, sun]]]))
+        self.assertEqual([row[0] for row in rows[2:]], colors)
+
+    def test_caption_does_not_consume_first_name_style(self):
+        from datetime import date
+        from bot.schedule_style import CellStyle, ColumnStyle
+        from bot.schedule_png import _style_rows
+        day = date(2026, 11, 1)
+        label, first, second = [CellStyle(color=c) for c in ("#00FF00", "#FF0000", "#0000FF")]
+        col = ColumnStyle(CellStyle(), {day: CellStyle()}, {day: [(label, first), (label, second)]})
+        rows = list(_style_rows([col], [[day]], [1], [(["Дата"], [["Звук"], ["А"], ["Б"]])],
+                                [[[None, day, day]]]))
+        self.assertEqual([row[0] for row in rows[2:]], [label, first, second])

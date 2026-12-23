@@ -61,6 +61,17 @@ class EditorHttpTest(unittest.IsolatedAsyncioTestCase):
             self.registry.remove_service_admin(1001, "sound", 2002)
             self.assertEqual((await self.post(init_data=auth)).status, 403)
 
+    async def test_access_revoked_while_reading_excel_style(self):
+        self.registry.set_service_enabled(1001, "sound", True)
+        self.registry.add_service_admin(1001, "sound", 2002)
+        def revoke(*args):
+            self.registry.remove_service_admin(1001, "sound", 2002)
+
+        with patch("bot.schedule_editor.execute", return_value={"tasks": [{"name": "звук"}]}), \
+                patch("bot.schedule_style.editor_accents", side_effect=revoke):
+            async with editor_bridge.editor_bridge(self.registry, self.bot, "fixture", timezone.utc, True):
+                self.assertEqual((await self.post(init_data=signed(2002))).status, 403)
+
     async def test_signed_save_and_approval_reject_replay_without_queuing_messages(self):
         self.registry.set_group_chat(1001, "sound", -1005555, enabled=True)
         self.registry.sync_service_rosters({"sound": [
@@ -102,6 +113,7 @@ class EditorHttpTest(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_not_called()
 
     async def test_approval_link_is_only_a_preview(self):
+        self.registry.set_service_enabled(1001, "sound", True)
         with patch("bot.schedule_editor.execute", return_value={"has_approved": True}) as execute:
             async with editor_bridge.editor_bridge(self.registry, self.bot, "fixture", timezone.utc, True):
                 result = await self.post(payload={"action": "approve", "version": "v1"})
