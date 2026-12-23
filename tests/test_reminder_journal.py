@@ -1,0 +1,282 @@
+import hashlib
+import hmac
+import json
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import urlencode
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from bot import reminder_journal as journal
+from bot.max_api import MaxHTTPError
+from bot.report_server import create_app, message_body, report
+from bot.service_registry import ServiceRegistry
+
+
+def signed(uid=1001, age=0):
+    data = {"auth_date": str(int(time.time()) - age), "user": json.dumps({"id": uid})}
+    key = hmac.digest(b"WebAppData", b"fixture", hashlib.sha256)
+    value = "\n".join(f"{k}={v}" for k, v in sorted(data.items()))
+    return urlencode(dict(data, hash=hmac.digest(key, value.encode(), hashlib.sha256).hex()))
+
+
+class JournalTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "registry.sqlite"
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        self.now = datetime.now(timezone.utc)
+        self.warn = AsyncMock()
+
+    def rows(self, **filters):
+        return [r for card in report(self.path, filters, timezone.utc)["cards"] for r in card["deliveries"]]
+
+    async def test_telegram_atomic_delete_queue_and_history(self):
+        tracked = journal.telegram_sender(
+            self.registry, AsyncMock(return_value=SimpleNamespace(message_id=78)),
+            "sound", 1, "2026-12-27", "manual", 1, MagicMock(),
+        )
+        await tracked(-99999, "secret")
+        self.assertFalse(self.registry.list_due_group_reminder_messages(self.now))
+        due = self.now + timedelta(hours=2)
+        item, = self.registry.list_due_group_reminder_messages(due)
+        self.registry.record_group_reminder_message_delete_error(item["id"], "secret", due)
+        self.registry.complete_group_reminder_message_deletion(item["id"], missing=True)
+        self.assertFalse(self.registry.list_due_group_reminder_messages(due + timedelta(days=1)))
+        row, = self.rows(state="missing")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual([x["status"] for x in reversed(row["events"])],
+                         ["queued", "sent", "delete_pending", "delete_retry", "missing"])
+        self.assertNotIn("secret", str(row))
+
+    async def test_legacy_import_idempotent(self):
+        with self.registry._connection(notify=False) as db:
+            db.execute("""INSERT INTO group_reminder_message_expirations
+                (service_id,reminder_id,event_date,chat_id,message_id,delete_at)
+                VALUES ('sound',7,'2026-12-27',-99999,12,?)""", (journal.stamp(),))
+        for _ in range(2):
+            self.registry.initialize(1001, -99999)
+        row, = self.rows()
+        self.assertIsNone(row["sent_at"])
+        self.assertEqual(row["source"], "legacy")
+        self.assertEqual(len(row["events"]), 1)
+
+    async def test_telegram_failure_no_sensitive_data(self):
+        tracked = journal.telegram_sender(self.registry, AsyncMock(side_effect=OSError("secret")),
+                                          "sound", 1, None, "auto", None, MagicMock())
+        with self.assertRaises(OSError):
+            await tracked(-99999, "secret")
+        row, = self.rows(state="error")
+        self.assertEqual(row["reason"], "OSError")
+        self.assertNotIn("secret", str(row))
+
+    def seed(self, ttl=1, mid="mid"):
+        with self.registry._connection(notify=False) as db:
+            delivery = journal.enqueue(db, "sound", 1, "2026-12-27", "max", "manual", ttl)
+            journal.sent(db, delivery, -99999, mid, self.now)
+
+    async def test_max_due_retry_and_success(self):
+        self.seed()
+        self.seed(None, "permanent")
+        self.registry.max_client = AsyncMock()
+        delete = self.registry.max_client.delete_message
+        delete.side_effect = [MaxHTTPError(429), True]
+        for seconds in (0, 3600, 3601, 3660, 3800):
+            await journal.expire_max(self.registry, self.now + timedelta(seconds=seconds),
+                                     MagicMock(), self.warn)
+        self.assertEqual(delete.await_count, 2)
+        delete.assert_awaited_with("mid")
+        self.warn.assert_not_awaited()
+        row, = self.rows(state="deleted")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["events"][1]["reason"], "http_429")
+        self.assertEqual(len(self.rows(state="sent")), 1)
+
+    async def test_max_missing_and_denied(self):
+        self.registry.max_client = AsyncMock()
+        for code, result in [(404, "missing"), (403, "delete_failed")]:
+            self.seed(mid=str(code))
+            self.registry.max_client.delete_message.side_effect = MaxHTTPError(code)
+            await journal.expire_max(self.registry, self.now + timedelta(hours=2),
+                                     MagicMock(), self.warn)
+            self.assertEqual(self.rows()[0]["status"], result)
+        self.warn.assert_awaited_once()
+
+    def test_optional_report_url(self):
+        from bot.config import _report_url
+        url = "https://bot.example.org/reports/"
+        self.assertEqual(_report_url(url), url)
+        for value in (None, "", "http://bot.example.org/reports/", "https://u@host/reports/",
+                      "https://host:99999/reports/", url + "?token=1", url + "#data", url + "api"):
+            self.assertIsNone(_report_url(value))
+
+    async def test_telegram_preview_edit_delete_and_expiry(self):
+        async def send(chat_id, text, **kwargs):
+            row, = self.rows()
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(message_body(self.path, row["id"])["body"], "Звук & свет")
+            return SimpleNamespace(message_id=78, text="Звук & свет")
+
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27",
+                                          "manual", 1, MagicMock())
+        await tracked(-99999, "<b>Звук &amp; свет</b>", parse_mode="HTML")
+        row, = self.rows()
+        delivery = row["id"]
+        deadline = datetime.fromisoformat(row["sent_at"]) + timedelta(days=7)
+        with self.registry._connection(notify=False) as db:
+            journal.edited_telegram(db, (-99999, 78), '<a href="tg://user?id=123">Иван</a>', self.now)
+            journal.edited_telegram(db, (-99999, 78), "Иван", self.now)
+        self.assertEqual(sum(e["status"] == "edited" for e in self.rows()[0]["events"]), 1)
+        due, = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2))
+        self.registry.complete_group_reminder_message_deletion(due["id"])
+        self.assertEqual(message_body(self.path, delivery)["body"], "Иван")
+        journal.prune_bodies(self.registry, deadline - timedelta(seconds=1))
+        self.assertEqual(message_body(self.path, delivery)["body"], "Иван")
+        journal.prune_bodies(self.registry, deadline)
+        with self.registry._connection(notify=False) as db:
+            self.assertIsNone(db.execute("SELECT body FROM reminder_journal").fetchone()[0])
+        self.assertEqual(self.rows()[0]["status"], "deleted")
+        self.assertEqual(self.rows()[0]["events"][1]["status"], "edited")
+
+    async def test_protected_body_only_before_expiration(self):
+        with self.registry._connection(notify=False) as db:
+            delivery = journal.enqueue(db, "sound", 1, None, "max", "manual", None)
+            journal.set_body(db, delivery, "PRIVATE")
+        url = f"/reports/api/{delivery}/body"
+        headers = {"X-Telegram-Init-Data": signed()}
+        async with TestClient(TestServer(create_app(self.path, "fixture", 1001, timezone.utc))) as client:
+            for raw in ("", signed(45), signed(age=1000)):
+                self.assertEqual((await client.post(url, headers={"X-Telegram-Init-Data": raw})).status, 403)
+            result = await client.post(url, headers=headers)
+            self.assertEqual((await result.json())["body"], "PRIVATE")
+            self.assertEqual(result.headers["Cache-Control"], "no-store")
+            self.assertNotIn("PRIVATE", await (await client.post("/reports/api", headers=headers)).text())
+            with self.registry._connection(notify=False) as db:
+                journal.sent(db, delivery, -99999, "mid", self.now - timedelta(days=7))
+            result = await (await client.post(url, headers=headers)).json()
+            self.assertTrue(result["expired"])
+            self.assertIsNone(result["body"])
+            self.assertEqual((await client.post("/reports/api/999/body", headers=headers)).status, 404)
+
+    async def test_pending_until_sent_and_recover_telegram_after_restart(self):
+        with self.registry._connection(notify=False) as db:
+            delivery = journal.enqueue(db, "sound", 1, None, "telegram", "manual", None)
+            journal.set_body(db, delivery, "Preview")
+        journal.prune_bodies(self.registry, self.now + timedelta(days=9))
+        self.assertEqual(message_body(self.path, delivery)["body"], "Preview")
+        journal.recover_interrupted(self.registry)
+        journal.recover_interrupted(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["reason"], "interrupted")
+        self.assertEqual(len(row["events"]), 2)
+        journal.prune_bodies(self.registry, self.now + timedelta(days=9))
+        self.assertIsNone(message_body(self.path, delivery)["body"])
+
+    async def test_max_warning_retries_without_repeating_deletion(self):
+        self.seed()
+        self.registry.max_client = AsyncMock()
+        delete = self.registry.max_client.delete_message
+        delete.side_effect = MaxHTTPError(403)
+        self.warn.side_effect = [False, True]
+        for _ in range(3):
+            await journal.expire_max(self.registry, self.now + timedelta(hours=2), MagicMock(), self.warn)
+            self.registry.max_client = None
+        self.assertEqual(self.warn.await_count, 2)
+        delete.assert_awaited_once()
+
+    async def test_channel_identity_separates_repeated_manual_sends(self):
+        for index, request in enumerate(("first", "second")):
+            send = journal.telegram_sender(
+                self.registry, AsyncMock(return_value=SimpleNamespace(message_id=index + 1)),
+                "sound", 1, "2026-12-27", "manual", None, MagicMock(), request_id=request,
+            )
+            await send(-99999, "Reminder")
+            with self.registry._connection(notify=False) as db:
+                journal.enqueue(db, "sound", 1, "2026-12-27", "max", "manual", None, request_id=request)
+        with self.registry._connection(notify=False) as db:
+            for channel in ("telegram", "max"):
+                journal.enqueue(db, "sound", 1, "2026-12-27", channel, "auto", None)
+            groups = db.execute("""SELECT count(DISTINCT channel) FROM reminder_journal
+                                   GROUP BY dispatch_key""").fetchall()
+        self.assertEqual([row[0] for row in groups], [2, 2, 2])
+
+    def test_planned_time_uses_scheduler_digits(self):
+        plan = journal.planned_time(self.now.date(), "1８:0０", timezone.utc)
+        self.assertEqual(plan, self.now.replace(hour=18, minute=0, second=0, microsecond=0))
+
+    def test_grouped_plan_status_and_shared_body_survive_channel_filters(self):
+        plan = self.now.replace(microsecond=0) - timedelta(minutes=10)
+        with self.registry._connection(notify=False) as db:
+            max_id = journal.enqueue(db, "sound", 1, "2026-12-27", "max", "auto", 1, planned_at=plan)
+            tg_id = journal.enqueue(db, "sound", 1, "2026-12-27", "telegram", "auto", 1, planned_at=plan)
+            journal.set_body(db, max_id, "MAX copy")
+            journal.set_body(db, tg_id, "Общий текст")
+            journal.sent(db, tg_id, -99999, 55, self.now)
+            journal.sent(db, max_id, -99998, "abc", self.now + timedelta(seconds=2))
+            journal.deletion(db, tg_id, "deleted")
+            journal.deletion(db, max_id, "delete_retry", reason="http_429")
+        result = report(self.path, {"state": "deleted"}, timezone.utc)
+        self.assertEqual((result["all_cards"], result["total"], result["accepted"]), (1, 1, 2))
+        self.assertEqual(result["counts"]["retry"], 1)
+        self.assertEqual(report(self.path, {"state": "retry"}, timezone.utc)["total"], 1)
+        card, = result["cards"]
+        self.assertEqual(card["planned_at"], journal.stamp(plan))
+        self.assertEqual(card["planned_delete_at"], journal.stamp(plan + timedelta(hours=1)))
+        self.assertEqual([r["status"] for r in card["deliveries"]], ["delete_retry", "deleted"])
+        self.assertNotIn("Общий текст", str(result))
+        self.assertEqual(report(self.path, {"channel": "max", "state": "deleted"}, timezone.utc)["total"], 0)
+        for channel in ("telegram", "max"):
+            filtered, = report(self.path, {"channel": channel}, timezone.utc)["cards"]
+            self.assertEqual(len(filtered["deliveries"]), 1)
+            self.assertEqual(filtered["status"], "sent")
+            self.assertEqual(message_body(self.path, filtered["id"])["body"], "Общий текст")
+        with self.registry._connection(notify=False) as db:
+            journal.deletion(db, max_id, "missing")
+        self.assertEqual(message_body(self.path, tg_id)["status"], "deleted")
+
+    def test_parts_and_pagination_use_whole_cards(self):
+        with self.registry._connection(notify=False) as db:
+            for i in range(31):
+                for part in ("A", "B"):
+                    delivery = journal.enqueue(db, "sound", 1, None, "max", "manual", None,
+                                               request_id=f"request{i}")
+                    journal.set_body(db, delivery, part)
+        first = report(self.path, {}, timezone.utc)
+        last = report(self.path, {"page": "1"}, timezone.utc)
+        self.assertEqual((first["total"], len(first["cards"]), len(last["cards"])), (31, 30, 1))
+        cards = first["cards"] + last["cards"]
+        self.assertEqual(len({card["id"] for card in cards}), 31)
+        self.assertTrue(all(len(card["deliveries"]) == 2 for card in cards))
+        self.assertEqual(message_body(self.path, cards[0]["id"])["body"], "A\nB")
+        self.assertNotIn("request30", str(first))
+
+    async def test_signed_report(self):
+        self.seed()
+        client = TestClient(TestServer(create_app(self.path, "fixture", 1001, timezone.utc)))
+        async with client:
+            for asset in ("", "report.css", "report.js"):
+                response = await client.get("/reports/" + asset)
+                self.assertEqual(response.status, 200)
+                self.assertNotIn("fixture", await response.text())
+            self.assertEqual((await client.get("/reports/report_server.py")).status, 404)
+            for raw in ("", signed(45), signed(age=1000), signed(age=-90),
+                        signed()+"&user=a", signed().replace("1001", "1002")):
+                response = await client.post("/reports/api", headers={"X-Telegram-Init-Data": raw})
+                self.assertEqual(response.status, 403)
+            headers = {"X-Telegram-Init-Data": signed()}
+            response = await client.post("/reports/api?channel=max&service=sound", headers=headers)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            data = await response.json()
+            self.assertEqual(data["counts"]["pending"], 1)
+            self.assertNotIn("-99999", str(data))
+            self.assertNotIn("message_id", str(data))
+            self.assertEqual((await client.post("/reports/api?days=-1", headers=headers)).status, 400)
+            self.assertFalse(self.rows(channel="telegram"))

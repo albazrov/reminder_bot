@@ -1508,6 +1508,8 @@ class ServiceRegistry:
             self._drop_file_telegram_ids(connection)
             self._migrate_service_reminders(connection)
             self._split_plan_title(connection)
+            from . import reminder_journal
+            reminder_journal.initialize(connection)
 
     @staticmethod
     def _split_plan_title(connection: sqlite3.Connection) -> None:
@@ -3668,17 +3670,78 @@ class ServiceRegistry:
             )
         return saved
 
-    def queue_manual_max_reminder(self, service_id: str, chat_id: int, request_id: str, text: str) -> bool:
+    def queue_manual_max_reminder(
+        self, service_id: str, chat_id: int, request_id: str, text: str, *,
+        reminder_id: int | None = None, event_date: str | None = None, ttl_hours: int | None = None,
+    ) -> bool:
+        from . import reminder_journal
         from .max_api import reminder_message_parts
         from .ui import plain_text
 
         if not plain_text(text).strip():
             raise ValueError("После подстановки полей текст напоминания пуст.")
+        if reminder_id is None:
+            raise ValueError("Не удалось определить напоминание для MAX.")
+        parts = reminder_message_parts(text)
+        with self._connection(notify=False) as connection:
+            message_id = self._queue_max_message(
+                connection, service_id, chat_id, f"manual:{request_id}", parts,
+            )
+            if message_id is None:
+                return False
+            for index, part in enumerate(parts):
+                delivery_id = reminder_journal.enqueue(
+                    connection, service_id, reminder_id, event_date, "max", "manual", ttl_hours,
+                    key=f"max:manual:{message_id}:{index}", request_id=request_id,
+                )
+                reminder_journal.set_body(connection, delivery_id, part)
+            return True
+
+    @staticmethod
+    def _record_max_receipt(connection, key, chat_id, mid, sent_at):
+        from . import reminder_journal
+
+        row = connection.execute(
+            "SELECT id FROM reminder_journal WHERE delivery_key=?", (key,),
+        ).fetchone()
+        # Manual items queued before this migration have no reminder metadata.
+        if row:
+            reminder_journal.sent(connection, row["id"], chat_id, mid, sent_at)
+
+    @staticmethod
+    def _fail_max_parts(connection, key, reason, *, retry=False):
+        from . import reminder_journal
+
+        rows = connection.execute(
+            "SELECT id FROM reminder_journal WHERE delivery_key GLOB ? "
+            "AND status IN ('queued', 'send_retry')", (key,),
+        ).fetchall()
+        for row in rows:
+            reminder_journal.failed(connection, row["id"], reason, retry=retry)
+
+    def retry_manual_max_reminder(self, message_id: int, index: int, reason: str) -> None:
+        with self._connection(notify=False) as connection:
+            self._fail_max_parts(connection, f"max:manual:{message_id}:{index}", reason, retry=True)
+
+    def close_obsolete_max_journal_entries(self) -> None:
+        """Close superseded versions, including queues removed by foreign-key cascades."""
+        from . import reminder_journal
 
         with self._connection(notify=False) as connection:
-            return self._queue_max_message(
-                connection, service_id, chat_id, f"manual:{request_id}", reminder_message_parts(text),
-            ) is not None
+            rows = connection.execute(
+                "SELECT j.id FROM reminder_journal j "
+                "WHERE j.channel='max' AND j.status IN ('queued','send_retry') AND ("
+                " (j.delivery_key GLOB 'max:auto:*' AND NOT EXISTS ("
+                "   SELECT 1 FROM max_group_reminder_parts p "
+                "   WHERE p.reminder_id=j.reminder_id AND p.event_date=j.event_date "
+                "   AND j.delivery_key GLOB 'max:auto:' || p.generation || ':*')) "
+                " OR (j.delivery_key GLOB 'max:manual:*' AND NOT EXISTS ("
+                "   SELECT 1 FROM max_messages m "
+                "   WHERE m.id=CAST(substr(j.delivery_key,length('max:manual:')+1) AS INTEGER) "
+                "   AND m.parts_json IS NOT NULL AND m.rejected=0)))",
+            ).fetchall()
+            for row in rows:
+                reminder_journal.failed(connection, row["id"], "queue_cancelled")
 
     def pending_max_messages(self, service_id=None, *, chat_id=None) -> list[dict]:
         with self._connection(notify=False) as connection:
@@ -3733,32 +3796,46 @@ class ServiceRegistry:
                 (message_id, chat_id),
             ).fetchone() is not None
 
-    def advance_max_message(self, message_id: int) -> None:
+    def advance_max_message(
+        self, message_id: int, *, index: int | None = None, mid: str | None = None,
+        sent_at: datetime | None = None,
+    ) -> None:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT parts_json, next_part FROM max_messages WHERE id=?",
+                "SELECT parts_json, next_part, chat_id FROM max_messages WHERE id=?",
                 (message_id,),
             ).fetchone()
+            if row and index is not None:
+                self._record_max_receipt(
+                    connection, f"max:manual:{message_id}:{index}", row["chat_id"], mid, sent_at,
+                )
+                if row["next_part"] != index:
+                    return
             if row and row["parts_json"] is not None:
                 next_part = row["next_part"] + 1
                 connection.execute(
                     "DELETE FROM max_publication_images WHERE message_id=? AND part=?",
                     (message_id, row["next_part"]),
                 )
+                parts = json.loads(row["parts_json"])
+                if index is not None and next_part < len(parts):
+                    parts[:next_part] = [""] * next_part
                 connection.execute(
                     "UPDATE max_messages SET next_part=?, parts_json=? WHERE id=?",
-                    (next_part, row["parts_json"] if next_part < len(json.loads(row["parts_json"]))
+                    (next_part, json.dumps(parts, ensure_ascii=False) if next_part < len(parts)
                      else None, message_id),
                 )
 
-    def reject_max_message(self, message_id: int) -> None:
+    def reject_max_message(self, message_id: int, *, reason: str = "max_rejected") -> None:
         """Pause delivery while keeping the acknowledged parts for an explicit retry."""
         with self._connection() as connection:
             connection.execute("UPDATE max_publication_images SET token=NULL WHERE message_id=?", (message_id,))
             connection.execute(
-                "UPDATE max_messages SET rejected=1 "
+                "UPDATE max_messages SET rejected=1, "
+                "parts_json=CASE WHEN event_key LIKE 'manual:%' THEN NULL ELSE parts_json END "
                 "WHERE id=? AND parts_json IS NOT NULL", (message_id,),
             )
+            self._fail_max_parts(connection, f"max:manual:{message_id}:*", reason)
             service = connection.execute(
                 "SELECT service_id FROM max_messages WHERE id=?", (message_id,),
             ).fetchone()
@@ -6216,11 +6293,12 @@ class ServiceRegistry:
 
     def defer_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, run_date: date,
-        ordinary_only: bool, last_day: date,
+        ordinary_only: bool, last_day: date, *, planned_at: datetime | None = None,
     ) -> None:
         """Schedule fresh rendering without replacing any acknowledged parts."""
         with self._connection() as connection:
-            connection.execute(
+            generation = secrets.token_hex(16)
+            inserted = connection.execute(
                 "INSERT OR IGNORE INTO max_group_reminder_parts "
                 "(reminder_id,event_date,chat_id,parts_json,version,run_date,ordinary_only,last_day,contextual,generation,layout_version) "
                 "SELECT r.id,?,c.chat_id,'[]','',?,?,?,1,?,2 FROM group_reminders r "
@@ -6228,8 +6306,46 @@ class ServiceRegistry:
                 "AND NOT EXISTS (SELECT 1 FROM group_reminder_deliveries d WHERE d.reminder_id=r.id "
                 "AND d.event_date=? AND d.recipient_key=?)",
                 (event_date, run_date.isoformat(), ordinary_only, last_day.isoformat(),
-                 secrets.token_hex(16), reminder_id, chat_id, event_date, f"max:{chat_id}"),
+                 generation, reminder_id, chat_id, event_date, f"max:{chat_id}"),
             )
+            if inserted.rowcount:
+                # The first part already exists as a job, even while rendering is deferred.
+                self._enqueue_max_parts(connection, reminder_id, event_date, generation, 0, [None], planned_at=planned_at)
+
+    @staticmethod
+    def _enqueue_max_parts(connection, reminder_id, event_date, generation, first, parts, *, planned_at=None):
+        from . import reminder_journal
+
+        if first >= len(parts):
+            return
+        # A rule may change after the job is queued but before all parts are rendered.
+        reminder = connection.execute(
+            "SELECT service_id, ttl_hours AS ttl FROM reminder_journal WHERE delivery_key=?",
+            (f"max:auto:{generation}:{first}",),
+        ).fetchone()
+        if reminder is None:
+            reminder = connection.execute(
+                "SELECT r.service_id, COALESCE(r.ttl_hours, s.group_reminder_ttl_hours) AS ttl "
+                "FROM group_reminders r JOIN services s ON s.id=r.service_id WHERE r.id=?", (reminder_id,),
+            ).fetchone()
+        for index in range(first, len(parts)):
+            delivery_id = reminder_journal.enqueue(
+                connection, reminder["service_id"], reminder_id, event_date, "max", "auto", reminder["ttl"],
+                key=f"max:auto:{generation}:{index}", planned_at=planned_at,
+            )
+            if parts[index] is not None:
+                reminder_journal.set_body(connection, delivery_id, parts[index])
+
+    def retry_max_group_reminder(self, reminder_id, event_date, chat_id, reason, *, generation=None):
+        with self._connection(notify=False) as connection:
+            row = connection.execute(
+                "SELECT generation, next_part FROM max_group_reminder_parts "
+                "WHERE reminder_id=? AND event_date=? AND chat_id=?", (reminder_id, event_date, chat_id),
+            ).fetchone()
+            if row and (generation is None or row["generation"] == generation):
+                self._fail_max_parts(
+                    connection, f"max:auto:{row['generation']}:{row['next_part']}", reason, retry=True,
+                )
 
     def prepare_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, parts: list[str], *,
@@ -6246,6 +6362,10 @@ class ServiceRegistry:
         key = (reminder_id, event_date, chat_id)
         deadline = (last_day or date.fromisoformat(event_date)).isoformat()
         with self._connection() as connection:
+            def queued(items, first, generation):
+                self._enqueue_max_parts(connection, reminder_id, event_date, generation, first, items)
+                return items, first, generation
+
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT parts_json, next_part, version, removed_parts_json, last_day, generation "
@@ -6263,7 +6383,7 @@ class ServiceRegistry:
                     (*key, rendered, version, run_date.isoformat(), ordinary_only, deadline, generation,
                      2 if grouped_text else 0),
                 )
-                return parts, 0, generation
+                return queued(parts, 0, generation)
             if not parts and row["next_part"] == 0:
                 connection.execute(
                     "DELETE FROM max_group_reminder_parts WHERE reminder_id=? AND event_date=? AND chat_id=?", key,
@@ -6277,15 +6397,18 @@ class ServiceRegistry:
             saved_parts = json.loads(row["parts_json"])
             next_part = row["next_part"]
             if row["version"] == version:
-                return saved_parts, next_part, row["generation"]
+                return queued(saved_parts, next_part, row["generation"])
 
-            generation = secrets.token_hex(16)
+            # Keep the first journal entry reserved by defer_max_group_reminder.
+            generation = secrets.token_hex(16) if row["version"] else row["generation"]
+            if generation != row["generation"]:
+                self._fail_max_parts(connection, f"max:auto:{row['generation']}:*", "superseded")
             if next_part == 0:
                 connection.execute(
                     "UPDATE max_group_reminder_parts SET parts_json=?, version=?, removed_parts_json='[]', generation=? "
                     "WHERE reminder_id=? AND event_date=? AND chat_id=?", (rendered, version, generation, *key),
                 )
-                return parts, 0, generation
+                return queued(parts, 0, generation)
 
             saved_removals = json.loads(row["removed_parts_json"])
             if isinstance(saved_removals, list):
@@ -6313,7 +6436,7 @@ class ServiceRegistry:
                     "WHERE reminder_id=? AND event_date=? AND chat_id=?",
                     (json.dumps(combined, ensure_ascii=False), version, generation, *key),
                 )
-                return combined, next_part, generation
+                return queued(combined, next_part, generation)
             if grouped_text and parts:
                 # Identical names under different headings have different meaning.
                 # A line Counter cannot detect task/day swaps in a grouped message.
@@ -6328,7 +6451,7 @@ class ServiceRegistry:
                     "WHERE reminder_id=? AND event_date=? AND chat_id=?",
                     (json.dumps(combined, ensure_ascii=False), version, json.dumps(removals), generation, *key),
                 )
-                return combined, next_part, generation
+                return queued(combined, next_part, generation)
             confirmed = saved_parts[:retained]
             acknowledged: Counter[str] = Counter()
             acknowledged_order = []
@@ -6403,14 +6526,20 @@ class ServiceRegistry:
                 "WHERE reminder_id=? AND event_date=? AND chat_id=?",
                 (json.dumps(parts, ensure_ascii=False), version, json.dumps(removal_parts), generation, *key),
             )
-            return parts, next_part, generation
+            return queued(parts, next_part, generation)
 
     def advance_max_group_reminder(
         self, reminder_id: int, event_date: str, chat_id: int, index: int, *,
         generation: str, complete: bool,
         cancellation: bool = False,
+        mid: str | None = None, sent_at: datetime | None = None,
     ) -> bool:
         with self._connection() as connection:
+            if sent_at is not None:
+                # Even a queue replaced during the POST can have an accepted message to delete.
+                self._record_max_receipt(
+                    connection, f"max:auto:{generation}:{index}", chat_id, mid, sent_at,
+                )
             key = (reminder_id, event_date, chat_id, generation, index)
             match = "WHERE reminder_id=? AND event_date=? AND chat_id=? AND generation=? AND next_part=?"
             if complete:
@@ -6685,6 +6814,11 @@ class ServiceRegistry:
                     delete_at,
                 ),
             )
+            from . import reminder_journal
+            reminder_journal.attach_telegram(connection, connection.execute(
+                "SELECT * FROM group_reminder_message_expirations WHERE chat_id=? AND message_id=?",
+                (chat_id, message_id),
+            ).fetchone())
 
     def list_due_group_reminder_messages(
         self, now: datetime, *, limit: int = 100
@@ -6709,9 +6843,11 @@ class ServiceRegistry:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def complete_group_reminder_message_deletion(self, expiration_id: int) -> None:
+    def complete_group_reminder_message_deletion(self, expiration_id: int, *, missing=False) -> None:
         _validate_positive_id(expiration_id, "expiration_id")
         with self._connection(notify=False) as connection:
+            from . import reminder_journal
+            reminder_journal.telegram_result(connection, expiration_id, "missing" if missing else "deleted")
             connection.execute(
                 "DELETE FROM group_reminder_message_expirations WHERE id = ?",
                 (expiration_id,),
@@ -6749,6 +6885,12 @@ class ServiceRegistry:
                 next_attempt = (
                     now_utc + timedelta(seconds=delay)
                 ).isoformat(timespec="seconds")
+            from . import reminder_journal
+            reminder_journal.telegram_result(
+                connection, expiration_id, "delete_failed" if final else "delete_retry",
+                reason="rejected" if final else ("rate_limit" if retry_after else "unconfirmed"),
+                retry_at=next_attempt, now=now,
+            )
             connection.execute(
                 """
                 UPDATE group_reminder_message_expirations

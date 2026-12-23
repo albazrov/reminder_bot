@@ -5,10 +5,12 @@ import hashlib
 import hmac
 import json
 import re
+import sqlite3
 import ssl
 from urllib.parse import urlsplit
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, TCPConnector, web
 
@@ -35,6 +37,12 @@ class MaxHTTPError(MaxAPIError):
         return 400 <= self.status < 500 and self.status not in {401, 403, 408, 425, 429}
 
 
+def max_failure_reason(exc: Exception) -> str:
+    if isinstance(exc, MaxHTTPError):
+        return f"http_{exc.status}"
+    return "max_api_error" if isinstance(exc, MaxAPIError) else "max_delivery_error"
+
+
 def message_parts(text: str) -> list[str]:
     return screen_text_chunks(plain_text(text), limit=4000)
 
@@ -59,6 +67,10 @@ class MaxClient:
                 timeout=ClientTimeout(total=timeout_seconds), allow_redirects=False, **kwargs,
             ) as response:
                 if not 200 <= response.status < 300:
+                    if method == "DELETE" and path == "/messages" and response.status == 404:
+                        error = await response.json(content_type=None)
+                        if not isinstance(error, dict) or error.get("code") not in ("not.found", "message.not.found"):
+                            raise MaxAPIError("MAX не подтвердил отсутствие сообщения")
                     if path == "/messages" and kwargs.get("json", {}).get("attachments"):
                         try:
                             error = await response.json(content_type=None)
@@ -114,7 +126,7 @@ class MaxClient:
 
     async def send_message(
         self, chat_id: int, text: str, *, is_current: Callable[[], bool], image_token: str | None = None,
-    ) -> bool:
+    ) -> str | bool:
         loop = asyncio.get_running_loop()
         while (delay := self._next_send.get(chat_id, 0) - loop.time()) > 0:
             await asyncio.sleep(delay)
@@ -130,6 +142,19 @@ class MaxClient:
         )
         if not isinstance(result.get("message"), dict):
             raise MaxAPIError("MAX не подтвердил отправку сообщения")
+        # A confirmed POST without a usable mid must not be sent twice.
+        content = result["message"].get("body")
+        mid = content.get("mid") if isinstance(content, dict) else None
+        return mid if isinstance(mid, str) and mid.strip() else True
+
+    async def delete_message(self, message_id: str) -> bool:
+        result = await self.request("DELETE", "/messages", params={"message_id": message_id})
+        if result.get("success") is not True:
+            if result.get("code") in ("not.found", "message.not.found"):
+                raise MaxHTTPError(404)
+            if result.get("code") in ("chat.denied", "access.denied"):
+                raise MaxHTTPError(403)
+            raise MaxAPIError("MAX не подтвердил удаление сообщения")
         return True
 
     async def is_group_admin(self, chat_id: int, user_id: int) -> bool:
@@ -164,6 +189,8 @@ class MaxClient:
         delivered = True
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
             for item in registry.pending_max_messages(chat_id=chat_id):
+                manual = item["event_key"].startswith("manual:")
+                index = item["next_part"]
                 try:
                     if item["replacement_json"] is not None:
                         from .schedule_plan import render_max_replacement
@@ -185,21 +212,41 @@ class MaxClient:
                                 token = await self.upload_image(png)
                                 registry.save_max_image_token(item["id"], token)
                             options["image_token"] = token
-                        if not await self.send_message(
+                        receipt = await self.send_message(
                             chat_id, parts[index], **options,
                             is_current=lambda: registry.max_message_pending(item["id"], chat_id),
-                        ):
+                        )
+                        if not receipt:
                             delivered = False
                             break
-                        registry.advance_max_message(item["id"])
+                        if not manual:
+                            registry.advance_max_message(item["id"])
+                            continue
+                        sent_at = datetime.now(timezone.utc)
+                        for attempt in range(3):
+                            try:
+                                registry.advance_max_message(
+                                    item["id"], index=index, sent_at=sent_at,
+                                    mid=receipt if isinstance(receipt, str) else None,
+                                )
+                                break
+                            except sqlite3.OperationalError:
+                                if attempt == 2:
+                                    raise
+                                await asyncio.sleep(0.1 * (attempt + 1))
                 except MaxAPIError as exc:
-                    logger.warning("Сообщение MAX для %s: %s", item["service_id"], exc)
+                    reason = max_failure_reason(exc)
+                    logger.warning("Сообщение MAX для %s: %s", item["service_id"], reason)
                     if isinstance(exc, MaxHTTPError) and exc.permanent:
-                        registry.reject_max_message(item["id"])
+                        registry.reject_max_message(item["id"], reason=reason)
                         delivered = False
                     else:
+                        if manual:
+                            registry.retry_manual_max_reminder(item["id"], index, reason)
                         return False
                 except Exception as exc:
+                    if manual:
+                        registry.retry_manual_max_reminder(item["id"], index, max_failure_reason(exc))
                     logger.error(
                         "Не удалось обработать сообщение MAX %s для %s (%s)",
                         item["id"], item["service_id"], type(exc).__name__,

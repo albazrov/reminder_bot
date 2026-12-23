@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
 
+from .reminder_journal import edited_telegram
 from .group_send import group_message_reference
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .ui import render_edit_screen, render_screen_chunks
@@ -139,6 +140,7 @@ async def refresh(bot, registry, preview, today, logger):
     for row in rows:
         key = row["chat_id"], row["message_id"]
         remove = False
+        edited = None
         sources = None
         weeks = row["assignment_weeks"]
         try:
@@ -161,8 +163,9 @@ async def refresh(bot, registry, preview, today, logger):
                         if "assignment_weeks" in result:
                             updated = result["assignment_weeks"]
                             weeks = json.dumps([updated, row["revision"]]) if updated else None
+                    edited = _edit_text(result["text"], day)
                     await bot.edit_message_text(
-                        chat_id=key[0], message_id=key[1], text=_edit_text(result["text"], day),
+                        chat_id=key[0], message_id=key[1], text=edited,
                         parse_mode="HTML", link_preview_options=LinkPreviewOptions(is_disabled=True),
                     )
         except (TelegramForbiddenError, TelegramBadRequest) as exc:
@@ -179,6 +182,8 @@ async def refresh(bot, registry, preview, today, logger):
             if remove:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             else:
+                if edited is not None:
+                    edited_telegram(db, key, edited, now)
                 # A withdrawal is an edit too. Keep tracking the message until
                 # expiry so a later reapproval can restore the same assignment.
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"

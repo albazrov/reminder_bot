@@ -34,6 +34,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
+    WebAppInfo,
 )
 
 from .commands import (
@@ -61,7 +62,7 @@ from .navigation import (
     nav_keyboard,
     replaces_nav_keyboard,
 )
-from . import dependency_editor, reminder_edits, replacement_options
+from . import dependency_editor, reminder_edits, reminder_journal, replacement_options
 from .replacement import (
     assign_replacement_batch,
     assign_replacement,
@@ -12905,6 +12906,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         try:
                             max_queued = registry.queue_manual_max_reminder(
                                 service_id, service["max_chat_id"], prepared["request_id"], prepared["text"],
+                                reminder_id=reminder_id, event_date=prepared.get("event_date"), ttl_hours=ttl_hours,
                             )
                         except Exception:
                             debug.exception("Не удалось поставить ручное напоминание MAX в очередь")
@@ -12913,7 +12915,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         started = datetime.now(timezone.utc)
                         await send_to_service_group(
                             lambda chat_id, text, **kwargs: send_telegram_screen(
-                                context.bot.send_message, chat_id, text,
+                                reminder_journal.telegram_sender(
+                                    registry, context.bot.send_message, service_id, reminder_id,
+                                    prepared.get("event_date"), "manual", ttl_hours, debug,
+                                    request_id=prepared.get("request_id"),
+                                ), chat_id, text,
                                 limit=TELEGRAM_TEXT_LIMIT,
                                 on_message=(
                                     lambda message: reminder_edits.capture(
@@ -14971,6 +14977,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 [InlineKeyboardButton(text="⬅️ К главному меню", callback_data="menu:start"),
                  InlineKeyboardButton(text="? Справка", callback_data="menu:system_info_help")],
             ]
+            report_url = getattr(context, "report_url", None)
+            if report_url and actor_id == context.admin_id:
+                rows.insert(0, [InlineKeyboardButton(
+                    text="📊 Журнал напоминаний", web_app=WebAppInfo(url=report_url),
+                )])
         await _send_dialog(message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
                            parse_mode=None, _dialog_add_button_icons=False,
                            _dialog_keep_rows=True, _dialog_text_limit=2000,

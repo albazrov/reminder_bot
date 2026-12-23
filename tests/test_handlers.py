@@ -5991,6 +5991,19 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.context.bot.send_document.assert_not_awaited()
         asyncio.run(run())
 
+    def test_system_info_report_opens_web_app_for_configured_admin(self):
+        async def run():
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            self.context.report_url = "https://bot.example.org/reports/"
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            rows = callback.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertEqual(rows[0][0].text, "📊 Журнал напоминаний")
+            self.assertEqual(rows[0][0].web_app.url, self.context.report_url)
+            self.assertEqual(rows[1][0].text, "🔄 Обновить сведения")
+        asyncio.run(run())
+
     def test_system_info_denies_service_admin_and_participant_callbacks(self):
         async def run():
             self.registry.add_service_admin(67890, "sound", 24680)
