@@ -295,6 +295,7 @@ class ServiceRegistry:
         self.on_change = on_change
         self.max_client = None
         self.pending_telegram_receipts = {}
+        self.pending_telegram_failures = {}
         self.pending_telegram_edits = {}
         self.pending_manual_max_receipts = {}
         self.pending_group_max_receipts = {}

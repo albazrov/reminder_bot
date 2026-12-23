@@ -281,6 +281,11 @@ class EditReminderTest(unittest.TestCase):
         with patch.object(reminder_edits, "_queue_journal_edit", side_effect=sqlite3.OperationalError()), \
                 patch.object(reminder_edits, "_save_edit_without_queue", side_effect=sqlite3.OperationalError()):
             self.refresh()
+            self.assertIn((-111, 321), self.r.pending_telegram_edits)
+            with self.r._connection(notify=False) as db:
+                db.execute("UPDATE reminder_edit_targets SET retry_after=''")
+            self.refresh()
+            self.bot.edit_message_text.assert_awaited_once()
         with self.r._connection(notify=False) as db:
             db.execute("DELETE FROM reminder_edit_targets")
         with patch.object(reminder_edits, "_queue_journal_edit", side_effect=sqlite3.OperationalError()):
@@ -310,7 +315,7 @@ class EditReminderTest(unittest.TestCase):
         self.bot.edit_message_text.assert_awaited()
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
 
-    def test_double_write_failure_replays_only_unexpired_revision_after_restart(self):
+    def test_deferred_body_survives_target_cleanup_after_restart(self):
         self.capture_journal(321)
         self.capture_journal(322)
         self.fail_edit_history()

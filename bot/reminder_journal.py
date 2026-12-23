@@ -245,6 +245,13 @@ def flush_telegram_receipts(registry):
 def reconcile_telegram(registry):
     logger = logging.getLogger(__name__)
     flush_telegram_receipts(registry)
+    for delivery, (reason, at) in list(registry.pending_telegram_failures.items()):
+        try:
+            with registry._connection(notify=False) as db:
+                failed(db, delivery, reason, at=at)
+            registry.pending_telegram_failures.pop(delivery, None)
+        except sqlite3.Error:
+            logger.warning("Повтор записи ошибки Telegram №%s отложен", delivery)
     with registry._connection(notify=False) as db:
         rows = db.execute("SELECT id FROM reminder_journal WHERE receipt_pending=1").fetchall()
     for row in rows:
@@ -255,13 +262,13 @@ def reconcile_telegram(registry):
             logger.warning("Повтор записи истории напоминания №%s отложен", row[0])
 
 
-def failed(db, delivery, reason, *, retry=False):
+def failed(db, delivery, reason, *, retry=False, at=None):
     row = db.execute("SELECT sent_at FROM reminder_journal WHERE id=?", (delivery,)).fetchone()
     if row and not row[0]:
         if not retry:
             db.execute("UPDATE reminder_journal SET body_until=? WHERE id=? AND body IS NOT NULL",
-                       (stamp(datetime.now(timezone.utc) + timedelta(days=7)), delivery))
-        event(db, delivery, "send_retry" if retry else "send_failed", reason)
+                       (stamp((at or datetime.now(timezone.utc)) + timedelta(days=7)), delivery))
+        event(db, delivery, "send_retry" if retry else "send_failed", reason, at)
 
 
 def attach_telegram(db, row):
@@ -292,30 +299,54 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
 
     topic_failure = None
 
-    async def tracked(chat_id, text, **kwargs):
+    def prepare(chat_id, text, kwargs):
         nonlocal topic_failure
         with registry._connection(notify=False) as db:
             if topic_failure and not kwargs.get("message_thread_id") and topic_failure[:2] == (chat_id, text):
                 # Only send_to_service_group decides whether to retry. Keep an
                 # unretried failure terminal and a retry recoverable on restart.
                 delivery = topic_failure[2]
-                topic_failure = None
-                db.execute("""UPDATE reminder_journal_events SET status='send_retry'
+                recorded = db.execute("""UPDATE reminder_journal_events SET status='send_retry'
                               WHERE delivery_id=? AND status='send_failed'""", (delivery,))
+                if not recorded.rowcount:
+                    event(db, delivery, "send_retry", topic_failure[3])
                 db.execute("""UPDATE reminder_journal SET status='queued',reason=NULL,body_until=NULL
                               WHERE id=?""", (delivery,))
             else:
                 delivery = enqueue(db, service_id, reminder_id, event_date, "telegram", source, ttl,
                                    request_id=request_id, planned_at=planned_at)
                 set_body(db, delivery, visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text)
+        registry.pending_telegram_failures.pop(delivery, None)
+        topic_failure = None
+        return delivery
+
+    async def tracked(chat_id, text, **kwargs):
+        nonlocal topic_failure
+        try:
+            delivery = prepare(chat_id, text, kwargs)
+        except sqlite3.Error:
+            # Never include the API call in a database retry.
+            logger.warning("Журнал недоступен перед отправкой Telegram")
+            delivery = None
         try:
             result = await send(chat_id, text, **kwargs)
         except (Exception, asyncio.CancelledError) as exc:
-            with registry._connection(notify=False) as db:
-                failed(db, delivery, type(exc).__name__)
-            if kwargs.get("message_thread_id") and isinstance(exc, TelegramAPIError):
-                topic_failure = (chat_id, text, delivery)
+            if delivery is not None:
+                try:
+                    with registry._connection(notify=False) as db:
+                        failed(db, delivery, type(exc).__name__)
+                except sqlite3.Error:
+                    registry.pending_telegram_failures[delivery] = (type(exc).__name__, datetime.now(timezone.utc))
+                    logger.warning("Не удалось записать ошибку отправки Telegram №%s", delivery)
+                if kwargs.get("message_thread_id") and isinstance(exc, TelegramAPIError):
+                    topic_failure = (chat_id, text, delivery, type(exc).__name__)
             raise
+        if delivery is None:
+            try:
+                delivery = prepare(chat_id, text, kwargs)
+            except sqlite3.Error:
+                logger.warning("Telegram принял сообщение без записи в журнале")
+                return result
         ref = group_message_reference(result, chat_id)
         registry.pending_telegram_receipts[delivery] = (
             chat_id, ref[1] if ref else None, datetime.now(timezone.utc),

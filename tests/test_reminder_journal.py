@@ -65,6 +65,46 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         due = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2))
         self.assertCountEqual([item["message_id"] for item in due], [78, 79])
 
+    async def test_unavailable_journal_never_prevents_telegram_delivery(self):
+        for source in ("manual", "auto"):
+            for operation in ("enqueue", "set_body"):
+                with self.subTest(source=source, operation=operation):
+                    result = SimpleNamespace(message_id=78)
+                    send = AsyncMock(return_value=result)
+                    tracked = journal.telegram_sender(
+                        self.registry, send, "sound", 1, "2026-12-27", source, 1, MagicMock(),
+                    )
+                    with patch.object(journal, operation, side_effect=sqlite3.OperationalError("busy")):
+                        self.assertIs(await tracked(-99999, "Example"), result)
+                    send.assert_awaited_once()
+                    self.assertFalse(self.rows())
+
+    async def test_failed_error_log_preserves_api_exception_and_general_topic_fallback(self):
+        closed = TelegramBadRequest(method=None, message="TOPIC_CLOSED")
+        result = SimpleNamespace(message_id=89)
+        send = AsyncMock(side_effect=[closed, result])
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "auto", 1, MagicMock())
+        with patch.object(journal, "failed", side_effect=sqlite3.OperationalError("busy")):
+            response = await send_to_service_group(tracked, -99999, "Example", {"id": "sound", "group_thread_id": 12})
+        self.assertIs(response, result)
+        self.assertEqual(send.await_count, 2)
+        row, = self.rows()
+        self.assertEqual(row["status"], "delete_pending")
+        self.assertIn("send_retry", [event["status"] for event in row["events"]])
+        send.side_effect = closed
+        with patch.object(journal, "failed", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(TelegramBadRequest) as raised:
+                await tracked(-99999, "Other")
+        self.assertIs(raised.exception, closed)
+        self.assertEqual(len(self.registry.pending_telegram_failures), 1)
+        journal.reconcile_telegram(self.registry)
+        self.assertFalse(self.registry.pending_telegram_failures)
+        self.assertEqual(message_body(self.path, row["id"])["body"], "Example")
+        journal.prune_bodies(self.registry, self.now + timedelta(days=8))
+        with self.registry._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM reminder_journal WHERE body IS NOT NULL").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM reminder_journal WHERE status='send_failed'").fetchone()[0], 1)
+
     async def test_topic_fallback_failure_is_one_terminal_error(self):
         send = AsyncMock(side_effect=[
             TelegramBadRequest(method=None, message="message thread not found"), OSError("secret"),

@@ -268,6 +268,10 @@ async def refresh(bot, registry, preview, today, logger):
         ).fetchall()
     for row in rows:
         key = row["chat_id"], row["message_id"]
+        confirmed = registry.pending_telegram_edits.get(key)
+        if confirmed and confirmed[3] >= row["revision"]:
+            # The journal retry is independent of the Telegram edit.
+            continue
         remove = False
         edited = None
         sources = None
