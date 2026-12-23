@@ -7848,6 +7848,7 @@ class ServiceRegistry:
         ):
             raise ValueError("Личный день: от вс −6 до вс +6.")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
                 "SELECT telegram_id FROM service_members "
@@ -7856,6 +7857,15 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise ValueError(f"«{name}» нет в составе.")
+            # Older posts resolve personal days from the live roster. Snapshot it
+            # before changing the day, so a real move still appears in the notice.
+            legacy = connection.execute(
+                "SELECT month FROM schedule_plans WHERE service_id=? AND month>=? "
+                "AND approved_json IS NOT NULL "
+                "AND COALESCE(approved_slot_days_json, '{}')='{}'",
+                (service_id, _current_month()),
+            ).fetchall()
+            previous_people = self.readiness_people(service_id, connection=connection) if legacy else None
             # Человек — Telegram ID: личный день во всех его строках.
             cursor = connection.execute(
                 "UPDATE service_members SET day_offset = ?, updated_at = ? "
@@ -7866,6 +7876,20 @@ class ServiceRegistry:
             )
             if cursor.rowcount == 0:
                 return
+            if legacy:
+                from .schedule_plan import telegram_schedule_snapshot
+
+                for post in legacy:
+                    plan = self.get_schedule_plan(service_id, post["month"], connection=connection)
+                    self._remember_telegram_schedule(connection, plan, people=previous_people)
+                    # The current approval may be newer than the Telegram post.
+                    # Keep reminders on the approved day until reapproval.
+                    snapshot = telegram_schedule_snapshot(plan, previous_people)
+                    if snapshot["window"] is None:
+                        connection.execute(
+                            "UPDATE schedule_plans SET approved_slot_days_json=? WHERE service_id=? AND month=?",
+                            (json.dumps(snapshot["slot_days"], ensure_ascii=False), service_id, post["month"]),
+                        )
             self._mark_days_changed(connection, service_id)
             self._audit(
                 connection, actor_id, "service_member_day", service_id,
@@ -10804,8 +10828,7 @@ class ServiceRegistry:
         if expected is not None and self.schedule_replacement_version(service_id, connection=db) != expected:
             raise StaleDraftRefresh("Замены изменились. Проверьте график заново.")
 
-    @staticmethod
-    def _remember_telegram_schedule(db, plan):
+    def _remember_telegram_schedule(self, db, plan, *, people=None):
         if not plan or not plan["message_ids"] or plan["approved"] is None:
             return
         from .schedule_plan import telegram_schedule_snapshot
@@ -10817,7 +10840,10 @@ class ServiceRegistry:
             "window" not in previous and plan["telegram_approved_at"] == plan["approved_at"]
             and previous["slots"] == plan["approved"] and previous["days"] == plan["approved_days"]
         ):
-            last = telegram_schedule_snapshot(plan)
+            # Excel import may change the roster later in this same transaction.
+            if people is None and not plan.get("approved_slot_days"):
+                people = self.readiness_people(plan["service_id"], connection=db)
+            last = telegram_schedule_snapshot(plan, people)
             if previous and "slot_days" in previous:
                 last["slot_days"] = previous["slot_days"]
             db.execute(
@@ -11073,7 +11099,7 @@ class ServiceRegistry:
                     raise StaleDraftRefresh("Проверьте график и предупреждения заново.")
             people = self.readiness_people(service_id, connection=db)
             offsets = schedule_plan.approved_slot_days(plan, people)
-            self._remember_telegram_schedule(db, plan)
+            self._remember_telegram_schedule(db, plan, people=people)
             warnings = self.validate_task_assignments(
                 service_id, plan["slots"], complete=True, month=month, days=plan["days"],
                 connection=db, approved_slot_days=offsets, acknowledged_warnings=acknowledged_warnings,

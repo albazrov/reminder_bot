@@ -1989,6 +1989,45 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("вс 01.11", notice)
         self.assertEqual(notice.count("LINK:501:"), 1)
 
+    def _legacy_friday_post(self):
+        self.registry.set_service_member_day(1001, "sound", "Алексей", -2)
+        plan = self.max_schedule_draft()
+        posted = self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=-1005555, message_id=11,
+        )
+        self.assertFalse(posted["approved_slot_days"])
+        self.assertIn("пт 30.10", schedule_plan.approved_publication_preview(self.registry, self.service(), posted))
+        return posted
+
+    def test_legacy_post_personal_day_on_reapproval(self):
+        posted = self._legacy_friday_post()
+        current = self.registry.approve_schedule_without_publication(
+            1001, "sound", posted["month"], expected_version=self.registry.schedule_plan_version(posted),
+        )
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), current))
+
+    def test_personal_day_change_preserves_legacy_post_before_first_edit(self):
+        posted = self._legacy_friday_post()
+        with unittest.mock.patch("bot.service_registry._current_month", return_value=posted["month"]):
+            self.registry.set_service_member_day(1001, "sound", "Алексей", -1)
+            self.registry.set_service_member_day(1001, "sound", "Алексей", 0)
+        draft = self.registry.get_schedule_plan("sound", posted["month"])
+        self.assertIn("пт 30.10", schedule_plan.approved_publication_preview(self.registry, self.service(), draft))
+        self.assertEqual(draft["approved_slot_days"]["2026-11-01"]["звук"]["Алексей"], -2)
+        current = self.registry.approve_schedule_without_publication(
+            1001, "sound", posted["month"], expected_version=self.registry.schedule_plan_version(draft),
+        )
+        self.assertEqual(current["baseline"]["last_telegram"]["slot_days"]["2026-11-01"]["звук"]["Алексей"], -2)
+        self.assertIn("вс 01.11", schedule_plan.approved_update_notice(self.registry, self.service(), current))
+
+    def test_legacy_post_personal_day_on_excel_import(self):
+        posted = self._legacy_friday_post()
+        current = self.registry.import_excel_plan(
+            1001, "sound", posted["month"], dates=posted["dates"], tasks=posted["tasks"],
+            slots=posted["slots"], days={}, approved_slot_days=schedule_plan.approved_slot_days(posted, self.people()),
+        )
+        self.assertIsNone(schedule_plan.approved_update_notice(self.registry, self.service(), current))
+
     def test_publishing_legacy_approval_freezes_personal_day_used_in_preview(self):
         self.registry.set_service_member_day(1001, "sound", "Алексей", -2)
         plan = self.max_schedule_draft()
