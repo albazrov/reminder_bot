@@ -71,6 +71,33 @@ class ScheduleStyleTests(unittest.TestCase):
         book.close()
         self.path.chmod(0o600)
 
+    def test_extra_person_repeats_task_style_without_moving_next_task(self):
+        from bot.schedule_png import _style_rows
+
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Декабрь26"
+        day = date(2026, 12, 6)
+        sheet.append(["Дежурные", None])
+        sheet.append([day, None])
+        sheet.append(["Звук", "А"])
+        sheet.append(["Сборка", "Б"])
+        sheet.append([None, "В"])
+        for row, color in enumerate(("FF0000", "0000FF", "00FFFF"), 3):
+            sheet.cell(row, 2).fill = PatternFill("solid", fgColor=color)
+        book.save(self.path)
+        book.close()
+        self.path.chmod(0o600)
+        styles = load_schedule_style(_MONTH, [_PAIRS], task_names={"звук", "сборка"})
+        blocks = [(["06.12"], [["", name] for name in "АБВГ"])]
+        missing = list(_style_rows(styles, [[day]], [2], blocks,
+                                   row_tasks=[[["звук", "новая", "сборка", "сборка"]]]))
+        self.assertEqual(missing[3], [None, None])
+        rows = list(_style_rows(styles, [[day]], [2], blocks,
+                                row_tasks=[[["звук", "звук", "сборка", "сборка"]]]))
+        self.assertEqual([row[1].fill for row in rows[2:]],
+                         ["#FF0000", "#FF0000", "#0000FF", "#00FFFF"])
+
     def test_editor_uses_only_known_task_colours(self):
         self.save()
         roles = [{"name": "задача"}, {"name": "Пример"}]

@@ -78,7 +78,8 @@ def _font_family(preferred: str) -> str:
     raise OSError("Для графика PNG установите Arimo (fonts-croscore) или DejaVu Sans.")
 
 
-def _style_rows(styles, days, spans, blocks, row_days=None):
+def _style_rows(styles, days, spans, blocks, row_days=None, row_tasks=None):
+    task_dates = [{day for day, _ in col.task_rows} if col else set() for col in styles]
     yield [col.header if col else None for col in styles]
     for block, (moments, (_, assignments)) in enumerate(zip(days, blocks)):
         keys = [col.matching_date(day) if col else None for col, day in zip(styles, moments)]
@@ -95,6 +96,11 @@ def _style_rows(styles, days, spans, blocks, row_days=None):
                     if not caption:
                         key = col.matching_date(moment) or key
                 rows = col.rows.get(key) if col else None
+                if col and row_tasks and index < len(row_tasks[block][pos]):
+                    task_key = (key, row_tasks[block][pos][index])
+                    if key in task_dates[pos]:
+                        rows = col.task_rows.get(task_key)
+                        key = task_key
                 if not rows:
                     cells.extend([None] * span)
                     continue
@@ -135,7 +141,7 @@ def render_month_png(
     double_assignment_rows: bool = False,
     fit_dates_on_one_line: bool = False,
     week_numbers: Sequence[int] | None = None,
-    styles=None, style_days=None, row_days=None,
+    styles=None, style_days=None, row_days=None, row_tasks=None,
 ) -> bytes:
     """Render headings and week blocks.
 
@@ -175,7 +181,7 @@ def render_month_png(
         rows.extend((row, [1] * count, normal, "#FFFFFF") for row in assignments)
 
     if styles:
-        style_rows = list(_style_rows(styles, style_days, spans, blocks, row_days))
+        style_rows = list(_style_rows(styles, style_days, spans, blocks, row_days, row_tasks))
     else:
         style_rows = [[None] * len(values) for values, *_ in rows]
     widths = [2 * _PADDING + 1] * count

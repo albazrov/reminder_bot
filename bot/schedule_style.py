@@ -50,6 +50,7 @@ class ColumnStyle:
     rows: dict[date, list[tuple[CellStyle, ...]]] = field(default_factory=dict)
     periods: dict[date, date] = field(default_factory=dict)
     accents: dict[str, str] = field(default_factory=dict)
+    task_rows: dict[tuple[date, str], list[tuple[CellStyle, ...]]] = field(default_factory=dict)
 
     def matching_date(self, day: date) -> date | None:
         if day in self.dates:
@@ -194,6 +195,7 @@ def _read_styles(workbook, month, columns, task_names):
         for position, start in matches.items()
     }
     current = {}
+    labels = {}
     for number, row in enumerate(rows, 2):
         if not _rows_before_comments([tuple(cell.value for cell in row)]):
             break
@@ -201,6 +203,7 @@ def _read_styles(workbook, month, columns, task_names):
             group = styles[position]
             day, end = _date_range(row[start].value, month)
             if day is not None:
+                labels.pop(position, None)
                 current[position] = day
                 group.dates[day] = style(row[start], number, start)
                 group.rows.setdefault(day, [])
@@ -214,9 +217,13 @@ def _read_styles(workbook, month, columns, task_names):
             if any(_clean(cell.value) for cell in cells):
                 row_styles = tuple(style(cell, number, start + offset) for offset, cell in enumerate(cells))
                 group.rows[current[position]].append(row_styles)
-                if task_names and span == 2 and row_styles[0].fill != "#FFFFFF":
+                if task_names and span == 2:
                     label = normalized_name(_clean(cells[0].value))
-                    if label in task_names:
+                    if label:
+                        labels[position] = label if label in task_names else None
+                    if labels.get(position):
+                        group.task_rows.setdefault((current[position], labels[position]), []).append(row_styles)
+                    if label in task_names and row_styles[0].fill != "#FFFFFF":
                         group.accents.setdefault(label, row_styles[0].fill)
     return tuple(styles.get(position) for position in range(len(columns)))
 

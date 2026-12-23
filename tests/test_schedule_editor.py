@@ -161,6 +161,41 @@ class ScheduleEditorTest(unittest.TestCase):
         final = self.call("approve", load, operations=[op], acknowledged_warnings=preview["warnings"])
         self.assertEqual(final["approved"][ONE], {ROLE: ["D"], OTHER: ["D"]})
 
+    def test_create_after_namesake_rekeys_approved_identity_and_personal_and_task_days(self):
+        self.slots[ONE][ROLE] = ["D"]
+        self.draft(days={ONE: {"D": -1, task_day_key("D", ROLE): -3}, TWO: {"D": -2}})
+        loaded = self.call()
+        self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        original = self.stored()
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", ROLE, "D", 515, "")
+        key = "D · 114"
+        draft = self.call("create", self.call())
+        self.assertEqual(draft["errors"], [])
+        self.assertEqual(draft["changes"], [])
+        self.assertEqual(draft["slots"][ONE], {ROLE: [key], OTHER: [key]})
+        self.assertEqual(draft["slots"][TWO][OTHER], [key])
+        self.assertEqual(draft["days"][ONE], {ROLE: "31.12", OTHER: "02.01"})
+        self.assertEqual(self.stored()["days"], {ONE: {key: -1, task_day_key(key, ROLE): -3}, TWO: {key: -2}})
+        for field in ("approved", "approved_days", "approved_slot_days", "approved_fixed_days"):
+            self.assertEqual(self.stored()[field], original[field])
+        op = dict(self.replace("C"), day=TWO, person="B")
+        preview = self.call("preview", draft, operations=[op])
+        self.call("approve", draft, operations=[op], acknowledged_warnings=preview["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+        self.assertEqual(self.stored()["approved_slot_days"][ONE][ROLE], {key: -3})
+
+    def test_create_does_not_transfer_departed_person_to_new_owner_of_same_name(self):
+        saved = self.call("save", self.call(), operations=[self.replace("D")])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[OTHER])
+        draft = self.call("create", self.call())
+        self.assertNotEqual(draft["slots"][ONE][ROLE], ["D"])
+        self.assertTrue(any("нет в составе" in message for message in draft["errors"]))
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", draft, acknowledged_warnings=draft["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+
     def test_duplicate_assignment_still_blocks_even_after_acknowledgment(self):
         self.slots[ONE][ROLE].append("A")
         self.draft()

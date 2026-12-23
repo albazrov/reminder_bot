@@ -345,6 +345,35 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertIn("Алексей", text)
         self.assertNotIn("01.11.2026", text)
 
+    def test_range_task_responsibles_uses_one_off_contact_in_preview_and_delivery(self):
+        from bot import app, schedule_editor
+
+        self.approve_sound_range(-2)
+        self.registry.bind_service_member(SUPER, "sound", "Анна", 5005, tasks=[])
+        with self.registry._connection() as db:
+            self.registry._write_contact(db, SUPER, "sound", "звук", "Анна", 5007, "")
+
+        def editor(action, **payload):
+            return schedule_editor.execute(self.registry, SUPER, "sound", "2026-11", {"action": action, **payload})
+
+        draft = editor("create", version=editor("load")["version"])
+        operation = {"op": "replace", "day": SUNDAY.isoformat(), "task": "звук",
+                     "person": "Алексей", "new_person": "Анна · 5005"}
+        preview = editor("preview", version=draft["version"], operations=[operation])
+        editor("approve", version=draft["version"], operations=[operation], acknowledged_warnings=preview["warnings"])
+        reminder = self.reminder("звук")
+        self.registry.update_group_reminder(SUPER, reminder, body="{task_responsibles}\n{task_assignments}")
+        result = asyncio.run(app.get_group_reminder_preview(
+            reminder, SimpleNamespace(admin_tg_id=SUPER, yandex_public_url=""), self.tmp, TZ,
+            self.registry, MagicMock(), saved_occurrence=(SUNDAY, WEDNESDAY, SUNDAY),
+        ))
+        self.assertEqual(result["text"].count("LINK:5005:"), 2)
+        self.assertNotIn("LINK:5007:", result["text"])
+        bot, _, _ = self.process(reminder, WEDNESDAY, {})
+        sent = bot.send_message.call_args.args[1]
+        self.assertEqual(sent.count("tg://user?id=5005"), 2)
+        self.assertNotIn("tg://user?id=5007", sent)
+
     def approve_sound_range(self, end):
         self.registry.set_service_task_enabled(SUPER, "sound", "спевка", False)
         self.registry.set_service_task_enabled(SUPER, "sound", "сборка", False)

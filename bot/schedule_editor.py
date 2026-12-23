@@ -130,6 +130,15 @@ def _transfer(plan, options, operation):
         _assign(plan, opt["day"], opt["task"], opt["proposed"], opt["offsets"])
 
 
+def _current_approved_keys(plan, people):
+    """Rebase the editor's copy only. A new namesake can change every slot's roster key."""
+    aliases = {
+        key: person["key"] for (_, _, key), person in schedule_plan._one_off_people(plan, people).items()
+        if key != person["key"]
+    }
+    return schedule_plan.rekey_assignments(plan, aliases)
+
+
 def _approved(registry, db, plan, people):
     source = {**plan, "slots": deepcopy(plan.get("approved") or {}),
               "days": deepcopy(plan["approved_days"]), "dates": sorted(plan.get("approved") or {}),
@@ -148,7 +157,7 @@ def _approved(registry, db, plan, people):
         dates = {key: (moment - date.fromisoformat(day)).days
                  for moment, tasks in effective.items() for key in tasks.get(task, [])}
         _assign(source, day, task, list(dates), dates)
-    return source, [opt["error"] for opt in options.values() if opt["error"]]
+    return _current_approved_keys(source, people), [opt["error"] for opt in options.values() if opt["error"]]
 
 
 def publication_status(registry, service, month, plan, *, connection=None):

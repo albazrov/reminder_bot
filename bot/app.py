@@ -1372,6 +1372,22 @@ def _range_group_assignments(snapshot: tuple) -> dict:
     return merged
 
 
+def _range_task_responsibles(registry, service_id, snapshot, task, contacts, template):
+    """Keep distinct accounts even when two dates in the range have the same name."""
+    if not snapshot or not task or "{task_responsibles" not in template:
+        return None
+    participants = {}
+    for day, tasks in snapshot[2].items():
+        if not tasks.get(task):
+            continue
+        overrides = registry.one_off_contacts(service_id, day)
+        for name in tasks[task]:
+            key = task, name
+            contact = overrides.get(key, contacts.get(key)) or {}
+            participants.setdefault((name, contact.get("telegram_id")), (name, contact))
+    return list(participants.values())
+
+
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
@@ -1683,6 +1699,9 @@ async def get_group_reminder_preview(
                 )
                 if range_snapshot is not None else None
             ),
+            range_responsibles=_range_task_responsibles(
+                registry, service["id"], range_snapshot, reminder.get("task"), contacts_by_name, template,
+            ),
             event_notes=resolve_event_note(
                 registry, service["id"], event_date, reminder.get("task"),
                 template=template,
@@ -1851,6 +1870,7 @@ def _render_group_reminder(
     event_notes: str = "",
     assignment_fields: AssignmentFields | None = None,
     task_assignments_text: str | None = None,
+    range_responsibles: list[tuple[str, dict]] | None = None,
     informational_notes: str | None = None,
     visible_task_labels: set[str] | None = None,
 ) -> str:
@@ -1882,7 +1902,10 @@ def _render_group_reminder(
             service_assignments=assignment_fields.services if assignment_fields else {},
             task=task,
             task_responsibles=(
-                format_task_responsibles(
+                ", ".join(
+                    person_label(task, name, {(task, name): contact}, display_names=display_names)
+                    for name, contact in range_responsibles
+                ) if range_responsibles is not None else format_task_responsibles(
                     task, task_names, contacts_by_name, display_names=display_names,
                 ) if task_names else ""
             ),
@@ -2342,6 +2365,9 @@ async def _process_service_reminder(
                     if range_week and "{informational_notes" in group_template else None
                 ),
                 task_assignments_text=range_text,
+                range_responsibles=_range_task_responsibles(
+                    registry, service_id, range_snapshot, reminder.get("task"), contacts_by_name, group_template,
+                ),
                 event_notes=current_event_note(),
             )
             reminder_date_text = date_text

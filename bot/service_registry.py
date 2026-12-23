@@ -11601,6 +11601,15 @@ class ServiceRegistry:
         ).fetchone() is None:
             raise ValueError(f"Неизвестное служение: {service_id}")
 
+    def require_active_service_editor(self, actor_id: int, service_id: str) -> None:
+        with self._connection(notify=False) as db:
+            db.execute("BEGIN")
+            self._require_service_editor(db, actor_id, service_id)
+            if not db.execute(
+                "SELECT 1 FROM services WHERE id=? AND enabled=1 AND archived=0", (service_id,),
+            ).fetchone():
+                raise PermissionError
+
     @staticmethod
     def _require_service_editor(
         connection: sqlite3.Connection, actor_id: int, service_id: str

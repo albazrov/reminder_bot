@@ -1652,14 +1652,16 @@ def approved_update_notice(registry, service, plan, *, replacement_text=None):
     if not previous or not publication_in_current_chat(service, plan):
         return None
     people = registry.readiness_people(service["id"])
-    before, after = _notice_days(previous, telegram_schedule_snapshot(plan, people))
+    current = telegram_schedule_snapshot(plan, people)
+    people, previous = _publication_view(plan, people, previous)
+    before, after = _notice_days(previous, current)
     snapshot = visible_schedule(registry, {
         **plan, "slots": plan["approved"], "days": after,
         "dates": sorted(plan["approved"]), "tasks": plan.get("approved_tasks") or plan["tasks"],
         "approved": previous["slots"], "approved_days": before, "republish": False,
     })
     return update_notice(
-        service, snapshot, _publication_people(plan, people, previous),
+        service, snapshot, people,
         registry.get_readiness_settings(service["id"]), replacement_text=replacement_text,
     )
 
@@ -1826,18 +1828,65 @@ def _one_off_people(plan, people):
     return resolved
 
 
-def _publication_people(plan, people, previous):
-    """Publication dates and changes use saved keys, even after the roster changed."""
+def rekey_assignments(plan, aliases):
+    """Translate a copy of the assignment and date keys together, leaving stored snapshots intact."""
+    if not aliases:
+        return plan
+
+    def day_key(value):
+        key, task = split_day_key(value)
+        key = aliases.get(key, key)
+        return task_day_key(key, task) if task is not None else key
+
+    result = {**plan}
+    result["slots"] = {
+        day: {task: [aliases.get(key, key) for key in keys] for task, keys in tasks.items()}
+        for day, tasks in plan["slots"].items()
+    }
+    result["days"] = {
+        day: {day_key(key): offset for key, offset in entries.items()}
+        for day, entries in plan["days"].items()
+    }
+    for field in ("approved_slot_days", "approved_fixed_days", "slot_days"):
+        if field in plan:
+            result[field] = {
+                day: {task: {aliases.get(key, key): offset for key, offset in entries.items()}
+                      for task, entries in tasks.items()}
+                for day, tasks in plan[field].items()
+            }
+    return result
+
+
+def _publication_view(plan, people, previous):
+    """Keep distinct identities in the comparison when a roster key is reused."""
     if not plan.get("approved_one_off") and not previous.get("approved_one_off"):
-        return people
+        return people, previous
     by_key = {person["key"]: person for person in people}
-    serving = {key for tasks in plan["approved"].values() for keys in tasks.values() for key in keys}
-    for (_, _, key), person in _one_off_people(previous, people).items():
-        if key not in serving:
-            by_key[key] = {**person, "key": key}
     for (_, _, key), person in _one_off_people(plan, people).items():
         by_key[key] = {**person, "key": key}
-    return list(by_key.values())
+    old_people = _one_off_people(previous, people)
+    if not old_people:
+        return list(by_key.values()), previous
+    # Prefer the key in the current approval. A live roster key can change
+    # independently of either approval when a namesake joins or leaves.
+    accounts = {item["telegram_id"]: item["key"] for item in plan.get("approved_one_off", ())
+                if item["telegram_id"]}
+    aliases = {}
+    for index, item in enumerate(previous["approved_one_off"]):
+        day, task, key = item["sunday"], item["task"], item["key"]
+        account = item["telegram_id"]
+        if not account or key in aliases:
+            continue
+        historical = old_people[day, task, key]
+        alias = accounts.get(account, historical["key"])
+        if account not in accounts and by_key.get(alias, {}).get("telegram_id") != account:
+            # The removed participant must remain distinct from a new owner
+            # of the same plain name, even on the same day and task.
+            alias = f"\x00previous:{index}"
+            by_key[alias] = {**historical, "key": alias}
+        if alias != key:
+            aliases[key] = alias
+    return list(by_key.values()), rekey_assignments(previous, aliases)
 
 
 def plan_events(plan: dict, people: list[dict], *, keyed: bool = False) -> list[ServiceEvent]:
@@ -2877,6 +2926,7 @@ def plan_png(
     week_numbers = [] if office_single_task else None
     style_days = []
     row_days = []
+    row_tasks = []
     sheet_month = date(year, month, 1)
     style_columns = columns
     if spans == [1] and columns[0].layout == "pairs" and not has_sheet_columns(registry, service_id):
@@ -2946,6 +2996,8 @@ def plan_png(
         cells = [[] for _ in columns]
         dates_by_column = [[] for _ in columns]
         row_days.append(dates_by_column)
+        tasks_by_column = [[] for _ in columns]
+        row_tasks.append(tasks_by_column)
         for moment, tasks in sorted(assignments.items()):
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
@@ -2967,6 +3019,8 @@ def plan_png(
                     cells[index].extend([name + suffix] for name in names)
                 added = len(cells[index]) - len(dates_by_column[index])
                 dates_by_column[index].extend([moment] * added)
+                count = len(cells[index]) - len(tasks_by_column[index])
+                tasks_by_column[index].extend([normalized_name(task)] * count)
         for label, value in notes_by_day.get(day, ()):
             note = f"* {label}"
             if spans[primary] == 2:
@@ -3003,7 +3057,10 @@ def plan_png(
         title, headers, blocks, double_assignment_rows=double_assignment_rows,
         fit_dates_on_one_line=office_single_task,
         week_numbers=week_numbers,
-        styles=load_schedule_style(sheet_month, style_columns), style_days=style_days, row_days=row_days,
+        styles=load_schedule_style(
+            sheet_month, style_columns, task_names={normalized_name(name) for name in task_names},
+        ),
+        style_days=style_days, row_days=row_days, row_tasks=row_tasks,
     )
 
 
@@ -3525,9 +3582,10 @@ def approved_publication_preview(
                     display_days.setdefault(day, {})[task_day_key(person, task)] = offset
     if ranged or offsets:
         people = [{**person, "day_offset": None} for person in people]
+    people, baseline = _publication_view(plan, people, published_baseline(plan))
+    snapshot["baseline"] = baseline
     return publication_text(
-        service, visible_schedule(registry, snapshot), _publication_people(plan, people, published_baseline(plan)),
-        window_of(registry, service["id"]),
+        service, visible_schedule(registry, snapshot), people, window_of(registry, service["id"]),
         registry.get_readiness_settings(service["id"]),
         update=publication_is_update(registry, service, plan), display_days=display_days, extra_text=extra_text,
     )

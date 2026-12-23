@@ -3030,6 +3030,7 @@ class SchedulePlanTest(unittest.TestCase):
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
             schedule_plan.month_png(self.registry, "sound", date(2026, 11, 1))
         _, _, blocks = render.call_args.args
+        self.assertEqual(render.call_args.kwargs["row_tasks"][0][1], ["спевка"] * 3)
         self.assertEqual(render.call_args.kwargs["row_days"][0][1],
                          [date(2026, 11, 4), date(2026, 11, 4), date(2026, 11, 8)])
         self.assertEqual(blocks[0][0], ["вс 08.11", "ср 04.11\nвс 08.11"])
@@ -4190,6 +4191,78 @@ class SchedulePlanTest(unittest.TestCase):
                     self.assertIn("Анна", plain_text(text))
                     self.assertEqual("LINK:5005:" in text, not removed)
                     self.assertNotIn("LINK:5007:", text)
+
+    def test_rebased_one_off_key_keeps_identity_and_dates_in_publication_comparison(self):
+        from bot import schedule_editor
+
+        reg = self.registry
+        self._approve_one_off_range()
+        original = reg.get_schedule_plan("sound", "2027-01")
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), original, 1001, LOG, 4096, approved_only=True,
+        ))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        draft = schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "create", "version": load["version"],
+        })
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        current = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(current["approved"]["2027-01-10"]["звук"], ["Анна · 5005"])
+        self.assertIsNone(schedule_plan.approved_update_notice(reg, self.service(), current))
+        preview = schedule_plan.approved_publication_preview(reg, self.service(), current)
+        self.assertEqual(plain_text(preview).count("Анна"), 1)
+
+    def test_removed_one_off_does_not_mention_a_namesake_who_reuses_the_key(self):
+        from bot import schedule_editor
+
+        reg = self.registry
+        first, second = "2027-01-03", "2027-01-10"
+
+        def approve(day, account, *, qualified):
+            reg.bind_service_member(1001, "sound", "Анна", account, tasks=["звук"] if qualified else [])
+            slots = {key: {"звук": ["Анна"] if key == day else [], "сборка": ["Дмитрий"]}
+                     for key in (first, second)}
+            reg.save_schedule_draft(
+                "sound", "2027-01", run_id=None, dates=list(slots), tasks=schedule_plan.plan_tasks(reg, "sound"),
+                slots=slots, last_served={},
+            )
+            load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+            schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+                "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+            })
+            return reg.get_schedule_plan("sound", "2027-01")
+
+        original = approve(first, 5005, qualified=False)
+        asyncio.run(schedule_plan.publish(
+            self.bot, reg, self.service(), original, 1001, LOG, 4096, approved_only=True,
+        ))
+        reg.remove_service_member(1001, "sound", "Анна")
+        for day, qualified in ((second, False), (first, True), (second, True)):
+            with self.subTest(day=day, qualified=qualified):
+                current = approve(day, 5007, qualified=qualified)
+                previous = current["baseline"]["last_telegram"]
+                self.assertEqual(previous["approved_one_off"][0]["telegram_id"], 5005)
+                notice = schedule_plan.approved_update_notice(reg, self.service(), current)
+                self.assertIsNotNone(notice)
+                lines = [line for line in notice.splitlines() if line.startswith("•")]
+                if day == first:
+                    self.assertEqual(len(lines), 1)
+                    removal, addition = lines[0].split(" → ")
+                else:
+                    removal, addition = lines
+                    self.assertIn("10.01", addition)
+                self.assertIn("03.01", removal)
+                self.assertIn("Анна", removal)
+                self.assertNotIn("LINK:", removal)
+                self.assertIn("LINK:5007:", addition)
+                preview = schedule_plan.approved_publication_preview(reg, self.service(), current)
+                self.assertEqual(preview.count("LINK:5007:"), 1)
+                self.assertNotIn("\x00previous:", preview + notice)
+                self.assertEqual(current, reg.get_schedule_plan("sound", "2027-01"))
 
     def test_one_off_fixed_day_and_notice_keep_name_when_disambiguated_key_expires(self):
         from bot.assignment_fields import resolve_assignment_fields

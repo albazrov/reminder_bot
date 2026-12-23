@@ -94,13 +94,6 @@ async def editor_bridge(registry, bot, token, tz, enabled):
     async def run(raw, args):
         actor, service, month, payload = args
 
-        def check_access():
-            with worker._connection(notify=False) as db:
-                worker._require_service_editor(db, actor, service)
-                if not db.execute("SELECT 1 FROM services WHERE id=? AND enabled=1 AND archived=0",
-                                  (service,)).fetchone():
-                    raise PermissionError
-
         try:
             if payload["action"] in ("load", "preview"):
                 result = await asyncio.to_thread(execute, worker, actor, service, month, payload)
@@ -110,9 +103,9 @@ async def editor_bridge(registry, bot, token, tz, enabled):
                         await asyncio.to_thread(editor_accents, worker, service, month, result["tasks"])
                     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                         logger.warning("Оформление редактора недоступно (%s)", type(exc).__name__)
-                    await asyncio.to_thread(check_access)
+                    await asyncio.to_thread(worker.require_active_service_editor, actor, service)
             else:
-                await asyncio.to_thread(check_access)
+                await asyncio.to_thread(worker.require_active_service_editor, actor, service)
                 lock = service_lock(service)
                 if lock.locked():
                     return error(409, "График обновляется. Повторите после завершения отправки.")
