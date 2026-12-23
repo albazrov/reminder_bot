@@ -12913,13 +12913,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         max_status = "MAX: в очереди." if max_queued else "⚠️ MAX: не добавлено в очередь."
                     if service.get("group_chat_id"):
                         started = datetime.now(timezone.utc)
+                        tracked_send = reminder_journal.telegram_sender(
+                            registry, context.bot.send_message, service_id, reminder_id,
+                            prepared.get("event_date"), "manual", ttl_hours, debug,
+                            request_id=prepared.get("request_id"),
+                        )
                         await send_to_service_group(
                             lambda chat_id, text, **kwargs: send_telegram_screen(
-                                reminder_journal.telegram_sender(
-                                    registry, context.bot.send_message, service_id, reminder_id,
-                                    prepared.get("event_date"), "manual", ttl_hours, debug,
-                                    request_id=prepared.get("request_id"),
-                                ), chat_id, text,
+                                tracked_send, chat_id, text,
                                 limit=TELEGRAM_TEXT_LIMIT,
                                 on_message=(
                                     lambda message: reminder_edits.capture(

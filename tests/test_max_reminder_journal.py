@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from bot.max_api import MaxAPIError, MaxHTTPError
 from bot import app, reminder_journal
+from bot.service_registry import ServiceRegistry
 from bot.ui import user_link
 from bot.report_server import report, message_body
 from tests import test_reminder_task_day as task_day
@@ -55,6 +56,128 @@ class MaxReminderJournalTest(unittest.TestCase):
         with self.registry._connection(notify=False) as db:
             db.execute("""CREATE TRIGGER reject_max_sent BEFORE INSERT ON reminder_journal_events
                           WHEN NEW.status='sent' BEGIN SELECT RAISE(ABORT,'history unavailable'); END""")
+
+    def reject_receipt_update(self):
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_max_receipt BEFORE UPDATE OF sent_at ON reminder_journal
+                          WHEN NEW.channel='max' BEGIN SELECT RAISE(ABORT,'unavailable'); END""")
+
+    def recover_max_receipt(self):
+        with self.registry._connection(notify=False) as db:
+            pending, = db.execute("SELECT * FROM max_pending_receipts").fetchall()
+            db.execute("DROP TRIGGER reject_max_receipt")
+        # Only the queue and the database survive a restart.
+        self.restart()
+        reminder_journal.recover_interrupted(self.registry)
+        row, = self.journal()
+        self.assertEqual(row["message_id"], pending["message_id"])
+        self.assertEqual(row["sent_at"], pending["sent_at"])
+        self.assertEqual(datetime.fromisoformat(row["delete_at"]) - datetime.fromisoformat(row["sent_at"]),
+                         timedelta(hours=3))
+        self.assertEqual(self.history(row["id"]), ["queued", "sent", "delete_pending"])
+        with self.registry._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM max_pending_receipts").fetchone())
+
+    def restart(self):
+        self.registry = self.fixture.registry = ServiceRegistry(self.registry.path)
+        self.registry.initialize(task_day.SUPER, -10001)
+        self.registry.max_client = self.client
+        reminder_journal.recover_interrupted(self.registry)
+
+    def test_manual_cursor_rollback_does_not_repeat_post_after_restart(self):
+        self.queue()
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_cursor BEFORE UPDATE OF next_part ON max_messages
+                          BEGIN SELECT RAISE(ROLLBACK,'cursor unavailable'); END""")
+        self.assertFalse(self.deliver())
+        with self.assertLogs("bot.service_registry", level="WARNING"):
+            self.restart()
+            self.assertFalse(self.deliver())
+        with self.registry._connection(notify=False) as db:
+            db.execute("DROP TRIGGER reject_cursor")
+        self.restart()
+        self.assertTrue(self.deliver())
+        self.session.request.assert_called_once()
+        row, = self.journal()
+        self.assertEqual((row["message_id"], row["status"]), ("m", "delete_pending"))
+        self.assertFalse(self.registry.pending_max_messages())
+
+    def test_auto_cursor_rollback_resumes_at_second_part_after_restart(self):
+        self.registry.set_group_chat(task_day.SUPER, "sound", None, enabled=True)
+        self.registry.set_group_reminder_ttl(task_day.SUPER, self.rule, 3)
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_cursor BEFORE UPDATE OF next_part ON max_group_reminder_parts
+                          BEGIN SELECT RAISE(ROLLBACK,'cursor unavailable'); END""")
+        assignments = {"спевка": [f"{i} " + "Я" * 230 for i in range(20)]}
+        with patch.object(self.client, "send_message", side_effect=["one", "two"]) as send:
+            self.fixture.process(self.rule, task_day.WEDNESDAY, assignments)
+            with self.assertLogs("bot.service_registry", level="WARNING"):
+                self.restart()
+                self.fixture.process(self.rule, None, assignments)
+            self.assertEqual(send.await_count, 1)
+            with self.registry._connection(notify=False) as db:
+                db.execute("DROP TRIGGER reject_cursor")
+            self.restart()
+            self.fixture.process(self.rule, None, assignments)
+            first, second = self.journal()
+            self.assertEqual([call.args[1] for call in send.await_args_list], [first["body"], second["body"]])
+        self.assertEqual([first["message_id"], second["message_id"]], ["one", "two"])
+        self.assertFalse(self.registry.pending_max_group_reminders())
+
+    def test_manual_receipt_update_failure_keeps_cursor_and_recovers_after_restart(self):
+        self.queue()
+        self.reject_receipt_update()
+        with self.assertLogs("bot.service_registry", level="WARNING"):
+            self.deliver()
+            self.deliver()
+            self.registry.close_obsolete_max_journal_entries()
+        self.assertFalse(self.registry.pending_max_messages())
+        self.assertEqual(self.journal()[0]["status"], "queued")
+        self.recover_max_receipt()
+        self.assertTrue(self.deliver())
+        self.session.request.assert_called_once()
+
+    def test_auto_receipt_update_failure_keeps_cursor_and_recovers_after_restart(self):
+        self.registry.set_group_chat(task_day.SUPER, "sound", None, enabled=True)
+        self.registry.set_group_reminder_ttl(task_day.SUPER, self.rule, 3)
+        self.reject_receipt_update()
+        with self.assertLogs("bot.service_registry", level="WARNING"):
+            self.fixture.process(self.rule, task_day.WEDNESDAY, {"спевка": ["А"]})
+            self.fixture.process(self.rule, None, {"спевка": ["А"]})
+            self.registry.close_obsolete_max_journal_entries()
+        self.assertTrue(self.registry.is_group_reminder_delivered(
+            self.rule, task_day.WEDNESDAY.isoformat(), "max:-9001",
+        ))
+        self.recover_max_receipt()
+        self.fixture.process(self.rule, None, {"спевка": ["А"]})
+        self.session.request.assert_called_once()
+
+    def test_manual_cursor_failure_blocks_repost_until_database_recovers(self):
+        self.queue()
+        with patch.object(self.registry, "advance_max_message", side_effect=sqlite3.OperationalError("locked")):
+            self.assertFalse(self.deliver())
+            with self.assertLogs("bot.service_registry", level="WARNING"):
+                self.assertFalse(self.deliver())
+        self.assertTrue(self.registry.pending_manual_max_receipts)
+        self.assertTrue(self.deliver())
+        self.assertFalse(self.registry.pending_manual_max_receipts)
+        self.assertEqual(self.journal()[0]["message_id"], "m")
+        self.session.request.assert_called_once()
+
+    def test_auto_cursor_failure_blocks_repost_and_rechecks_render_on_recovery(self):
+        self.registry.set_group_chat(task_day.SUPER, "sound", None, enabled=True)
+        with patch.object(self.registry, "advance_max_group_reminder", side_effect=sqlite3.OperationalError("locked")):
+            self.fixture.process(self.rule, task_day.WEDNESDAY, {"спевка": ["А"]})
+            with self.assertLogs("bot.service_registry", level="WARNING"):
+                self.fixture.process(self.rule, None, {"спевка": ["А"]})
+        self.assertTrue(self.registry.pending_group_max_receipts)
+        self.fixture.process(self.rule, None, {"спевка": ["А"]})
+        self.assertFalse(self.registry.pending_group_max_receipts)
+        self.assertEqual(self.journal()[0]["message_id"], "m")
+        self.assertTrue(self.registry.is_group_reminder_delivered(
+            self.rule, task_day.WEDNESDAY.isoformat(), "max:-9001",
+        ))
+        self.session.request.assert_called_once()
 
     def check_recovered_history(self):
         with self.registry._connection(notify=False) as db:

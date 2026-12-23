@@ -295,6 +295,8 @@ class ServiceRegistry:
         self.on_change = on_change
         self.max_client = None
         self.pending_telegram_receipts = {}
+        self.pending_manual_max_receipts = {}
+        self.pending_group_max_receipts = {}
 
     def initialize(self, super_admin_id: int, assembly_group_chat_id: int) -> None:
         if super_admin_id <= 0:
@@ -3708,7 +3710,14 @@ class ServiceRegistry:
         # Manual items queued before this migration have no reminder metadata.
         if not row:
             return None
-        reminder_journal._accept(connection, row["id"], chat_id, mid, sent_at or datetime.now(timezone.utc))
+        # This is the first write in both advance methods. Even a full rollback
+        # of the subsequent cursor update must leave proof of the accepted POST.
+        connection.execute(
+            "INSERT INTO max_pending_receipts(delivery_id,chat_id,message_id,sent_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(delivery_id) DO NOTHING",
+            (row["id"], chat_id, mid, reminder_journal.stamp(sent_at)),
+        )
+        connection.commit()
         return row["id"]
 
     def _finish_max_receipt(self, delivery_id: int | None) -> None:
@@ -3719,10 +3728,64 @@ class ServiceRegistry:
 
         try:
             with self._connection(notify=False) as connection:
+                row = connection.execute(
+                    "SELECT * FROM max_pending_receipts WHERE delivery_id=?", (delivery_id,),
+                ).fetchone()
+                if row:
+                    reminder_journal._accept(
+                        connection, delivery_id, row["chat_id"], row["message_id"],
+                        datetime.fromisoformat(row["sent_at"]),
+                    )
+                    connection.execute("DELETE FROM max_pending_receipts WHERE delivery_id=?", (delivery_id,))
+        except sqlite3.Error:
+            logging.getLogger(__name__).warning("Повтор записи подтверждения MAX №%s отложен", delivery_id)
+            return
+        try:
+            with self._connection(notify=False) as connection:
                 reminder_journal._finish_receipt(connection, delivery_id)
         except sqlite3.Error:
             # The minute job reconciles receipt_pending without another POST.
             logging.getLogger(__name__).warning("Повтор записи истории MAX №%s отложен", delivery_id)
+
+    def flush_max_receipts(self) -> None:
+        """Retry bookkeeping for accepted posts without sending them again."""
+        with self._connection(notify=False) as connection:
+            rows = connection.execute("""
+                SELECT r.*, m.id AS manual_id, m.next_part AS manual_index,
+                       p.reminder_id, p.event_date, p.generation, p.next_part AS auto_index
+                FROM max_pending_receipts r JOIN reminder_journal j ON j.id=r.delivery_id
+                LEFT JOIN max_messages m ON m.id=CAST(substr(j.delivery_key,length('max:manual:')+1) AS INTEGER)
+                    AND m.parts_json IS NOT NULL AND m.chat_id=r.chat_id
+                    AND j.delivery_key='max:manual:' || m.id || ':' || m.next_part
+                LEFT JOIN max_group_reminder_parts p ON p.reminder_id=j.reminder_id
+                    AND p.event_date=j.event_date AND p.chat_id=r.chat_id
+                    AND j.delivery_key='max:auto:' || p.generation || ':' || p.next_part
+            """).fetchall()
+        for row in rows:
+            # Recover a rolled-back cursor after restart only when it still
+            # points at this exact part of the original queue generation.
+            receipt = row["message_id"], datetime.fromisoformat(row["sent_at"])
+            if row["manual_id"] is not None:
+                self.pending_manual_max_receipts[row["manual_id"]] = (row["manual_index"], *receipt)
+            elif row["generation"] is not None:
+                key = row["reminder_id"], row["event_date"], row["chat_id"]
+                self.pending_group_max_receipts[key] = (row["generation"], row["auto_index"], *receipt)
+            else:
+                self._finish_max_receipt(row["delivery_id"])
+        for message_id, (index, mid, sent_at) in list(self.pending_manual_max_receipts.items()):
+            try:
+                self.advance_max_message(message_id, index=index, mid=mid, sent_at=sent_at)
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("Сохранение позиции ручного сообщения MAX отложено")
+        for key, (generation, index, mid, sent_at) in list(self.pending_group_max_receipts.items()):
+            try:
+                # The render may have changed since the POST. Keep the final
+                # accepted cursor for fresh validation by the regular worker.
+                self.advance_max_group_reminder(
+                    *key, index, generation=generation, complete=False, mid=mid, sent_at=sent_at,
+                )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning("Сохранение позиции планового сообщения MAX отложено")
 
     @staticmethod
     def _fail_max_parts(connection, key, reason, *, retry=False):
@@ -3730,7 +3793,8 @@ class ServiceRegistry:
 
         rows = connection.execute(
             "SELECT id FROM reminder_journal WHERE delivery_key GLOB ? "
-            "AND status IN ('queued', 'send_retry')", (key,),
+            "AND status IN ('queued', 'send_retry') "
+            "AND id NOT IN (SELECT delivery_id FROM max_pending_receipts)", (key,),
         ).fetchall()
         for row in rows:
             reminder_journal.failed(connection, row["id"], reason, retry=retry)
@@ -3758,7 +3822,8 @@ class ServiceRegistry:
                 )
             rows = connection.execute(
                 "SELECT j.id FROM reminder_journal j "
-                "WHERE j.channel='max' AND j.status IN ('queued','send_retry') AND ("
+                "WHERE j.channel='max' AND j.status IN ('queued','send_retry') "
+                "AND j.id NOT IN (SELECT delivery_id FROM max_pending_receipts) AND ("
                 " (j.delivery_key GLOB 'max:auto:*' AND NOT EXISTS ("
                 "   SELECT 1 FROM max_group_reminder_parts p "
                 "   WHERE p.reminder_id=j.reminder_id AND p.event_date=j.event_date "
@@ -3852,6 +3917,8 @@ class ServiceRegistry:
                     (next_part, json.dumps(parts, ensure_ascii=False) if next_part < len(parts)
                      else None, message_id),
                 )
+        if index is not None:
+            self.pending_manual_max_receipts.pop(message_id, None)
         self._finish_max_receipt(delivery_id)
 
     def reject_max_message(self, message_id: int, *, reason: str = "max_rejected") -> None:
@@ -6282,6 +6349,7 @@ class ServiceRegistry:
             )
 
     def pending_max_group_reminders(self) -> list[dict]:
+        self.flush_max_receipts()
         with self._connection(notify=False) as connection:
             return [dict(row) for row in connection.execute(
                 "SELECT p.reminder_id, p.event_date, p.chat_id, p.run_date, p.ordinary_only, p.last_day, r.service_id "
@@ -6594,6 +6662,8 @@ class ServiceRegistry:
                 advanced = bool(connection.execute(
                     "UPDATE max_group_reminder_parts SET next_part=next_part+1 " + match, key,
                 ).rowcount)
+        if sent_at is not None or mid is not None:
+            self.pending_group_max_receipts.pop((reminder_id, event_date, chat_id), None)
         self._finish_max_receipt(delivery_id)
         return advanced
 
@@ -6611,6 +6681,24 @@ class ServiceRegistry:
                 "AND recipient_key = ?",
                 (reminder_id, event_date, recipient_key),
             ).fetchone() is not None
+
+    def _capture_telegram_receipts(self, connection, message_refs):
+        # Keep the exact delivery ID with the independent deletion capture.
+        # Multiple parts and repeated manual sends can share the same date.
+        if not self.pending_telegram_receipts:
+            return
+        for delivery, (chat, mid, sent_at) in self.pending_telegram_receipts.items():
+            if (chat, mid) not in message_refs:
+                continue
+            try:
+                connection.execute(
+                    """INSERT OR IGNORE INTO telegram_pending_receipts
+                       (delivery_id,chat_id,message_id,sent_at) VALUES(?,?,?,?)""",
+                    (delivery, chat, mid, sent_at.isoformat(timespec="seconds")),
+                )
+            except sqlite3.Error:
+                # The deletion capture must still proceed if only this write failed.
+                logging.getLogger(__name__).warning("Сохранение квитанции Telegram №%s отложено", delivery)
 
     def mark_group_reminder_delivered(
         self,
@@ -6633,9 +6721,6 @@ class ServiceRegistry:
         else:
             captured_at = None
             message_refs_json = None
-        if self.pending_telegram_receipts:
-            from . import reminder_journal
-            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             row = connection.execute(
                 "SELECT service_id FROM group_reminders WHERE id = ?",
@@ -6643,6 +6728,8 @@ class ServiceRegistry:
             ).fetchone()
             if row is None:
                 raise ValueError("Групповое напоминание не найдено.")
+            if message_refs:
+                self._capture_telegram_receipts(connection, message_refs)
             connection.execute(
                 "INSERT OR IGNORE INTO group_reminder_deliveries "
                 "(reminder_id, event_date, recipient_key, delivered_at) "
@@ -6716,14 +6803,12 @@ class ServiceRegistry:
     ) -> None:
         _validate_positive_id(reminder_id, "reminder_id")
         self._validate_group_reminder_ttl(ttl_hours)
-        if self.pending_telegram_receipts:
-            from . import reminder_journal
-            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             if connection.execute(
                 "SELECT 1 FROM services WHERE id = ?", (service_id,)
             ).fetchone() is None:
                 raise ValueError("Служение не найдено.")
+            self._capture_telegram_receipts(connection, message_refs)
             self._insert_group_reminder_message_expirations(
                 connection,
                 service_id,
@@ -6765,14 +6850,12 @@ class ServiceRegistry:
         if captured_at.tzinfo is None or captured_at.utcoffset() is None:
             raise ValueError("Время отправки должно содержать часовой пояс.")
         refs_json = json.dumps(message_refs, separators=(",", ":"))
-        if self.pending_telegram_receipts:
-            from . import reminder_journal
-            reminder_journal.flush_telegram_receipts(self)
         with self._connection() as connection:
             if connection.execute(
                 "SELECT 1 FROM services WHERE id = ?", (service_id,)
             ).fetchone() is None:
                 raise ValueError("Служение не найдено.")
+            self._capture_telegram_receipts(connection, message_refs)
             connection.execute(
                 """
                 INSERT OR IGNORE INTO group_reminder_expiry_captures (
@@ -6847,6 +6930,18 @@ class ServiceRegistry:
                 or message_id <= 0
             ):
                 raise ValueError("Некорректный ID группового сообщения.")
+            # A delayed multipart capture can outlive an already completed
+            # expiry. Do not schedule that part again or lose its final state.
+            if connection.execute("""
+                SELECT 1 FROM reminder_journal
+                WHERE channel='telegram' AND status IN ('deleted','missing','delete_failed')
+                  AND id IN (
+                    SELECT id FROM reminder_journal WHERE channel='telegram' AND chat_id=? AND message_id=?
+                    UNION ALL
+                    SELECT delivery_id FROM telegram_pending_receipts WHERE chat_id=? AND message_id=?
+                  )
+            """, (chat_id, str(message_id), chat_id, message_id)).fetchone():
+                continue
             connection.execute(
                 """
                 INSERT OR IGNORE INTO group_reminder_message_expirations (

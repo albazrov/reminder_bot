@@ -175,6 +175,7 @@ class MaxClient:
 
     async def deliver(self, registry, logger, *, service_id=None) -> bool:
         """Drain each chat in order, independently of other chats."""
+        registry.flush_max_receipts()
         chats = dict.fromkeys(item["chat_id"] for item in registry.pending_max_messages(service_id))
 
         async def deliver_chat(chat_id):
@@ -190,6 +191,8 @@ class MaxClient:
         async with self._chat_locks.setdefault(chat_id, asyncio.Lock()):
             for item in registry.pending_max_messages(chat_id=chat_id):
                 manual = item["event_key"].startswith("manual:")
+                if manual and item["id"] in registry.pending_manual_max_receipts:
+                    return False
                 index = item["next_part"]
                 try:
                     if item["replacement_json"] is not None:
@@ -223,16 +226,19 @@ class MaxClient:
                             registry.advance_max_message(item["id"])
                             continue
                         sent_at = datetime.now(timezone.utc)
+                        mid = receipt if isinstance(receipt, str) else None
+                        registry.pending_manual_max_receipts[item["id"]] = (index, mid, sent_at)
                         for attempt in range(3):
                             try:
                                 registry.advance_max_message(
                                     item["id"], index=index, sent_at=sent_at,
-                                    mid=receipt if isinstance(receipt, str) else None,
+                                    mid=mid,
                                 )
                                 break
-                            except sqlite3.OperationalError:
-                                if attempt == 2:
-                                    raise
+                            except sqlite3.Error as exc:
+                                if attempt == 2 or not isinstance(exc, sqlite3.OperationalError):
+                                    logger.warning("Запись подтверждения ручной отправки MAX отложена")
+                                    return False
                                 await asyncio.sleep(0.1 * (attempt + 1))
                 except MaxAPIError as exc:
                     reason = max_failure_reason(exc)

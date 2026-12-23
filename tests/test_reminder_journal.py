@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -12,8 +13,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlencode
 
 from aiohttp.test_utils import TestClient, TestServer
+from aiogram.exceptions import TelegramBadRequest
 
 from bot import reminder_journal as journal
+from bot.group_send import send_to_service_group
 from bot.max_api import MaxHTTPError
 from bot.report_server import create_app, message_body, report
 from bot.service_registry import ServiceRegistry
@@ -38,6 +41,44 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
 
     def rows(self, **filters):
         return [r for card in report(self.path, filters, timezone.utc)["cards"] for r in card["deliveries"]]
+
+    async def test_parallel_topic_fallbacks_retry_each_delivery_once(self):
+        async def dispatch(source, message_id):
+            async def send(chat_id, text, **kwargs):
+                await asyncio.sleep(0)
+                if kwargs.get("message_thread_id"):
+                    raise TelegramBadRequest(method=None, message="TOPIC_CLOSED")
+                return SimpleNamespace(message_id=message_id)
+
+            tracked = journal.telegram_sender(
+                self.registry, send, "sound", 1, "2026-12-27", source, 1, MagicMock(), request_id="example",
+            )
+            await send_to_service_group(tracked, -99999, "secret", {"id": "sound", "group_thread_id": 12})
+
+        await asyncio.gather(dispatch("manual", 78), dispatch("auto", 79))
+        self.assertFalse(self.rows(state="error"))
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual([(e["status"], e["retry"]) for e in reversed(row["events"])],
+                             [("queued", None), ("send_retry", 0), ("sent", 1), ("delete_pending", None)])
+        due = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2))
+        self.assertCountEqual([item["message_id"] for item in due], [78, 79])
+
+    async def test_topic_fallback_failure_is_one_terminal_error(self):
+        send = AsyncMock(side_effect=[
+            TelegramBadRequest(method=None, message="message thread not found"), OSError("secret"),
+        ])
+        tracked = journal.telegram_sender(
+            self.registry, send, "sound", 1, "2026-12-27", "manual", None, MagicMock(),
+        )
+        with self.assertRaises(OSError):
+            await send_to_service_group(tracked, -99999, "secret", {"id": "sound", "group_thread_id": 12})
+        row, = self.rows()
+        self.assertEqual(row["status"], "send_failed")
+        self.assertEqual(row["reason"], "OSError")
+        self.assertEqual([e["status"] for e in reversed(row["events"])], ["queued", "send_retry", "send_failed"])
+        self.assertNotIn("secret", str(row))
 
     async def test_telegram_atomic_delete_queue_and_history(self):
         tracked = journal.telegram_sender(
@@ -96,6 +137,134 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "delete_pending")
         self.assertFalse(self.registry.pending_telegram_receipts)
         self.assertEqual(len(self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3))), 1)
+        send.assert_awaited_once()
+
+    async def test_restart_recovers_only_captured_telegram_parts_after_both_writes_fail(self):
+        day = "2026-12-27"
+        send = AsyncMock(side_effect=[SimpleNamespace(message_id=mid) for mid in (101, 102)])
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, day, "manual", 2, MagicMock())
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")) as accept:
+            await tracked(-99999, "First part")
+            await tracked(-99999, "Second part")
+            receipts = dict(self.registry.pending_telegram_receipts)
+            self.registry.capture_group_reminder_messages("sound", 1, day, ((-99999, 102), (-99999, 101)), 2)
+            self.assertEqual(accept.call_count, 4)
+        with self.registry._connection(notify=False) as db:
+            unknown = journal.enqueue(db, "sound", 1, day, "telegram", "manual", 2)
+
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        journal.recover_interrupted(self.registry)
+        rows = {row["id"]: row for row in self.rows()}
+        self.assertEqual(set(rows), {*receipts, unknown})
+        self.assertEqual(rows[unknown]["reason"], "interrupted")
+        for delivery, (_, mid, sent_at) in receipts.items():
+            row = rows[delivery]
+            self.assertEqual(row["status"], "delete_pending")
+            self.assertEqual(row["sent_at"], journal.stamp(sent_at))
+            self.assertEqual([e["status"] for e in row["events"]], ["delete_pending", "sent", "queued"])
+            body = message_body(self.path, delivery)
+            self.assertEqual(body["body"], "First part" if mid == 101 else "Second part")
+            self.assertEqual(body["body_until"], journal.stamp(sent_at + timedelta(days=7)))
+            with self.registry._connection(notify=False) as db:
+                self.assertEqual(db.execute("SELECT message_id FROM reminder_journal WHERE id=?",
+                                            (delivery,)).fetchone()[0], str(mid))
+        capture, = self.registry.list_group_reminder_expiry_captures()
+        self.registry.record_group_reminder_messages(
+            "sound", 1, day, capture["message_refs"], 2, sent_at=capture["sent_at"],
+        )
+        self.assertFalse(self.registry.list_group_reminder_expiry_captures())
+        due = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3))
+        self.assertCountEqual([row["message_id"] for row in due], [101, 102])
+        self.assertEqual(send.await_count, 2)
+
+    async def test_telegram_capture_survives_failed_recovery_and_independent_deletion(self):
+        day = "2026-12-27"
+        reminder = self.registry.add_group_reminder(1001, "sound", 2, "11:54", allow_duplicate=True)
+        send = AsyncMock(return_value=SimpleNamespace(message_id=103))
+        tracked = journal.telegram_sender(self.registry, send, "sound", reminder, day, "auto", 2, MagicMock())
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            await tracked(-99999, "Example")
+            initial, = self.rows()
+            self.registry.mark_group_reminder_delivered(
+                reminder, day, "group", message_refs=((-99999, 103),), ttl_hours=2,
+            )
+            self.registry = ServiceRegistry(self.path)
+            self.registry.initialize(1001, -99999)
+            journal.recover_interrupted(self.registry)
+            queued, = self.rows()
+            self.assertEqual(queued["status"], "queued")
+            capture, = self.registry.list_group_reminder_expiry_captures()
+            self.registry.record_group_reminder_messages(
+                "sound", reminder, day, capture["message_refs"], 2, sent_at=capture["sent_at"],
+            )
+            expiry, = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3))
+            self.registry.complete_group_reminder_message_deletion(expiry["id"])
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        repaired, = self.rows()
+        self.assertEqual(repaired["id"], initial["id"])
+        self.assertEqual(repaired["status"], "deleted")
+        self.assertCountEqual([e["status"] for e in repaired["events"]],
+                              ["queued", "sent", "delete_pending", "deleted"])
+        self.assertFalse(self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3)))
+        with self.registry._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT * FROM telegram_pending_receipts").fetchall())
+        send.assert_awaited_once()
+
+    async def test_manual_telegram_without_expiry_recovers_before_any_capture(self):
+        send = AsyncMock(return_value=SimpleNamespace(message_id=106))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual", None, MagicMock())
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            await tracked(-99999, "Example")
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["status"], "sent")
+        self.assertEqual([e["status"] for e in row["events"]], ["sent", "queued"])
+        send.assert_awaited_once()
+
+    async def test_telegram_delivery_marker_recovers_receipt_without_expiry(self):
+        day = "2026-12-27"
+        reminder = self.registry.add_group_reminder(1001, "sound", 2, "11:54", allow_duplicate=True)
+        send = AsyncMock(return_value=SimpleNamespace(message_id=105))
+        tracked = journal.telegram_sender(self.registry, send, "sound", reminder, day, "auto", None, MagicMock())
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            await tracked(-99999, "Example")
+            self.registry.mark_group_reminder_delivered(reminder, day, "group", message_refs=((-99999, 105),))
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["status"], "sent")
+        self.assertEqual([e["status"] for e in row["events"]], ["sent", "queued"])
+        self.assertFalse(self.registry.list_group_reminder_expiry_captures())
+        self.assertFalse(self.registry.list_due_group_reminder_messages(self.now + timedelta(days=7)))
+        send.assert_awaited_once()
+
+    async def test_receipt_capture_error_does_not_block_independent_telegram_expiry(self):
+        day = "2026-12-27"
+        send = AsyncMock(return_value=SimpleNamespace(message_id=104))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, day, "manual", 2, MagicMock())
+        with self.registry._connection(notify=False) as db:
+            db.execute("""CREATE TRIGGER reject_receipt BEFORE INSERT ON telegram_pending_receipts
+                          BEGIN SELECT RAISE(ABORT,'capture unavailable'); END""")
+        with patch.object(journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            await tracked(-99999, "Example")
+            with self.assertLogs("bot.service_registry", level="WARNING"):
+                self.registry.capture_group_reminder_messages("sound", 1, day, ((-99999, 104),), 2)
+                capture, = self.registry.list_group_reminder_expiry_captures()
+                self.registry.record_group_reminder_messages(
+                    "sound", 1, day, capture["message_refs"], 2, sent_at=capture["sent_at"],
+                )
+        due, = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=3))
+        self.assertEqual(due["message_id"], 104)
+        journal.reconcile_telegram(self.registry)
+        repaired, = self.rows()
+        self.assertEqual(repaired["status"], "delete_pending")
         send.assert_awaited_once()
 
     async def test_legacy_import_idempotent(self):

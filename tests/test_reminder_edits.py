@@ -1,13 +1,16 @@
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.exceptions import TelegramBadRequest
 
 from bot import app, reminder_edits, reminder_journal, schedule_plan
+from bot.report_server import message_body
 from bot.service_registry import ServiceRegistry
 
 
@@ -61,18 +64,106 @@ class EditReminderTest(unittest.TestCase):
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
         self.bot.send_message.assert_not_called()
 
-    def test_journal_rollback_does_not_repeat_confirmed_edits_or_stop_the_batch(self):
-        for message_id in (321, 322):
-            self.capture(message_id=message_id)
-            with self.r._connection(notify=False) as db:
-                delivery = reminder_journal.enqueue(
-                    db, "sound", self.rule["id"], self.day, "telegram", "manual", None,
-                )
-                reminder_journal.set_body(db, delivery, "Original")
-                reminder_journal.sent(db, delivery, -111, message_id)
+    def capture_journal(self, message_id=321):
+        self.capture(message_id=message_id)
+        with self.r._connection(notify=False) as db:
+            delivery = reminder_journal.enqueue(
+                db, "sound", self.rule["id"], self.day, "telegram", "manual", None,
+            )
+            reminder_journal.set_body(db, delivery, "Original")
+            reminder_journal.sent(db, delivery, -111, message_id)
+            return db.execute("SELECT body_until FROM reminder_journal WHERE id=?", (delivery,)).fetchone()[0]
+
+    def fail_edit_history(self):
         with self.r._connection(notify=False) as db:
             db.execute("""CREATE TRIGGER fail_edit_history BEFORE INSERT ON reminder_journal_events
                           WHEN NEW.status='edited' BEGIN SELECT RAISE(ROLLBACK, 'PRIVATE'); END""")
+
+    def test_edit_waits_for_durable_telegram_receipt_across_restart(self):
+        self.bot.send_message.return_value = SimpleNamespace(message_id=321)
+        tracked = reminder_journal.telegram_sender(
+            self.r, self.bot.send_message, "sound", self.rule["id"], self.day, "manual", 2, self.logger,
+        )
+        with patch.object(reminder_journal, "_accept", side_effect=sqlite3.OperationalError("busy")) as accept:
+            asyncio.run(tracked(-111, "Original"))
+            self.assertEqual(accept.call_count, 2)
+            self.r.capture_group_reminder_messages("sound", self.rule["id"], self.day.isoformat(), ((-111, 321),), 2)
+            self.capture(2)
+            self.change()
+            self.refresh()
+            self.refresh()
+            with self.r._connection(notify=False) as db:
+                delivery, sent = db.execute("SELECT delivery_id,sent_at FROM telegram_pending_receipts").fetchone()
+                pending = db.execute("SELECT delivery_id,body FROM pending_reminder_edits").fetchone()
+                self.assertEqual(tuple(pending), (delivery, "Updated"))
+                self.assertGreater(db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Original")
+            self.change("Bob", "Clara", 503)
+            self.preview.return_value["text"] = "Clara"
+            save = reminder_edits._queue_journal_edit
+            with patch.object(reminder_edits, "_queue_journal_edit",
+                              side_effect=[sqlite3.OperationalError("busy"), unittest.mock.DEFAULT],
+                              wraps=save):
+                self.refresh()
+            self.r = ServiceRegistry(self.r.path)
+            self.r.initialize(1001, -101)
+            reminder_journal.recover_interrupted(self.r)
+            self.refresh()
+        reminder_journal.recover_interrupted(self.r)
+        self.refresh()
+        self.refresh()
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertEqual(self.preview.await_count, 2)
+        report = message_body(self.r.path, delivery)
+        self.assertEqual(report["body"], "Clara")
+        self.assertEqual(report["body_until"], reminder_journal.stamp(datetime.fromisoformat(sent) + timedelta(days=7)))
+        with self.r._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM reminder_journal_events WHERE status='edited'"
+            ).fetchone()[0], 1)
+
+    def test_unreconciled_receipts_hide_and_prune_both_channels_after_seven_days(self):
+        sent = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=8)
+        deadline = sent + timedelta(days=7)
+        with self.r._connection(notify=False) as db:
+            tg = reminder_journal.enqueue(db, "sound", self.rule["id"], self.day, "telegram", "manual", 2)
+            mx = reminder_journal.enqueue(db, "sound", self.rule["id"], self.day, "max", "manual", 2)
+            for delivery in (tg, mx):
+                reminder_journal.set_body(db, delivery, "Original")
+            db.execute("INSERT INTO telegram_pending_receipts VALUES(?,?,?,?)",
+                       (tg, -111, 321, reminder_journal.stamp(sent)))
+            db.execute("INSERT INTO max_pending_receipts VALUES(?,?,?,?)",
+                       (mx, -222, "mid", reminder_journal.stamp(sent)))
+            reminder_edits._queue_journal_edit(db, (-111, 321), "Updated", deadline)
+            self.assertFalse(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+            reminder_edits._queue_journal_edit(db, (-111, 321), "Updated", sent + timedelta(hours=1))
+        self.r.pending_telegram_receipts[tg] = (-111, 321, sent)
+        for delivery in (tg, mx):
+            report = message_body(self.r.path, delivery)
+            self.assertTrue(report["expired"])
+            self.assertIsNone(report["body"])
+            self.assertEqual(report["body_until"], reminder_journal.stamp(deadline))
+        with patch.object(reminder_journal, "_accept", side_effect=sqlite3.OperationalError("busy")):
+            reminder_journal.prune_bodies(self.r, deadline - timedelta(seconds=1))
+            with self.r._connection(notify=False) as db:
+                self.assertEqual(db.execute("SELECT count(body) FROM reminder_journal").fetchone()[0], 2)
+                self.assertTrue(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+            reminder_journal.prune_bodies(self.r, deadline)
+        with self.r._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM reminder_journal WHERE body IS NOT NULL").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM telegram_pending_receipts").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM max_pending_receipts").fetchone())
+        reminder_journal.recover_interrupted(self.r)
+        self.refresh()
+        for delivery in (tg, mx):
+            self.assertIsNone(message_body(self.r.path, delivery)["body"])
+
+    def test_journal_rollback_does_not_repeat_confirmed_edits_or_stop_the_batch(self):
+        deadlines = [self.capture_journal(message_id) for message_id in (321, 322)]
+        self.fail_edit_history()
         self.change()
         self.bot.edit_message_text.side_effect = [
             True, TelegramBadRequest(method=None, message="message is not modified"),
@@ -91,6 +182,86 @@ class EditReminderTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM reminder_journal WHERE body='Original'").fetchone()[0], 2)
         self.refresh()
         self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        with self.r._connection(notify=False) as db:
+            db.execute("DROP TRIGGER fail_edit_history")
+            saved = db.execute("SELECT edited_at FROM pending_reminder_edits ORDER BY delivery_id").fetchall()
+            self.assertEqual(len(saved), 2)
+            db.execute("DELETE FROM reminder_edit_targets")
+        self.r = ServiceRegistry(self.r.path)
+        self.r.initialize(1001, -101)
+        self.preview.return_value["text"] = "Not the confirmed edit"
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertEqual(self.preview.await_count, 2)
+        with self.r._connection(notify=False) as db:
+            rows = db.execute("SELECT body,body_until FROM reminder_journal ORDER BY id").fetchall()
+            self.assertEqual([tuple(row) for row in rows], [("Updated", until) for until in deadlines])
+            events = db.execute("""SELECT at FROM reminder_journal_events WHERE status='edited'
+                                   ORDER BY delivery_id""").fetchall()
+            self.assertEqual([row[0] for row in events], [row[0] for row in saved])
+            self.assertFalse(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+
+    def test_journal_retry_uses_only_latest_confirmed_visible_text(self):
+        deadline = self.capture_journal()
+        self.fail_edit_history()
+        self.change()
+        self.refresh()
+        self.change("Bob", "Clara", 503)
+        self.preview.return_value["text"] = "Clara <A> & &lt;"
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            pending = db.execute("SELECT body FROM pending_reminder_edits").fetchall()
+            self.assertEqual([row[0] for row in pending], ["Clara <A> & &lt;"])
+            db.execute("DROP TRIGGER fail_edit_history")
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        with self.r._connection(notify=False) as db:
+            row = db.execute("SELECT body,body_until FROM reminder_journal").fetchone()
+            self.assertEqual(tuple(row), ("Clara <A> & &lt;", deadline))
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM reminder_journal_events WHERE status='edited'"
+            ).fetchone()[0], 1)
+
+    def test_expired_pending_journal_edit_cannot_restore_or_extend_the_body(self):
+        self.capture_journal()
+        self.capture_journal(322)
+        self.fail_edit_history()
+        self.change()
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            db.execute("DROP TRIGGER fail_edit_history")
+            db.execute("UPDATE reminder_journal SET body_until='2001-01-01T00:00:00+00:00' WHERE message_id='321'")
+            db.execute("UPDATE reminder_journal SET body_until='2002-01-01T00:00:00+00:00' WHERE message_id='322'")
+        reminder_journal.prune_bodies(self.r, datetime(2001, 2, 1, tzinfo=timezone.utc))
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pending_reminder_edits").fetchone()[0], 1)
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        with self.r._connection(notify=False) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM pending_reminder_edits").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM reminder_journal_events WHERE status='edited'").fetchone())
+            rows = db.execute("SELECT body FROM reminder_journal ORDER BY message_id").fetchall()
+            self.assertEqual([row[0] for row in rows], [None, "Original"])
+
+    def test_rollback_of_pending_queue_does_not_undo_confirmed_revision(self):
+        self.capture_journal()
+        self.fail_edit_history()
+        self.change()
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            db.execute("DROP TRIGGER fail_edit_history")
+            db.execute("""CREATE TRIGGER fail_pending BEFORE INSERT ON pending_reminder_edits
+                          BEGIN SELECT RAISE(ROLLBACK, 'PRIVATE'); END""")
+        self.change("Bob", "Clara", 503)
+        self.preview.return_value["text"] = "Clara"
+        self.refresh()
+        self.refresh()
+        self.assertEqual(self.bot.edit_message_text.await_count, 2)
+        self.assertNotIn("PRIVATE", str(self.logger.mock_calls))
+        with self.r._connection(notify=False) as db:
+            self.assertGreater(db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Clara")
 
     def test_oversized_update_replaces_stale_list_once_and_allows_next_edit(self):
         self.capture()

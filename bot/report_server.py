@@ -146,6 +146,7 @@ def _history(db, delivery):
                    CASE status
                        WHEN 'queued' THEN 0
                        WHEN 'send_retry' THEN 1
+                       WHEN 'send_failed' THEN 1
                        WHEN 'sent' THEN 2
                        WHEN 'delete_pending' THEN 3
                        WHEN 'deleted' THEN 5
@@ -176,12 +177,20 @@ def message_body(path, delivery):
     with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
-        rows = db.execute("""SELECT status,channel,sent_at,body_until,
-                         CASE WHEN body_until>? OR status IN ('queued','send_retry')
-                              THEN body END AS body
-                         FROM reminder_journal WHERE COALESCE(dispatch_key,id)=(
-                             SELECT COALESCE(dispatch_key,id) FROM reminder_journal WHERE id=?
-                         ) AND reason IS NOT 'superseded' ORDER BY id""", (now, delivery)).fetchall()
+        rows = db.execute("""WITH deliveries AS (
+            SELECT j.id,j.status,j.channel,j.body,COALESCE(j.sent_at,t.sent_at,m.sent_at) AS sent_at,
+                   COALESCE(strftime('%Y-%m-%dT%H:%M:%S+00:00',COALESCE(t.sent_at,m.sent_at),'+7 days'),
+                            j.body_until) AS body_until
+            FROM reminder_journal j
+            LEFT JOIN telegram_pending_receipts t ON t.delivery_id=j.id
+            LEFT JOIN max_pending_receipts m ON m.delivery_id=j.id
+            WHERE COALESCE(j.dispatch_key,j.id)=(
+                SELECT COALESCE(dispatch_key,id) FROM reminder_journal WHERE id=?
+            ) AND j.reason IS NOT 'superseded'
+        ) SELECT status,channel,sent_at,body_until,
+                 CASE WHEN body_until>? OR (sent_at IS NULL AND body_until IS NULL
+                           AND status IN ('queued','send_retry')) THEN body END AS body
+          FROM deliveries ORDER BY id""", (delivery, now)).fetchall()
     if not rows:
         return None
     # Prefer the visible Telegram text, including subsequent edits. With MAX

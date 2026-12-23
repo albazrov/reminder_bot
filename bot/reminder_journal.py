@@ -28,8 +28,14 @@ def initialize(db):
         next_attempt_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, finished_at TEXT,
         reason TEXT, delivery_key TEXT UNIQUE,
         UNIQUE(channel,chat_id,message_id))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS telegram_pending_receipts (
+        delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE,
+        chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, sent_at TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS max_expiry_warnings (
         delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS max_pending_receipts (
+        delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE,
+        chat_id INTEGER NOT NULL, message_id TEXT, sent_at TEXT NOT NULL)""")
     columns = {row[1] for row in db.execute("PRAGMA table_info(reminder_journal)")}
     for name in ("body", "body_until", "dispatch_key", "planned_at"):
         if name not in columns:
@@ -39,6 +45,12 @@ def initialize(db):
     db.execute("CREATE INDEX IF NOT EXISTS journal_receipts ON reminder_journal(id) WHERE receipt_pending=1")
     db.execute("CREATE INDEX IF NOT EXISTS journal_body_expiry ON reminder_journal(body_until) "
                "WHERE body IS NOT NULL")
+    db.execute("""CREATE TABLE IF NOT EXISTS pending_reminder_edits (
+        delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE,
+        edited_at TEXT NOT NULL, body TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS prune_pending_reminder_edits
+        AFTER UPDATE OF body ON reminder_journal WHEN NEW.body IS NULL
+        BEGIN DELETE FROM pending_reminder_edits WHERE delivery_id=NEW.id; END""")
     db.execute("""CREATE TABLE IF NOT EXISTS reminder_journal_events (
         id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES reminder_journal(id)
         ON DELETE CASCADE, at TEXT NOT NULL, status TEXT NOT NULL, reason TEXT)""")
@@ -78,22 +90,36 @@ def edited_telegram(db, key, text, now):
 
 
 def recover_interrupted(registry):
+    with registry._connection(notify=False) as db:
+        for row in db.execute("SELECT * FROM telegram_pending_receipts ORDER BY delivery_id"):
+            registry.pending_telegram_receipts[row["delivery_id"]] = (
+                row["chat_id"], row["message_id"], datetime.fromisoformat(row["sent_at"]),
+            )
+    registry.flush_max_receipts()
     reconcile_telegram(registry)
     # Only the bot that acquired the PID lock can conclude the old worker is gone.
     with registry._connection(notify=False) as db:
         rows = db.execute("SELECT id FROM reminder_journal "
                           "WHERE channel='telegram' AND status='queued'").fetchall()
         for row in rows:
-            failed(db, row[0], "interrupted")
+            if row[0] not in registry.pending_telegram_receipts:
+                failed(db, row[0], "interrupted")
         db.execute("""UPDATE max_messages SET parts_json=NULL
                       WHERE rejected=1 AND event_key LIKE 'manual:%' AND parts_json IS NOT NULL""")
 
 
 def prune_bodies(registry, now):
+    registry.flush_max_receipts()
     reconcile_telegram(registry)
     with registry._connection(notify=False) as db:
         db.execute("UPDATE reminder_journal SET body=NULL WHERE body IS NOT NULL AND body_until<=?",
                    (stamp(now),))
+        # Even if the receipt still cannot be applied, its original send time is durable.
+        cutoff = stamp(now.astimezone(timezone.utc) - timedelta(days=7))
+        db.execute("""UPDATE reminder_journal SET body=NULL WHERE body IS NOT NULL AND id IN (
+            SELECT delivery_id FROM telegram_pending_receipts WHERE sent_at<=?
+            UNION ALL SELECT delivery_id FROM max_pending_receipts WHERE sent_at<=?)""",
+            (cutoff, cutoff))
 
 
 def event(db, delivery, status, reason=None, at=None):
@@ -157,10 +183,18 @@ def _accept(db, delivery, chat_id, message_id, sent_at):
     if not mid:
         status = "untracked"
         reason = "duplicate_message_id" if existing else "no_message_id"
+    elif deadline and row["channel"] == "telegram":
+        expiry = db.execute("""SELECT delete_at FROM group_reminder_message_expirations
+                               WHERE chat_id=? AND message_id=?""", (chat_id, message_id)).fetchone()
+        if expiry:
+            deadline = expiry[0]
+        if row["attempts"]:
+            # The independent deletion worker may have finished before recovery.
+            status, reason = row["status"], row["reason"]
     db.execute("""UPDATE reminder_journal SET chat_id=?,message_id=?,sent_at=?,delete_at=?,
                   body_until=?,status=?,reason=?,receipt_pending=1 WHERE id=?""",
                (chat_id, mid, stamp(now), deadline, stamp(now + timedelta(days=7)), status, reason, delivery))
-    if deadline and row["channel"] == "telegram":
+    if deadline and row["channel"] == "telegram" and not row["attempts"]:
         db.execute("""INSERT OR IGNORE INTO group_reminder_message_expirations
             (service_id,reminder_id,event_date,chat_id,message_id,delete_at)
             VALUES(?,?,?,?,?,?)""", (row["service_id"], row["reminder_id"], row["event_date"],
@@ -191,6 +225,7 @@ def _save_telegram(registry, delivery):
     receipt = registry.pending_telegram_receipts[delivery]
     with registry._connection(notify=False) as db:
         _accept(db, delivery, *receipt)
+        db.execute("DELETE FROM telegram_pending_receipts WHERE delivery_id=?", (delivery,))
     registry.pending_telegram_receipts.pop(delivery, None)
 
 
@@ -232,6 +267,10 @@ def attach_telegram(db, row):
     if existing:
         db.execute("UPDATE reminder_journal SET delete_at=? WHERE id=?", (row["delete_at"], existing[0]))
         return existing[0]
+    captured = db.execute("""SELECT delivery_id FROM telegram_pending_receipts
+                             WHERE chat_id=? AND message_id=? ORDER BY delivery_id LIMIT 1""", ref).fetchone()
+    if captured:
+        return captured[0]
     delivery = db.execute("""INSERT INTO reminder_journal(service_id,reminder_id,event_date,channel,
         source,status,chat_id,message_id,delete_at,attempts,next_attempt_at,finished_at)
         VALUES(?,?,?,'telegram','legacy','delete_pending',?,?,?,?,?,?)""",
@@ -242,19 +281,36 @@ def attach_telegram(db, row):
 
 
 def telegram_sender(registry, send, service_id, reminder_id, event_date, source, ttl, logger, *, request_id=None, planned_at=None):
-    """Wrap each Telegram API call, including fallback from a closed topic."""
+    """Track one dispatch, including retries in the group's general topic."""
+    from aiogram.exceptions import TelegramAPIError
+
     from .group_send import group_message_reference
 
+    topic_failure = None
+
     async def tracked(chat_id, text, **kwargs):
+        nonlocal topic_failure
         with registry._connection(notify=False) as db:
-            delivery = enqueue(db, service_id, reminder_id, event_date, "telegram", source, ttl,
-                               request_id=request_id, planned_at=planned_at)
-            set_body(db, delivery, visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text)
+            if topic_failure and not kwargs.get("message_thread_id") and topic_failure[:2] == (chat_id, text):
+                # Only send_to_service_group decides whether to retry. Keep an
+                # unretried failure terminal and a retry recoverable on restart.
+                delivery = topic_failure[2]
+                topic_failure = None
+                db.execute("""UPDATE reminder_journal_events SET status='send_retry'
+                              WHERE delivery_id=? AND status='send_failed'""", (delivery,))
+                db.execute("""UPDATE reminder_journal SET status='queued',reason=NULL,body_until=NULL
+                              WHERE id=?""", (delivery,))
+            else:
+                delivery = enqueue(db, service_id, reminder_id, event_date, "telegram", source, ttl,
+                                   request_id=request_id, planned_at=planned_at)
+                set_body(db, delivery, visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text)
         try:
             result = await send(chat_id, text, **kwargs)
         except (Exception, asyncio.CancelledError) as exc:
             with registry._connection(notify=False) as db:
                 failed(db, delivery, type(exc).__name__)
+            if kwargs.get("message_thread_id") and isinstance(exc, TelegramAPIError):
+                topic_failure = (chat_id, text, delivery)
             raise
         ref = group_message_reference(result, chat_id)
         registry.pending_telegram_receipts[delivery] = (
@@ -270,6 +326,14 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
             with registry._connection(notify=False) as db:
                 _finish_receipt(db, delivery)
         except Exception:
+            # A manual send without expiry has no later deletion capture.
+            if ref and delivery in registry.pending_telegram_receipts:
+                try:
+                    with registry._connection(notify=False) as db:
+                        registry._capture_telegram_receipts(db, ((chat_id, ref[1]),))
+                except sqlite3.Error:
+                    # The in-memory receipt remains available to the minute job.
+                    pass
             logger.warning("Запись подтверждения Telegram №%s будет повторена без отправки", delivery)
         return result
     return tracked
@@ -323,10 +387,13 @@ async def expire_max(registry, now, logger, warn):
                 status = "delete_retry"
                 retry_at = stamp(now + timedelta(minutes=min(60, 2 ** row["attempts"])))
             logger.warning("Удаление MAX, запись %s: %s", row["id"], reason)
-        with registry._connection(notify=False) as db:
-            deletion(db, row["id"], status, reason=reason, retry_at=retry_at)
-            if status == "delete_failed":
-                db.execute("INSERT OR IGNORE INTO max_expiry_warnings VALUES(?)", (row["id"],))
+        try:
+            with registry._connection(notify=False) as db:
+                deletion(db, row["id"], status, reason=reason, retry_at=retry_at)
+                if status == "delete_failed":
+                    db.execute("INSERT OR IGNORE INTO max_expiry_warnings VALUES(?)", (row["id"],))
+        except sqlite3.Error:
+            logger.exception("Не удалось сохранить результат удаления MAX №%s", row["id"])
     await warn_max_failures(registry, warn)
 
 

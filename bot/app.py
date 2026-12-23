@@ -2400,6 +2400,7 @@ async def _process_service_reminder(
     )
     max_due = (
         max_chat_id is not None and (not empty_group_text or cancel_pending)
+        and (reminder_id, event_iso, max_chat_id) not in registry.pending_group_max_receipts
         and not registry.is_group_reminder_delivered(reminder["id"], event_iso, max_recipient)
     )
     telegram_fits = not telegram_due or visible_units(group_text) <= TELEGRAM_TEXT_LIMIT
@@ -2561,12 +2562,13 @@ async def _process_service_reminder(
 
             started = datetime.now(timezone.utc)
             try:
+                tracked_send = reminder_journal.telegram_sender(
+                    registry, bot.send_message, service_id, reminder_id,
+                    event_date, "auto", ttl_hours, debug_logger, planned_at=planned_at,
+                )
                 await send_to_service_group(
                     lambda chat_id, text, **kwargs: send_telegram_screen(
-                        reminder_journal.telegram_sender(
-                            registry, bot.send_message, service_id, reminder_id,
-                            event_date, "auto", ttl_hours, debug_logger, planned_at=planned_at,
-                        ), chat_id, text,
+                        tracked_send, chat_id, text,
                         limit=TELEGRAM_TEXT_LIMIT,
                         on_message=(
                             lambda message: reminder_edits.capture(
@@ -2840,6 +2842,10 @@ async def _process_service_reminder(
                         if not receipt:
                             break
                         sent_at = datetime.now(timezone.utc)
+                        mid = receipt if isinstance(receipt, str) else None
+                        registry.pending_group_max_receipts[reminder_id, event_iso, max_chat_id] = (
+                            generation, index, mid, sent_at,
+                        )
                         # MAX мог принять сообщение, пока правило редактировали.
                         for attempt in range(3):
                             try:
@@ -2853,12 +2859,14 @@ async def _process_service_reminder(
                                 advanced = registry.advance_max_group_reminder(
                                     reminder_id, event_iso, max_chat_id, index,
                                     generation=generation, complete=complete, cancellation=cancel_pending,
-                                    mid=receipt if isinstance(receipt, str) else None, sent_at=sent_at,
+                                    mid=mid, sent_at=sent_at,
                                 )
                                 break
-                            except sqlite3.OperationalError:
-                                if attempt == 2:
-                                    raise
+                            except sqlite3.Error as exc:
+                                if attempt == 2 or not isinstance(exc, sqlite3.OperationalError):
+                                    debug_logger.warning("Запись подтверждения плановой отправки MAX отложена")
+                                    advanced = False
+                                    break
                                 await asyncio.sleep(0.1 * (attempt + 1))
                         if not advanced:
                             break
@@ -2986,7 +2994,7 @@ async def _expire_group_reminder_messages(
                 "Не удалось повторно запланировать удаление напоминания %s",
                 capture["reminder_id"],
             )
-    for item in registry.list_due_group_reminder_messages(now):
+    async def expire_telegram(item):
         try:
             deleted = await bot.delete_message(
                 item["chat_id"], item["message_id"]
@@ -3003,11 +3011,11 @@ async def _expire_group_reminder_messages(
                     "напоминания %s в чате %s",
                     item["reminder_id"], item["chat_id"],
                 )
-                continue
+                return
         except TelegramBadRequest as exc:
             if "message to delete not found" in str(exc).lower():
                 registry.complete_group_reminder_message_deletion(item["id"], missing=True)
-                continue
+                return
             warning = (
                 f"Не удалось удалить групповое напоминание служения "
                 f"«{item['service_id']}» на {item['event_date']}. "
@@ -3066,6 +3074,12 @@ async def _expire_group_reminder_messages(
             )
         else:
             registry.complete_group_reminder_message_deletion(item["id"])
+
+    for item in registry.list_due_group_reminder_messages(now):
+        try:
+            await expire_telegram(item)
+        except sqlite3.Error:
+            debug_logger.exception("Не удалось сохранить результат удаления Telegram №%s", item["id"])
     for warning in registry.list_group_reminder_expiry_warnings():
         if await _notify_admin(bot, admin_id, warning["message"], debug_logger):
             registry.complete_group_reminder_expiry_warning(

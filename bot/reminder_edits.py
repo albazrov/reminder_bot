@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
 
-from .reminder_journal import edited_telegram
+from .reminder_journal import edited_telegram, stamp, visible_telegram_text
 from .group_send import group_message_reference
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .ui import render_edit_screen, render_screen_chunks
@@ -103,6 +105,52 @@ def _current(registry, row):
             and (not row["expires_at"] or datetime.now(timezone.utc).isoformat() < row["expires_at"]))
 
 
+def _queue_journal_edit(db, key, edited, now):
+    # Keep only the latest confirmed text. The delivery owns its retention
+    # deadline, even when the edit target has expired or the bot restarts.
+    values = (stamp(now), visible_telegram_text(edited), *key)
+    saved = db.execute("""INSERT OR REPLACE INTO pending_reminder_edits(delivery_id,edited_at,body)
+        SELECT id,?,? FROM reminder_journal WHERE channel='telegram' AND chat_id=? AND message_id=?
+        AND body IS NOT NULL AND body_until>?""",
+        (*values, stamp(now)))
+    if not saved.rowcount:
+        # Telegram may already have accepted the send while _accept is still pending.
+        db.execute("""INSERT OR REPLACE INTO pending_reminder_edits(delivery_id,edited_at,body)
+            SELECT r.delivery_id,?,? FROM telegram_pending_receipts r
+            JOIN reminder_journal j ON j.id=r.delivery_id
+            WHERE r.chat_id=? AND r.message_id=? AND r.sent_at>?
+            AND j.body IS NOT NULL AND j.sent_at IS NULL ORDER BY r.delivery_id LIMIT 1""",
+            (*values, stamp(now - timedelta(days=7))))
+
+
+def _reconcile_journal_edits(registry, logger):
+    try:
+        with registry._connection(notify=False) as db:
+            # Until the receipt is accepted, the journal has no Telegram message reference.
+            pending = db.execute("""SELECT p.delivery_id FROM pending_reminder_edits p
+                LEFT JOIN telegram_pending_receipts r ON r.delivery_id=p.delivery_id
+                WHERE r.delivery_id IS NULL OR r.sent_at<=?""",
+                (stamp(datetime.now(timezone.utc) - timedelta(days=7)),)).fetchall()
+    except sqlite3.Error as exc:
+        logger.warning("Не удалось проверить очередь правок напоминаний (%s)", type(exc).__name__)
+        return
+    for (delivery,) in pending:
+        try:
+            with registry._connection(notify=False) as db:
+                # Apply and dequeue in one transaction. Recheck expiry before replaying the edit.
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("""SELECT j.chat_id,j.message_id,p.edited_at,p.body
+                    FROM pending_reminder_edits p JOIN reminder_journal j ON j.id=p.delivery_id
+                    WHERE p.delivery_id=? AND j.body IS NOT NULL AND j.body_until>?""",
+                    (delivery, stamp())).fetchone()
+                if row:
+                    edited_telegram(db, (row["chat_id"], row["message_id"]),
+                                    html.escape(row["body"]), datetime.fromisoformat(row["edited_at"]))
+                db.execute("DELETE FROM pending_reminder_edits WHERE delivery_id=?", (delivery,))
+        except Exception as exc:
+            logger.warning("Не удалось записать правку доставки %s в журнал (%s)", delivery, type(exc).__name__)
+
+
 async def refresh(bot, registry, preview, today, logger):
     now = datetime.now(timezone.utc)
     with registry._connection(notify=False) as db:
@@ -178,22 +226,38 @@ async def refresh(bot, registry, preview, today, logger):
                 db.execute("UPDATE reminder_edit_targets SET retry_after=? WHERE chat_id=? AND message_id=?",
                            ((now + timedelta(minutes=5)).isoformat(), *key))
             continue
+        journal_fallback = False
         with registry._connection(notify=False) as db:
             if remove:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             else:
                 # A withdrawal is an edit too. Keep tracking the message until
                 # expiry so a later reapproval can restore the same assignment.
+                if edited is not None:
+                    try:
+                        _queue_journal_edit(db, key, edited, now)
+                    except sqlite3.Error as exc:
+                        # Even RAISE(ROLLBACK) must leave the following revision update independent.
+                        journal_fallback = True
+                        logger.warning("Не удалось поставить правку в очередь журнала (%s)", type(exc).__name__)
                 db.execute("UPDATE reminder_edit_targets SET checked_revision=MAX(checked_revision,?),"
                            "checked_at=?,assignment_weeks=?,retry_after='' WHERE chat_id=? AND message_id=?",
                            (row["revision"], now.isoformat(), weeks, *key))
                 if sources is not None:
                     _save_sources(db, key, sources)
-        if not remove and edited is not None:
+        if journal_fallback:
             # A journal rollback must not undo the confirmed Telegram revision.
             try:
                 with registry._connection(notify=False) as db:
+                    if db.execute("SELECT 1 FROM telegram_pending_receipts WHERE chat_id=? AND message_id=?",
+                                  key).fetchone():
+                        _queue_journal_edit(db, key, edited, now)
+                        continue
                     edited_telegram(db, key, edited, now)
+                    db.execute("""DELETE FROM pending_reminder_edits WHERE delivery_id IN
+                        (SELECT id FROM reminder_journal WHERE channel='telegram' AND chat_id=? AND message_id=?)""",
+                        key)
             except Exception as exc:
                 logger.warning("Не удалось записать правку напоминания %s в журнал (%s)",
                                row["reminder_id"], type(exc).__name__)
+    _reconcile_journal_edits(registry, logger)
