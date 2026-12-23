@@ -48,6 +48,18 @@ class ReportHistoryTest(unittest.TestCase):
         journal.reconcile_telegram(self.registry)
         return self.report_events()
 
+    def test_service_filter_matches_catalog_without_losing_archived_history(self):
+        self.history(0)
+        with self.registry._connection(notify=False) as db:
+            db.execute("UPDATE services SET enabled=0")
+            db.execute("UPDATE services SET archived=1 WHERE id='sound'")
+        result = report(self.path, {}, timezone.utc)
+        ids = {item["id"] for item in result["services"]}
+        self.assertTrue(ids)
+        self.assertNotIn("sound", ids)
+        self.assertEqual(ids, {item["id"] for item in self.registry.list_services()})
+        self.assertEqual(result["total"], 1)
+
     def test_cancelled_inflight_post_precedes_max_acceptance(self):
         with self.registry._connection(notify=False) as db:
             delivery = journal.enqueue(db, "sound", 1, None, "max", "manual", 1)

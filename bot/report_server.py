@@ -80,7 +80,11 @@ def report(path, query, tz):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        services = [dict(row) for row in db.execute("SELECT id,name FROM services ORDER BY name")]
+        # Match ServiceRegistry.list_services. Keep past deliveries in the
+        # unfiltered report even when their service has since been archived.
+        services = [dict(row) for row in db.execute(
+            "SELECT id,name FROM services WHERE archived=0 ORDER BY name"
+        )]
         counts = dict(db.execute(scope + "SELECT status,count(*) FROM selected GROUP BY status", args))
         totals = {k: sum(counts.get(s, 0) for s in states) for k, states in STATES.items()}
         accepted, all_cards = db.execute(
