@@ -79,6 +79,48 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
                     send.assert_awaited_once()
                     self.assertFalse(self.rows())
 
+    async def test_untrusted_receipt_file_is_not_written_or_read(self):
+        path = journal._receipt_file(self.registry)
+        path.write_bytes(b"untouched")
+        path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            journal._defer_send(self.registry, ())
+        journal.reconcile_telegram(self.registry)
+        self.assertEqual(path.read_bytes(), b"untouched")
+
+    async def test_no_ttl_receipt_replays_after_restart_without_second_send(self):
+        send = AsyncMock(return_value=SimpleNamespace(message_id=126))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
+                                          None, MagicMock(), request_id="once")
+        with patch.object(journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
+            await tracked(-99999, "<b>Example</b>", parse_mode="HTML")
+            self.assertFalse(self.rows())
+        self.registry = ServiceRegistry(self.path)
+        self.registry.initialize(1001, -99999)
+        journal.recover_interrupted(self.registry)
+        journal.reconcile_telegram(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["status"], "sent")
+        self.assertEqual(message_body(self.path, row["id"])["body"], "Example")
+        self.assertEqual(journal._receipt_file(self.registry).stat().st_mode & 0o077, 0)
+        send.assert_awaited_once()
+
+    async def test_deferred_send_preserves_independent_expiry_history(self):
+        send = AsyncMock(return_value=SimpleNamespace(message_id=127))
+        tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
+                                          1, MagicMock())
+        with patch.object(journal, "set_body", side_effect=sqlite3.OperationalError("locked")):
+            await tracked(-99999, "Example")
+        self.registry.record_group_reminder_messages("sound", 1, "2026-12-27", ((-99999, 127),), 1)
+        expiry, = self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2))
+        self.registry.complete_group_reminder_message_deletion(expiry["id"])
+        journal.reconcile_telegram(self.registry)
+        row, = self.rows()
+        self.assertEqual(row["status"], "deleted")
+        self.assertEqual(message_body(self.path, row["id"])["body"], "Example")
+        self.assertFalse(self.registry.list_due_group_reminder_messages(self.now + timedelta(hours=2)))
+        send.assert_awaited_once()
+
     async def test_failed_error_log_preserves_api_exception_and_general_topic_fallback(self):
         closed = TelegramBadRequest(method=None, message="TOPIC_CLOSED")
         result = SimpleNamespace(message_id=89)

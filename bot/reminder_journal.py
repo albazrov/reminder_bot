@@ -4,6 +4,8 @@ import html
 import logging
 import re
 import sqlite3
+import uuid
+from contextlib import closing
 from datetime import datetime, time, timedelta, timezone
 
 
@@ -113,8 +115,9 @@ def recover_interrupted(registry):
 
 
 def prune_bodies(registry, now):
+    _replay_sends(registry, logging.getLogger(__name__), now)
     registry.flush_max_receipts()
-    reconcile_telegram(registry)
+    reconcile_telegram(registry, replay=False)
     with registry._connection(notify=False) as db:
         db.execute("UPDATE reminder_journal SET body=NULL WHERE body IS NOT NULL AND body_until<=?",
                    (stamp(now),))
@@ -134,7 +137,7 @@ def event(db, delivery, status, reason=None, at=None):
                (delivery, stamp(at), status, reason))
 
 
-def enqueue(db, service_id, reminder_id, event_date, channel, source, ttl_hours, *, key=None, request_id=None, planned_at=None):
+def enqueue(db, service_id, reminder_id, event_date, channel, source, ttl_hours, *, key=None, request_id=None, planned_at=None, queued_at=None):
     # A time change can trigger a second send for the same event. Keep retries,
     # channels and parts of one scheduled occurrence on the same report card.
     planned = stamp(planned_at) if planned_at else None
@@ -152,7 +155,7 @@ def enqueue(db, service_id, reminder_id, event_date, channel, source, ttl_hours,
                 db.execute("UPDATE reminder_journal SET planned_at=?,dispatch_key=? "
                            "WHERE id=? AND status IN ('queued','send_retry')", (planned, dispatch, existing[0]))
             return existing[0]
-    now = datetime.now(timezone.utc)
+    now = queued_at or datetime.now(timezone.utc)
     delivery = db.execute("""INSERT INTO reminder_journal
         (service_id,reminder_id,event_date,channel,source,ttl_hours,status,queued_at,delivery_key,dispatch_key,planned_at)
         VALUES(?,?,?,?,?,?,'queued',?,?,?,?)""",
@@ -242,8 +245,95 @@ def flush_telegram_receipts(registry):
             logger.warning("Повтор записи подтверждения Telegram №%s отложен", delivery)
 
 
-def reconcile_telegram(registry):
+def _receipt_file(registry):
+    return registry.path.with_name(registry.path.name + ".telegram-receipts")
+
+
+def _defer_send(registry, receipt):
+    # The primary database may itself be locked. Keep the independent spool
+    # private and store only recovery data, never the API response or token.
+    path = _receipt_file(registry)
+    registry._ensure_private_database_file(path)
+    with closing(sqlite3.connect(path, timeout=1)) as spool, spool:
+        spool.execute("""CREATE TABLE IF NOT EXISTS receipts (
+            key TEXT PRIMARY KEY, service TEXT, reminder INTEGER, day TEXT, source TEXT,
+            ttl INTEGER, request TEXT, planned TEXT, chat INTEGER, mid INTEGER,
+            queued TEXT, sent TEXT, body TEXT, edited TEXT)""")
+        spool.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)", receipt)
+
+
+def update_deferred_send(registry, key, text, now):
+    path = _receipt_file(registry)
+    if not path.exists():
+        return
+    registry._ensure_private_database_file(path)
+    with closing(sqlite3.connect(path, timeout=1)) as spool, spool:
+        spool.execute("""UPDATE receipts SET body=?,edited=? WHERE chat=? AND mid=?
+                         AND body IS NOT NULL AND sent>?""",
+                      (visible_telegram_text(text), stamp(now), *key, stamp(now - timedelta(days=7))))
+
+
+def _replay_sends(registry, logger, now=None):
+    try:
+        path = _receipt_file(registry)
+        if not path.exists():
+            return
+        registry._ensure_private_database_file(path)
+        with closing(sqlite3.connect(path, timeout=1)) as spool:
+            spool.row_factory = sqlite3.Row
+            with spool:
+                spool.execute("UPDATE receipts SET body=NULL WHERE sent<=? AND body IS NOT NULL",
+                              (stamp((now or datetime.now(timezone.utc)) - timedelta(days=7)),))
+            for row in spool.execute("SELECT * FROM receipts ORDER BY rowid").fetchall():
+                try:
+                    with registry._connection(notify=False) as db:
+                        _restore_send(db, row)
+                    # A crash between commits is safe: the delivery key is unique.
+                    with spool:
+                        spool.execute("DELETE FROM receipts WHERE key=?", (row["key"],))
+                except sqlite3.Error:
+                    logger.warning("Восстановление квитанции отправки Telegram отложено")
+    except (OSError, sqlite3.Error):
+        logger.warning("Не удалось прочитать резервные квитанции Telegram")
+
+
+def _restore_send(db, row):
+    if db.execute("SELECT 1 FROM reminder_journal WHERE delivery_key=?", (row["key"],)).fetchone():
+        return
+    planned = datetime.fromisoformat(row["planned"]) if row["planned"] else None
+    delivery = enqueue(db, row["service"], row["reminder"], row["day"], "telegram",
+                       row["source"], row["ttl"], key=row["key"], request_id=row["request"],
+                       planned_at=planned, queued_at=datetime.fromisoformat(row["queued"]))
+    previous = db.execute("""SELECT id FROM reminder_journal WHERE channel='telegram'
+        AND chat_id=? AND message_id=? AND source='legacy' AND service_id=? AND reminder_id=?""",
+        (row["chat"], str(row["mid"]), row["service"], row["reminder"])).fetchone()
+    if previous:
+        # The independent TTL worker may already have deleted the message.
+        # Enrich its original row, preserving attempts, history and status.
+        original = previous[0]
+        dispatch = db.execute("SELECT dispatch_key FROM reminder_journal WHERE id=?", (delivery,)).fetchone()[0]
+        db.execute("UPDATE reminder_journal_events SET delivery_id=? WHERE delivery_id=?", (original, delivery))
+        db.execute("DELETE FROM reminder_journal WHERE id=?", (delivery,))
+        until = stamp(datetime.fromisoformat(row["sent"]) + timedelta(days=7))
+        db.execute("""UPDATE reminder_journal SET source=?,ttl_hours=?,queued_at=?,planned_at=?,
+            dispatch_key=?,delivery_key=?,sent_at=?,body_until=?,body=? WHERE id=?""",
+            (row["source"], row["ttl"], row["queued"], row["planned"], dispatch, row["key"],
+             row["sent"], until, row["body"], original))
+        db.execute("INSERT INTO reminder_journal_events(delivery_id,at,status) VALUES(?,?,'sent')",
+                   (original, row["sent"]))
+    else:
+        original = delivery
+        set_body(db, delivery, row["body"])
+        sent(db, delivery, row["chat"], row["mid"], datetime.fromisoformat(row["sent"]))
+    if row["edited"]:
+        db.execute("INSERT INTO reminder_journal_events(delivery_id,at,status) VALUES(?,?,'edited')",
+                   (original, row["edited"]))
+
+
+def reconcile_telegram(registry, *, replay=True):
     logger = logging.getLogger(__name__)
+    if replay:
+        _replay_sends(registry, logger)
     flush_telegram_receipts(registry)
     for delivery, (reason, at) in list(registry.pending_telegram_failures.items()):
         try:
@@ -322,6 +412,7 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
 
     async def tracked(chat_id, text, **kwargs):
         nonlocal topic_failure
+        queued = stamp()
         try:
             delivery = prepare(chat_id, text, kwargs)
         except sqlite3.Error:
@@ -341,15 +432,24 @@ def telegram_sender(registry, send, service_id, reminder_id, event_date, source,
                 if kwargs.get("message_thread_id") and isinstance(exc, TelegramAPIError):
                     topic_failure = (chat_id, text, delivery, type(exc).__name__)
             raise
+        accepted = datetime.now(timezone.utc)
+        ref = group_message_reference(result, chat_id)
         if delivery is None:
             try:
                 delivery = prepare(chat_id, text, kwargs)
             except sqlite3.Error:
-                logger.warning("Telegram принял сообщение без записи в журнале")
+                try:
+                    _defer_send(registry, (
+                        "telegram:recovered:" + uuid.uuid4().hex, service_id, reminder_id,
+                        str(event_date) if event_date else None, source, ttl, request_id,
+                        stamp(planned_at) if planned_at else None, chat_id, ref[1] if ref else None,
+                        queued, stamp(accepted), visible_telegram_text(text) if kwargs.get("parse_mode") == "HTML" else text,
+                    ))
+                except (OSError, sqlite3.Error):
+                    logger.error("Telegram принял сообщение, но оба хранилища квитанций недоступны")
                 return result
-        ref = group_message_reference(result, chat_id)
         registry.pending_telegram_receipts[delivery] = (
-            chat_id, ref[1] if ref else None, datetime.now(timezone.utc),
+            chat_id, ref[1] if ref else None, accepted,
         )
         try:
             # Commit the reference, deadline and expiry job before appending history.

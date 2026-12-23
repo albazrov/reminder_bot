@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
 
-from .reminder_journal import edited_telegram, stamp, visible_telegram_text
+from .reminder_journal import _replay_sends, edited_telegram, stamp, update_deferred_send, visible_telegram_text
 from .group_send import group_message_reference
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .ui import render_edit_screen, render_screen_chunks
@@ -207,10 +207,24 @@ def _flush_confirmed_edits(registry, now, logger):
 
 
 def _commit_edit(registry, key, text, edited_at, revision, weeks, sources, logger):
+    deferred_failed = False
+    if text is not None:
+        try:
+            update_deferred_send(registry, key, text, edited_at)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Не удалось обновить резервную квитанцию (%s)", type(exc).__name__)
+            deferred_failed = True
+            _replay_sends(registry, logger)
     # Acknowledge the revision only with a durable journal edit.
     for save in (_queue_journal_edit, _save_edit_without_queue):
         try:
             with registry._connection(notify=False) as db:
+                if deferred_failed and not db.execute("""SELECT 1 FROM reminder_journal
+                        WHERE channel='telegram' AND chat_id=? AND message_id=? AND sent_at IS NOT NULL
+                        UNION ALL SELECT 1 FROM telegram_pending_receipts
+                        WHERE chat_id=? AND message_id=? LIMIT 1""", (*key, *key)).fetchone():
+                    # No reliable retention deadline. Retry from the target revision.
+                    return None
                 if text is not None:
                     save(db, key, text, edited_at)
                 updated = db.execute("""UPDATE reminder_edit_targets SET checked_revision=?,
@@ -223,7 +237,7 @@ def _commit_edit(registry, key, text, edited_at, revision, weeks, sources, logge
             return True
         except sqlite3.Error as exc:
             logger.warning("Не удалось сохранить правку напоминания (%s)", type(exc).__name__)
-    return False
+    return None if deferred_failed else False
 
 
 async def refresh(bot, registry, preview, today, logger):
@@ -315,11 +329,17 @@ async def refresh(bot, registry, preview, today, logger):
             with registry._connection(notify=False) as db:
                 db.execute("DELETE FROM reminder_edit_targets WHERE chat_id=? AND message_id=?", key)
             continue
-        if not _commit_edit(registry, key, edited, now, row["revision"], weeks, sources, logger):
+        saved = _commit_edit(registry, key, edited, now, row["revision"], weeks, sources, logger)
+        if not saved:
             deadline = datetime.fromisoformat(row["retention_end"]) if row["retention_end"] else now
-            registry.pending_telegram_edits[key] = (
-                edited if deadline > now else None, now, deadline, row["revision"], weeks, sources,
-            )
+            if not row["retention_end"] and row["expires_at"]:
+                # TTL is at most 47 hours. Use the earliest possible send time
+                # until the receipt is accessible, even if the target expires.
+                deadline = datetime.fromisoformat(row["expires_at"]) - timedelta(hours=47) + timedelta(days=7)
+            if saved is False or deadline > now:
+                registry.pending_telegram_edits[key] = (
+                    edited if deadline > now else None, now, deadline, row["revision"], weeks, sources,
+                )
             try:
                 with registry._connection(notify=False) as db:
                     db.execute("UPDATE reminder_edit_targets SET retry_after=? "

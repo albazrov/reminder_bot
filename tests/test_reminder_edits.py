@@ -48,6 +48,70 @@ class EditReminderTest(unittest.TestCase):
     def refresh(self):
         asyncio.run(reminder_edits.refresh(self.bot, self.r, self.preview, self.day, self.logger))
 
+    def test_edit_before_recovery_updates_deferred_receipt(self):
+        self.bot.send_message.return_value = SimpleNamespace(message_id=321)
+        tracked = reminder_journal.telegram_sender(
+            self.r, self.bot.send_message, "sound", self.rule["id"], self.day, "manual", None, self.logger,
+        )
+        with patch.object(reminder_journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
+            asyncio.run(tracked(-111, "Original"))
+            self.capture()
+            self.change()
+            self.refresh()
+        self.r = ServiceRegistry(self.r.path)
+        self.r.initialize(1001, -101)
+        reminder_journal.recover_interrupted(self.r)
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Updated")
+            self.assertEqual(db.execute("SELECT count(*) FROM reminder_journal_events WHERE status='edited'").fetchone()[0], 1)
+        self.bot.edit_message_text.assert_awaited_once()
+
+    def test_failed_receipt_edit_recovers_in_primary_before_acknowledgement(self):
+        self.bot.send_message.return_value = SimpleNamespace(message_id=321)
+        tracked = reminder_journal.telegram_sender(
+            self.r, self.bot.send_message, "sound", self.rule["id"], self.day, "manual", None, self.logger,
+        )
+        with patch.object(reminder_journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
+            asyncio.run(tracked(-111, "Original"))
+        spool = sqlite3.connect(reminder_journal._receipt_file(self.r))
+        self.addCleanup(spool.close)
+        spool.execute("""CREATE TRIGGER fail_body BEFORE UPDATE OF body ON receipts
+                      BEGIN SELECT RAISE(FAIL, 'busy'); END""")
+        self.capture()
+        self.change()
+        self.refresh()
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Updated")
+            self.assertGreater(db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchone()[0], 0)
+        self.bot.edit_message_text.assert_awaited_once()
+
+    def test_expiry_placeholder_cannot_ack_edit_while_spool_locked(self):
+        self.bot.send_message.return_value = SimpleNamespace(message_id=321)
+        tracked = reminder_journal.telegram_sender(
+            self.r, self.bot.send_message, "sound", self.rule["id"], self.day, "manual", 1, self.logger,
+        )
+        with patch.object(reminder_journal, "enqueue", side_effect=sqlite3.OperationalError("locked")):
+            asyncio.run(tracked(-111, "Original"))
+        self.r.record_group_reminder_messages("sound", self.rule["id"], str(self.day), ((-111, 321),), 1)
+        self.capture(hours=1)
+        self.change()
+        spool = sqlite3.connect(reminder_journal._receipt_file(self.r))
+        self.addCleanup(spool.close)
+        with spool:
+            spool.execute("BEGIN EXCLUSIVE")
+            self.refresh()
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT checked_revision FROM reminder_edit_targets").fetchone()[0], 0)
+            db.execute("DELETE FROM reminder_edit_targets")
+        reminder_journal.reconcile_telegram(self.r)
+        self.refresh()
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(db.execute("SELECT body FROM reminder_journal").fetchone()[0], "Updated")
+        self.bot.send_message.assert_awaited_once()
+        self.bot.edit_message_text.assert_awaited_once()
+
     def test_edit_once_per_change_and_use_original_date(self):
         self.capture()
         self.refresh()

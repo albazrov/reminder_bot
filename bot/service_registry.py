@@ -2036,15 +2036,16 @@ class ServiceRegistry:
                 )
         return request_id
 
-    def _ensure_private_database_file(self) -> None:
+    def _ensure_private_database_file(self, path: Path | None = None) -> None:
+        path = self.path if path is None else path
         try:
             fd = os.open(
-                self.path,
+                path,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                 0o600,
             )
         except FileExistsError:
-            file_stat = self.path.lstat()
+            file_stat = path.lstat()
             if (
                 not stat.S_ISREG(file_stat.st_mode)
                 or file_stat.st_uid != os.geteuid()
@@ -2052,7 +2053,7 @@ class ServiceRegistry:
             ):
                 raise PermissionError(
                     f"База данных должна быть обычным файлом владельца "
-                    f"с правами 600: {self.path}"
+                    f"с правами 600: {path}"
                 )
         else:
             os.close(fd)
