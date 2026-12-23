@@ -2020,6 +2020,22 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(current["baseline"]["last_telegram"]["slot_days"]["2026-11-01"]["звук"]["Алексей"], -2)
         self.assertIn("вс 01.11", schedule_plan.approved_update_notice(self.registry, self.service(), current))
 
+    def test_legacy_post_last_sunday_keeps_next_month_assignment(self):
+        self.registry.set_service_member_day(1001, "sound", "Алексей", 2)
+        plan = self.max_schedule_draft()
+        self.registry.approve_schedule_plan(
+            1001, "sound", plan["month"], plan["slots"], chat_id=-1005555, message_id=11,
+        )
+        with unittest.mock.patch("bot.service_registry._current_month", return_value="2026-12"):
+            self.registry.set_service_member_day(1001, "sound", "Алексей", 3)
+        draft = self.registry.get_schedule_plan("sound", plan["month"])
+        by_key = {person["key"]: person for person in self.people()}
+        self.assertEqual(schedule_plan.task_moments(draft, by_key, "2026-11-29", "звук", approved=True),
+                         [(date(2026, 12, 1), "Алексей")])
+        self.assertEqual(schedule_plan.task_moments(draft, by_key, "2026-11-29", "звук"),
+                         [(date(2026, 12, 2), "Алексей")])
+        self.assertIn("вт 01.12", schedule_plan.approved_publication_preview(self.registry, self.service(), draft))
+
     def test_legacy_post_personal_day_on_excel_import(self):
         posted = self._legacy_friday_post()
         current = self.registry.import_excel_plan(

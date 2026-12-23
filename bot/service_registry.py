@@ -7859,11 +7859,15 @@ class ServiceRegistry:
                 raise ValueError(f"«{name}» нет в составе.")
             # Older posts resolve personal days from the live roster. Snapshot it
             # before changing the day, so a real move still appears in the notice.
+            # The last Sunday of the preceding month can have assignments
+            # up to six days into this month, including across New Year.
+            first = date.fromisoformat(_current_month() + "-01")
+            earliest_month = (first - timedelta(days=6)).strftime("%Y-%m")
             legacy = connection.execute(
                 "SELECT month FROM schedule_plans WHERE service_id=? AND month>=? "
                 "AND approved_json IS NOT NULL "
                 "AND COALESCE(approved_slot_days_json, '{}')='{}'",
-                (service_id, _current_month()),
+                (service_id, earliest_month),
             ).fetchall()
             previous_people = self.readiness_people(service_id, connection=connection) if legacy else None
             # Человек — Telegram ID: личный день во всех его строках.
