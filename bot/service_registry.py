@@ -295,6 +295,7 @@ class ServiceRegistry:
         self.on_change = on_change
         self.max_client = None
         self.pending_telegram_receipts = {}
+        self.pending_telegram_edits = {}
         self.pending_manual_max_receipts = {}
         self.pending_group_max_receipts = {}
 
@@ -1392,6 +1393,7 @@ class ServiceRegistry:
                 ("service_replacements", "approval_revision", "INTEGER NOT NULL DEFAULT 0"),
                 # Existing dev targets recheck legacy replacements (revision 0) once.
                 ("reminder_edit_targets", "assignment_weeks", "TEXT"),
+                ("reminder_edit_targets", "journal_retry_revision", "INTEGER"),
                 ("reminder_edit_targets", "checked_revision", "INTEGER NOT NULL DEFAULT -1"),
                 ("max_messages", "rejected", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_group_reminder_parts", "run_date", "TEXT"),

@@ -37,12 +37,13 @@ def initialize(db):
         delivery_id INTEGER PRIMARY KEY REFERENCES reminder_journal(id) ON DELETE CASCADE,
         chat_id INTEGER NOT NULL, message_id TEXT, sent_at TEXT NOT NULL)""")
     columns = {row[1] for row in db.execute("PRAGMA table_info(reminder_journal)")}
-    for name in ("body", "body_until", "dispatch_key", "planned_at"):
+    for name in ("body", "body_until", "dispatch_key", "planned_at", "edit_event_due"):
         if name not in columns:
             db.execute(f"ALTER TABLE reminder_journal ADD COLUMN {name} TEXT")
     if "receipt_pending" not in columns:
         db.execute("ALTER TABLE reminder_journal ADD COLUMN receipt_pending INTEGER NOT NULL DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS journal_receipts ON reminder_journal(id) WHERE receipt_pending=1")
+    db.execute("CREATE INDEX IF NOT EXISTS journal_edits_due ON reminder_journal(id) WHERE edit_event_due IS NOT NULL")
     db.execute("CREATE INDEX IF NOT EXISTS journal_body_expiry ON reminder_journal(body_until) "
                "WHERE body IS NOT NULL")
     db.execute("""CREATE TABLE IF NOT EXISTS pending_reminder_edits (
