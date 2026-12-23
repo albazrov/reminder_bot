@@ -92,7 +92,7 @@ class DependencyModeRegistryTest(unittest.TestCase):
             1001, "kitchen", DUTY, [HEAD, TEAM], mode=mode, **kwargs,
         )
 
-    def approve_editor_exceptions(self):
+    def approve_editor_exceptions(self, *, first_team="A"):
         from bot import schedule_editor
 
         reg = self.registry
@@ -103,7 +103,7 @@ class DependencyModeRegistryTest(unittest.TestCase):
             reg.bind_service_member(1001, "kitchen", key, account, tasks=tasks)
         first = next(iter(self.slots))
         slots = {day: {HEAD: ["A"], TEAM: ["C"], DUTY: ["C"]} for day in self.slots}
-        slots[first] = {HEAD: ["A"], TEAM: ["A"], DUTY: ["B"]}
+        slots[first] = {HEAD: ["A"], TEAM: [first_team], DUTY: ["B"]}
         reg.save_schedule_draft(
             "kitchen", "2099-01", run_id=None, dates=list(slots), tasks=reg.plan_tasks("kitchen"),
             slots=slots, last_served={},
@@ -113,6 +113,82 @@ class DependencyModeRegistryTest(unittest.TestCase):
             "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
         })
         return reg.get_schedule_plan("kitchen", "2099-01")
+
+    def test_batch_and_poll_keep_untouched_qualification_exception(self):
+        from bot import replacement
+        from bot.replacement_options import build_options
+
+        reg = self.registry
+        plan = self.approve_editor_exceptions(first_team="B")
+        first = next(iter(self.slots))
+        poll = {"poll_id": "test", "service_id": "kitchen", "event_date": first,
+                "task": HEAD, "old_name": "A", "old_telegram_id": 501}
+        answer = {"telegram_id": 504, "can": True, "full_name": "D", "username": ""}
+        with patch.object(reg, "list_poll_answers", return_value=[answer]):
+            self.assertEqual(replacement.choose_volunteer(reg, poll), answer)
+        option, = build_options(
+            reg, "kitchen", date.fromisoformat(first), HEAD, "A", {"name": "D", "telegram_id": 504},
+            schedule_plan.plan_events(plan, reg.readiness_people("kitchen")),
+        )
+        self.assertIsNone(option["error"])
+        expected = {HEAD: ["D"], TEAM: ["B"], DUTY: ["B"]}
+        self.assertEqual(reg.validate_replacement_batch("kitchen", option["changes"]), {first: expected})
+        self.assertEqual(reg.set_replacement_batch("kitchen", option["changes"], actor_id=1001), [])
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), expected)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"],
+                         plan["approved_exceptions"])
+
+    def test_replacements_recheck_actual_accounts_and_new_dependency_violations(self):
+        reg = self.registry
+        self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+
+        def check_blocked(day, task, old, name, account, reason):
+            change = {"event_date": date.fromisoformat(day), "task": task, "old_name": old,
+                      "substitute": {"name": name, "telegram_id": account}}
+            with self.assertRaisesRegex(ValueError, reason):
+                reg.set_replacement_batch("kitchen", [change], actor_id=1001)
+            with self.assertRaisesRegex(ValueError, reason):
+                reg.set_replacement("kitchen", day, task, old, name, account, "", "poll", None)
+            self.assertEqual(reg.list_replacements("kitchen", day), [])
+
+        check_blocked(first, TEAM, "B", "C", 503, "не входит в смену")
+        check_blocked(first, DUTY, "B", "C", 503, "не входит в смену")
+        self.assertIn("нет допуска", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", second, DUTY, "C", "B", telegram_id=502,
+        )))
+        reg.set_service_member_tasks(1001, "kitchen", "C", [TEAM])
+        check_blocked(second, HEAD, "A", "D", 504, "нет допуска")
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM])
+        check_blocked(first, HEAD, "A", "D", 504, "нет допуска")
+
+    def test_replacement_retains_the_original_account_when_a_qualified_namesake_joins(self):
+        reg = self.registry
+        self.approve_editor_exceptions(first_team="B")
+        first = next(iter(self.slots))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", DUTY, "B", 505, "")
+        after = reg.validate_replacement_batch("kitchen", [
+            {"event_date": date.fromisoformat(first), "task": HEAD, "old_name": "A",
+             "substitute": {"name": "D", "telegram_id": 504}},
+        ])
+        self.assertEqual(after[first][DUTY], ["B · 502"])
+        self.assertTrue(reg.set_replacement("kitchen", first, HEAD, "A", "D", 504, "", "poll", None))
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), after[first])
+
+    def test_replacement_does_not_restore_a_previously_resolved_team_violation(self):
+        reg = self.registry
+        self.approve_editor_exceptions()
+        first = next(iter(self.slots))
+        self.assertTrue(reg.set_replacement("kitchen", first, TEAM, "A", "B", 502, "", "poll", None))
+        self.assertIn("не входит в смену", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", first, TEAM, "B", "C", telegram_id=503,
+        )))
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            reg.validate_replacement_batch("kitchen", [
+                {"event_date": date.fromisoformat(first), "task": TEAM, "old_name": "B",
+                 "substitute": {"name": "C", "telegram_id": 503}},
+            ])
 
     def test_confirmed_exceptions_survive_telegram_edit_approval_and_publication(self):
         from tests.test_schedule_plan import fake_bot

@@ -4086,6 +4086,59 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertEqual(result["approved_fixed_days"], {})
         self.assertEqual(result["approved"], imported["slots"])
 
+    def _check_namesake_overview(self, *, one_off):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.sync_service_rosters({"sound": [
+            RosterMember("Алексей", ("звук", "сборка")), RosterMember("Борис", ("звук",)),
+            RosterMember("Дмитрий", ("сборка",)), RosterMember("Анна", ("сборка" if one_off else "звук",)),
+        ]})
+        reg.bind_service_member(1001, "sound", "Анна", 5005)
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        first, second, third = "2027-01-03", "2027-01-10", "2027-01-17"
+        slots = {
+            first: {"звук": ["Анна · 5005", "Анна · 5007"], "сборка": ["Дмитрий"]},
+            second: {"звук": ["Анна · 5005", "Борис"], "сборка": ["Дмитрий"]},
+            third: {"звук": ["Алексей", "Борис"], "сборка": ["Дмитрий"]},
+        }
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=list(slots), tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+        })
+        self.assertEqual(bool(reg.get_schedule_plan("sound", "2027-01")["approved_one_off"]), one_off)
+        reg.set_replacement("sound", second, "звук", "Анна", "Алексей", 501, "", "admin", 1001)
+        # A non-member with the same name must not inherit the task contact.
+        reg.set_replacement("sound", third, "звук", "Борис", "Анна", 5009, "", "admin", 1001)
+        for departed in (False, True):
+            if departed:
+                reg.remove_service_member(1001, "sound", "Анна")
+                reg.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+            for summary in (False, True):
+                with self.subTest(departed=departed, summary=summary):
+                    text = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1), include_load=summary)
+                    self.assertNotRegex(plain_text(text), r"500[579]|replacement:")
+                    _, both, replaced, guest = text.split("👥 Нагрузка")[0].split("🗓 ")
+                    self.assertEqual(plain_text(both).count("• Анна"), 2)
+                    self.assertEqual(both.count("LINK:5005:"), 0 if departed else 1)
+                    self.assertEqual(both.count("LINK:5007:"), 1)
+                    self.assertNotIn("Анна", plain_text(replaced))
+                    self.assertIn("LINK:501:", replaced)
+                    self.assertIn("LINK:502:", replaced)
+                    self.assertIn("• Анна", guest)
+                    self.assertNotIn("LINK:5007:", guest)
+
+    def test_month_overview_distinguishes_regular_namesakes(self):
+        self._check_namesake_overview(one_off=False)
+
+    def test_month_overview_distinguishes_one_off_and_regular_namesakes(self):
+        self._check_namesake_overview(one_off=True)
+
     def test_one_off_assignee_overrides_namesake_only_on_the_approved_date(self):
         from bot import schedule_editor
         from bot.admin_report import report_text
@@ -4218,6 +4271,12 @@ class SchedulePlanTest(unittest.TestCase):
         load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
         self.assertIn(option["error"], load["errors"])
         self.assertEqual(load["slots"], slots)
+        overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1), include_load=True)
+        self.assertIn(option["error"], overview)
+        self.assertIn("LINK:5005:", overview)
+        self.assertIn("LINK:5007:", overview)
+        self.assertNotIn("LINK:502:", overview)
+        self.assertIn("0 — Борис", overview)
         with self.assertRaisesRegex(ValueError, "с одинаковым именем"):
             schedule_editor.execute(reg, 1001, "sound", "2027-01", {
                 "action": "create", "version": load["version"],
@@ -4324,6 +4383,9 @@ class SchedulePlanTest(unittest.TestCase):
         reg.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
         preview = schedule_plan.approved_publication_preview(reg, self.service(), published)
         self.assertNotIn("LINK:5007:", preview)
+        overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1), include_load=True)
+        self.assertNotIn("LINK:5007:", overview)
+        self.assertIn("0 — Анна", overview)
         self.assertIsNone(schedule_plan.approved_update_notice(reg, self.service(), published))
         asyncio.run(schedule_plan.publish(
             self.bot, reg, self.service(), published, 1001, LOG, 4096,

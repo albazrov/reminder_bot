@@ -2710,6 +2710,28 @@ class ServiceRegistry:
                         {"task": task, "anchors": anchors, "mode": mode,
                          "replace_duty": replace_duty})
 
+    def _approved_task_exceptions(self, service_id, month, people, *, connection, effective=False):
+        """Only the account that held the approved assignment can keep its exception."""
+        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+            row = db.execute(
+                "SELECT approved_exceptions_json FROM schedule_plans WHERE service_id=? AND month=? "
+                "AND approved_json IS NOT NULL", (service_id, month),
+            ).fetchone()
+        if not row or not row[0]:
+            return []
+        accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
+        keys = {account: key for key, account in accounts.items() if account}
+        approved = []
+        for issue in json.loads(row[0]):
+            account = issue.pop("telegram_id")
+            if effective and account in keys:
+                # Effective assignments use today's roster keys, including
+                # disambiguation added after the original approval.
+                issue["person"] = keys[account]
+            if issue["person"] in accounts and accounts[issue["person"]] == account:
+                approved.append(issue)
+        return approved
+
     def task_assignment_warnings(
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
         complete: bool = False, month: str | None = None, days: dict | None = None,
@@ -2730,13 +2752,7 @@ class ServiceRegistry:
                 skills.setdefault(change["key"], set()).add(change["task"])
         approved = []
         if month and reuse_approved and not editor_override:
-            with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
-                row = db.execute(
-                    "SELECT approved_exceptions_json FROM schedule_plans WHERE service_id=? AND month=? "
-                    "AND approved_json IS NOT NULL", (service_id, month),
-                ).fetchone()
-            if row and row[0]:
-                approved = json.loads(row[0])
+            approved = self._approved_task_exceptions(service_id, month, people, connection=connection)
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
 
         def accept_exception(issue):
@@ -2744,11 +2760,10 @@ class ServiceRegistry:
             # violations still present in this approval survive into the next.
             if issue["person"] not in accounts:
                 return False
-            issue = {**issue, "telegram_id": accounts[issue["person"]]}
             if not editor_override and issue not in approved:
                 return False
             if exception_snapshot is not None:
-                exception_snapshot.append(issue)
+                exception_snapshot.append({**issue, "telegram_id": accounts[issue["person"]]})
             return True
 
         errors, warnings = assignment_issues(
@@ -2907,10 +2922,47 @@ class ServiceRegistry:
                 return []
         return list(keys) if unscheduled else [key for key in current if key in keys]
 
+    def _replacement_dependency_errors(
+        self, service_id, day, tasks, people, before, after, changed_tasks, *, connection,
+    ):
+        """A replacement can retain an existing exception, never revive a resolved one."""
+        rules = dependent_tasks(tasks)
+        if not rules:
+            return []
+        approved = self._approved_task_exceptions(
+            service_id, day[:7], people, connection=connection, effective=True,
+        )
+        retained = []
+
+        def remember(issue):
+            if issue not in approved:
+                return False
+            retained.append(issue)
+            return True
+
+        skills = {person["key"]: set(person["tasks"]) for person in people}
+        _, previous = assignment_issues(
+            tasks, {day: before}, skills, complete=False, accept_exception=remember,
+        )
+        errors, warnings = assignment_issues(
+            tasks, {day: after}, skills, complete=False, accept_exception=retained.__contains__,
+        )
+        # A newly chosen duty holder needs approval even if the legacy
+        # out-of-team warning text is unchanged.
+        if rules.keys() & changed_tasks:
+            previous = []
+        return errors + [warning for warning in warnings if warning not in previous]
+
     def replacement_assignment_errors(
         self, service_id: str, event_date: str, task: str, old_name: str, new_name: str,
         *, connection=None, telegram_id: int | None = None,
     ) -> list[str]:
+        if connection is None:
+            with self._connection(notify=False) as db:
+                db.execute("BEGIN")
+                return self.replacement_assignment_errors(
+                    service_id, event_date, task, old_name, new_name, connection=db, telegram_id=telegram_id,
+                )
         tasks = self.assignment_tasks(service_id, event_date, connection=connection)
         people = self.readiness_people(service_id, connection=connection)
         # A poll answer may use another assignee's roster name as its
@@ -2960,23 +3012,13 @@ class ServiceRegistry:
                 "Подключите его аккаунт в составе служения и выберите замену заново."
             ]
         new_key = candidates[0] if candidates else new_name
-        skills = {
-            person["key"]: set(person["tasks"]) for person in people
-        }
-        _, previous_warnings = assignment_issues(
-            tasks, {event_date: assigned}, skills, complete=False,
-        )
         changed = {
             **assigned,
             task: [new_key if key == old_keys[0] else key for key in current],
         }
-        errors, warnings = assignment_issues(
-            tasks, {event_date: changed}, skills, complete=False,
+        return self._replacement_dependency_errors(
+            service_id, event_date, tasks, people, assigned, changed, {task}, connection=connection,
         )
-        # A newly chosen duty holder needs approval even if the warning text is unchanged.
-        if task in rules:
-            previous_warnings = []
-        return errors + [warning for warning in warnings if warning not in previous_warnings]
 
     def assignment_tasks(self, service_id: str, event_date: str, *,
                          connection=None) -> list[dict]:
@@ -5382,7 +5424,6 @@ class ServiceRegistry:
                 return self.validate_replacement_batch(service_id, changes, connection=db)
         people = self.readiness_people(service_id, connection=connection)
         by_key = {person["key"]: person for person in people}
-        skills = {person["key"]: set(person["tasks"]) for person in people}
         # A task contact may have another name than the one readiness_people
         # keeps when it merges several bindings to the same Telegram account.
         aliases = {
@@ -5442,14 +5483,9 @@ class ServiceRegistry:
                     raise ValueError(f"{day} · {task}: {_REPLACEMENT_NAME_CONFLICT}")
                 incoming[task] = key
                 after[task] = [key if person == old_keys[0] else person for person in before[task]]
-            errors, warnings = assignment_issues(tasks, {day: after}, skills, complete=False)
-            # Legacy approvals could explicitly retain an out-of-team duty holder.
-            # Do not transfer that exception to a new person.
-            if warnings:
-                _, previous = assignment_issues(tasks, {day: before}, skills, complete=False)
-                if incoming.keys() & dependent_tasks(tasks).keys():
-                    previous = []
-                errors.extend(warning for warning in warnings if warning not in previous)
+            errors = self._replacement_dependency_errors(
+                service_id, day, tasks, people, before, after, incoming.keys(), connection=connection,
+            )
             if errors:
                 raise ValueError("\n".join(errors))
             for task, key in incoming.items():
