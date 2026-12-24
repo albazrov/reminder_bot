@@ -433,6 +433,74 @@ class ReminderBotEntrypointTest(unittest.TestCase):
             with self.subTest(manual=manual, late=late), tempfile.TemporaryDirectory() as tmp_dir:
                 asyncio.run(process(Path(tmp_dir), manual, late))
 
+    def test_overlap_exception_uses_saved_account_for_group_personal_and_forecast(self):
+        from bot import app, schedule_editor, schedule_plan
+        from bot.personal_reminders import personal_reminder_forecast
+        from bot.service_registry import ServiceRegistry
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            reg = ServiceRegistry(root / "registry.sqlite3")
+            reg.initialize(1001, -10001)
+            reg.set_group_chat(1001, "sound", -10055, enabled=True)
+            reg.add_service_task(1001, "sound", "Дежурный")
+            reg.set_task_dependency(1001, "sound", "Дежурный", ["звук", "сборка"], mode="required")
+            reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["звук", "сборка"])
+            reg.bind_service_member(1001, "sound", "Борис", 5006, tasks=["звук", "Дежурный"])
+            day = date(2027, 1, 3)
+            slots = {day.isoformat(): {"звук": ["Анна", "Борис"], "сборка": ["Анна"], "Дежурный": ["Борис"]}}
+            reg.save_schedule_draft(
+                "sound", "2027-01", run_id=None, dates=list(slots), tasks=schedule_plan.plan_tasks(reg, "sound"),
+                slots=slots, last_served={},
+            )
+            draft = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+            schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+                "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+            })
+            plan = reg.get_schedule_plan("sound", "2027-01")
+            self.assertEqual(plan["approved_one_off"], [])
+            self.assertEqual([item["kind"] for item in plan["approved_exceptions"]], ["overlap"])
+            with reg._connection() as db:
+                reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+            reg.set_user_notifications_enabled(5007, "sound", True)
+            rule = reg.add_schedule(reg.ensure_user_text(5007, "sound", "звук"), 1, "18:00")
+            credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="https://example.invalid")
+            logger, zone = MagicMock(), ZoneInfo("UTC")
+            for departed in (False, True):
+                if departed:
+                    reg.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук", "сборка"])
+                with self.subTest(departed=departed):
+                    contacts = reg.one_off_contacts("sound", day)
+                    self.assertEqual(set(contacts), {("звук", "Анна"), ("сборка", "Анна")})
+                    for contact in contacts.values():
+                        self.assertEqual(contact.get("telegram_id"), None if departed else 5005)
+                    reminder = reg.add_group_reminder(
+                        1001, "sound", 1, "18:00", "{task_responsibles} / {week_task_assignments}",
+                        allow_duplicate=True, task="звук",
+                    )
+                    bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=55)))
+                    asyncio.run(app._process_service_reminder(
+                        bot, credentials, root, zone, reg, "sound", reminder, logger, logger,
+                        run_date=day - timedelta(days=1),
+                    ))
+                    group, = group_sends(bot)
+                    task, week = group.args[1].split(" / ")
+                    for text, count in ((task, 1), (week, 2)):
+                        self.assertEqual(text.count("Анна"), count)
+                        self.assertEqual(text.count("tg://user?id=5005"), 0 if departed else count)
+                        self.assertNotIn("tg://user?id=5007", text)
+                    forecast = "\n".join(personal_reminder_forecast(
+                        reg, 1001, "sound", day, datetime(2027, 1, 1, tzinfo=zone),
+                    ))
+                    self.assertNotIn("запланировано", forecast)
+                    self.assertIn("нет назначения", forecast)
+                    asyncio.run(app._process_user_reminder_schedule(
+                        bot, credentials, root, zone, reg, rule["id"], logger, logger,
+                        run_date=day - timedelta(days=1),
+                    ))
+                    self.assertFalse(any(call.args[0] == 5007 for call in bot.send_message.await_args_list))
+                    self.assertFalse(reg.is_user_reminder_delivered(rule["id"], day.isoformat()))
+
     def test_one_off_contact_follows_approved_day_across_months_and_expires_on_replacement(self):
         from bot import app, schedule_editor, schedule_plan
         from bot.service_registry import ServiceRegistry

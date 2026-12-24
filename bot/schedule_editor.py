@@ -133,18 +133,7 @@ def _transfer(plan, options, operation):
 
 def _approved_aliases(plan, people):
     """Rebase the editor's copy only. A new namesake can change every slot's roster key."""
-    identities = {item["key"]: item for item in plan.get("approved_one_off", ())}
-    # A qualified person can still have an approved exception to a team rule.
-    # Resolve that saved account just like a one-off, including a departed owner.
-    names = {person["telegram_id"]: person["name"] for person in people}
-    for issue in plan.get("approved_exceptions", ()):
-        key, account = issue["person"], issue["telegram_id"]
-        if not account or key in identities:
-            continue
-        name = key if names.get(account) == key else key.removesuffix(f" · {account}")
-        identities[key] = {"sunday": issue["day"], "task": issue["task"], "key": key,
-                           "name": name, "telegram_id": account}
-    resolved = schedule_plan._one_off_people({"approved_one_off": identities.values()}, people)
+    resolved = schedule_plan.approved_assignment_people(plan, people)
     return {
         key: person["key"] for (_, _, key), person in resolved.items()
         if key != person["key"]

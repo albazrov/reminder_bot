@@ -8564,19 +8564,25 @@ class ServiceRegistry:
             (service_id, name),
         )
 
-    @staticmethod
-    def _one_off_assignments(connection, service_id, day):
-        """One-off assignments are indexed by actual date, including shifted Sundays."""
+    def _one_off_assignments(self, connection, service_id, day):
+        """Resolve saved owners on their actual dates, including shifted Sundays."""
+        from .schedule_plan import _approved_identities
+
         rows = connection.execute(
-            "SELECT approved_one_off_json FROM schedule_plans WHERE service_id=? "
-            "AND approved_json IS NOT NULL AND approved_one_off_json IS NOT NULL AND month BETWEEN ? AND ?",
+            "SELECT * FROM schedule_plans WHERE service_id=? AND approved_json IS NOT NULL "
+            "AND (approved_one_off_json IS NOT NULL OR approved_exceptions_json IS NOT NULL) "
+            "AND month BETWEEN ? AND ?",
             (service_id, (day - timedelta(days=7)).strftime("%Y-%m"),
              (day + timedelta(days=7)).strftime("%Y-%m")),
-        )
-        return [
-            item for row in rows for item in json.loads(row["approved_one_off_json"])
+        ).fetchall()
+        if not rows:
+            return [], {}
+        people = self.readiness_people(service_id, connection=connection)
+        items = [
+            item for row in rows for item in _approved_identities(self._schedule_plan(row), people)
             if item["date"] == day.isoformat()
         ]
+        return items, {person["key"]: person for person in people}
 
     def one_off_contacts(self, service_id: str, day: date) -> dict:
         """A single mention cannot choose between simultaneous namesakes."""
@@ -8589,10 +8595,9 @@ class ServiceRegistry:
         """Keep all assigned accounts for personal reminders, including regular namesakes."""
         with self._connection(notify=False) as db:
             db.execute("BEGIN")
-            items = self._one_off_assignments(db, service_id, day)
+            items, people = self._one_off_assignments(db, service_id, day)
             if not items:
                 return {}
-            people = {person["key"]: person for person in self.readiness_people(service_id, connection=db)}
             assigned = self.effective_assignments(service_id, day.isoformat(), keyed=True, connection=db)
             replaced = {
                 (row["source_sunday"], row["task"], row["old_name"])

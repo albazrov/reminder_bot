@@ -11,7 +11,7 @@ from .presentation import (
     task_assignment_names,
     task_is_informational,
 )
-from .schedule_plan import plan_events
+from .schedule_plan import _approved_identities, plan_events
 from .scheduler import reminder_send_datetime
 from .service_registry import ServiceRegistry
 from .services import sort_tasks_for_display
@@ -85,7 +85,7 @@ def personal_reminder_forecast(
     while cursor <= last + timedelta(days=7):
         plan = registry.get_schedule_plan(service_id, f"{cursor:%Y-%m}")
         if plan is not None and plan["approved"] is not None:
-            one_off_dates.update(item["date"] for item in plan.get("approved_one_off", ()))
+            one_off_dates.update(item["date"] for item in _approved_identities(plan, people))
             for event in plan_events(plan, people):
                 if not first <= event.event_date <= last:
                     continue

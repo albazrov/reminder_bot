@@ -4261,6 +4261,110 @@ class SchedulePlanTest(unittest.TestCase):
     def test_departed_one_off_namesakes_and_incoming_substitute_keep_separate_ranges(self):
         self._check_departed_one_off_namesakes(ranged=True)
 
+    def _check_saved_assignment_owner(self, kind):
+        from bot import schedule_editor
+        from bot.assignment_fields import resolve_assignment_fields
+        from bot.services import task_day_key
+
+        reg = self.registry
+        day, task, duty = "2027-01-03", "звук", "Дежурный"
+        other = duty if kind == "required" else "сборка"
+        assigned = {task: ["Анна", "Борис", "Алексей"]}
+        if kind == "one_off":
+            reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+        elif kind == "mixed":
+            reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=[task])
+            assigned[other] = ["Анна"]
+        else:
+            reg.add_service_task(1001, "sound", duty)
+            anchors = [task, "сборка"] if kind == "overlap" else ["сборка"]
+            reg.set_task_dependency(1001, "sound", duty, anchors, mode="required")
+            reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=[task, other])
+            reg.bind_service_member(1001, "sound", "Алексей", 501, tasks=[task, duty])
+            assigned.update({"сборка": ["Глеб"], duty: ["Алексей"], other: ["Анна"]})
+        tasks = reg.plan_tasks("sound")
+        if kind != "overlap":
+            next(role for role in tasks if role["name"] == task).update(window=[0, 1], default_day=0)
+        days = {day: {task_day_key("Анна", other): 0}} if kind != "one_off" else {}
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=tasks,
+            slots={day: assigned}, days=days, last_served={},
+        )
+
+        def load():
+            return schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+
+        draft = load()
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(bool(plan["approved_one_off"]), kind in {"one_off", "mixed"})
+        if kind in {"overlap", "required"}:
+            self.assertEqual([item["kind"] for item in plan["approved_exceptions"]], [kind])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", task, "Анна", 5007, "")
+        self.assertEqual(load()["approved"][day][task][0], "Анна · 5005")
+        if kind == "mixed":
+            # An older post stored only the one-off, not the regular assignment.
+            legacy = {"slots": plan["approved"], "approved_one_off": plan["approved_one_off"]}
+            repost = {**plan, "telegram_approved_at": plan["approved_at"], "baseline": {"last_telegram": legacy}}
+            snapshot = schedule_plan.telegram_schedule_snapshot(repost, self.people())
+            self.assertCountEqual(
+                [(item["task"], item["telegram_id"]) for item in snapshot["approved_one_off"]],
+                [(task, 5005), (other, 5005)],
+            )
+        # A guest prevents direct transfer and forces the editor to replay
+        # replacements for the whole task, including unchanged assignments.
+        self.assertTrue(reg.set_replacement("sound", day, task, "Борис", "Гость", 6001, "", "admin", 1001))
+        moment = date.fromisoformat(day)
+        for departed in (False, True):
+            if departed:
+                roles = [task, other] if kind != "one_off" else [task]
+                reg.bind_service_member(1001, "sound", "Анна", 5007, tasks=roles)
+            with self.subTest(departed=departed):
+                web = load()
+                self.assertTrue(any("Гость" in error for error in web["errors"]))
+                key, guest, colleague = web["approved"][day][task]
+                self.assertEqual((guest, colleague), ("Гость", "Алексей"))
+                if departed:
+                    self.assertNotEqual(key, "Анна")
+                    card = next(person for person in web["people"] if person["key"] == key)
+                    self.assertEqual((card["name"], card["in_roster"]), ("Анна", False))
+                else:
+                    self.assertEqual(key, "Анна · 5005")
+                if kind != "one_off":
+                    self.assertEqual(web["approved"][day][other], [key])
+                    self.assertEqual(web["approved_days"][day][other], "03.01")
+                self.assertEqual(web["approved_days"][day][task], "03.01" if kind == "overlap" else "03.01–04.01")
+                event, = schedule_plan.plan_events(plan, self.people(), keyed=True)
+                self.assertEqual(next(item.name for item in event.assignments if item.task == task), key)
+                preview = schedule_plan.approved_publication_preview(reg, self.service(), plan)
+                overview = schedule_plan.month_overview(reg, 1001, "sound", moment)
+                week = resolve_assignment_fields(reg, "sound", moment, "{week_task_assignments}", moment).week
+                count = 1 if kind == "one_off" else 2
+                for text in (preview, overview, week):
+                    self.assertEqual(plain_text(text).count("Анна"), count)
+                    self.assertEqual(text.count("LINK:5005:"), 0 if departed else count)
+                    self.assertNotIn("LINK:5007:", text)
+                    self.assertNotRegex(plain_text(text), "former:|5005|5007")
+        current = reg.get_schedule_plan("sound", "2027-01")
+        for field in ("approved", "approved_days", "approved_slot_days", "approved_fixed_days",
+                      "approved_exceptions", "approved_one_off"):
+            self.assertEqual(current[field], plan[field])
+
+    def test_overlap_exception_keeps_both_assigned_roles_when_a_namesake_joins(self):
+        self._check_saved_assignment_owner("overlap")
+
+    def test_required_exception_keeps_owner_during_failed_transfer_and_window_replay(self):
+        self._check_saved_assignment_owner("required")
+
+    def test_one_off_keeps_owner_during_failed_transfer_and_window_replay(self):
+        self._check_saved_assignment_owner("one_off")
+
+    def test_one_off_keeps_regular_role_on_same_day_during_failed_transfer(self):
+        self._check_saved_assignment_owner("mixed")
+
     def _check_replacement_chain_through_old_roster_key(self, *, ranged, fixed=False):
         from bot import schedule_editor
         from bot.assignment_fields import resolve_assignment_fields

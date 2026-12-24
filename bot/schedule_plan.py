@@ -1572,9 +1572,38 @@ def update_notice(service: dict, plan: dict, people: list[dict],
     )
 
 
+def _approved_identities(plan, people):
+    """Saved owners for rendering and replacement replay, never additional task permissions."""
+    items = list(plan.get("approved_one_off", ()))
+    if not plan.get("approved") or not (items or plan.get("approved_exceptions")):
+        return items
+    known = {(item["sunday"], item["task"], item["key"]) for item in items}
+    owners = {(item["sunday"], item["key"]): (item["name"], item["telegram_id"])
+              for item in items if item["telegram_id"]}
+    names = {person.get("telegram_id"): person["name"] for person in people or ()}
+    for issue in plan.get("approved_exceptions", ()):
+        day, key, account = issue["day"], issue["person"], issue["telegram_id"]
+        if not account:
+            continue
+        name = key if names.get(account) == key else key.removesuffix(f" · {account}")
+        owners.setdefault((day, key), (name, account))
+    # As in _former_roster_keys, an account identifies all its slots on
+    # the approved day. An overlap is recorded against a duty it never held.
+    for (day, key), (name, account) in owners.items():
+        for task, keys in plan["approved"].get(day, {}).items():
+            if key not in keys or (day, task, key) in known:
+                continue
+            offset = (plan.get("approved_slot_days") or {}).get(day, {}).get(task, {}).get(key, 0)
+            items.append({
+                "sunday": day, "task": task, "key": key, "name": name, "telegram_id": account,
+                "date": (date.fromisoformat(day) + timedelta(days=offset)).isoformat(),
+            })
+    return items
+
+
 def _telegram_identities(plan, people):
     """Keep the original account for a retained assignment after qualification."""
-    current = list(plan.get("approved_one_off", ()))
+    current = _approved_identities(plan, people)
     baseline = plan.get("baseline") or {}
     previous = baseline.get("last_telegram") or baseline
     if not previous.get("approved_one_off"):
@@ -1583,11 +1612,15 @@ def _telegram_identities(plan, people):
             and previous["slots"] == plan["approved"]):
         # A repost of the same approval cannot assign a departed member's
         # place to the new owner of the plain roster key.
-        return previous["approved_one_off"]
+        # Legacy Telegram snapshots did not include qualified exceptions.
+        recorded = {(item["sunday"], item["task"], item["key"]) for item in previous["approved_one_off"]}
+        return previous["approved_one_off"] + [
+            item for item in current if (item["sunday"], item["task"], item["key"]) not in recorded
+        ]
     if not people:
         return current
     owners = {person["key"]: person.get("telegram_id") for person in people}
-    old_people = _one_off_people(previous, people)
+    old_people = approved_assignment_people(previous, people)
     saved = {(item["sunday"], item["task"], item["key"]) for item in current}
     for item in previous["approved_one_off"]:
         day, task, old = item["sunday"], item["task"], item["key"]
@@ -1866,14 +1899,15 @@ def assignment_name(key: str) -> str:
     return key.partition(_FORMER_SUFFIX)[0]
 
 
-def _one_off_people(plan, people):
+def approved_assignment_people(plan, people):
     """Resolve each approved exception without inheriting a namesake's account."""
-    if not plan.get("approved_one_off"):
+    identities = _approved_identities(plan, people)
+    if not identities:
         return {}
     by_id = {person["telegram_id"]: person for person in people if person.get("telegram_id")}
     by_key = {person["key"]: person for person in people}
     resolved = {}
-    for item in plan["approved_one_off"]:
+    for item in identities:
         key, name, account = item["key"], item["name"], item["telegram_id"]
         person = by_id.get(account) if account else by_key.get(key)
         if not person or person["name"] != name or not person["in_roster"]:
@@ -1917,9 +1951,9 @@ def _publication_view(plan, people, previous):
     if not identities and not previous.get("approved_one_off"):
         return people, previous
     by_key = {person["key"]: person for person in people}
-    for (_, _, key), person in _one_off_people({"approved_one_off": identities}, people).items():
+    for (_, _, key), person in approved_assignment_people({"approved_one_off": identities}, people).items():
         by_key[key] = {**person, "key": key}
-    old_people = _one_off_people(previous, people)
+    old_people = approved_assignment_people(previous, people)
     if not old_people:
         return list(by_key.values()), previous
     # Prefer the key in the current approval. A live roster key can change
@@ -1970,7 +2004,7 @@ def plan_events(plan: dict, people: list[dict], *, keyed: bool = False) -> list[
     }
     names = _names(people)
     by_key = {person["key"]: person for person in people}
-    one_off = _one_off_people(plan, people)
+    one_off = approved_assignment_people(plan, people)
     former_keys = {} if keyed else ServiceRegistry._former_roster_keys(people, plan["approved"])
     events: dict[date, list[ServiceAssignment]] = {}
     for day in sorted(plan["approved"]):
@@ -2091,9 +2125,10 @@ def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[
     saved_people = _saved_roster_people(people, plan["approved"])
     source_names = _names(people)
     source_names.update((key, person["name"]) for key, person in saved_people.items())
-    source_names.update(_names(plan.get("approved_one_off", ())))
+    identities = _approved_identities(plan, people)
+    source_names.update(_names(identities))
     copied = {}
-    for item in plan.get("approved_one_off", ()):
+    for item in identities:
         key = _unlinked_one_off(item)
         if key in plan["slots"].get(item["sunday"], {}).get(item["task"], ()):
             copied.setdefault((item["sunday"], item["task"]), {})[item["key"]] = key
@@ -2298,7 +2333,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
         plan = {
             **plan, "approved": plan["slots"],
             "approved_tasks": plan["tasks"], "approved_days": plan["days"],
-            "approved_slot_days": approved_slot_days(plan, people), "approved_one_off": [],
+            "approved_slot_days": approved_slot_days(plan, people), "approved_one_off": [], "approved_exceptions": [],
         }
     # Frozen offsets still use the original keys. Only after plan_events
     # computes each date can we merge aliases before the first replacement.
@@ -2308,17 +2343,18 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
         key = assignment.name
         return saved_people.get(key, {}).get("key", key)
 
+    identities = _approved_identities(plan, people)
     if keyed and replacement_people is not None:
         # Keep the disambiguation key internal. Public templates show only the name.
-        for item in plan.get("approved_one_off", ()):
+        for item in identities:
             key = _unlinked_one_off(item)
             replacement_people.setdefault(key, {
                 "key": key, "name": item["name"], "telegram_id": None, "tasks": [],
             })
-    if replacement_sources is not None and plan.get("approved_one_off"):
+    if replacement_sources is not None and identities:
         # A fixed or flexible subset may still use the old disambiguated key.
         # Replacement chains are stored under the original full name.
-        saved = {(item["task"], item["key"]): item["name"] for item in plan["approved_one_off"]
+        saved = {(item["task"], item["key"]): item["name"] for item in identities
                  if item["sunday"] == source_sunday}
         replacement_sources = {
             task: [saved.get((task, key), key) for key in keys]
@@ -2470,7 +2506,7 @@ def range_assignment_roles(
     fixed_names_by_day: dict[date, set[str]] = {}
     people = registry.readiness_people(service_id)
     names_by_key = _names(people)
-    names_by_key.update((item["key"], item["name"]) for item in (plan or {}).get("approved_one_off", ()))
+    names_by_key.update(_names(_approved_identities(plan or {}, people)))
     for key, offset in fixed.items():
         if type(offset) is int:
             fixed_names_by_day.setdefault(
@@ -2552,7 +2588,7 @@ def _range_overview_entries(
     if not draft and not fixed and source_plan["days"]:
         fixed = approved_fixed_days(source_plan, [])
     source_people_by_key = {person["key"]: person for person in people}
-    one_off = {} if draft else _one_off_people(plan, people)
+    one_off = {} if draft else approved_assignment_people(plan, people)
     for sunday in plan["dates"]:
         source_day = date.fromisoformat(sunday)
         start, end = (
