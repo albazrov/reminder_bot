@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,10 +10,11 @@ from bot import config
 
 class SchedulePngFontTest(unittest.TestCase):
     def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.root = Path(directory)
-        self.enterContext(patch.object(config, "PROJECT_DIR", self.root))
-        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(config, "PROJECT_DIR", self.root))
+        stack.enter_context(patch.dict(os.environ, {}, clear=True))
 
     def test_only_known_families_are_accepted(self):
         self.assertEqual(config.schedule_png_font(), "Arimo")

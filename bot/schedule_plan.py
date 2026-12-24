@@ -2321,6 +2321,15 @@ def _apply_assignment_replacements(
     return current
 
 
+def _draft_as_approved(plan, people, *, identities=()):
+    return {
+        **plan, "approved": plan["slots"],
+        "approved_tasks": plan["tasks"], "approved_days": plan["days"],
+        "approved_slot_days": approved_slot_days(plan, people),
+        "approved_one_off": identities, "approved_exceptions": [],
+    }
+
+
 def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
                                 draft: bool = False, keyed: bool = False,
                                 source_sunday: str | None = None,
@@ -2330,11 +2339,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
                                 connection=None, with_replacements: bool = True,
                                 ) -> dict[date, dict[str, list[str]]]:
     if draft:
-        plan = {
-            **plan, "approved": plan["slots"],
-            "approved_tasks": plan["tasks"], "approved_days": plan["days"],
-            "approved_slot_days": approved_slot_days(plan, people), "approved_one_off": [], "approved_exceptions": [],
-        }
+        plan = _draft_as_approved(plan, people)
     # Frozen offsets still use the original keys. Only after plan_events
     # computes each date can we merge aliases before the first replacement.
     saved_people = _saved_roster_people(people, plan["approved"]) if keyed else {}
@@ -2491,6 +2496,34 @@ def approved_range_week(registry, service_id: str, sunday: date) -> tuple | None
         registry, plan, people, source_sunday=sunday.isoformat(),
     )
     return (*window, assignments)
+
+
+def range_role_accounts(registry, service_id, sunday, task):
+    """Keep account identities by source week and period, even when two windows overlap."""
+    day = sunday.isoformat()
+    plan = registry.get_schedule_plan(service_id, day[:7])
+    if not plan or task not in (plan.get("approved") or {}).get(day, {}):
+        raise ValueError("Утверждённый диапазон изменился.")
+    people = registry.readiness_people(service_id)
+    by_key = {person["key"]: person for person in people}
+    fixed = plan["approved_fixed_days"].get(day, {}).get(task, {})
+    result = {}
+    for is_fixed in (True, False):
+        keys = [key for key in plan["approved"][day][task] if (key in fixed) == is_fixed]
+        if not keys:
+            continue
+        sources = [by_key.get(key, {}).get("name", assignment_name(key)) for key in keys]
+        substitutes = {}
+        assignments = _effective_plan_assignments(
+            registry, {**plan, "approved": {day: {task: keys}}}, people, keyed=True,
+            source_sunday=day, replacement_sources={task: sources}, replacement_people=substitutes,
+        )
+        for moment, tasks in assignments.items():
+            for key in tasks.get(task, ()):
+                person = substitutes.get(key) or by_key.get(key, {})
+                name = person.get("name") or assignment_name(key)
+                result.setdefault((moment, is_fixed, name), []).append(person.get("telegram_id"))
+    return result
 
 
 def range_assignment_roles(
@@ -3534,8 +3567,8 @@ def max_publication_title(service: dict, month: str, update: bool) -> str:
     return f"📅 {service['name'].upper()} · График на {month_title(year, number)} {status}"
 
 
-def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
-                              draft: bool = False, connection=None, with_replacements: bool = True) -> dict:
+def _keyed_schedule_assignments(registry, plan: dict, people: list[dict], *,
+                                draft: bool = False, connection=None, with_replacements: bool = True) -> tuple:
     # Resolve exceptions and substitutions by identity first. Reducing the
     # list to names any earlier merges two different people called the same.
     substitutes = {}
@@ -3551,6 +3584,51 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
             for task, keys in tasks.items():
                 target = merged.setdefault(task, [])
                 target.extend(key for key in keys if key not in target)
+    return result, substitutes
+
+
+def approval_assignment_changes(registry, current, draft, people):
+    """Compare account identities on their actual dates, then label namesakes for the admin."""
+    service_id = current["service_id"]
+    display_names = registry.service_display_names(service_id)
+    roster = {person["key"]: person for person in people}
+    # Keep roster order even when the change runs in the opposite direction.
+    labels = {person.get("telegram_id") or person["key"]: display_name(person) for person in people}
+
+    def assignments(plan, *, with_replacements):
+        result, substitutes = _keyed_schedule_assignments(registry, plan, people, with_replacements=with_replacements)
+        for tasks in result.values():
+            for keys in tasks.values():
+                for index, key in enumerate(keys):
+                    person = substitutes.get(key) or roster.get(key, {})
+                    name = person.get("name") or assignment_name(key)
+                    identity = person.get("telegram_id") or key
+                    labels[identity] = display_names.get(name) or name
+                    keys[index] = identity
+        return result
+
+    previous = assignments(current, with_replacements=True)
+    # A Telegram edit can retain a plain key after a namesake joins. The
+    # editor has already rebased its keys and an Excel import is independent.
+    retained = [
+        item for item in _approved_identities(draft, people)
+        if item["key"] in draft["slots"].get(item["sunday"], {}).get(item["task"], ())
+    ] if not draft.get("editor_draft") else []
+    proposed = assignments(_draft_as_approved(draft, people, identities=retained), with_replacements=False)
+    counts = Counter(labels.values())
+    numbered = Counter()
+    for identity, label in labels.items():
+        if counts[label] > 1:
+            numbered[label] += 1
+            labels[identity] = f"{label} ({numbered[label]})"
+    return plan_changes(previous, proposed, {}, show=labels.__getitem__, service_id=service_id)
+
+
+def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
+                              draft: bool = False, connection=None, with_replacements: bool = True) -> dict:
+    result, substitutes = _keyed_schedule_assignments(
+        registry, plan, people, draft=draft, connection=connection, with_replacements=with_replacements,
+    )
     names = _names(people)
     names.update((key, person["name"]) for key, person in substitutes.items())
     for tasks in result.values():

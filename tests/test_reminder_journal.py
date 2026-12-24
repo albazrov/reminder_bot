@@ -205,6 +205,78 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(journal._receipt_file(self.registry))) as spool:
             self.assertFalse(spool.execute("SELECT 1 FROM receipts").fetchone())
 
+    async def test_deferred_edit_survives_acceptance_from_memory_and_repeated_replay(self):
+        delivery, sent = await self._lock_after_enqueue(ttl=1)
+        edited = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        journal.update_deferred_send(self.registry, (-99999, 128), "<b>Updated</b>", edited)
+        with patch.object(journal, "_restore_send", side_effect=sqlite3.OperationalError("locked")):
+            journal.reconcile_telegram(self.registry)
+        self.assertEqual(message_body(self.path, delivery)["body"], "Example")
+        # A crash after the journal commit but before the spool commit must be harmless.
+        with closing(sqlite3.connect(journal._receipt_file(self.registry))) as spool, spool:
+            spool.execute("CREATE TRIGGER keep BEFORE DELETE ON receipts BEGIN SELECT RAISE(IGNORE); END")
+            journal.reconcile_telegram(self.registry)
+            spool.execute("DROP TRIGGER keep")
+        journal.reconcile_telegram(self.registry)
+        receipt = message_body(self.path, delivery)
+        self.assertEqual(receipt["body"], "Updated")
+        self.assertEqual(receipt["body_until"], journal.stamp(datetime.fromisoformat(sent) + timedelta(days=7)))
+        row, = self.rows()
+        self.assertEqual([e["at"] for e in row["events"] if e["status"] == "edited"], [journal.stamp(edited)])
+
+    async def test_deferred_receipt_limits_preview_without_replay(self):
+        delivery, sent = await self._lock_after_enqueue()
+        deadline = datetime.fromisoformat(sent) + timedelta(days=7)
+        with self.registry._connection(notify=False) as db:
+            unsent = journal.enqueue(db, "sound", 1, None, "telegram", "manual", None, key="preview")
+            journal.set_body(db, unsent, "Preview")
+        with patch("bot.report_server.datetime", wraps=datetime) as clock:
+            clock.now.return_value = deadline - timedelta(seconds=1)
+            before = message_body(self.path, delivery)
+            self.assertEqual((before["sent_at"], before["body_until"], before["body"]),
+                             (sent, journal.stamp(deadline), "Example"))
+            clock.now.return_value = deadline
+            self.assertEqual(message_body(self.path, unsent)["body"], "Preview")
+            after = message_body(self.path, delivery)
+            self.assertTrue(after["expired"])
+            self.assertIsNone(after["body"])
+        with self.registry._connection(notify=False) as db:
+            self.assertEqual(tuple(db.execute("SELECT status,body FROM reminder_journal WHERE id=?",
+                                              (delivery,)).fetchone()), ("queued", "Example"))
+
+    async def test_expired_deferred_edit_never_restores_body_after_failed_replay(self):
+        delivery, sent = await self._lock_after_enqueue()
+        deadline = datetime.fromisoformat(sent) + timedelta(days=7)
+        journal.update_deferred_send(self.registry, (-99999, 128), "Updated", deadline - timedelta(days=6))
+        self.registry = ServiceRegistry(self.path)  # Restart without the in-memory receipt.
+        with patch.object(journal, "_restore_send", side_effect=sqlite3.OperationalError("locked")):
+            journal.prune_bodies(self.registry, deadline)
+        with self.registry._connection(notify=False) as db:
+            self.assertIsNone(db.execute("SELECT body FROM reminder_journal WHERE id=?", (delivery,)).fetchone()[0])
+        journal.reconcile_telegram(self.registry)
+        row, = self.rows()
+        self.assertEqual([e["status"] for e in row["events"]], ["edited", "sent", "queued"])
+        self.assertIsNone(message_body(self.path, delivery)["body"])
+
+    async def test_deferred_receipt_cannot_overwrite_a_newer_confirmed_edit(self):
+        delivery, sent = await self._lock_after_enqueue()
+        first = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        journal.update_deferred_send(self.registry, (-99999, 128), "Earlier", first)
+        journal.flush_telegram_receipts(self.registry)
+        with self.registry._connection(notify=False) as db:
+            journal.edited_telegram(db, (-99999, 128), "Latest", first + timedelta(seconds=1))
+        journal.reconcile_telegram(self.registry)
+        self.assertEqual(message_body(self.path, delivery)["body"], "Latest")
+        row, = self.rows()
+        self.assertEqual([e["at"] for e in row["events"] if e["status"] == "edited"],
+                         [journal.stamp(first + timedelta(seconds=1)), journal.stamp(first)])
+
+    async def test_report_refuses_an_unsafe_deferred_receipt(self):
+        delivery, _ = await self._lock_after_enqueue()
+        journal._receipt_file(self.registry).chmod(0o644)
+        with self.assertRaises(PermissionError):
+            message_body(self.path, delivery)
+
     async def test_deferred_send_preserves_independent_expiry_history(self):
         send = AsyncMock(return_value=SimpleNamespace(message_id=127))
         tracked = journal.telegram_sender(self.registry, send, "sound", 1, "2026-12-27", "manual",
