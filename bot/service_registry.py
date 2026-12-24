@@ -2710,27 +2710,45 @@ class ServiceRegistry:
                         {"task": task, "anchors": anchors, "mode": mode,
                          "replace_duty": replace_duty})
 
-    def _approved_task_exceptions(self, service_id, month, people, *, connection, effective=False):
+    @staticmethod
+    def _former_roster_keys(people, slots):
+        """A disambiguated key may outlive a namesake. Never guess by name alone."""
+        current = {value for person in people for value in (person["key"], person["name"])}
+        aliases = {}
+        for person in people:
+            if person.get("in_roster") and person.get("telegram_id") and person["name"] == person["key"]:
+                old = f"{person['name']} · {person['telegram_id']}"
+                if old not in current:
+                    aliases[old] = person["key"]
+        return {
+            (day, task, key): aliases[key]
+            for day, assigned in slots.items() for task, keys in assigned.items()
+            for key in keys if key in aliases
+        }
+
+    def _approved_dependency_context(self, service_id, month, people, *, connection, effective=False):
         """Only the account that held the approved assignment can keep its exception."""
         with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
             row = db.execute(
-                "SELECT approved_exceptions_json FROM schedule_plans WHERE service_id=? AND month=? "
+                "SELECT approved_exceptions_json, approved_json FROM schedule_plans WHERE service_id=? AND month=? "
                 "AND approved_json IS NOT NULL", (service_id, month),
             ).fetchone()
-        if not row or not row[0]:
-            return []
+        if not row:
+            return [], {}
+        aliases = {} if effective else self._former_roster_keys(people, json.loads(row["approved_json"]))
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
-        keys = {account: key for key, account in accounts.items() if account}
+        by_id = {p["telegram_id"]: p for p in people if p["in_roster"] and p["telegram_id"]}
         approved = []
-        for issue in json.loads(row[0]):
+        for issue in json.loads(row["approved_exceptions_json"] or "[]"):
             account = issue.pop("telegram_id")
-            if effective and account in keys:
+            owner = by_id.get(account)
+            if owner and (effective or issue["person"] in (owner["name"], f"{owner['name']} · {account}")):
                 # Effective assignments use today's roster keys, including
                 # disambiguation added after the original approval.
-                issue["person"] = keys[account]
+                issue["person"] = owner["key"]
             if issue["person"] in accounts and accounts[issue["person"]] == account:
                 approved.append(issue)
-        return approved
+        return approved, aliases
 
     def task_assignment_warnings(
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
@@ -2751,8 +2769,16 @@ class ServiceRegistry:
             if change["kind"] == "assignment":
                 skills.setdefault(change["key"], set()).add(change["task"])
         approved = []
+        check_slots = slots
         if month and reuse_approved and not editor_override:
-            approved = self._approved_task_exceptions(service_id, month, people, connection=connection)
+            approved, aliases = self._approved_dependency_context(service_id, month, people, connection=connection)
+            if aliases:
+                # Keep the original keys for the day overrides and frozen offsets below.
+                check_slots = {
+                    day: {task: [aliases.get((day, task, key), key) for key in keys]
+                          for task, keys in assigned.items()}
+                    for day, assigned in slots.items()
+                }
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
 
         def accept_exception(issue):
@@ -2767,7 +2793,7 @@ class ServiceRegistry:
             return True
 
         errors, warnings = assignment_issues(
-            tasks, slots, skills, complete=complete, editor_override=editor_override,
+            tasks, check_slots, skills, complete=complete, editor_override=editor_override,
             accept_exception=accept_exception,
         )
         if complete and month:
@@ -2845,12 +2871,19 @@ class ServiceRegistry:
             aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed else {}
         for row in rows:
             plan = self._schedule_plan(row)
+            # Compute actual dates with the frozen keys, then normalize approved
+            # slots before replay. A guest's display name must never be rekeyed.
+            former = {
+                (task, key): current
+                for (_, task, key), current in self._former_roster_keys(people, plan["approved"]).items()
+            } if keyed else {}
             for event in plan_events(plan, people, keyed=keyed):
                 if event.event_date == target:
                     for assignment in event.assignments:
                         names = result.setdefault(assignment.task, [])
-                        if assignment.name not in names:
-                            names.append(assignment.name)
+                        name = former.get((assignment.task, assignment.name), assignment.name)
+                        if name not in names:
+                            names.append(name)
         effective = _apply_assignment_replacements(
             result, replacements, people, keyed=keyed,
             replacement_people=replacement_people, replacement_day=target,
@@ -2929,7 +2962,7 @@ class ServiceRegistry:
         rules = dependent_tasks(tasks)
         if not rules:
             return []
-        approved = self._approved_task_exceptions(
+        approved, _ = self._approved_dependency_context(
             service_id, day[:7], people, connection=connection, effective=True,
         )
         retained = []

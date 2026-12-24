@@ -4139,6 +4139,114 @@ class SchedulePlanTest(unittest.TestCase):
     def test_month_overview_distinguishes_one_off_and_regular_namesakes(self):
         self._check_namesake_overview(one_off=True)
 
+    def test_reminders_and_max_resolve_old_roster_key_after_computing_approved_date(self):
+        reg = self.registry
+        reg.sync_service_rosters({"sound": [RosterMember("Анна", ("звук",))]})
+        reg.bind_service_member(1001, "sound", "Анна", 5005)
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        day, key = "2027-01-03", "Анна · 5005"
+        slots = {day: {"звук": [key]}}
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        plan = reg.approve_schedule_plan(
+            1001, "sound", "2027-01", slots, chat_id=None, message_id=None,
+            approved_slot_days={day: {"звук": {key: -1}}},
+        )
+        reg.set_responsible_contact(1001, "sound", "звук", "Аня", 5007)
+        people = self.people()
+        for keyed, expected in ((True, key), (False, "Анна")):
+            events = schedule_plan.plan_events(plan, people, keyed=keyed)
+            self.assertEqual([(e.event_date, a.name) for e in events for a in e.assignments],
+                             [(date(2027, 1, 2), expected)])
+        self.assertEqual(schedule_plan._max_schedule_assignments(reg, plan, people)["2027-01-02"]["звук"],
+                         ["Анна"])
+        self.assertEqual(reg.get_schedule_plan("sound", "2027-01")["approved"], slots)
+
+    def test_excel_overview_links_same_roster_member_as_publication_without_granting_a_task(self):
+        reg = self.registry
+        loaded = schedule_plan.excel_plan(
+            reg, "sound", 2027, 1, [event(date(2027, 1, 3), ("сборка", "Борис"))],
+        )
+        plan = reg.import_excel_plan(
+            1001, "sound", "2027-01", dates=loaded["dates"], tasks=loaded["tasks"],
+            slots=loaded["slots"], days=loaded["days"],
+        )
+        contacts = reg.list_responsible_contacts(1001, "sound")
+        self.assertNotIn(("сборка", "Борис"), {(row["task"], row["name"]) for row in contacts})
+        overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1))
+        preview = schedule_plan.approved_publication_preview(reg, self.service(), plan)
+        for text in (overview, preview):
+            self.assertEqual(text.count("LINK:502:"), 1)
+            self.assertIn("Борис", plain_text(text))
+        self.assertEqual(reg.list_responsible_contacts(1001, "sound"), contacts)
+        self.assertEqual(next(p["tasks"] for p in self.people() if p["telegram_id"] == 502), ["звук"])
+
+    def _check_external_replacement_chain(self, *, ranged):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+        day = "2027-01-03"
+        slots = {day: {"звук": ["Анна", "Борис"], "сборка": ["Дмитрий"]}}
+        tasks = schedule_plan.plan_tasks(reg, "sound")
+        if ranged:
+            reg.set_service_task_enabled(1001, "sound", "сборка", False)
+            slots[day].pop("сборка")
+            tasks = [{"name": "звук", "needed": 1, "max": 2, "window": [0, 1], "default_day": 0}]
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=tasks,
+            slots=slots, last_served={},
+        )
+        load = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+            "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+        })
+        reg.remove_service_member(1001, "sound", "Анна")
+        for old, new, account in (("Борис", "Анна", 5007), ("Анна", "Алексей", 501), ("Алексей", "Глеб", 503)):
+            self.assertTrue(reg.set_replacement("sound", day, "звук", old, new, account, "", "admin", 1001))
+        for active in ((), (5005,), (5005, 5007)):
+            if active == (5005,):
+                reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+            elif active:
+                with reg._connection() as db:
+                    reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+            with self.subTest(active=active):
+                plan = reg.get_schedule_plan("sound", "2027-01")
+                preview = schedule_plan.approved_publication_preview(reg, self.service(), plan)
+                overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1), include_load=True)
+                self.assertEqual(overview.count("с одинаковым именем"), 1)
+                self.assertEqual(plain_text(overview).count("• Анна"), 2)
+                self.assertEqual(overview.count("LINK:5005:"), preview.count("LINK:5005:"))
+                for account in (5005, 5007, 501, 502, 503):
+                    self.assertEqual(overview.count(f"LINK:{account}:"), int(account in active))
+                self.assertNotRegex(plain_text(overview), r"500[57]|guest:|replacement:")
+                self.assertEqual(overview.count("1 — Анна"), 2)
+
+    def test_month_overview_checks_namesakes_after_each_external_replacement(self):
+        self._check_external_replacement_chain(ranged=False)
+
+    def test_range_overview_checks_namesakes_after_each_external_replacement(self):
+        self._check_external_replacement_chain(ranged=True)
+
+    def test_month_overview_replacement_into_same_account_keeps_chain_unambiguous(self):
+        reg = self.registry
+        day = "2027-01-03"
+        slots = {day: {"звук": ["Алексей", "Борис"], "сборка": ["Дмитрий"]}}
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        reg.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        reg.set_replacement("sound", day, "звук", "Борис", "Алексей", 501, "", "admin", 1001)
+        reg.set_replacement("sound", day, "звук", "Алексей", "Глеб", 503, "", "admin", 1001)
+        overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1))
+        self.assertNotIn("с одинаковым именем", overview)
+        self.assertNotIn("LINK:501:", overview)
+        self.assertEqual(overview.count("LINK:503:"), 1)
+
     def test_one_off_assignee_overrides_namesake_only_on_the_approved_date(self):
         from bot import schedule_editor
         from bot.admin_report import report_text
