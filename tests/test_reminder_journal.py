@@ -224,6 +224,63 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         row, = self.rows()
         self.assertEqual([e["at"] for e in row["events"] if e["status"] == "edited"], [journal.stamp(edited)])
 
+    async def test_spool_replay_preserves_new_body_while_history_is_pending(self):
+        from bot.reminder_edits import _reconcile_journal_edits, _save_edit_without_queue
+
+        delivery, sent = await self._lock_after_enqueue()
+        earlier = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        later = earlier + timedelta(seconds=1)
+        key = (-99999, 128)
+        journal.update_deferred_send(self.registry, key, "Earlier", earlier)
+        journal.flush_telegram_receipts(self.registry)
+        with self.registry._connection(notify=False) as db:
+            _save_edit_without_queue(db, key, "Later", later)
+            db.execute("""CREATE TRIGGER delay_history BEFORE INSERT ON reminder_journal_events
+                          WHEN NEW.status='edited' BEGIN SELECT RAISE(ABORT, 'busy'); END""")
+        _reconcile_journal_edits(self.registry, MagicMock())
+        with self.registry._connection(notify=False) as db:
+            db.execute("DROP TRIGGER delay_history")
+            self.assertEqual(tuple(db.execute(
+                "SELECT body,edit_event_due FROM reminder_journal WHERE id=?", (delivery,)
+            ).fetchone()), ("Later", journal.stamp(later)))
+        journal.reconcile_telegram(self.registry)
+        _reconcile_journal_edits(self.registry, MagicMock())
+        self.assertEqual(message_body(self.path, delivery)["body"], "Later")
+        row, = self.rows()
+        self.assertCountEqual([e["at"] for e in row["events"] if e["status"] == "edited"],
+                              [journal.stamp(earlier), journal.stamp(later)])
+
+    async def _recover_overlapping_edits(self, *, fallback, same_edit=False, same_second=False):
+        from bot.reminder_edits import _queue_journal_edit, _reconcile_journal_edits, _save_edit_without_queue
+
+        delivery, sent = await self._lock_after_enqueue()
+        first = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        last = first if same_edit or same_second else first + timedelta(seconds=1)
+        key = (-99999, 128)
+        journal.flush_telegram_receipts(self.registry)
+        with self.registry._connection(notify=False) as db:
+            save = _save_edit_without_queue if fallback else _queue_journal_edit
+            save(db, key, "Final" if same_edit else "Previous", first)
+        journal.update_deferred_send(self.registry, key, "Final", last)
+        journal.reconcile_telegram(self.registry)
+        _reconcile_journal_edits(self.registry, MagicMock())
+        self.assertEqual(message_body(self.path, delivery)["body"], "Previous" if same_second else "Final")
+        row, = self.rows()
+        self.assertCountEqual([e["at"] for e in row["events"] if e["status"] == "edited"],
+                              [journal.stamp(first)] if same_edit else [journal.stamp(first), journal.stamp(last)])
+
+    async def test_different_edits_in_same_second_keep_both_events_and_primary_text(self):
+        await self._recover_overlapping_edits(fallback=True, same_second=True)
+
+    async def test_new_spool_edit_survives_older_queued_edit(self):
+        await self._recover_overlapping_edits(fallback=False)
+
+    async def test_new_spool_edit_survives_older_fallback(self):
+        await self._recover_overlapping_edits(fallback=True)
+
+    async def test_identical_spool_and_fallback_edit_logged_once(self):
+        await self._recover_overlapping_edits(fallback=True, same_edit=True)
+
     async def test_deferred_receipt_limits_preview_without_replay(self):
         delivery, sent = await self._lock_after_enqueue()
         deadline = datetime.fromisoformat(sent) + timedelta(days=7)

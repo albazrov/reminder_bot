@@ -316,6 +316,14 @@ def _replay_sends(registry, logger, now=None):
     return deferred
 
 
+def record_edit_once(db, delivery, at):
+    return db.execute("""INSERT INTO reminder_journal_events(delivery_id,at,status)
+        SELECT ?,?,'edited' WHERE NOT EXISTS (
+            SELECT 1 FROM reminder_journal_events
+            WHERE delivery_id=? AND status='edited' AND at=?)""",
+        (delivery, at, delivery, at)).rowcount
+
+
 def _restore_send(db, row):
     existing = db.execute("SELECT id,sent_at,reason FROM reminder_journal WHERE delivery_key=?",
                           (row["key"],)).fetchone()
@@ -325,16 +333,21 @@ def _restore_send(db, row):
         if not row["edited"]:
             return
         edit = (existing["id"], row["edited"])
-        added = db.execute("""INSERT INTO reminder_journal_events(delivery_id,at,status)
-            SELECT ?,?,'edited' WHERE NOT EXISTS (
-                SELECT 1 FROM reminder_journal_events
-                WHERE delivery_id=? AND status='edited' AND at=?)""", (*edit, *edit))
-        if added.rowcount and row["body"] is not None:
+        # A fallback can own the very same edit. Let it finish its event
+        # atomically with clearing edit_event_due. Distinct texts in the
+        # same second still represent two edits.
+        if db.execute("""SELECT 1 FROM reminder_journal WHERE id=? AND edit_event_due=?
+                         AND COALESCE(edit_body_due,body)=?""", (*edit, row["body"])).fetchone():
+            return
+        if record_edit_once(db, *edit) and row["body"] is not None:
+            # The fallback commits the new body before it can record its event.
+            # For equal second-resolution stamps prefer the primary database.
             db.execute("""UPDATE reminder_journal SET body=?
-                WHERE id=? AND body IS NOT NULL AND body_until>? AND NOT EXISTS (
+                WHERE id=? AND body IS NOT NULL AND body_until>?
+                AND (edit_event_due IS NULL OR edit_event_due<?) AND NOT EXISTS (
                     SELECT 1 FROM reminder_journal_events
                     WHERE delivery_id=? AND status='edited' AND at>?)""",
-                (row["body"], existing["id"], stamp(), *edit))
+                (row["body"], existing["id"], stamp(), row["edited"], *edit))
         return
     if existing and existing["reason"] == "interrupted":
         # The spool itself may have been unavailable during startup.

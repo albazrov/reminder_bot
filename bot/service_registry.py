@@ -10870,6 +10870,7 @@ class ServiceRegistry:
         self, actor_id: int, service_id: str, month: str, slots: dict,
         *, validate_new_people: bool = False, new_members: Sequence[dict] = (),
         assignment_days: dict[tuple[str, str, str], int] | None = None, connection=None,
+        expected_accounts: dict[str, int | None] | None = None,
     ) -> dict:
         """Ручная правка графика админом служения («✏️ Изменить»). Разовые
         дни убранных из даты людей отбрасываются. Привязки новых участников
@@ -10910,8 +10911,17 @@ class ServiceRegistry:
                     actor_id, service_id, name, telegram_id, member["username"],
                     tasks=member_tasks, from_readiness=True, connection=connection,
                 )
-            if validate_new_people or new_members or row["editor_draft"]:
+            if expected_accounts is not None or validate_new_people or new_members or row["editor_draft"]:
                 roster = self.readiness_people(service_id, connection=connection)
+            if expected_accounts is not None:
+                # The roster key may survive a rebind between rendering and confirmation.
+                expected = {**expected_accounts, **{m["name"]: m["telegram_id"] for m in new_members}}
+                current = {p["key"]: p.get("telegram_id") for p in roster}
+                for day, tasks in slots.items():
+                    for task, people in tasks.items():
+                        added = set(people).difference(old_slots.get(day, {}).get(task, ()))
+                        if any(k not in expected or k not in current or current[k] != expected[k] for k in added):
+                            raise ValueError("Состав изменился — выберите участника заново.")
             if validate_new_people or new_members:
                 eligible = {
                     person["key"]: set(person["tasks"]) for person in roster
@@ -10952,6 +10962,7 @@ class ServiceRegistry:
                     raise ValueError("Проверьте день назначения перед переносом замены.")
                 days.setdefault(day, {})[task_day_key(key, task)] = offset
             owners = row["editor_owners_json"]
+            previous, checked, checked_days = old_slots, slots, days
             if row["editor_draft"]:
                 if owners is None:
                     from .schedule_plan import _approved_identities
@@ -10986,9 +10997,18 @@ class ServiceRegistry:
                         if not days[day]:
                             del days[day]
                 owners = self._editor_owners_json(slots, roster, retained)
+                if dependent_tasks(plan_tasks):
+                    from .schedule_editor import _draft_view
+
+                    # The same raw key can identify a retained team member and
+                    # a newly assigned, different account on the extra duty.
+                    source = {"editor_draft": True, "editor_owners": retained}
+                    previous = _draft_view({**source, "slots": old_slots, "days": {}}, roster)["slots"]
+                    view = _draft_view({**source, "slots": slots, "days": days}, roster)
+                    checked, checked_days = view["slots"], view["days"]
             self.task_assignment_warnings(
-                service_id, slots, days=days, month=month, connection=connection,
-                tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
+                service_id, checked, days=checked_days, month=month, connection=connection,
+                tasks=self._draft_edit_tasks(plan_tasks, previous, checked),
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "

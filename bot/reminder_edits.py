@@ -10,7 +10,9 @@ from datetime import date, datetime, timedelta, timezone
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import LinkPreviewOptions
 
-from .reminder_journal import _replay_sends, edited_telegram, stamp, update_deferred_send, visible_telegram_text
+from .reminder_journal import (
+    _replay_sends, edited_telegram, record_edit_once, stamp, update_deferred_send, visible_telegram_text,
+)
 from .group_send import group_message_reference
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .ui import render_edit_screen, render_screen_chunks
@@ -156,7 +158,11 @@ def _reconcile_journal_edits(registry, logger):
         for (delivery,) in due:
             try:
                 with registry._connection(notify=False) as db:
-                    db.execute("""UPDATE reminder_journal SET body=edit_body_due,edit_body_due=NULL
+                    # The receipt spool may already have restored a later edit.
+                    db.execute("""UPDATE reminder_journal SET body=CASE WHEN EXISTS (
+                            SELECT 1 FROM reminder_journal_events e WHERE e.delivery_id=reminder_journal.id
+                            AND e.status='edited' AND e.at>reminder_journal.edit_event_due
+                        ) THEN body ELSE edit_body_due END,edit_body_due=NULL
                         WHERE id=? AND edit_body_due IS NOT NULL AND body IS NOT NULL
                         AND (body_until>? OR id IN (SELECT delivery_id FROM telegram_pending_receipts
                         WHERE sent_at>?))""", (delivery, stamp(), stamp(datetime.now(timezone.utc) - timedelta(days=7))))
@@ -190,7 +196,11 @@ def _reconcile_journal_edits(registry, logger):
                     FROM pending_reminder_edits p JOIN reminder_journal j ON j.id=p.delivery_id
                     WHERE p.delivery_id=? AND j.body IS NOT NULL AND j.body_until>?""",
                     (delivery, stamp())).fetchone()
-                if row:
+                if row and db.execute("""SELECT 1 FROM reminder_journal_events
+                        WHERE delivery_id=? AND status='edited' AND at>?""",
+                        (delivery, row["edited_at"])).fetchone():
+                    record_edit_once(db, delivery, row["edited_at"])
+                elif row:
                     edited_telegram(db, (row["chat_id"], row["message_id"]),
                                     html.escape(row["body"]), datetime.fromisoformat(row["edited_at"]))
                 db.execute("DELETE FROM pending_reminder_edits WHERE delivery_id=?", (delivery,))

@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import sqlite3
+from collections import defaultdict, deque
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from types import SimpleNamespace
@@ -7995,10 +7996,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         service_id = service["id"]
         month_arg = plan["month"].replace("-", "")
         people = {p["key"]: p for p in service_registry().readiness_people(service_id)}
+        shown = schedule_plan.draft_display(plan, list(people.values()))
         gaps = schedule_plan.gaps(plan)
         buttons, kinds = [], []
         for index, day in enumerate(plan["dates"]):
-            kind, label = schedule_plan.plan_period(plan, day, people)
+            kind, label = schedule_plan.plan_period(shown, day, people)
             kinds.append(kind)
             short = date.fromisoformat(day).strftime("%d.%m")
             mark = "⚠️ " if any(gap.startswith(f"⚠️ {short} ") for gap in gaps) else ""
@@ -8190,6 +8192,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
             return
         people = summary.people
+        plan = schedule_plan.draft_display(plan, people)
         by_key = {person["key"]: person for person in people}
         linked_names = {
             key: user_link(person.get("telegram_id"), display_name(person))
@@ -8303,7 +8306,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         names = {person["key"]: person["name"] for person in summary.people}
         day = pending["day"]
+        pending.setdefault("candidate_accounts", {p["key"]: p.get("telegram_id") for p in summary.people})
         staged = {**plan, "slots": pending["working_slots"]}
+        shown = schedule_plan.draft_display(staged, summary.people)
         token_arg = plan_arg(plan, pending["token"])
         if pending["stage"] == "remove":
             by_key = {person["key"]: person for person in summary.people}
@@ -8313,13 +8318,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             }
             assignments = []
             lines = schedule_plan.plan_day_lines(
-                staged, day, by_key, linked_names,
+                shown, day, by_key, linked_names,
                 schedule_plan.window_of(registry, service["id"]),
                 lambda person, day, task: schedule_plan.plan_person_mark(
-                    staged, summary, by_key, person, day, task,
+                    shown, summary, by_key, person, day, task,
                 ),
                 numbered_assignments=assignments,
             )
+            if shown is not staged:
+                # Numbering follows the displayed date groups. Delete by the original slot keys.
+                originals = defaultdict(deque)
+                for task, keys in staged["slots"].get(day, {}).items():
+                    for key, alias in zip(keys, shown["slots"][day][task], strict=True):
+                        originals[task, alias].append(key)
+                assignments = [(task, originals[task, alias].popleft()) for task, alias in assignments]
             if pending["day_assignments"] != assignments:
                 pending["day_assignments"] = assignments
                 pending["selected"] = []
@@ -8401,7 +8413,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 )
             task_name = pending["task"]
             free, quiet, rest = schedule_plan.candidates(
-                staged, summary, day, task_name
+                staged, summary, day, task_name, shown=shown,
             )
             busy = bulk_busy_people(staged, day, task_name)
             candidates = [
@@ -8481,7 +8493,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         people = {person["key"]: person for person in summary.people}
-        period = schedule_plan.plan_period(plan, day, people)[1]
+        period = schedule_plan.plan_period(shown, day, people)[1]
         lines.insert(0, f"✏️ {service_label(service)} › График › Изменить › {period}")
         if back_text is not None:
             rows.append([readiness_button(
@@ -8535,14 +8547,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         by_key = {person["key"]: person for person in summary.people}
         names = {key: display_name(person) for key, person in by_key.items()}
-        current = schedule_plan.slot_people(plan, day, task["name"])
+        stored = schedule_plan.slot_people(plan, day, task["name"])
+        shown = schedule_plan.draft_display(plan, summary.people)
+        current = schedule_plan.slot_people(shown, day, task["name"])
         for key in current:
             names.setdefault(key, schedule_plan.assignment_name(key))
         free, quiet, rest = schedule_plan.candidates(
-            plan, summary, day, task["name"]
+            plan, summary, day, task["name"], shown=shown,
         )
-        keys = current + free + quiet + rest
+        keys = stored + free + quiet + rest
         pending["keys"] = keys
+        pending["candidate_accounts"] = {p["key"]: p.get("telegram_id") for p in summary.people}
         need = task["needed"] if not task["max"] else f"{task['needed']}–{task['max']}"
         implicit = schedule_plan.implicit_plan(plan)
         task_day = task.get("day")
@@ -8550,7 +8565,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             task_day = task.get("default_day")
         if task_day is None:
             task_day = 0
-        period = schedule_plan.plan_period(plan, day, by_key)[1]
+        period = schedule_plan.plan_period(shown, day, by_key)[1]
         title = f"✏️ {service_label(service)} › График › Изменить › {period}"
         if not implicit:
             title += f" › {task['name']}"
@@ -8563,7 +8578,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines.extend(
                 f"  • {user_link(by_key[key].get('telegram_id'), names[key]) if key in by_key else names[key]}"
                 + schedule_plan.week_person_day(
-                    plan, by_key.get(key) or {"key": key}, day, task["name"], task_day,
+                    shown, by_key.get(key) or {"key": key}, day, task["name"], task_day,
                 )
                 for key in current
             )
@@ -8783,6 +8798,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if changed:
                 plan = registry.set_schedule_slots(
                     actor_id, service_id, key, slots,
+                    expected_accounts=pending.get("candidate_accounts"),
                     new_members=[new_member] if new_member is not None else (),
                 )
                 if action == "padd":
@@ -8985,6 +9001,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if pending.get("quick"):
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, pending["month"], working,
+                            expected_accounts=pending.get("candidate_accounts"),
                             validate_new_people=True,
                             new_members=[new_member] if new_member is not None else (),
                         )
@@ -9692,6 +9709,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if pending["working_slots"] != fresh_plan["slots"]:
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, key, pending["working_slots"],
+                            expected_accounts=pending.get("candidate_accounts"),
                             validate_new_people=True,
                             new_members=list(pending.get("new_members", {}).values()),
                         )
@@ -9791,11 +9809,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             rows.append([readiness_button(
                 "⬅️ К задаче", "pdset", service_id, f"{token}.{index}.back"
             )])
-            key_person = pending["keys"][index]
+            shown = schedule_plan.draft_display(plan, list(people.values()))
+            key_person = schedule_plan.slot_people(shown, pending["day"], pending["task"])[index]
             person = people.get(key_person)
             person_name = (
                 user_link(person.get("telegram_id"), display_name(person))
-                if person else key_person
+                if person else schedule_plan.assignment_name(key_person)
             )
             await _send_dialog(
                 callback.message,
@@ -19318,6 +19337,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 slots.setdefault(day, {}).setdefault(task, []).extend(chosen)
                             plan = registry.set_schedule_slots(
                                 actor_id, service_id, pending["month"], slots,
+                                expected_accounts=pending.get("candidate_accounts"),
                                 validate_new_people=True,
                             )
                     except (ValueError, PermissionError) as exc:

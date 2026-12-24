@@ -973,10 +973,19 @@ def plan_person_mark(plan: dict, summary: Summary, by_key: dict,
     return ""
 
 
+def draft_display(plan: dict, people: list[dict]) -> dict:
+    """Resolve saved owners for display only. Editing still uses the stored keys and revision."""
+    if not plan.get("editor_draft"):
+        return plan
+    from .schedule_editor import _draft_view
+    return _draft_view(plan, people)
+
+
 def plan_text(service_label: str, plan: dict, summary: Summary, tz,
               window: tuple[int, int] = (0, 0), *,
               status_override: str | None = None) -> str:
     """window — окно дней служения от воскресенья (Уборка: −1, +1)."""
+    plan = draft_display(plan, summary.people)
     year, month = map(int, plan["month"].split("-"))
     names = {person["key"]: display_name(person) for person in summary.people}
     by_key = {person["key"]: person for person in summary.people}
@@ -1105,19 +1114,25 @@ def busy_on(plan: dict, day: str, task: str,
 
 
 def candidates(
-    plan: dict, summary: Summary, day: str, task: str,
+    plan: dict, summary: Summary, day: str, task: str, *, shown: dict | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Кого можно поставить: (свободны и приписаны к задаче, не отвечали,
     остальные из состава). Уже стоящие в этот день — не предлагаются."""
     taken = set(slot_people(plan, day, task)) | set(
         busy_on(plan, day, task, summary.bundles)
     )
+    if shown is None:
+        shown = draft_display(plan, summary.people)
+    if shown is not plan:
+        # A namesake can change the roster key of a person already assigned.
+        taken.update(slot_people(shown, day, task))
+        taken.update(busy_on(shown, day, task, summary.bundles))
     silent = {person["key"] for person in summary.not_answered}
     free, quiet, rest = [], [], []
     anchors = task_rules.dependent_tasks(plan["tasks"]).get(task)
     mode = task_rules.dependency_modes(plan["tasks"]).get(task)
     team = {
-        key for anchor in anchors or () for key in slot_people(plan, day, anchor)
+        key for anchor in anchors or () for key in slot_people(shown, day, anchor)
     }
     for person in summary.people:
         key = person["key"]
@@ -1131,7 +1146,7 @@ def candidates(
             (quiet if task in person["tasks"] else rest).append(key)
         else:
             service_day = date.fromisoformat(day) + timedelta(
-                days=slot_offset(plan, person, day, task) or 0
+                days=slot_offset(shown, person, day, task) or 0
             )
             if task in person["tasks"] and _selected_slot(
                 summary, key, day, task, service_day
@@ -2875,7 +2890,9 @@ def month_overview(
         if draft and cursor != first:
             plan = None
         if plan is not None:
-            if not draft:
+            if draft:
+                plan = draft_display(plan, people)
+            else:
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
                 plan = {**plan, "approved_one_off": _telegram_identities(plan, people)}
@@ -3128,6 +3145,8 @@ def plan_png(
     people = registry.readiness_people(service_id)
     display_names = registry.service_display_names(service_id)
     draft = working or plan["approved"] is None
+    if draft:
+        plan = draft_display(plan, people)
     slots = plan["slots"] if draft else plan["approved"]
     task_names.update(task for assignments in slots.values() for task in assignments)
     if len(task_names) == 1 and len(columns) == 1:
@@ -3184,6 +3203,8 @@ def plan_png(
     def png_name(key: str) -> str:
         if key in replacement_people:
             return display_name(replacement_people[key])
+        if _FORMER_SUFFIX in key:
+            return assignment_name(key)
         name = person_names.get(key, assignment_name(key))
         return display_names.get(name, name)
 
