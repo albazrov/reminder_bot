@@ -96,6 +96,34 @@ class ReplacementOptionsTest(unittest.TestCase):
                 self.assertEqual(len([o for o in options if not o["swap_date"]]),
                                  2 if left == "A" else 1)
 
+    def test_preview_keeps_departed_duty_holder_key_out_of_names(self):
+        from bot import schedule_editor
+
+        self.save("A", "B")
+        self.r.bind_service_member(1001, "kitchen", "Временный", 8888, tasks=[TEAM])
+        slots = {
+            FIRST.isoformat(): {HEAD: ["A"], TEAM: ["C"], DUTY: ["Временный"]},
+            SECOND.isoformat(): {HEAD: ["B"], TEAM: ["D"], DUTY: ["B"]},
+        }
+        self.r.save_schedule_draft(
+            "kitchen", "2026-12", run_id=None, dates=list(slots), tasks=self.r.plan_tasks("kitchen"),
+            slots=slots, last_served={},
+        )
+        load = schedule_editor.execute(self.r, 1001, "kitchen", "2026-12", {"action": "load"})
+        schedule_editor.execute(self.r, 1001, "kitchen", "2026-12", {
+            "action": "approve", "version": load["version"], "acknowledged_warnings": load["warnings"],
+        })
+        self.r.remove_service_member(1001, "kitchen", "Временный")
+        self.events = schedule_plan.plan_events(
+            self.r.get_schedule_plan("kitchen", "2026-12"), self.r.readiness_people("kitchen"),
+        )
+        options = self.options()
+        self.assertTrue(options)
+        for option in options:
+            self.assertEqual(option["duty_before"][FIRST], "Временный")
+            for change in option["changes"]:
+                self.assertNotRegex(change["old_name"] + change["substitute"]["name"], "8888|former:")
+
     def test_single_day_without_duty_skill_preserves_keep_choice(self):
         self.save("A", "B")
         keep, transfer = self.options(new="E")

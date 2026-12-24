@@ -66,6 +66,8 @@ def _warnings(days, task, changes, key_for):
 
 def build_options(registry, service_id, event_date, task, old_name, substitute, events):
     """Return one group per date choice, with the unchanged duty first in each."""
+    from .schedule_plan import assignment_name
+
     people = registry.readiness_people(service_id)
     by_key = {person["key"]: person for person in people}
     by_id = {person["telegram_id"]: person["key"] for person in people if person["telegram_id"]}
@@ -120,7 +122,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
                 keys = day.assigned.get(duty, [])
                 if len(keys) == 1:
                     holders[day.day] = keys[0]
-                    day.names.setdefault((duty, keys[0]), contact(keys[0], keys[0])["name"])
+                    day.names.setdefault((duty, keys[0]), contact(keys[0], assignment_name(keys[0]))["name"])
         before = {day.day: day.names[duty, holders[day.day]] if day.day in holders else ""
                   for day in days if duty}
 

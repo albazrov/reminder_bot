@@ -38,6 +38,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
+from .assignment_fields import AssignmentFieldResolutionError
 from .commands import (
     ROLE_SERVICE_ADMIN,
     ROLE_SUPER_ADMIN,
@@ -2096,12 +2097,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if current and current.get("approved") is not None:
             people = registry.readiness_people(service_id)
 
-            changes = schedule_plan.plan_changes(
-                schedule_plan._max_schedule_assignments(registry, current, people),
-                schedule_plan._max_schedule_assignments(registry, draft, people, draft=True),
-                registry.service_display_names(service_id), service_id=service_id,
-            )
-            changes += schedule_plan.approval_window_changes(current, draft, people)
+            proposed = schedule_plan._max_schedule_assignments(registry, draft, people, draft=True)
+            try:
+                previous = schedule_plan._max_schedule_assignments(registry, current, people)
+            except AssignmentFieldResolutionError:
+                changes = ["⚠️ Не удалось сравнить графики из-за неоднозначной замены "
+                           "в действующем графике. Проверьте новый график целиком."]
+            else:
+                changes = schedule_plan.plan_changes(
+                    previous, proposed, registry.service_display_names(service_id), service_id=service_id,
+                )
+                changes += schedule_plan.approval_window_changes(current, draft, people)
             lines += ["Изменения относительно действующего графика с заменами",
                       *(changes or ["Назначения не изменились."]), ""]
         common = schedule_plan.common_message(
@@ -8089,7 +8095,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 item = options[index]
                 people = {p["key"]: p for p in registry.readiness_people(service_id)}
                 keys = set(item["current"]) | set(item["proposed"])
-                names = {key: people.get(key, {}).get("name", key) for key in keys}
+                names = {key: people.get(key, {}).get("name", schedule_plan.assignment_name(key))
+                         for key in keys}
                 duplicates = {name for name in names.values() if list(names.values()).count(name) > 1}
                 for key, name in names.items():
                     if name in duplicates:
@@ -8532,6 +8539,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         by_key = {person["key"]: person for person in summary.people}
         names = {key: display_name(person) for key, person in by_key.items()}
         current = schedule_plan.slot_people(plan, day, task["name"])
+        for key in current:
+            names.setdefault(key, schedule_plan.assignment_name(key))
         free, quiet, rest = schedule_plan.candidates(
             plan, summary, day, task["name"]
         )
@@ -8555,7 +8564,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if view == "main":
             lines.append("Сейчас:")
             lines.extend(
-                f"  • {user_link(by_key[key].get('telegram_id'), names[key]) if key in by_key else key}"
+                f"  • {user_link(by_key[key].get('telegram_id'), names[key]) if key in by_key else names[key]}"
                 + schedule_plan.week_person_day(
                     plan, by_key.get(key) or {"key": key}, day, task["name"], task_day,
                 )
@@ -8792,7 +8801,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                     notice = "\n".join(
                         [f"✅ Поставлен(а): {names.get(person, person)}"
-                         + (f" вместо {names.get(replaced, replaced)}"
+                         + (f" вместо {names.get(replaced, schedule_plan.assignment_name(replaced))}"
                             if replaced else "")]
                         + notes
                     )

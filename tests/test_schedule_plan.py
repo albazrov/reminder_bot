@@ -3395,6 +3395,21 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.assertTrue(published["moved"])
 
+    def test_max_changes_count_namesakes_and_keep_the_display_order(self):
+        day = "2026-11-08"
+        before = {day: {"звук": ["Анна", "Борис", "Анна", "Вера"]}}
+        after = {day: {"звук": ["Анна", "Глеб", "Вера", "Вера"]}}
+        self.assertEqual(schedule_plan.plan_changes(before, after, {}), [
+            "• 08.11 Анна → Глеб", "• 08.11 Борис → Вера",
+        ])
+        self.assertEqual(schedule_plan.plan_changes(before, {}, {}), [
+            "• 08.11 Анна → никого", "• 08.11 Борис → никого", "• 08.11 Анна → никого", "• 08.11 Вера → никого",
+        ])
+        one = {day: {"звук": ["Анна"]}}
+        two = {day: {"звук": ["Анна", "Анна"]}}
+        self.assertEqual(schedule_plan.plan_changes(one, two, {}), ["• 08.11 добавлен — Анна"])
+        self.assertEqual(schedule_plan.plan_changes(two, one, {}), ["• 08.11 удалён — Анна"])
+
     def test_change_lines_format(self):
         names = {"f": "Филипп", "d": "Денис", "a": "Анна"}
         self.assertEqual(
@@ -4138,6 +4153,129 @@ class SchedulePlanTest(unittest.TestCase):
 
     def test_month_overview_distinguishes_one_off_and_regular_namesakes(self):
         self._check_namesake_overview(one_off=True)
+
+    def _check_departed_one_off_namesakes(self, *, ranged):
+        from bot import schedule_editor
+        from bot.assignment_fields import resolve_assignment_fields
+
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "сборка", "Анна", 5007, "")
+        first, second = "2027-01-03", "2027-01-10"
+        former = ["Анна · 5005", "Анна · 5007"]
+        slots = {first: {"звук": [*former, "Борис"]}, second: {"звук": former}}
+        tasks = schedule_plan.plan_tasks(reg, "sound")
+        if ranged:
+            reg.set_service_task_enabled(1001, "sound", "сборка", False)
+            tasks = [{"name": "звук", "needed": 1, "max": 3, "window": [0, 1], "default_day": 0}]
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=list(slots), tasks=tasks, slots=slots, last_served={},
+        )
+
+        def editor(action, state=None, **data):
+            return schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+                "action": action, "version": state["version"] if state else None, **data,
+            })
+
+        load = editor("load")
+        editor("approve", load, acknowledged_warnings=load["warnings"])
+        reg.set_responsible_contact(1001, "sound", "сборка", "Новый", 5007)
+        reg.bind_service_member(1001, "sound", "Анна", 5009, tasks=["звук"])
+        reg.set_replacement("sound", first, "звук", "Борис", "Анна", 5009, "", "admin", 1001)
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        people = self.people()
+        keyed = schedule_plan.plan_events(plan, people, keyed=True)
+        departed = [a.name for a in keyed[1].assignments]
+        self.assertEqual(len(set(departed)), 2)
+        self.assertNotIn("Анна", departed)
+        self.assertEqual([a.name for a in schedule_plan.plan_events(plan, people)[1].assignments],
+                         ["Анна", "Анна"])
+
+        overview = schedule_plan.month_overview(reg, 1001, "sound", date(2027, 1, 1), include_load=True)
+        self.assertEqual(overview.count("LINK:5009:"), 1)
+        self.assertEqual(overview.count("2 — Анна"), 2)
+        self.assertEqual(plain_text(overview).split("👥")[0].count("Анна"), 5)
+        preview = schedule_plan.approved_publication_preview(reg, self.service(), plan)
+        self.assertEqual(preview.count("Анна"), 4)
+        self.assertNotIn("LINK:5009:", preview)
+        visible = [overview, preview]
+        assignments = schedule_plan._max_schedule_assignments(reg, plan, people)
+        for day, count in ((first, 3), (second, 2)):
+            self.assertEqual(assignments[day]["звук"], ["Анна"] * count)
+            moment = date.fromisoformat(day)
+            fields = resolve_assignment_fields(
+                reg, "sound", moment, "{week_task_assignments} {service_assignments[sound]}", moment,
+            )
+            for week in (fields.week, fields.dated_week, fields.services["sound"], fields.dated_services["sound"]):
+                self.assertEqual(plain_text(week).count("Анна"), count)
+                visible.append(week)
+            self.assertEqual(fields.week.count("LINK:5009:"), int(day == first))
+            self.assertNotIn("LINK:", fields.services["sound"])
+
+        web = editor("load")
+        self.assertEqual(web["errors"], [])
+        self.assertEqual(web["approved"][first]["звук"], [*departed, "Анна"])
+        self.assertEqual(web["approved"][second]["звук"], departed)
+        cards = {card["key"]: card for card in web["people"]}
+        for key in departed:
+            self.assertFalse(cards[key]["in_roster"])
+            self.assertEqual(cards[key]["name"], "Анна")
+        draft = editor("create", web)
+        self.assertTrue(any("нет в составе" in error for error in draft["errors"]))
+        self.assertFalse(any("дважды" in error for error in draft["errors"]))
+        self.assertEqual(draft["transfers"], [])
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        copied = schedule_plan._max_schedule_assignments(reg, plan, people, draft=True)
+        self.assertEqual(assignments, copied)
+        self.assertEqual(schedule_plan.plan_changes(assignments, copied, {}), [])
+        visible.extend(draft["errors"])
+        visible.extend(draft["warnings"])
+        visible.append(schedule_plan.plan_text("Звук", plan, schedule_plan.plan_summary(reg, plan, None), TZ))
+        visible.append(schedule_plan.excel_text(reg, self.service(), plan, people))
+        for working in (True, False):
+            with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+                schedule_plan.plan_png(reg, plan, working=working)
+            blocks = render.call_args.args[2]
+            self.assertEqual([str(rows).count("Анна") for _, rows in blocks], [3, 2])
+            visible.append(str(blocks))
+        for text in visible:
+            self.assertNotRegex(text, "5005|5007|former:|нет актуальной привязки")
+        changed = editor("save", draft, operations=[{
+            "op": "remove", "day": first, "task": "звук", "person": departed[0],
+        }])
+        self.assertEqual(changed["slots"][first]["звук"], [departed[1], "Анна"])
+        self.assertEqual(changed["approved"][first]["звук"], [*departed, "Анна"])
+        revised = schedule_plan._max_schedule_assignments(
+            reg, reg.get_schedule_plan("sound", "2027-01"), people, draft=True,
+        )
+        self.assertEqual(len(schedule_plan.plan_changes(assignments, revised, {})), 1)
+        self.assertIn("удалён — Анна", schedule_plan.plan_changes(assignments, revised, {})[0])
+        self.assertTrue(changed["transfers"])
+        for transfer in changed["transfers"]:
+            self.assertNotRegex(transfer["error"], "5005|5007|former:|нет актуальной привязки")
+
+    def test_departed_one_off_namesakes_and_incoming_substitute_keep_separate_assignments(self):
+        self._check_departed_one_off_namesakes(ranged=False)
+
+    def test_departed_one_off_namesakes_and_incoming_substitute_keep_separate_ranges(self):
+        self._check_departed_one_off_namesakes(ranged=True)
+
+    def test_max_counts_a_replacement_into_an_old_key_of_the_same_account_once(self):
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["звук"])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
+        day = "2027-01-03"
+        slots = {day: {"звук": ["Анна · 5005", "Борис"]}}
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        plan = reg.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        reg.set_responsible_contact(1001, "sound", "звук", "Новый", 5007)
+        reg.set_replacement("sound", day, "звук", "Борис", "Анна", 5005, "", "admin", 1001)
+        self.assertEqual(schedule_plan._max_schedule_assignments(reg, plan, self.people())[day]["звук"], ["Анна"])
 
     def test_reminders_and_max_resolve_old_roster_key_after_computing_approved_date(self):
         reg = self.registry

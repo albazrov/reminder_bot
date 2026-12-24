@@ -2711,35 +2711,59 @@ class ServiceRegistry:
                          "replace_duty": replace_duty})
 
     @staticmethod
-    def _former_roster_keys(people, slots):
-        """A disambiguated key may outlive a namesake. Never guess by name alone."""
+    def _former_roster_keys(people, slots, *, one_off=(), exceptions=()):
+        """Resolve saved keys for existing slots only, without guessing between namesakes."""
         current = {value for person in people for value in (person["key"], person["name"])}
         aliases = {}
+        owners = {}
         for person in people:
-            if person.get("in_roster") and person.get("telegram_id") and person["name"] == person["key"]:
+            if not person.get("in_roster") or not person.get("telegram_id"):
+                continue
+            owners[person["telegram_id"]] = person
+            if person["name"] == person["key"]:
                 old = f"{person['name']} · {person['telegram_id']}"
                 if old not in current:
                     aliases[old] = person["key"]
-        return {
-            (day, task, key): aliases[key]
-            for day, assigned in slots.items() for task, keys in assigned.items()
-            for key in keys if key in aliases
-        }
+        # A plain key can identify the same person in the team and its extra
+        # duty. Its saved account applies only to that approved day's slots.
+        saved = {}
+        for item in one_off:
+            saved.setdefault((item["sunday"], item["key"]), set()).add(item["telegram_id"])
+        for issue in exceptions:
+            saved.setdefault((issue["day"], issue["person"]), set()).add(issue["telegram_id"])
+        result = {}
+        for day, assigned in slots.items():
+            for task, keys in assigned.items():
+                for key in keys:
+                    accounts = saved.get((day, key))
+                    if accounts:
+                        owner = owners.get(next(iter(accounts))) if len(accounts) == 1 else None
+                        if (owner and key != owner["key"]
+                                and key in (owner["name"], f"{owner['name']} · {owner['telegram_id']}")):
+                            result[day, task, key] = owner["key"]
+                    elif key in aliases:
+                        result[day, task, key] = aliases[key]
+        return result
 
     def _approved_dependency_context(self, service_id, month, people, *, connection, effective=False):
         """Only the account that held the approved assignment can keep its exception."""
         with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
             row = db.execute(
-                "SELECT approved_exceptions_json, approved_json FROM schedule_plans WHERE service_id=? AND month=? "
+                "SELECT approved_exceptions_json, approved_json, approved_one_off_json "
+                "FROM schedule_plans WHERE service_id=? AND month=? "
                 "AND approved_json IS NOT NULL", (service_id, month),
             ).fetchone()
         if not row:
             return [], {}
-        aliases = {} if effective else self._former_roster_keys(people, json.loads(row["approved_json"]))
+        exceptions = json.loads(row["approved_exceptions_json"] or "[]")
+        aliases = {} if effective else self._former_roster_keys(
+            people, json.loads(row["approved_json"]), one_off=json.loads(row["approved_one_off_json"] or "[]"),
+            exceptions=exceptions,
+        )
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
         by_id = {p["telegram_id"]: p for p in people if p["in_roster"] and p["telegram_id"]}
         approved = []
-        for issue in json.loads(row["approved_exceptions_json"] or "[]"):
+        for issue in exceptions:
             account = issue.pop("telegram_id")
             owner = by_id.get(account)
             if owner and (effective or issue["person"] in (owner["name"], f"{owner['name']} · {account}")):
@@ -2769,6 +2793,7 @@ class ServiceRegistry:
             if change["kind"] == "assignment":
                 skills.setdefault(change["key"], set()).add(change["task"])
         approved = []
+        aliases = {}
         check_slots = slots
         if month and reuse_approved and not editor_override:
             approved, aliases = self._approved_dependency_context(service_id, month, people, connection=connection)
@@ -2789,7 +2814,13 @@ class ServiceRegistry:
             if not editor_override and issue not in approved:
                 return False
             if exception_snapshot is not None:
-                exception_snapshot.append({**issue, "telegram_id": accounts[issue["person"]]})
+                # Persist the spelling that is actually in approved_json, so a
+                # second approval can still recover the original account.
+                day = issue["day"]
+                task = issue["roles"][0] if issue["kind"] == "overlap" else issue["task"]
+                key = next((raw for raw in slots[day][task]
+                            if aliases.get((day, task, raw), raw) == issue["person"]), issue["person"])
+                exception_snapshot.append({**issue, "person": key, "telegram_id": accounts[issue["person"]]})
             return True
 
         errors, warnings = assignment_issues(
@@ -2875,7 +2906,11 @@ class ServiceRegistry:
             # slots before replay. A guest's display name must never be rekeyed.
             former = {
                 (task, key): current
-                for (_, task, key), current in self._former_roster_keys(people, plan["approved"]).items()
+                for (_, task, key), current in self._former_roster_keys(
+                    people, plan["approved"],
+                    one_off=(item for item in plan["approved_one_off"] if item["date"] == event_date),
+                    exceptions=(issue for issue in plan["approved_exceptions"] if issue["day"] == event_date),
+                ).items()
             } if keyed else {}
             for event in plan_events(plan, people, keyed=keyed):
                 if event.event_date == target:
@@ -8600,7 +8635,9 @@ class ServiceRegistry:
                 for key, offset in members.items():
                     previous = prior.get((day, task, key))
                     person = by_key.get(key)
-                    if person and task in person["tasks"]:
+                    if (person and task in person["tasks"]
+                            and (editor or not previous or not previous["telegram_id"]
+                                 or previous["telegram_id"] == person["telegram_id"])):
                         continue
                     if editor and person:
                         previous = {"sunday": day, "task": task, "key": key, "name": person["name"],

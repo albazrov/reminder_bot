@@ -459,7 +459,7 @@ def _execute(registry, db, actor, service_id, month, payload):
     missing = {key for snapshot in (plan, approved) for tasks in snapshot["slots"].values()
                for keys in tasks.values() for key in keys if key not in by_key}
     for key in sorted(missing):
-        cards.append({"key": key, "name": key.partition(" · ")[0], "tasks": [],
+        cards.append({"key": key, "name": schedule_plan.assignment_name(key), "tasks": [],
                       "in_roster": False, "load": len(served.get(key, ())), "answers": {}})
     for card in cards:
         if card["name"] != card["key"]:

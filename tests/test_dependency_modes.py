@@ -183,6 +183,72 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.assertTrue(reg.set_replacement("kitchen", first, HEAD, "A", "D", 504, "", "poll", None))
         self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), after[first])
 
+    def test_telegram_reapproval_tracks_saved_account_when_plain_name_becomes_ambiguous(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", DUTY, "B", 505, "")
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, complete=True, month="2099-01"), [])
+        with self.assertRaisesRegex(ValueError, "в воскресенье"):
+            reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", -1, task=DUTY)
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", {**changed, second: slots[first]})
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(approved["approved_slot_days"][first], original["approved_slot_days"][first])
+        self.assertEqual(approved["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(approved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(approved["approved"][first], slots[first])
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None,
+                                             approved_slot_days=approved["approved_slot_days"])
+        self.assertEqual(repeated["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(repeated["approved_one_off"], original["approved_one_off"])
+        actual = reg.effective_assignments("kitchen", first, keyed=True)
+        self.assertEqual(actual[TEAM], ["B · 502"])
+        self.assertEqual(actual[DUTY], ["B · 502"])
+        # A second roster change must not require rewriting the saved month.
+        reg.set_responsible_contact(1001, "kitchen", DUTY, "Bob", 505)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, month="2099-01"), [])
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True)[DUTY], ["B"])
+
+    def test_reapproval_does_not_give_a_rebound_qualified_account_the_previous_one_off(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM, DUTY])
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(approved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(reg.one_off_contacts("kitchen", date.fromisoformat(first))[DUTY, "B"], {})
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None)
+        self.assertEqual(repeated["approved_one_off"], original["approved_one_off"])
+        self.assertNotIn("B", reg.effective_assignments("kitchen", first, keyed=True)[DUTY])
+
+    def test_approved_link_exception_keeps_its_account_without_a_one_off_contact(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions()
+        reg.bind_service_member(1001, "kitchen", "B", 502, tasks=[TEAM, DUTY])
+        draft = reg.get_schedule_plan("kitchen", "2099-01")
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertNotIn(502, [entry["telegram_id"] for entry in approved["approved_one_off"]])
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", HEAD, "B", 505, "")
+        self.assertEqual(reg.task_assignment_warnings("kitchen", original["slots"], month="2099-01"), [])
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", original["slots"],
+                                             chat_id=None, message_id=None)
+        self.assertEqual(repeated["approved_exceptions"], approved["approved_exceptions"])
+
     def test_namesake_rename_keeps_team_and_duty_together_for_replacements_and_day_edits(self):
         reg = self.registry
         original = self.approve_editor_exceptions(namesake=True)

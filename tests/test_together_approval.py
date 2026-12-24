@@ -67,6 +67,24 @@ class TogetherApprovalTest(unittest.TestCase):
             schedule_plan.window_of(self.r, "sound"), self.r.get_readiness_settings("sound"),
         ))
 
+    def test_ambiguous_prior_replacements_recheck_all_links_only_for_new_plan(self):
+        from bot.assignment_fields import AssignmentFieldResolutionError
+
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03", approved=True)
+        original = together_approval._assignments
+
+        def resolve(registry, source, *args, **kwargs):
+            if source is plan and not kwargs.get("draft"):
+                raise AssignmentFieldResolutionError("ambiguous")
+            return original(registry, source, *args, **kwargs)
+
+        with patch.object(together_approval, "_assignments", side_effect=resolve):
+            check = together_approval.check_plan(self.r, plan)
+            self.assertIn("10.01.2027", check.warnings[0])
+            with self.assertRaises(AssignmentFieldResolutionError):
+                together_approval._conflicts(self.r, plan, replacements=[])
+
     def test_unapproved_peer_does_not_require_confirmation(self):
         self.save("kitchen", "2027-01-10")
         plan = self.save("sound", "2027-01-03")
