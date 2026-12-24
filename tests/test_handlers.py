@@ -10433,6 +10433,90 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    def test_approval_compares_namesakes_by_account_before_formatting(self):
+        from bot import schedule_editor
+
+        actor, month, day = 67890, "2027-01", "2027-01-03"
+        reg = self.registry
+        reg.set_group_chat(actor, "sound", -1005555, enabled=True)
+        reg.bind_service_member(actor, "sound", "Анна", 5005, tasks=["сборка"])
+        reg.save_schedule_draft(
+            "sound", month, run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots={day: {"звук": ["Анна"]}}, last_served={},
+        )
+        draft = schedule_editor.execute(reg, actor, "sound", month, {"action": "load"})
+        schedule_editor.execute(reg, actor, "sound", month, {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        with reg._connection() as db:
+            reg._write_contact(db, actor, "sound", "звук", "Анна", 5007, "")
+
+        async def preview(key):
+            plan = reg.set_schedule_slots(actor, "sound", month, {day: {"звук": [key]}})
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202701.{schedule_plan.revision(plan)}",
+                from_user=SimpleNamespace(id=actor),
+                message=self.message(actor, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            return clicked.message.answer.await_args.args[0]
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            self.assertIn("Назначения не изменились", asyncio.run(preview("Анна")))
+            self.assertIn("Назначения не изменились", asyncio.run(preview("Анна · 5005")))
+            text = asyncio.run(preview("Анна · 5007"))
+            self.assertNotIn("Назначения не изменились", text)
+            self.assertIn("Анна (1) → Анна (2)", text)
+            self.assertNotRegex(text, "5005|5007|former:|replacement:")
+            reg.approve_schedule_plan(actor, "sound", month, {day: {"звук": ["Анна · 5007"]}},
+                                      chat_id=None, message_id=None)
+            self.assertIn("Анна (2) → Анна (1)", asyncio.run(preview("Анна · 5005")))
+
+    def test_telegram_rechecks_web_assignment_after_a_namesake_joins(self):
+        from bot import schedule_editor
+
+        actor, month, day = 67890, "2027-01", "2027-01-03"
+        reg = self.registry
+        reg.set_group_chat(actor, "sound", -1005555, enabled=True)
+        reg.add_service_task(actor, "sound", "Дежурный")
+        reg.set_task_dependency(actor, "sound", "Дежурный", ["звук"], mode="required")
+        reg.bind_service_member(actor, "sound", "Анна", 5005, tasks=["звук"])
+        slots = {day: {"звук": ["Анна"], "Дежурный": ["Анна"]}}
+        reg.save_schedule_draft(
+            "sound", month, run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            slots=slots, last_served={},
+        )
+        draft = schedule_editor.execute(reg, actor, "sound", month, {"action": "load"})
+        approved = schedule_editor.execute(reg, actor, "sound", month, {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        schedule_editor.execute(reg, actor, "sound", month, {"action": "create", "version": approved["version"]})
+        with reg._connection() as db:
+            reg._write_contact(db, actor, "sound", "Дежурный", "Анна", 5007, "")
+
+        async def confirm():
+            plan = reg.get_schedule_plan("sound", month)
+            clicked = SimpleNamespace(
+                data=f"rdy:pok:sound:202701.{schedule_plan.revision(plan)}",
+                from_user=SimpleNamespace(id=actor),
+                message=self.message(actor, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_readiness")(clicked)
+            self.assertIn("Назначения не изменились", clicked.message.answer.await_args.args[0])
+            prompt = await self._click(clicked.message, lambda b: b.text == "✅ Утвердить", actor_id=actor)
+            self.assertIn("нет допуска", prompt.message.answer.await_args.args[0])
+            self.assertNotRegex(prompt.message.answer.await_args.args[0], "5005|5007")
+            done = await self._click(prompt.message, lambda b: "с предупреждениями" in b.text, actor_id=actor)
+            self.assertIn("График утверждён", done.message.answer.await_args.args[0])
+
+        with patch("bot.handlers.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=ZoneInfo("UTC"))
+            asyncio.run(confirm())
+        current = reg.get_schedule_plan("sound", month)
+        for task in ("звук", "Дежурный"):
+            self.assertEqual(current["approved"][day][task], ["Анна · 5005"])
+
     def test_approval_keeps_existing_picture_until_explicit_send(self):
         actor_id, chat_id = 67890, -1005555
         month, day = "2026-12", "2026-12-13"

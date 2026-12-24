@@ -2096,17 +2096,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         lines = []
         if current and current.get("approved") is not None:
             people = registry.readiness_people(service_id)
-
-            proposed = schedule_plan._max_schedule_assignments(registry, draft, people, draft=True)
+            if draft.get("editor_draft"):
+                draft = schedule_editor._draft_view(draft, people)
             try:
-                previous = schedule_plan._max_schedule_assignments(registry, current, people)
+                changes = schedule_plan.approval_assignment_changes(registry, current, draft, people)
             except AssignmentFieldResolutionError:
                 changes = ["⚠️ Не удалось сравнить графики из-за неоднозначной замены "
                            "в действующем графике. Проверьте новый график целиком."]
             else:
-                changes = schedule_plan.plan_changes(
-                    previous, proposed, registry.service_display_names(service_id), service_id=service_id,
-                )
                 changes += schedule_plan.approval_window_changes(current, draft, people)
             lines += ["Изменения относительно действующего графика с заменами",
                       *(changes or ["Назначения не изменились."]), ""]
@@ -9998,11 +9995,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if not owns_screen():
                             return
                         service = registry.get_service(service_id)
-                        warnings = registry.task_assignment_warnings(
-                            service_id, plan["slots"], complete=True, month=key,
-                            days=plan.get("days"), editor_override=bool(plan.get("editor_draft")),
+                        # Recheck the same draft shown in the editor. Its stored
+                        # keys still identify the revision behind the button.
+                        checked_plan = (
+                            schedule_editor._draft_view(plan, registry.readiness_people(service_id))
+                            if plan.get("editor_draft") else plan
                         )
-                        together = together_approval.check_plan(registry, plan)
+                        warnings = registry.task_assignment_warnings(
+                            service_id, checked_plan["slots"], complete=True, month=key,
+                            days=checked_plan.get("days"), editor_override=bool(plan.get("editor_draft")),
+                        )
+                        together = together_approval.check_plan(registry, checked_plan)
                         acknowledged = warnings if (
                             pending.get("warnings") == warnings
                             and pending.get("together_warnings") == together.warnings

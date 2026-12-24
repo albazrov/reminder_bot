@@ -2261,14 +2261,8 @@ class ServiceScreensTest(unittest.TestCase):
         self.context.load_upcoming_service_events.return_value = [
             ServiceEvent("sound", date(2027, 1, 3), (ServiceAssignment("Микшер", "Борис"),)),
         ]
-        original = schedule_plan._max_schedule_assignments
-
-        def compare(*args, **kwargs):
-            if not kwargs.get("draft"):
-                raise AssignmentFieldResolutionError("ambiguous")
-            return original(*args, **kwargs)
-
-        with patch.object(schedule_plan, "_max_schedule_assignments", side_effect=compare):
+        with patch.object(schedule_plan, "approval_assignment_changes",
+                          side_effect=AssignmentFieldResolutionError("ambiguous")):
             preview = asyncio.run(self.press("xls:load:sound:202701"))
         self.assertIn("Не удалось сравнить графики", self.text(preview))
         self.assertNotIn("Назначения не изменились", self.text(preview))

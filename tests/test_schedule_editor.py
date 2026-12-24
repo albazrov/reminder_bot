@@ -213,6 +213,89 @@ class ScheduleEditorTest(unittest.TestCase):
             self.call("approve", draft, acknowledged_warnings=draft["warnings"])
         self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
 
+    def test_saved_draft_blocks_rebound_account_until_explicit_replacement(self):
+        for day in self.slots:
+            self.slots[day][OTHER] = ["C"]
+        self.draft()
+        saved = self.call("save", self.call(), operations=[self.replace("D")])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        copied = self.call("create", self.call())
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[OTHER])
+        with self.assertRaises(EditorConflict):
+            self.call("approve", copied, acknowledged_warnings=copied["warnings"])
+        loaded = self.call()
+        old, = loaded["slots"][ONE][ROLE]
+        self.assertNotEqual(old, "D")
+        self.assertEqual(loaded["changes"], [])
+        self.assertIn("«D» нет в составе", loaded["errors"][0])
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.r.approve_schedule_without_publication(
+                ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
+                expected_editor_version=loaded["version"], editor_warnings=loaded["warnings"],
+            )
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+        changed = self.call("save", loaded, operations=[dict(self.replace("D"), person=old)])
+        self.assertEqual(changed["errors"], [])
+        reloaded = self.call()
+        self.assertEqual(reloaded["slots"][ONE][ROLE], ["D"])
+        self.call("approve", reloaded, acknowledged_warnings=reloaded["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 515)
+        self.assertNotIn("editor_owners", self.stored())
+
+    def test_legacy_draft_rechecks_retained_approved_one_off(self):
+        saved = self.call("save", self.call(), operations=[self.replace("D")])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.call("create", self.call())
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET editor_owners_json=NULL WHERE service_id='sound'")
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE, OTHER])
+        loaded = self.call()
+        self.assertNotEqual(loaded["slots"][ONE][ROLE], ["D"])
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+
+    def test_saved_draft_keeps_dates_and_account_across_roster_key_changes(self):
+        self.slots[ONE][ROLE] = ["D"]
+        self.draft(days={ONE: {"D": -1, task_day_key("D", ROLE): -3}})
+        self.call("save", self.call())
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", ROLE, "D", 515, "")
+        key = "D · 114"
+        loaded = self.call()
+        self.assertEqual(loaded["slots"][ONE], {ROLE: [key], OTHER: [key]})
+        self.assertEqual(loaded["days"][ONE], {ROLE: "31.12", OTHER: "02.01"})
+        self.call("save", loaded)
+        self.assertEqual(self.stored()["days"][ONE], {key: -1, task_day_key(key, ROLE): -3})
+        self.r.set_responsible_contact(ADMIN, "sound", ROLE, "Other", 515)
+        fresh = self.call()
+        self.assertEqual(fresh["slots"][ONE], {ROLE: ["D"], OTHER: ["D"]})
+        final = self.r.approve_schedule_without_publication(
+            ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
+            expected_editor_version=fresh["version"], editor_warnings=fresh["warnings"],
+        )
+        self.assertEqual(final["approved"][ONE], fresh["slots"][ONE])
+        self.assertEqual(final["approved_days"][ONE], {"D": -1, task_day_key("D", ROLE): -3})
+        self.assertEqual(final["approved_one_off"][0]["telegram_id"], 114)
+
+    def test_warning_card_names_use_exact_keys_even_when_one_id_is_a_prefix(self):
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", OTHER, "A", 1112, "")
+        self.r.add_service_task(ADMIN, "sound", "Дежурный")
+        self.r.set_task_dependency(ADMIN, "sound", "Дежурный", [ROLE, OTHER], mode="required")
+        self.slots[ONE][ROLE] = ["A · 1112"]
+        self.slots[ONE]["Дежурный"] = ["A · 1112"]
+        self.draft()
+        loaded = self.call()
+        labels = {p["key"]: p["name"] for p in loaded["people"]}
+        self.assertEqual((labels["A · 111"], labels["A · 1112"]), ("A · №1", "A · №2"))
+        self.assertCountEqual([w for w in loaded["warnings"] if "нет допуска" in w], [
+            f"{ONE} · {task}: у «A · №2» нет допуска к задаче." for task in (ROLE, "Дежурный")
+        ])
+        self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        self.assertEqual(self.stored()["approved_exceptions"][0]["telegram_id"], 1112)
+
     def test_duplicate_assignment_still_blocks_even_after_acknowledgment(self):
         self.slots[ONE][ROLE].append("A")
         self.draft()

@@ -4,6 +4,7 @@ import importlib
 import logging
 import os
 import stat
+import sqlite3
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -27,6 +28,45 @@ def group_sends(bot):
 NEEDS_PROC = unittest.skipUnless(
     Path("/proc/self/stat").exists(), "нужен /proc (Linux)"
 )
+
+
+class JournalAvailabilityTest(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_retries_sqlite_and_stops_before_sending_on_persistent_failure(self):
+        from bot import app
+
+        for success in (True, False):
+            registry = MagicMock()
+            busy = sqlite3.OperationalError("locked")
+            with patch.object(app.reminder_journal, "recover_interrupted",
+                              side_effect=[busy, busy, None if success else busy]) as recover, \
+                    patch.object(app.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+                if success:
+                    await app._recover_reminder_journal(registry, MagicMock())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Запуск остановлен") as error:
+                        await app._recover_reminder_journal(registry, MagicMock())
+                    self.assertIs(error.exception.__cause__, busy)
+                self.assertEqual(recover.call_count, 3)
+                self.assertEqual(sleep.await_count, 2)
+
+    async def test_journal_sqlite_failures_do_not_prevent_due_deletion(self):
+        from bot import app
+
+        registry = MagicMock()
+        registry.close_obsolete_max_journal_entries.side_effect = sqlite3.OperationalError("locked")
+        registry.list_due_group_reminder_messages.return_value = [
+            {"chat_id": -10, "message_id": 11, "id": 12},
+        ]
+        bot = AsyncMock()
+        bot.delete_message.return_value = True
+        now = datetime.now(ZoneInfo("UTC"))
+        with patch.object(app.reminder_journal, "prune_bodies", side_effect=sqlite3.Error()), \
+                patch.object(app.reminder_journal, "expire_max") as expire:
+            await app._expire_group_reminder_messages(bot, registry, 1, now, MagicMock())
+        registry.close_obsolete_max_journal_entries.assert_called_once_with(now.date())
+        bot.delete_message.assert_awaited_once_with(-10, 11)
+        registry.complete_group_reminder_message_deletion.assert_called_once_with(12)
+        expire.assert_awaited_once()
 
 
 class ReminderBotEntrypointTest(unittest.TestCase):

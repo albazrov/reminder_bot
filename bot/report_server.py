@@ -2,8 +2,10 @@
 import argparse
 import asyncio
 import json
+import os
 import re
 import sqlite3
+import stat
 import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -15,6 +17,7 @@ from aiohttp import web
 
 from . import editor_bridge
 from .config import load_credentials, load_timezone, service_registry_path
+from .reminder_journal import receipt_file_path
 
 PAGE_SIZE = 30
 MAX_AGE = 900
@@ -183,25 +186,52 @@ def _history(db, delivery):
         ORDER BY position DESC""", (delivery,))]
 
 
+def _deferred_times(path, db, delivery):
+    keys = [r[0] for r in db.execute("""SELECT delivery_key FROM reminder_journal
+        WHERE COALESCE(dispatch_key,id)=(
+            SELECT COALESCE(dispatch_key,id) FROM reminder_journal WHERE id=?
+        ) AND channel='telegram' AND delivery_key IS NOT NULL AND sent_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM telegram_pending_receipts WHERE delivery_id=reminder_journal.id)
+        """, (delivery,))]
+    if not keys:
+        return {}
+    spool = receipt_file_path(path)
+    try:
+        info = spool.lstat()
+    except FileNotFoundError:
+        return {}
+    # Never create or repair the bot's private file from the read-only server.
+    # An unreadable receipt is not evidence that the preview is still unsent.
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise PermissionError("Недоступны резервные квитанции Telegram")
+    with closing(sqlite3.connect(spool.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as receipts:
+        return dict(receipts.execute("SELECT key,sent FROM receipts WHERE key IN (SELECT value FROM json_each(?))",
+                                     (json.dumps(keys),)))
+
+
 def message_body(path, delivery):
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
+        # Replay commits to the journal before removing the receipt. Read
+        # the spool first, then take a fresh snapshot of the main database.
+        deferred = _deferred_times(path, db, delivery)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         rows = db.execute("""WITH deliveries AS (
-            SELECT j.id,j.status,j.channel,j.body,COALESCE(j.sent_at,t.sent_at,m.sent_at) AS sent_at,
-                   COALESCE(strftime('%Y-%m-%dT%H:%M:%S+00:00',COALESCE(t.sent_at,m.sent_at),'+7 days'),
+            SELECT j.id,j.status,j.channel,j.body,COALESCE(j.sent_at,t.sent_at,m.sent_at,r.value) AS sent_at,
+                   COALESCE(strftime('%Y-%m-%dT%H:%M:%S+00:00',COALESCE(t.sent_at,m.sent_at,r.value),'+7 days'),
                             j.body_until) AS body_until
             FROM reminder_journal j
             LEFT JOIN telegram_pending_receipts t ON t.delivery_id=j.id
             LEFT JOIN max_pending_receipts m ON m.delivery_id=j.id
+            LEFT JOIN json_each(?) r ON j.sent_at IS NULL AND r.key=j.delivery_key
             WHERE COALESCE(j.dispatch_key,j.id)=(
                 SELECT COALESCE(dispatch_key,id) FROM reminder_journal WHERE id=?
             ) AND j.reason IS NOT 'superseded'
         ) SELECT status,channel,sent_at,body_until,
                  CASE WHEN body_until>? OR (sent_at IS NULL AND body_until IS NULL
                            AND status IN ('queued','send_retry')) THEN body END AS body
-          FROM deliveries ORDER BY id""", (delivery, now)).fetchall()
+          FROM deliveries ORDER BY id""", (json.dumps(deferred), delivery, now)).fetchall()
     if not rows:
         return None
     # Prefer the visible Telegram text, including subsequent edits. With MAX

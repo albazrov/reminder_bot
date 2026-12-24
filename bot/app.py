@@ -3021,8 +3021,14 @@ async def _expire_group_reminder_messages(
     now: datetime,
     debug_logger,
 ) -> None:
-    reminder_journal.prune_bodies(registry, now)
-    registry.close_obsolete_max_journal_entries(now.date())
+    try:
+        reminder_journal.prune_bodies(registry, now)
+    except sqlite3.Error:
+        debug_logger.exception("Не удалось очистить тексты журнала напоминаний")
+    try:
+        registry.close_obsolete_max_journal_entries(now.date())
+    except sqlite3.Error:
+        debug_logger.exception("Не удалось закрыть устаревшие записи MAX")
     for capture in registry.list_group_reminder_expiry_captures():
         try:
             registry.record_group_reminder_messages(
@@ -3869,6 +3875,21 @@ async def _drain_shutdown_work(dispatcher, background, active_jobs, logger, *, d
         cutoff.cancel()
 
 
+async def _recover_reminder_journal(registry, logger) -> None:
+    """Restore delivery receipts before polling or scheduling any new sends."""
+    for attempt in range(3):
+        try:
+            reminder_journal.recover_interrupted(registry)
+            return
+        except sqlite3.Error as exc:
+            if attempt == 2:
+                raise RuntimeError(
+                    "Не удалось восстановить журнал напоминаний за три попытки. Запуск остановлен."
+                ) from exc
+            logger.warning("Повтор восстановления журнала после ошибки SQLite, попытка %s", attempt + 2)
+            await asyncio.sleep(0.5 * (2 ** attempt))
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -4600,7 +4621,7 @@ async def _run_locked(args: CliArgs) -> None:
             raise FileExistsError(message) from exc
 
         if service_registry is not None:
-            reminder_journal.recover_interrupted(service_registry)
+            await _recover_reminder_journal(service_registry, debug_logger)
 
         # Меню команд обновляется в фоне: после перезагрузки сервера DNS
         # бывает недоступен минутами, а manage.sh ждёт PID-файл лишь 30 с.

@@ -46,6 +46,10 @@ class EditorAssignmentWarning(str):
     """A manual exception for the administrator, never a public schedule note."""
 
 
+class EditorQualificationWarning(EditorAssignmentWarning):
+    """The editor displays this alongside its other per-assignee skill checks."""
+
+
 def assignment_issues(
     tasks: list[dict], slots: Mapping[str, Mapping[str, list[str]]],
     skills: Mapping[str, set[str]], *, complete: bool, editor_override: bool = False,
@@ -61,7 +65,8 @@ def assignment_issues(
             "day": day, "task": task, "kind": kind, "person": person, "roles": sorted(roles),
         })
         if editor_override:
-            warnings.append(EditorAssignmentWarning(message))
+            warning = EditorQualificationWarning if kind == "qualification" else EditorAssignmentWarning
+            warnings.append(warning(message))
         elif not accepted:
             errors.append(message)
 

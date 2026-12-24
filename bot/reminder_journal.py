@@ -115,7 +115,7 @@ def recover_interrupted(registry):
 
 
 def prune_bodies(registry, now):
-    _replay_sends(registry, logging.getLogger(__name__), now)
+    deferred = _replay_sends(registry, logging.getLogger(__name__), now)
     registry.flush_max_receipts()
     reconcile_telegram(registry, replay=False)
     with registry._connection(notify=False) as db:
@@ -123,6 +123,8 @@ def prune_bodies(registry, now):
                    (stamp(now),))
         # Even if the receipt still cannot be applied, its original send time is durable.
         cutoff = stamp(now.astimezone(timezone.utc) - timedelta(days=7))
+        db.executemany("UPDATE reminder_journal SET body=NULL WHERE delivery_key=? AND body IS NOT NULL",
+                       ((key,) for key, sent_at in deferred.items() if sent_at <= cutoff))
         db.execute("""UPDATE reminder_journal SET body=NULL WHERE body IS NOT NULL AND id IN (
             SELECT delivery_id FROM telegram_pending_receipts WHERE sent_at<=?
             UNION ALL SELECT delivery_id FROM max_pending_receipts WHERE sent_at<=?)""",
@@ -246,8 +248,12 @@ def flush_telegram_receipts(registry):
             logger.warning("Повтор записи подтверждения Telegram №%s отложен", delivery)
 
 
+def receipt_file_path(path):
+    return path.with_name(path.name + ".telegram-receipts")
+
+
 def _receipt_file(registry):
-    return registry.path.with_name(registry.path.name + ".telegram-receipts")
+    return receipt_file_path(registry.path)
 
 
 def _defer_send(registry, receipt):
@@ -275,7 +281,7 @@ def update_deferred_send(registry, key, text, now):
 
 
 def _replay_sends(registry, logger, now=None):
-    deferred = set()
+    deferred = {}
     try:
         path = _receipt_file(registry)
         if not path.exists():
@@ -287,7 +293,7 @@ def _replay_sends(registry, logger, now=None):
                 spool.execute("UPDATE receipts SET body=NULL WHERE sent<=? AND body IS NOT NULL",
                               (stamp((now or datetime.now(timezone.utc)) - timedelta(days=7)),))
             rows = spool.execute("SELECT * FROM receipts ORDER BY rowid").fetchall()
-            deferred.update(row["key"] for row in rows)
+            deferred.update((row["key"], row["sent"]) for row in rows)
             for row in rows:
                 try:
                     with registry._connection(notify=False) as db:
@@ -314,6 +320,21 @@ def _restore_send(db, row):
     existing = db.execute("SELECT id,sent_at,reason FROM reminder_journal WHERE delivery_key=?",
                           (row["key"],)).fetchone()
     if existing and existing["sent_at"]:
+        # A flush from memory confirms only the send. The edit may still be
+        # exclusive to the spool. Replay it once, without rolling back a later edit.
+        if not row["edited"]:
+            return
+        edit = (existing["id"], row["edited"])
+        added = db.execute("""INSERT INTO reminder_journal_events(delivery_id,at,status)
+            SELECT ?,?,'edited' WHERE NOT EXISTS (
+                SELECT 1 FROM reminder_journal_events
+                WHERE delivery_id=? AND status='edited' AND at=?)""", (*edit, *edit))
+        if added.rowcount and row["body"] is not None:
+            db.execute("""UPDATE reminder_journal SET body=?
+                WHERE id=? AND body IS NOT NULL AND body_until>? AND NOT EXISTS (
+                    SELECT 1 FROM reminder_journal_events
+                    WHERE delivery_id=? AND status='edited' AND at>?)""",
+                (row["body"], existing["id"], stamp(), *edit))
         return
     if existing and existing["reason"] == "interrupted":
         # The spool itself may have been unavailable during startup.
@@ -352,7 +373,7 @@ def _restore_send(db, row):
 
 def reconcile_telegram(registry, *, replay=True):
     logger = logging.getLogger(__name__)
-    deferred = _replay_sends(registry, logger) if replay else set()
+    deferred = set(_replay_sends(registry, logger)) if replay else set()
     flush_telegram_receipts(registry)
     for delivery, (reason, at) in list(registry.pending_telegram_failures.items()):
         try:

@@ -1408,6 +1408,7 @@ class ServiceRegistry:
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("max_messages", "schedule_approved_at", "TEXT"),
                 ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
+                ("schedule_plans", "editor_owners_json", "TEXT"),
                 ("schedule_plans", "approved_one_off_json", "TEXT"),
                 ("schedule_plans", "approved_exceptions_json", "TEXT"),
                 ("schedule_plans", "telegram_approved_at", "TEXT"),
@@ -10450,6 +10451,9 @@ class ServiceRegistry:
         )
         plan["approved_one_off"] = json.loads(plan.pop("approved_one_off_json", None) or "[]")
         plan["approved_exceptions"] = json.loads(plan.pop("approved_exceptions_json", None) or "[]")
+        owners = plan.pop("editor_owners_json", None)
+        if owners is not None:
+            plan["editor_owners"] = json.loads(owners)
         legacy_warnings = plan.pop("max_legacy_warnings_json", None)
         plan["max_legacy_warnings"] = json.loads(legacy_warnings) if legacy_warnings else None
         message_ids = plan.pop("message_ids_json", None)
@@ -10534,6 +10538,45 @@ class ServiceRegistry:
             ).fetchall()
         return [self._schedule_plan(row) for row in rows]
 
+    @staticmethod
+    def editor_service(connection, service_id):
+        return dict(connection.execute(
+            "SELECT id, name, enabled, group_chat_id, group_thread_id, "
+            "(SELECT chat_id FROM max_group_chats WHERE service_id=services.id) AS max_chat_id "
+            "FROM services WHERE id=?", (service_id,),
+        ).fetchone())
+
+    @staticmethod
+    def editor_max_delivery(connection, service_id, month, chat_id):
+        row = connection.execute(
+            "SELECT next_part, parts_json, replacement_json, rejected, schedule_approved_at FROM max_messages "
+            "WHERE service_id=? AND chat_id=? AND event_key LIKE ? ORDER BY id DESC LIMIT 1",
+            (service_id, chat_id, f"schedule:{month}:%"),
+        ).fetchone()
+        failed = connection.execute(
+            "SELECT 1 FROM max_schedule_failures WHERE service_id=? AND month=? AND chat_id=?",
+            (service_id, month, chat_id),
+        ).fetchone()
+        return row, failed is not None
+
+    @staticmethod
+    def save_editor_draft(connection, plan, people, *, edited):
+        """Pin the selected accounts with the same transaction as the editor's slot changes."""
+        roster = {p["key"]: p for p in people if p["in_roster"] and p["telegram_id"]}
+        owners = [
+            {"sunday": day, "task": task, "key": key, "name": roster[key]["name"],
+             "telegram_id": roster[key]["telegram_id"]}
+            for day, tasks in plan["slots"].items() for task, keys in tasks.items()
+            for key in keys if key in roster
+        ]
+        connection.execute(
+            "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, editor_owners_json=?, "
+            "edited=CASE WHEN ? THEN 1 ELSE edited END, updated_at=CASE WHEN ? THEN ? ELSE updated_at END "
+            "WHERE service_id=? AND month=?",
+            (json.dumps(plan["slots"], ensure_ascii=False), json.dumps(plan["days"], ensure_ascii=False),
+             json.dumps(owners, ensure_ascii=False), edited, edited, _utc_now(), plan["service_id"], plan["month"]),
+        )
+
     def save_schedule_draft(
         self,
         service_id: str,
@@ -10588,7 +10631,7 @@ class ServiceRegistry:
                 "tasks_json = excluded.tasks_json, "
                 "slots_json = excluded.slots_json, "
                 "last_served_json = excluded.last_served_json, "
-                "note = excluded.note, edited = 0, editor_draft = 0, days_json = '{}', "
+                "note = excluded.note, edited = 0, editor_draft = 0, editor_owners_json = NULL, days_json = '{}', "
                 "updated_at = excluded.updated_at",
                 (
                     service_id, month, run_id, json.dumps(dates),
@@ -11204,7 +11247,7 @@ class ServiceRegistry:
                 "slots_json = excluded.slots_json, last_served_json = '{}', "
                 "note = NULL, edited = 0, approved_json = excluded.approved_json, "
                 "approved_by = excluded.approved_by, "
-                "approved_at = excluded.approved_at, republish = 0, editor_draft = 0, "
+                "approved_at = excluded.approved_at, republish = 0, editor_draft = 0, editor_owners_json = NULL, "
                 "publication_stale = excluded.publication_stale, "
                 "days_json = excluded.days_json, "
                 "approved_days_json = excluded.approved_days_json, "
@@ -11332,6 +11375,10 @@ class ServiceRegistry:
                         or checked["warnings"] != (editor_warnings or [])):
                     raise StaleDraftRefresh("Проверьте график и предупреждения заново.")
             people = self.readiness_people(service_id, connection=db)
+            if checked is not None and checked["slots"] != plan["slots"]:
+                # Telegram can confirm a rebased view without saving it first.
+                plan = schedule_editor._draft_view(plan, people)
+                self.save_editor_draft(db, plan, people, edited=True)
             offsets = schedule_plan.approved_slot_days(plan, people)
             self._remember_telegram_schedule(db, plan, people=people)
             snapshot = []
@@ -11353,7 +11400,7 @@ class ServiceRegistry:
                 "UPDATE schedule_plans SET approved_json=slots_json, approved_tasks_json=tasks_json, "
                 "approved_days_json=days_json, approved_by=?, approved_at=?, served_offsets_json=?, "
                 "approved_slot_days_json=?, approved_fixed_days_json=?, approval_warnings_json=?, "
-                "approved_one_off_json=?, approved_exceptions_json=?, editor_draft=0, republish=0, "
+                "approved_one_off_json=?, approved_exceptions_json=?, editor_draft=0, editor_owners_json=NULL, republish=0, "
                 "publication_stale=(message_id IS NOT NULL) "
                 "WHERE service_id=? AND month=?",
                 (actor_id, _utc_now(), json.dumps(schedule_plan.served_offsets(plan, people)),
@@ -11430,7 +11477,7 @@ class ServiceRegistry:
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
-                "approved_at = ?, chat_id = ?, message_id = ?, editor_draft = 0, "
+                "approved_at = ?, chat_id = ?, message_id = ?, editor_draft = 0, editor_owners_json = NULL, "
                 "message_ids_json = ?, thread_id = ?, target_thread_id = ?, publication_format = ?, "
                 "additional_publication_json = ?, telegram_publication_signature = ?, "
                 "baseline_json = COALESCE(?, baseline_json), "

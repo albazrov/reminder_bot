@@ -93,6 +93,18 @@ def _people(assignments: dict, service_id: str | None = None) -> list[tuple[str,
     ]
 
 
+def _status_rows(people, contacts, recipients, display_names):
+    """Keep ambiguous mentions unlinked while listing each account's own status."""
+    for task, name in dict.fromkeys(people):
+        key = task, name
+        accounts = recipients.get(key, (contacts.get(key),))
+        for index, contact in enumerate(accounts, 1):
+            label = (display_names or {}).get(name) or display_name(contact, name)
+            if len(accounts) > 1:
+                label += f" ({index})"
+            yield task, label, contact.get("telegram_id") if contact else None
+
+
 _SHORTENED = "… сокращено: не помещается в одно сообщение"
 
 
@@ -108,7 +120,8 @@ def build_report_text(
     *,
     display_names: dict[str, str] | None = None,
     service_id: str | None = None,
-    range_entries: list[tuple[date, str, bool, dict, dict, dict]] | None = None,
+    recipients: dict[tuple[str, str], list[dict]] | None = None,
+    range_entries: list[tuple[date, str, bool, dict, dict, dict, dict]] | None = None,
 ) -> str:
     """confirmations — {(задача, Telegram ID): status}: ответ принадлежит
     аккаунту, а не имени, поэтому перепривязка имени не переносит чужой
@@ -118,11 +131,11 @@ def build_report_text(
     delivery = []
     answers = []
     if range_entries is None:
-        entries = [(event_date, "", False, assignments, confirmations, contacts_by_name)]
+        entries = [(event_date, "", False, assignments, confirmations, contacts_by_name, recipients or {})]
     else:
         entries = range_entries
     task_assignment_lines = []
-    for day, day_label, is_range, day_assignments, day_confirmations, day_contacts in entries:
+    for day, day_label, is_range, day_assignments, day_confirmations, day_contacts, day_recipients in entries:
         people = _people(day_assignments, service_id)
         if range_entries is not None:
             icon = "📆" if is_range else "📅"
@@ -136,12 +149,7 @@ def build_report_text(
             ])
             delivery.append(heading)
             answers.append(heading)
-        for task, name in people:
-            contact = day_contacts.get((task, name))
-            shown_name = (
-                (display_names or {}).get(name) or display_name(contact, name)
-            )
-            telegram_id = contact.get("telegram_id") if contact else None
+        for task, shown_name, telegram_id in _status_rows(people, day_contacts, day_recipients, display_names):
             if not telegram_id:
                 delivery.append(
                     f"⚪ {shown_name} ({task}) — тг аккаунт к боту не подключен"
@@ -303,12 +311,21 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
     contacts_by_name = {
         (item["task"], item["name"]): item for item in contacts
     }
+
+    def contacts_for_day(day):
+        recipients = registry.one_off_recipients(service["id"], day)
+        mentions = contacts_by_name | {
+            key: accounts[0] if len(accounts) == 1 else {} for key, accounts in recipients.items()
+        }
+        return mentions, recipients
+
+    recipients = {}
     range_entries = None
     if source_sunday is not None and _is_range_assignments(assignments):
         from .event_notes import validate_event_sunday
 
         source_day = validate_event_sunday(source_sunday)
-        from .schedule_plan import approved_range_week, range_assignment_roles
+        from .schedule_plan import approved_range_week, range_assignment_roles, range_role_accounts
 
         snapshot = approved_range_week(registry, service["id"], source_day)
         if snapshot is None:
@@ -323,9 +340,11 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
             f"{range_end:%d.%m} ({weekdays[range_end.weekday()]})"
         )
         grouped: dict[tuple[date, str, bool], dict] = {}
+        role_accounts = None
         for day_text, day_assignments in sorted(assignments.items()):
             actual_day = date.fromisoformat(day_text)
-            day_contacts = contacts_by_name | registry.one_off_contacts(service["id"], actual_day)
+            day_contacts, day_recipients = contacts_for_day(actual_day)
+            day_confirmations = registry.list_confirmations(service["id"], day_text)
             replacements = registry.list_replacements(
                 service["id"], day_text, source_sunday=source_day.isoformat(),
             )
@@ -353,25 +372,30 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
                         )
                         key = (actual_day, label, is_period)
                         entry = grouped.setdefault(
-                            key, {"assignments": {}, "confirmations": {}, "contacts": day_contacts},
+                            key, {"assignments": {}, "confirmations": day_confirmations,
+                                  "contacts": day_contacts, "recipients": {}},
                         )
                         item = entry["assignments"].setdefault(
                             task_name, {"names": [], "is_informational": False},
                         )
                         if name not in item["names"]:
                             item["names"].append(name)
-                        contact = day_contacts.get((task_name, name))
-                        telegram_id = contact.get("telegram_id") if contact else None
-                        if telegram_id:
-                            entry["confirmations"].update(
-                                registry.list_confirmations(
-                                    service["id"], day_text,
-                                )
-                            )
+                        accounts = day_recipients.get((task_name, name))
+                        if accounts and len(accounts) > 1 and task_name == task:
+                            if role_accounts is None:
+                                role_accounts = range_role_accounts(registry, service["id"], source_day, task)
+                            # The same calendar date can belong to adjacent
+                            # weeks or to both a fixed day and a flexible slot.
+                            roles_here = person_roles if range_start == range_end else (is_fixed,)
+                            ids = {account for role in roles_here
+                                   for account in role_accounts.get((actual_day, role, name), ())}
+                            accounts = [person for person in accounts if person.get("telegram_id") in ids]
+                        if accounts is not None:
+                            entry["recipients"][task_name, name] = accounts
         range_entries = [
             (
                 day, label, is_range, value["assignments"],
-                value["confirmations"], value["contacts"],
+                value["confirmations"], value["contacts"], value["recipients"],
             )
             for (day, label, is_range), value in sorted(
                 grouped.items(), key=lambda item: (item[0][0], item[0][2]),
@@ -380,7 +404,7 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
         assignments = {}
         confirmations = {}
     else:
-        contacts_by_name.update(registry.one_off_contacts(service["id"], event_date))
+        contacts_by_name, recipients = contacts_for_day(event_date)
         if not shared_ordinary:
             assignments = apply_replacements(
                 assignments,
@@ -405,7 +429,7 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
         confirmations,
         limit=limit, display_names=registry.service_display_names(service["id"]),
         service_id=service["id"],
-        range_entries=range_entries,
+        recipients=recipients, range_entries=range_entries,
     )
 
 

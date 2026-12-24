@@ -1,14 +1,13 @@
 """Monthly schedule editor. Clients send operations, never complete trusted snapshots."""
 from __future__ import annotations
 
-import json
 from copy import deepcopy
 from datetime import date, timedelta
 
 from . import readiness, schedule_plan, together_approval
 from .assignment_fields import AssignmentFieldResolutionError
-from .service_registry import _utc_now
 from .services import split_day_key, task_day_key
+from .task_rules import EditorQualificationWarning
 
 
 class EditorConflict(ValueError):
@@ -140,6 +139,21 @@ def _approved_aliases(plan, people):
     }
 
 
+def _draft_view(stored, people):
+    """Only change the working keys. The approved slots and frozen dates are immutable."""
+    plan = deepcopy(stored)
+    if not stored.get("editor_draft"):
+        return plan
+    owners = stored.get("editor_owners")
+    # Drafts saved before owner snapshots can still recover retained exceptions.
+    source = stored if owners is None else {"approved_one_off": owners}
+    aliases = _approved_aliases(source, people)
+    if aliases:
+        working = {"slots": plan["slots"], "days": plan["days"]}
+        plan.update(schedule_plan.rekey_assignments(working, aliases))
+    return plan
+
+
 def _approved(registry, db, plan, people):
     source = {**plan, "slots": deepcopy(plan.get("approved") or {}),
               "days": deepcopy(plan["approved_days"]), "dates": sorted(plan.get("approved") or {}),
@@ -207,16 +221,8 @@ def publication_status(registry, service, month, plan, *, connection=None):
                 else "Предыдущая версия"
             )
     if service["max_chat_id"] is not None:
-        row = db.execute(
-            "SELECT next_part, parts_json, replacement_json, rejected, schedule_approved_at FROM max_messages "
-            "WHERE service_id=? AND chat_id=? AND event_key LIKE ? ORDER BY id DESC LIMIT 1",
-            (service["id"], service["max_chat_id"], f"schedule:{month}:%"),
-        ).fetchone()
+        row, failed = registry.editor_max_delivery(db, service["id"], month, service["max_chat_id"])
         result["max"] = "Ещё не отправляли"
-        failed = db.execute(
-            "SELECT 1 FROM max_schedule_failures WHERE service_id=? AND month=? AND chat_id=?",
-            (service["id"], month, service["max_chat_id"]),
-        ).fetchone()
         if failed or (row and (row["rejected"] or row["next_part"] < 0)):
             result["max"] = "Ошибка отправки"
         elif row and (row["parts_json"] is not None or row["replacement_json"] is not None):
@@ -276,7 +282,7 @@ def _periods(plan, by_key, names, *, frozen):
     } for day in plan["dates"]}
 
 
-def _validate(registry, db, plan, people, summary, bundles, settings, served):
+def _validate(registry, db, plan, people, summary, bundles, settings, served, names):
     issues = []
     by_key = {person["key"]: person for person in people}
 
@@ -298,7 +304,10 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
             editor_override=True,
         )
         for warning in dependency_warnings:
-            issue(warning)
+            # Keep the original warning for server confirmation. The roster
+            # check below formats each person's qualification exactly once.
+            if not isinstance(warning, EditorQualificationWarning):
+                issue(warning)
     except ValueError as exc:
         for error in str(exc).splitlines():
             issue(error, error=True)
@@ -318,22 +327,23 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served):
                 issue(prefix + "человек назначен дважды.", day, task, error=True)
             for key in keys:
                 person = by_key.get(key)
+                name = names[key]
                 if not person or not person["in_roster"]:
-                    issue(prefix + f"«{key}» нет в составе служения.", day, task, error=True)
+                    issue(prefix + f"«{name}» нет в составе служения.", day, task, error=True)
                     continue
                 if task not in person["tasks"]:
-                    issue(prefix + f"у «{key}» нет допуска к задаче.", day, task)
+                    issue(prefix + f"у «{name}» нет допуска к задаче.", day, task)
                 if key in busy:
-                    issue(prefix + f"«{key}» занят на задаче «{busy[key]}».", day, task)
+                    issue(prefix + f"«{name}» занят на задаче «{busy[key]}».", day, task)
                 answer = _answer(summary, plan, person, day, task)
                 if answer in ("Не может", "Нет ответа"):
-                    issue(prefix + f"«{key}» — {answer.lower()}.", day, task)
+                    issue(prefix + f"«{name}» — {answer.lower()}.", day, task)
     for person in people:
         key = person["key"]
         minimum, maximum = person["month_limit"] or (settings["month_min"], settings["month_max"])
         load = len(served.get(key, ()))
         if (person["tasks"] or load) and (load < minimum or (maximum is not None and load > maximum)):
-            issue(f"У «{key}» назначений за месяц вне лимита — {load}.")
+            issue(f"У «{names[key]}» назначений за месяц вне лимита — {load}.")
     for warning in together_approval.check_plan(registry, plan).warnings:
         issue(warning)
     return issues, dependency_warnings
@@ -380,11 +390,7 @@ def _transfers(plan, options):
 def _execute(registry, db, actor, service_id, month, payload):
     registry._require_service_editor(db, actor, service_id)
     registry._require_service(db, service_id)
-    service = dict(db.execute(
-        "SELECT id, name, enabled, group_chat_id, group_thread_id, "
-        "(SELECT chat_id FROM max_group_chats WHERE service_id=services.id) AS max_chat_id "
-        "FROM services WHERE id=?", (service_id,),
-    ).fetchone())
+    service = registry.editor_service(db, service_id)
     if not service["enabled"]:
         raise PermissionError("Служение отключено.")
     action = payload["action"]
@@ -445,7 +451,7 @@ def _execute(registry, db, actor, service_id, month, payload):
         draft = True
         plan = {**stored, "slots": deepcopy(approved["slots"]), "days": deepcopy(approved["days"])}
     elif draft:
-        plan = deepcopy(stored)
+        plan = _draft_view(stored, people)
     elif operations or action in ("save", "approve"):
         raise ValueError("Сначала создайте черновик.")
     else:
@@ -471,19 +477,16 @@ def _execute(registry, db, actor, service_id, month, payload):
         summary.unavailable = readiness._excluded_slot_availability(summary, candidates, weeks, actual, run["options"])
 
     served = schedule_plan.served_days(plan, people)
-    issues, dependencies = _validate(
-        registry, db, plan, people, summary, bundles, settings, served,
-    ) if draft else ([], [])
     cards = _people(plan, people, summary, served)
     missing = {key for snapshot in (plan, approved) for tasks in snapshot["slots"].values()
                for keys in tasks.values() for key in keys if key not in by_key}
     for key in sorted(missing):
         cards.append({"key": key, "name": schedule_plan.assignment_name(key), "tasks": [],
                       "in_roster": False, "load": len(served.get(key, ())), "answers": {}})
-    for card in cards:
-        if card["name"] != card["key"]:
-            for item in issues:
-                item["text"] = item["text"].replace(card["key"], card["name"])
+    names = {card["key"]: card["name"] for card in cards}
+    issues, dependencies = _validate(
+        registry, db, plan, people, summary, bundles, settings, served, names,
+    ) if draft else ([], [])
     errors = [item["text"] for item in issues if item["level"] == "error"]
     warnings = [item["text"] for item in issues if item["level"] == "warning"]
     if action == "approve":
@@ -493,17 +496,7 @@ def _execute(registry, db, actor, service_id, month, payload):
             raise ValueError("Проверьте и подтвердите все предупреждения.")
 
     if action in ("create", "save", "approve"):
-        if action == "approve" and not operations and not stored["editor_draft"]:
-            # Also recheck a draft opened and approved without typing a change.
-            db.execute("UPDATE schedule_plans SET editor_draft=1 WHERE service_id=? AND month=?",
-                       (service_id, month))
-        if action != "approve" or operations:
-            db.execute(
-                "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, edited=1, "
-                "updated_at=? WHERE service_id=? AND month=?",
-                (json.dumps(plan["slots"], ensure_ascii=False), json.dumps(plan["days"], ensure_ascii=False),
-                 _utc_now(), service_id, month),
-            )
+        registry.save_editor_draft(db, plan, people, edited=action != "approve" or bool(operations))
         registry._audit(db, actor, "schedule_editor_" + action, service_id, {
             "month": month, "source": "web", "origin": schedule_plan.plan_source_mode(plan),
             "changes": _changes(stored["slots"], plan["slots"]),
@@ -522,7 +515,6 @@ def _execute(registry, db, actor, service_id, month, payload):
         result.update(version=version(), publication=publication_status(registry, service, month, stored, connection=db))
 
     roles = schedule_plan.display_tasks(plan)
-    names = {card["key"]: card["name"] for card in cards}
     approved_days = _periods(approved, by_key, names, frozen=True)
     days = _periods(plan, by_key, names, frozen=False) if draft else approved_days
     result.update(
