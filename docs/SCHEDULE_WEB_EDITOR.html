@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Кухня · Январь 2027 — макет редактора</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#202e38;font:15px/1.45 Arimo,Arial,sans-serif;--g:#116451;--line:#dce2e5}button,input,textarea,select{font:inherit;color:inherit}button,select{cursor:pointer}button{background:white;border:1px solid #cdd7db;border-radius:9px;font-weight:600;padding:10px 14px}button:hover{background:#edf5f2}button:disabled{opacity:.42;cursor:default}button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #5b9dde}.primary{background:var(--g);color:white;border-color:var(--g)}.primary:hover{background:#0b4a3e}.link{background:none;border:0;color:var(--g);padding:6px}.danger{color:#a73536}main,header>div,footer>div{max-width:1080px;margin:auto;padding:0 24px}header{background:#173932;color:#fff}header>div,.row,footer>div{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header>div{min-height:60px}header b{font-size:17px}header small{color:#c3e1d7}header button{color:white;background:transparent;border-color:#67817c;padding:6px 12px}header button:hover{background:#34564c}main{padding-bottom:132px}h1{font-size:32px;letter-spacing:-.9px;line-height:1.1;margin:7px 0 10px}h2{font-size:19px;margin:0 0 8px}p{margin:8px 0 14px}.sub,small{font-size:13px;color:#51636e}.top{margin:24px 0 18px}.tag{display:inline-block;background:#fff0ca;color:#77470b;border-radius:6px;padding:4px 8px;font-size:13px;font-weight:bold}.ok{background:#e2f1e9;color:#165c43}.grid{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(320px,1fr);gap:20px;align-items:start}.panel,dialog{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 2px 5px #172f3906;overflow:hidden}.pad,dialog{padding:20px}aside{position:sticky;top:14px;display:grid;gap:14px}.sheet h2{background:#dcebd8;color:#284737;text-align:center;margin:0;padding:12px;letter-spacing:1.5px}.day{background:#fff1ca;text-align:center;font-size:16px;padding:6px;border-bottom:1px solid #e6d9ba;border-top:1px solid #e6d9ba}.slot{display:grid;grid-template-columns:29% 1fr 44px;border-bottom:1px solid var(--line);align-items:stretch}.role{padding:10px 12px;font-weight:600;border-right:1px solid var(--line);display:flex;align-items:center}.lead{background:#f9e3e3}.slot button{display:flex;justify-content:space-between;width:100%;border:0;border-radius:0;background:transparent;font-weight:400;text-align:left;align-items:center;gap:4px;min-height:40px}.slot button:hover{background:#ecf5f2}.slot .chosen{background:#e5f4ed;box-shadow:inset 0 0 0 2px var(--g);color:var(--g);font-weight:bold}.slot .add{font-size:22px;justify-content:center;color:var(--g);border-left:1px solid var(--line);padding:0}.slot .person+.person{border-top:1px solid var(--line)}.v{font-size:13px;color:#627480}.warn{color:#885204;background:#fff6df;padding:10px 12px;border-radius:9px;margin:10px 0}.label{font-size:12px;text-transform:uppercase;letter-spacing:1.2px;font-weight:bold;color:#5a706a;margin-bottom:8px}select,textarea{width:100%;border:1px solid #bdcbd0;border-radius:8px;padding:11px;background:white;margin:6px 0 12px}textarea{resize:vertical;min-height:100px}label{display:block;font-size:14px;font-weight:600}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions>*{flex:1;white-space:nowrap}hr{border:0;border-top:1px solid var(--line);margin:16px 0}footer{position:fixed;bottom:0;background:white;left:0;right:0;border-top:1px solid var(--line);z-index:2}footer>div{padding-block:14px}.logs{max-height:160px;overflow:auto;font-size:14px}.logs p{margin:6px 0}dialog{width:min(480px,95vw);max-height:90dvh;overflow:auto;color:inherit}dialog::backdrop{background:#122c2a70}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:#f4f6f7;padding:14px;border-radius:8px}.mobile{display:none}.wide{width:100%}#edit:empty{display:none}.datejump{display:flex;gap:5px;margin:0 0 12px}.datejump button{flex:1;padding:7px;font-size:14px}.sheet section{scroll-margin-top:12px}.change{color:#0a7157;font-weight:bold}#info{font-size:13px;max-width:410px}.muted{color:#5d6d74}summary{cursor:pointer;font-weight:bold}#noteview{overflow-wrap:anywhere;white-space:pre-wrap}.x{font-size:20px;padding:2px 8px}
+@media(max-width:760px){.grid{display:flex;flex-direction:column;gap:12px}.grid>*{width:100%}aside{position:static}.mobile{display:block}main,header>div,footer>div{padding-inline:12px}header>div{min-height:48px}header small{display:none}.top{margin:16px 0 12px}h1{font-size:26px}.pad{padding:14px}.slot{grid-template-columns:28% 1fr 36px}.slot button,.role{padding:9px;font-size:14px}.slot .add{font-size:20px}.actions{width:100%}.actions>*{padding:10px 6px;font-size:14px}#edit:not(:empty){position:fixed;z-index:5;bottom:0;left:0;right:0;box-shadow:0 0 0 100vh #11282c63;max-height:85dvh;overflow:auto;border-radius:18px 18px 0 0;padding:20px}#edit:not(:empty) ~ *{pointer-events:none}footer>div{padding-block:9px;gap:5px}#info{font-size:12px}.datejump button{padding:7px 2px}.top .actions>*{flex:auto}.top .actions{width:auto}.sheet h2{padding:8px}.datejump{position:sticky;top:0;background:#f4f6f7;padding:6px 0;z-index:1}.grid>aside{order:-1}aside{gap:8px}#changes{display:none}main{padding-bottom:150px}}
+</style>
+<header><div><b>Кухня　›　График</b><small>Макет · все имена вымышлены</small><button onclick="location.reload()">Сбросить пример</button></div></header>
+<main>
+<div class="row top"><div><div class="sub">Служение · Кухня</div><h1>Январь 2027</h1><span id="status"></span> <small id="source"></small></div>
+<div class="actions"><button id="undo" onclick="back()">↶ Отменить шаг</button><button onclick="note()">Общее сообщение</button></div></div>
+<div id="banner"></div>
+<div class="grid"><div><div class="datejump" id="dates"></div><div class="panel sheet" id="sheet"></div></div>
+<aside><div id="edit" class="panel pad"></div><div class="panel pad" id="changes"></div><div class="panel pad"><details><summary>Как проверить макет</summary><p>Нажмите имя для замены или обмена, «+» для добавления. Проверьте утверждение без отправки.</p><p>В примере есть действующий график. Измените его или откройте другой исходный сценарий.</p></details><button class="link wide" onclick="origins()">Выбрать исходный график</button></div></aside></div>
+</main>
+<footer><div><span id="info" role="status"></span><div class="actions" id="buttons"></div></div></footer>
+<dialog id="modal"></dialog>
+<script>
+const $=id=>document.getElementById(id),esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const days=['03.01','10.01','17.01','24.01','31.01'],roles=['Старший','В смене','Скатерти','Пироги'],limits=[1,3,1,1]
+const names=['Анна Белова','Вера Миронова','Глеб Левин','Дарья Орлова','Елена Литова','Игорь Волков','Кира Ветрова','Лев Белов','Олег Миронов','Софья Лунина','Татьяна Светлова','Юлия Соколова']
+const data={rows:[[[0],[1,3,4],[3],[5]],[[5],[1,6,7],[1],[2]],[[0],[9,4,8],[9],[10]],[[5],[3,7,10],[3],[11]],[[0],[6,9,11],[6],[8]]]}
+let template='Если не сможете прийти, пожалуйста, заранее сообщите старшему.'
+const common=()=>template.replaceAll('{month}','январь 2027').replaceAll('{service_name}','Кухня')
+const copy=o=>JSON.parse(JSON.stringify(o)),eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+let plan=copy(data),saved=copy(plan),live=copy(data),posted=copy(data),draft=true,src='Авто',undo=[],sel=null
+const btn=(label,action,c='')=>'<button class="'+c+'" onclick="'+action+'">'+esc(label)+'</button>'
+const short=i=>names[i].split(' ')[0],list=a=>a.map(i=>names[i]).join(', ')||'Нет назначений'
+function dialog(title,body,controls){$('modal').innerHTML='<div class="row"><h2>'+esc(title)+'</h2>'+btn('×','closeBox()','link x')+'</div>'+body+'<div class="actions">'+controls+'</div>';if(!$('modal').open)$('modal').showModal()}
+function closeBox(){$('modal').close()}
+function diff(){
+ const changes=[]
+ plan.rows.forEach((day,d)=>day.forEach((a,r)=>{const prev=live?.rows[d][r]||[];if(!eq(a,prev))changes.push(days[d]+' · '+roles[r]+' — '+list(prev)+' → '+list(a))}))
+
+ return changes
+}
+function issues(){
+ const result=[]
+ plan.rows.forEach((day,d)=>day.forEach((a,r)=>{
+ const base=days[d]+' · '+roles[r]
+ if(!a.length)result.push(base+' — нет исполнителя')
+ if(a.length>limits[r])result.push(base+' — сверх лимита ('+a.length+' из '+limits[r]+')')
+ if(r===2)a.filter(i=>!day[1].includes(i)&&!day[0].includes(i)).forEach(i=>result.push(base+' — '+names[i]+' вне смены'))
+ }))
+ return result
+}
+function render(msg=''){
+ const changed=!eq(plan,saved),delta=diff(),alerts=issues()
+ $('status').innerHTML='<span class="tag '+(draft?'':'ok')+'">'+(draft?'Черновик':'Утверждён')+'</span>'
+ $('source').textContent=' · '+src+' · Пример'
+ $('undo').disabled=!draft||!undo.length
+ $('banner').innerHTML=live&&!eq(posted,live)?'<p class="warn">В чатах осталась предыдущая версия. Напоминания уже используют утверждённые назначения.</p>':''
+ $('dates').innerHTML=days.map((day,d)=>btn(day,"jump("+d+")")).join('')
+ $('sheet').innerHTML='<h2>КУХНЯ</h2>'+plan.rows.map((day,d)=>'<section id="day'+d+'"><div class="day">вс '+days[d]+'</div>'+day.map((a,r)=>'<div class="slot '+(!r?'lead':'')+'"><div class="role">'+roles[r]+(a.length>limits[r]?' ⚠':'')+'</div><div>'+(a.length?a.map((i,k)=>'<button class="person '+(sel&&sel[0]===d&&sel[1]===r&&sel[2]===k?'chosen':'')+'" onclick="selectSlot('+[d,r,k]+')" '+(draft?'':'disabled')+'><span>'+names[i]+(live&&!live.rows[d][r].includes(i)?' <span class="change">•</span>':'')+'</span>'+(draft?'<span class="v">⌄</span>':'')+'</button>').join(''):btn('Свободное место','selectSlot('+[d,r,-1]+')','danger'))+'</div>'+(draft?btn('+','selectSlot('+[d,r,-1]+')','add'):'')+'</div>').join('')+'</section>').join('')+'<div class="pad"><b>Общее сообщение</b><p id="noteview">'+esc(common()||'Не добавлено')+'</p></div>'
+ $('changes').innerHTML='<div class="row"><h2>Проверка</h2><span class="tag '+(alerts.length?'':'ok')+'">'+(alerts.length?'Внимание · '+alerts.length:'В порядке')+'</span></div>'+alerts.map(a=>'<p class="warn">'+esc(a)+'</p>').join('')+'<div class="logs">'+(delta.length?delta.map(a=>'<p>'+esc(a)+'</p>').join(''):'<p class="muted">Назначения совпадают с действующим графиком.</p>')+'</div><hr><b>Общее сообщение</b><p>'+esc(common()||'Не добавлено')+'</p>'
+ $('info').textContent=msg||(changed?'Есть несохранённые правки':draft?'Сохранено в макете · Чаты без изменений':'Утверждено · '+(eq(posted,live)?'В чатах актуальная версия':'В чатах предыдущая версия'))
+ $('buttons').innerHTML=draft?btn('Сохранить черновик','save()')+btn('Проверить и утвердить','review()','primary'):btn('Создать черновик','startDraft()')+btn('Отправить','preview()','primary')
+ editor()
+}
+function jump(d){$('day'+d).scrollIntoView({behavior:'smooth'})}
+function selectSlot(d,r,k){if(!draft)return;sel=[d,r,k];render();if(matchMedia('(min-width:761px)').matches)$('choose').focus({preventScroll:true})}
+function editor(){
+ if(!sel){$('edit').innerHTML=matchMedia('(max-width:760px)').matches?'':'<div class="label">Редактор</div><h2>'+(draft?'Выберите имя':'График утверждён')+'</h2><p>'+(draft?'Нажмите на имя в таблице для замены или обмена. Кнопка «+» добавляет человека к задаче.':'Создайте черновик, чтобы изменить назначения.')+'</p>';return}
+ const [d,r,k]=sel,a=plan.rows[d][r],i=a[k]
+ const available=names.map((n,j)=>[n,j]).filter(([n,j])=>!a.includes(j)&&(r!==0||[0,5].includes(j))&&(r>1||!plan.rows[d][1-r].includes(j)))
+ $('edit').innerHTML='<div class="row"><div class="label">вс '+days[d]+' · '+roles[r]+'</div>'+btn('×','clearSlot()','link x')+'</div><h2>'+(k<0?'Добавить участника':names[i])+'</h2><label>'+(k<0?'Участник':'Заменить на')+'<select id="choose"><option value="">Выберите из списка</option>'+available.map(([n,j])=>'<option value="'+j+'">'+n+' · '+plan.rows.filter(day=>day.some(x=>x.includes(j))).length+' дн.</option>').join('')+'</select></label>'+btn(k<0?'Добавить':'Заменить','assign()','primary wide')+(k<0?'':'<hr>'+btn('⇄ Поменять местами','swap()','wide')+btn('Снять с задачи','removeSlot()','link danger wide'))+'<div id="warn"></div>'
+}
+function clearSlot(){sel=null;render()}
+function apply(next){undo.push(copy(plan));plan=next;sel=null;closeBox();render('Изменения в черновике · Чаты без изменений')}
+function back(){if(undo.length){plan=undo.pop();sel=null;render()}}
+function assign(){
+ const [d,r,k]=sel,j=$('choose').value
+ if(j===''){$('warn').textContent='Сначала выберите участника.';return}
+ const next=copy(plan),a=next.rows[d][r]
+ if(k<0)a.push(+j);else a[k]=+j
+ if(!r&&a.length>1){$('warn').textContent='У смены один старший. Выберите имя для замены.';return}
+ const over=k<0&&a.length>limits[r],outside=r===2&&!next.rows[d][0].includes(+j)&&!next.rows[d][1].includes(+j)
+ if(!over&&!outside)return apply(next)
+ dialog('Проверить назначение','<p>'+days[d]+' · '+roles[r]+' · '+names[j]+'</p>'+(over?'<p class="warn">Будет '+a.length+' при лимите '+limits[r]+'. Настройки задачи не изменятся.</p>':'')+(outside?'<p class="warn">Участник вне смены. Связь желательная.</p>':''),btn('Назад','closeBox()')+btn(over?'Добавить сверх лимита':'Назначить вне смены','confirmNext()','primary'))
+ $('modal').nextPlan=next
+}
+function confirmNext(){apply($('modal').nextPlan)}
+function removeSlot(){const [d,r,k]=sel,next=copy(plan);next.rows[d][r].splice(k,1);$('modal').nextPlan=next;dialog('Снять с задачи?','<p>'+days[d]+' · '+roles[r]+' · '+names[plan.rows[d][r][k]]+'</p><p>Остальные задачи сохранятся.</p>',btn('Назад','closeBox()')+btn('Снять','confirmNext()','danger'))}
+function swap(){
+ const [d,r,k]=sel,i=plan.rows[d][r][k],options=[]
+ plan.rows.forEach((day,t)=>{if(t!==d)day[r].forEach((j,l)=>{if(!plan.rows[d][r].includes(j)&&!day[r].includes(i)&&(r>1||(!day[1-r].includes(i)&&!plan.rows[d][1-r].includes(j)))) options.push('<option value="'+t+','+l+'">'+days[t]+' · '+names[j]+'</option>')})})
+ dialog('Обмен · '+roles[r],'<label>С кем поменять '+names[i]+' за '+days[d]+'?<select id="other" onchange="exchange()">'+options.join('')+'</select></label><div id="pair"></div>',btn('Назад','closeBox()')+(options.length?btn('Обменять','confirmNext()','primary'):''))
+ if(options.length)exchange();else $('pair').textContent='Нет допустимой пары по этой задаче.'
+}
+function exchange(){
+ const [d,r,k]=sel,[t,l]=$('other').value.split(',').map(Number),next=copy(plan),i=next.rows[d][r][k],j=next.rows[t][r][l]
+ next.rows[d][r][k]=j;next.rows[t][r][l]=i;$('modal').nextPlan=next
+ $('pair').innerHTML='<p>'+days[d]+' · '+names[j]+' вместо '+names[i]+'</p><p>'+days[t]+' · '+names[i]+' вместо '+names[j]+'</p>'+(r===2&&[[d,j],[t,i]].some(([day,p])=>!next.rows[day][1].includes(p)&&!next.rows[day][0].includes(p))?'<p class="warn">Проверьте назначение вне смены. Остальные задачи не изменятся.</p>':'')
+}
+function note(){
+ dialog('Общее сообщение','<p>Шаблон служения «Кухня» для всех месяцев. Появится после заголовка в Telegram и MAX.</p><label>Текст шаблона<textarea maxlength="800" id="note">'+esc(template)+'</textarea></label><small>Поля — {service_name} и {month}. Очистите поле, чтобы убрать общий текст.</small><p class="warn">Изменится для всех следующих отправок этого служения. Ранее отправленные сообщения останутся прежними.</p>',btn('Отмена','closeBox()')+btn('Сохранить шаблон','saveNote()','primary'))
+}
+function saveNote(){template=$('note').value.trim();closeBox();render('Шаблон сохранён для всех месяцев в макете. Черновик не изменён.')}
+function save(){saved=copy(plan);render('Черновик сохранён в макете. В чаты ничего не отправлено.')}
+function startDraft(){draft=true;src='Из утверждённого графика';sel=null;undo=[];render()}
+function review(){
+ const a=issues(),delta=diff()
+ dialog('Утвердить январь?','<p>Этот график станет действующим для напоминаний. Решение об отправке — следующим шагом.</p>'+a.map(x=>'<p class="warn">'+esc(x)+'</p>').join('')+'<div class="logs">'+(delta.map(x=>'<p>'+esc(x)+'</p>').join('')||'Назначения без изменений.')+'</div><hr>',btn('К правкам','closeBox()')+btn(a.length?'Принять и утвердить':'Утвердить','approve()','primary'))
+}
+function approve(){saved=copy(plan);live=copy(plan);draft=false;sel=null;undo=[];render();dialog('График утверждён','<p>Отправить график на январь в чаты служения?</p><p>Telegram · Кухня<br>MAX · Кухня</p><p class="sub">Можно сделать это позднее через «График → Отправить».</p>',btn('Не отправлять','closeBox()')+btn('Предпросмотр','preview()','primary'))}
+function preview(){
+ const text='График Кухни на январь 2027'+(template?'\n\n'+common():'')+'\n\n'+live.rows.map((day,d)=>days[d]+'\n'+day.map((a,r)=>roles[r]+' — '+list(a)).join('\n')).join('\n\n')
+ dialog('Предпросмотр · Telegram и MAX','<small>Текст · Пример публикации</small><pre>'+esc(text)+'</pre>',btn('Не отправлять','closeBox()')+btn('Имитировать отправку','sendDemo()','primary'))
+}
+function sendDemo(){posted=copy(live);closeBox();render('Имитация завершена. Реальных отправок нет.')}
+function origins(){dialog('Исходный график','<p>Смена примера сбрасывает правки макета. Источники используют одинаковый вымышленный состав.</p>'+['Опрос','Яндекс Диск','Авто','Утверждённый график'].map((s,i)=>btn(s,'loadDemo('+i+')','link wide')).join(''),btn('Назад','closeBox()'))}
+function loadDemo(i){plan=copy(data);live=copy(data);posted=copy(data);draft=i!==3;src=['Опрос','Яндекс Диск','Авто','Утверждённый график'][i];saved=copy(plan);undo=[];sel=null;closeBox();render()}
+window.addEventListener('resize',()=>{if(!sel)editor()});render()
+</script></html>

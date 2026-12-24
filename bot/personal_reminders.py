@@ -11,7 +11,7 @@ from .presentation import (
     task_assignment_names,
     task_is_informational,
 )
-from .schedule_plan import plan_events
+from .schedule_plan import _approved_identities, plan_events
 from .scheduler import reminder_send_datetime
 from .service_registry import ServiceRegistry
 from .services import sort_tasks_for_display
@@ -61,7 +61,10 @@ def personal_reminder_forecast(
 ) -> list[str]:
     """Use actual event dates, including shifted slots of adjacent plans."""
     schedules = registry.list_service_user_reminder_schedules(actor_id, service_id)
-    contacts = registry.list_responsible_contacts(actor_id, service_id)
+    contacts = {
+        (item["task"], item["name"]): item
+        for item in registry.list_responsible_contacts(actor_id, service_id)
+    }
     display_names = registry.service_display_names(service_id)
     service = registry.get_service(service_id)
     if service is None:
@@ -77,10 +80,12 @@ def personal_reminder_forecast(
     selected_plan = registry.get_schedule_plan(service_id, f"{first:%Y-%m}")
     approved = selected_plan is not None and selected_plan["approved"] is not None
     assignments_by_date: dict[date, dict] = {}
+    one_off_dates = set()
     cursor = (first - timedelta(days=7)).replace(day=1)
     while cursor <= last + timedelta(days=7):
         plan = registry.get_schedule_plan(service_id, f"{cursor:%Y-%m}")
         if plan is not None and plan["approved"] is not None:
+            one_off_dates.update(item["date"] for item in _approved_identities(plan, people))
             for event in plan_events(plan, people):
                 if not first <= event.event_date <= last:
                     continue
@@ -103,18 +108,18 @@ def personal_reminder_forecast(
     scheduled_ids = set()
     for event_date, raw_assignments in sorted(assignments_by_date.items()):
         event_iso = event_date.isoformat()
+        recipients = registry.one_off_recipients(service_id, event_date) if event_iso in one_off_dates else {}
         assignments = apply_replacements(
             raw_assignments, registry.list_replacements(service_id, event_iso)
         )
         for task, info in ordered_task_assignments(assignments, service_id):
             if task_is_informational(info):
                 continue
-            for name in sorted(task_assignment_names(info), key=str.casefold):
-                contact = next(
-                    (item for item in contacts
-                     if item["task"] == task and item["name"] == name),
-                    None,
-                )
+            people_for_task = (
+                (name, contact) for name in sorted(task_assignment_names(info), key=str.casefold)
+                for contact in recipients.get((task, name), (contacts.get((task, name)),))
+            )
+            for name, contact in people_for_task:
                 person_id = contact["telegram_id"] if contact else None
                 rules = [
                     item for item in schedules

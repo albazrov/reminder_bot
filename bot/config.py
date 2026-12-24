@@ -61,6 +61,21 @@ class Credentials:
     max_webhook_port: str = "8091"
     max_update_mode: str = "webhook"
     max_ca_file: str | None = None
+    report_url: str | None = None
+
+
+def _report_url(value: str | None) -> str | None:
+    """An invalid optional report URL must not break bot startup."""
+    if not value or any(c.isspace() or ord(c) < 32 or c in "\\?#@" for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and url.hostname and url.path == "/reports/"
+                and url.port != 0 and url.netloc.isascii() and "%" not in url.netloc):
+            return value
+    except ValueError:
+        pass
+    return None
 
 
 def _telegram_proxy_url(mode: str, url: str | None) -> str | None:
@@ -116,6 +131,7 @@ def load_credentials() -> Credentials:
 
     return Credentials(
         bot_token=token,
+        report_url=_report_url(get("REMINDER_REPORT_URL")),
         max_bot_token=get("MAX_BOT_TOKEN"),
         max_webhook_secret=get("MAX_WEBHOOK_SECRET"),
         max_ca_file=get("MAX_CA_FILE"),
@@ -144,7 +160,7 @@ def load_timezone() -> ZoneInfo:
     )
 
 
-def _backup_setting(name: str) -> str | None:
+def _credential_setting(name: str) -> str | None:
     env_path = _first_existing(
         PROJECT_DIR / "reminder_bot_credentials.env",
         PROJECT_DIR / "credentials.env",
@@ -153,12 +169,25 @@ def _backup_setting(name: str) -> str | None:
     return file_data.get(name) or os.environ.get(name)
 
 
+SCHEDULE_PNG_FONTS = ("Arimo", "DejaVu Sans", "Arial", "Liberation Sans")
+
+
+def schedule_png_font() -> str:
+    """Return a known family name, never a filename from the environment."""
+    value = _credential_setting("SCHEDULE_PNG_FONT") or ""
+    requested = " ".join(value.split()).casefold()
+    return next(
+        (name for name in SCHEDULE_PNG_FONTS if name.casefold() == requested),
+        "Arimo",
+    )
+
+
 def prod_backup_keep() -> str | None:
-    return _backup_setting("REMINDER_BOT_PROD_BACKUP_KEEP")
+    return _credential_setting("REMINDER_BOT_PROD_BACKUP_KEEP")
 
 
 def backup_directory() -> Path | None:
-    value = _backup_setting("REMINDER_BOT_BACKUP_DIR")
+    value = _credential_setting("REMINDER_BOT_BACKUP_DIR")
     if not value:
         return None
     directory = Path(value)

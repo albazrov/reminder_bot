@@ -1,0 +1,158 @@
+* { box-sizing: border-box }
+[hidden], :empty:is(#drawer, #dock, #transfers, #publication, #dates) { display: none }
+body {
+  --green: #116451;
+  --line: #dce2e5;
+  margin: 0;
+  background: #f4f6f7;
+  color: #202e38;
+  font: 15px/1.45 Arimo, Arial, sans-serif;
+  overflow-wrap: anywhere;
+}
+button, input, textarea, select { font: inherit; color: inherit; min-width: 0 }
+button, select, summary { cursor: pointer }
+button {
+  background: white;
+  border: 1px solid #cdd7db;
+  border-radius: 9px;
+  font-weight: 600;
+  padding: 10px 14px;
+}
+button:hover:enabled { background: #edf5f2 }
+button:disabled { opacity: .48; cursor: default }
+:focus-visible { outline: 3px solid #5b9dde; outline-offset: -3px }
+.primary { background: var(--green); color: white; border-color: var(--green) }
+.primary:hover:enabled { background: #0b4a3e }
+.link { background: none; border: 0; color: var(--green); padding: 6px }
+.danger { color: #a73536 }
+main, header > div, footer > div { max-width: 1080px; margin: auto; padding: 0 24px }
+header { background: #173932; color: white; padding-top: env(safe-area-inset-top) }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+header > div { min-height: 60px; padding-block: 8px }
+header b { font-size: 17px }
+header button { color: white; background: transparent; border-color: #67817c; padding: 6px 12px }
+header button:hover:enabled { background: #34564c }
+main { padding-bottom: calc(164px + env(safe-area-inset-bottom)) }
+h1 { font-size: 32px; letter-spacing: -.9px; line-height: 1.1; margin: 7px 0 10px }
+h2 { font-size: 19px; margin: 0 0 8px }
+p { margin: 8px 0 14px }
+.sub, small { font-size: 13px; color: #51636e }
+.top { margin: 24px 0 18px }
+.tag {
+  display: inline-block;
+  background: #fff0ca;
+  color: #77470b;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 13px;
+  font-weight: bold;
+}
+.ok { background: #e2f1e9; color: #165c43 }
+.grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(320px, 1fr); gap: 20px; align-items: start }
+.panel, dialog { background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 5px #172f3906 }
+.panel { overflow: hidden }
+.pad, dialog { padding: 20px }
+aside {
+  position: sticky;
+  top: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  max-height: calc(100dvh - 155px);
+  overflow: auto;
+}
+.sheet h2 { background: #dcebd8; color: #284737; text-align: center; margin: 0; padding: 12px; letter-spacing: 1.5px }
+.sheet section { scroll-margin-top: 12px }
+.day { background: #fff1ca; text-align: center; font-size: 16px; padding: 6px; border-block: 1px solid #e6d9ba }
+.slot { display: grid; grid-template-columns: 29% minmax(0, 1fr) 44px; border-bottom: 1px solid var(--line) }
+.slot.read { grid-template-columns: 29% minmax(0, 1fr) }
+.role { padding: 10px 12px; font-weight: 600; border-right: 1px solid var(--line); align-content: center }
+.role small { display: block; font-weight: 400; margin-top: 3px; color: inherit }
+.slot button, .person {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-weight: 400;
+  text-align: left;
+  align-items: center;
+  gap: 4px;
+  min-height: 42px;
+  padding: 9px 12px;
+}
+.slot button.chosen { background: #e5f4ed; box-shadow: inset 0 0 0 2px var(--green); color: var(--green); font-weight: bold }
+.slot .add { font-size: 22px; justify-content: center; color: var(--green); border-left: 1px solid var(--line); padding: 0 }
+.person + .person { border-top: 1px solid var(--line) }
+.warn, .error { padding: 10px 12px; border-radius: 9px; margin: 10px 0; color: #885204; background: #fff6df }
+.error { color: #8d292b; background: #fceded }
+section > .warn, section > .error { margin: 0; border-radius: 0; font-size: 13px }
+.label { font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: bold; color: #5a706a }
+select, textarea, input[type=search] {
+  width: 100%; border: 1px solid #bdcbd0; border-radius: 8px;
+  padding: 11px; background: white; margin: 6px 0 12px; font-size: 16px;
+}
+textarea { resize: vertical; min-height: 114px }
+label { display: block; font-size: 14px; font-weight: 600 }
+.actions { display: flex; gap: 8px; flex-wrap: wrap }
+.actions > * { flex: 1 1 125px }
+.top .actions > * { flex: 1 1 auto }
+hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0 }
+footer { position: fixed; bottom: 0; background: white; left: 0; right: 0; border-top: 1px solid var(--line); z-index: 2 }
+footer > div { padding-block: 14px calc(14px + env(safe-area-inset-bottom)) }
+footer .actions { flex: 1 1 370px; max-width: 510px }
+.logs { max-height: 210px; overflow: auto; font-size: 14px }
+.logs p { margin: 6px 0 }
+dialog { width: min(510px, 95vw); max-height: 90vh; max-height: 90dvh; overflow: auto; color: inherit }
+dialog::backdrop { background: #122c2a70 }
+body:has(dialog[open]) { overflow: hidden }
+.wide { width: 100% }
+#dates { display: flex; gap: 5px; margin: 0 0 12px; flex-wrap: wrap }
+#dates button { flex: 1; padding: 7px; font-size: 14px }
+.change { color: #0a7157; font-weight: bold }
+#info { font-size: 13px; flex: 1 1 215px }
+summary { font-weight: bold }
+.note { white-space: pre-wrap }
+.close { font-size: 22px; padding: 2px 8px }
+.row > h2, .row > .label { flex: 1; margin: 0 }
+.choices { overflow: auto; max-height: min(32vh, 295px); margin-bottom: 12px }
+.choices label { padding: 8px; display: flex; gap: 6px; align-items: baseline; cursor: pointer }
+.choices input { flex-shrink: 0 }
+.choices label:has(:checked) { background: #e5f4ed; border-radius: 6px }
+.choices small { display: block; font-weight: normal }
+#publication, #transfers { margin: 0 0 14px }
+#transfers { padding: 14px; background: #fff6df; border-radius: 10px }
+#transfers p { margin-top: 0 }
+#publication { display: flex; gap: 6px 18px; flex-wrap: wrap; font-size: 14px }
+#publication p { margin: 0 }
+#loading { margin-block: 32px }
+@media (max-width: 760px) {
+  .grid { display: flex; flex-direction: column; gap: 12px }
+  .grid > * { width: 100% }
+  aside { position: static; max-height: none; order: -1 }
+  main, header > div, footer > div { padding-inline: 12px }
+  header > div { min-height: 48px }
+  .top { margin: 16px 0 12px }
+  h1 { font-size: 26px }
+  .pad { padding: 14px }
+  .slot { grid-template-columns: 29% minmax(0, 1fr) 36px }
+  .slot button, .role, .person { padding: 9px; font-size: 14px }
+  .slot .add { font-size: 20px }
+  .actions { width: 100% }
+  .actions > * { padding: 10px 6px; font-size: 14px; flex-basis: 110px }
+  .top .actions > * { flex-basis: 110px }
+  #drawer {
+    width: 100%; max-width: none; margin: auto 0 0;
+    border-radius: 18px 18px 0 0; padding: 18px 18px calc(18px + env(safe-area-inset-bottom));
+  }
+  footer > div { padding-block: 9px calc(9px + env(safe-area-inset-bottom)); gap: 5px }
+  #info { font-size: 12px; flex-basis: 100% }
+  #dates button { padding: 8px 2px }
+  .sheet h2 { padding: 8px }
+  #dates { position: sticky; top: 0; background: #f4f6f7; padding: 6px 0; z-index: 1 }
+  .sheet section { scroll-margin-top: 54px }
+  #dock { display: none }
+  #changes .logs { max-height: 20vh }
+  main { padding-bottom: calc(184px + env(safe-area-inset-bottom)) }
+}

@@ -157,6 +157,108 @@ class ReportTextTest(unittest.TestCase):
 
 
 class ReportAnswersTest(RegistryTestCase):
+    def _approve_namesakes(self, actual, slots, days, window=None):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.set_group_chat(SUPER, "sound", -1005555, enabled=True)
+        reg.bind_service_member(SUPER, "sound", "Анна", 5005, tasks=["сборка"])
+        with reg._connection() as db:
+            reg._write_contact(db, SUPER, "sound", "звук", "Анна", 5007, "")
+        reg.set_user_notifications_enabled(5005, "sound", False)
+        reg.set_user_notifications_enabled(5007, "sound", True)
+        task = {"name": "звук", "needed": 1, "max": 2}
+        if window:
+            task.update(window=window, default_day=0)
+        reg.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=list(slots), tasks=[task],
+            slots=slots, days=days, last_served={},
+        )
+        draft = schedule_editor.execute(reg, SUPER, "sound", "2027-01", {"action": "load"})
+        schedule_editor.execute(reg, SUPER, "sound", "2027-01", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        reg.set_confirmation("sound", actual, "звук", 5007, "confirmed")
+
+    def _check_namesake_answers(self, *, ranged=False, fixed=False):
+        from bot.admin_report import report_text
+
+        reg = self.registry
+        day = "2027-01-03"
+        self._approve_namesakes(
+            day, {day: {"звук": ["Анна · 5005", "Анна · 5007"]}},
+            {day: {"Анна · 5007": 0}} if fixed else {}, window=[0, 1] if ranged else None,
+        )
+        assignments = {"звук": ["Анна"]}
+        text = report_text(
+            reg, reg.get_service("sound"), date.fromisoformat(day),
+            {day: assignments} if ranged else assignments, SUPER, 4096,
+            source_sunday=day if ranged else None,
+        )
+        self.assertNotIn("LINK:", text)
+        self.assertNotRegex(text, "5005|5007|аккаунт к боту не подключен")
+        self.assertEqual(text.count("уведомления включены"), 1)
+        self.assertEqual(text.count("уведомления выключены"), 1)
+        self.assertEqual(text.count("подтвердил(а)"), 1)
+        self.assertEqual(text.count("нет ответа"), 1)
+        if fixed:
+            self.assertIn("📅 03.01 (вс)\n✅ подтвердил(а)", text)
+            self.assertIn("📆 03.01 (вс) – 04.01 (пн)\n⏳ нет ответа", text)
+        else:
+            self.assertIn("Анна (1) (звук) — уведомления выключены", text)
+            self.assertIn("подтвердил(а) — Анна (2) (звук)", text)
+
+    def test_report_lists_one_off_and_regular_namesake_answers_separately(self):
+        self._check_namesake_answers()
+
+    def test_range_report_lists_one_off_and_regular_namesake_answers_separately(self):
+        self._check_namesake_answers(ranged=True)
+
+    def test_range_report_keeps_namesake_answers_under_their_own_periods(self):
+        self._check_namesake_answers(ranged=True, fixed=True)
+
+    def test_range_report_only_counts_namesakes_from_its_own_week(self):
+        from bot.admin_report import report_text
+
+        reg = self.registry
+        first, second, actual = "2027-01-03", "2027-01-10", "2027-01-05"
+        self._approve_namesakes(
+            actual, {first: {"звук": ["Анна · 5005"]}, second: {"звук": ["Анна · 5007"]}},
+            {first: {"Анна · 5005": 2}, second: {"Анна · 5007": -5}}, window=[-5, 2],
+        )
+        for day in (first, second):
+            text = report_text(
+                reg, reg.get_service("sound"), date.fromisoformat(day),
+                {actual: {"звук": ["Анна"]}}, SUPER, 4096, source_sunday=day,
+            )
+            self.assertNotIn("LINK:", text)
+            self.assertEqual(text.count("подтвердил(а)"), int(day == second))
+            self.assertEqual(text.count("нет ответа"), int(day == first))
+
+    def test_range_report_resolves_one_off_contacts_per_actual_day(self):
+        from bot.admin_report import report_text
+
+        first, second = date(2026, 10, 29), date(2026, 10, 30)
+        assignments = {day.isoformat(): {"звук": ["Алексей"]} for day in (first, second)}
+        for day in (first, second):
+            self.registry.set_confirmation("sound", day.isoformat(), "звук", MEMBER, "confirmed")
+        roles = {(day, "Алексей"): (True,) for day in (first, second)}
+        with (
+            patch.object(schedule_plan, "approved_range_week", return_value=((-3, 1), "звук", {})),
+            patch.object(schedule_plan, "range_assignment_roles", return_value=roles),
+            patch.object(self.registry, "one_off_recipients", side_effect=[
+                {("звук", "Алексей"): [{"telegram_id": 7007}]}, {},
+            ]),
+        ):
+            text = report_text(
+                self.registry, self.registry.get_service("sound"), date(2026, 11, 1),
+                assignments, SUPER, 4096, source_sunday="2026-11-01",
+            )
+        self.assertIn("LINK:7007:", text)
+        self.assertIn(f"LINK:{MEMBER}:", text)
+        self.assertIn("📅 29.10 (чт)\n⏳ нет ответа", text)
+        self.assertIn("📅 30.10 (пт)\n✅ подтвердил(а)", text)
+
     def test_rebinding_name_does_not_inherit_old_answer(self):
         iso = FUTURE.isoformat()
         self.registry.set_confirmation("sound", iso, "звук", MEMBER, "confirmed")

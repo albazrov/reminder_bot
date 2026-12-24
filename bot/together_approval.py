@@ -82,12 +82,24 @@ def _after_replacements(before, replacements, people, keys):
 
 def _conflicts(registry, plan, *, replacements=None):
     service_id, month = plan["service_id"], plan["month"]
+    from .assignment_fields import AssignmentFieldResolutionError
+
+    links = [link for link in registry.list_member_together(service_id)
+             if link["peer_service_id"] != service_id]
+    if not links:
+        return []
     people = registry.readiness_people(service_id)
     keys = _member_keys(registry, service_id, people)
-    before = (
-        _assignments(registry, plan, people, keys)
-        if plan.get("approved") is not None else {}
-    )
+    comparable = plan.get("approved") is not None
+    try:
+        before = _assignments(registry, plan, people, keys) if comparable else {}
+    except AssignmentFieldResolutionError:
+        if replacements is not None:
+            raise
+        # A new plan supersedes ambiguous old replacements. Check every
+        # link against the peer schedule, even if the new plan removes it.
+        comparable = False
+        before = {}
     if replacements is None:
         after = _assignments(registry, plan, people, keys, draft=True)
         remaining = []
@@ -97,15 +109,13 @@ def _conflicts(registry, plan, *, replacements=None):
             return []
     labels = {service["id"]: service["name"] for service in registry.list_services()}
     warnings = []
-    for link in registry.list_member_together(service_id):
+    for link in links:
         peer_service = link["peer_service_id"]
-        if peer_service == service_id:
-            continue
         own_key = keys.get(link["name"])
         own_days = _days(after, own_key)
         before_days = _days(before, own_key)
         # Existing conflicts unaffected by this operation do not need acceptance again.
-        if plan.get("approved") is not None and own_days == before_days:
+        if comparable and own_days == before_days:
             continue
         peer_people = registry.readiness_people(peer_service)
         peer_keys = _member_keys(registry, peer_service, peer_people)
@@ -133,7 +143,7 @@ def _conflicts(registry, plan, *, replacements=None):
                 updated, _ = _after_replacements(previous, remaining, people, keys)
                 own_days.update(day for day in _days(updated, own_key) if in_scope(day))
                 before_days.update(day for day in _days(previous, own_key) if in_scope(day))
-        if plan.get("approved") is not None and own_days == before_days:
+        if comparable and own_days == before_days:
             continue
         peer_days = {day for days in peer_months.values() for day in days if in_scope(day)}
         if month not in peer_months and not peer_days:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from aiogram.exceptions import TelegramBadRequest
 
-from bot import schedule_plan, together_approval
+from bot import schedule_editor, schedule_plan, together_approval
 from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
 from tests.test_schedule_plan import fake_bot
 
@@ -66,6 +66,24 @@ class TogetherApprovalTest(unittest.TestCase):
             self.r.get_service("sound"), plan, self.r.readiness_people("sound"),
             schedule_plan.window_of(self.r, "sound"), self.r.get_readiness_settings("sound"),
         ))
+
+    def test_ambiguous_prior_replacements_recheck_all_links_only_for_new_plan(self):
+        from bot.assignment_fields import AssignmentFieldResolutionError
+
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03", approved=True)
+        original = together_approval._assignments
+
+        def resolve(registry, source, *args, **kwargs):
+            if source is plan and not kwargs.get("draft"):
+                raise AssignmentFieldResolutionError("ambiguous")
+            return original(registry, source, *args, **kwargs)
+
+        with patch.object(together_approval, "_assignments", side_effect=resolve):
+            check = together_approval.check_plan(self.r, plan)
+            self.assertIn("10.01.2027", check.warnings[0])
+            with self.assertRaises(AssignmentFieldResolutionError):
+                together_approval._conflicts(self.r, plan, replacements=[])
 
     def test_unapproved_peer_does_not_require_confirmation(self):
         self.save("kitchen", "2027-01-10")
@@ -2484,8 +2502,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             await client.deliver(self.r, Mock())
             session.request.reset_mock()
             started, release = asyncio.Event(), asyncio.Event()
-            async def delete(chat, message_id):
-                if chat == -100777:
+            async def delete(chat_id, message_id):
+                if chat_id == -100777:
                     started.set()
                     await release.wait()
                     raise RuntimeError("no former-chat access")
@@ -2496,8 +2514,13 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             else:
                 opened = await self.press(f"rdy:plan:sound:{month}")
                 ask = await self.press(self.button(opened, "rdy:pok:"))
-                preview = await self.press(self.button(ask, "rdy:pformat:"))
-                send = self.press(self.button(preview, "rdy:pokok:"))
+                approved = await self.press(self.button(ask, "rdy:pokok:"))
+                self.assertIn("Отправить в чат служения?", approved.message.answer.await_args.args[0])
+                self.assertFalse(started.is_set())
+                session.request.assert_not_called()
+                composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+                preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
+                send = self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             publishing = asyncio.create_task(send)
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -2516,15 +2539,14 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertIn("Не удалось убрать части неутверждённого графика", text)
             self.assertNotIn("удалить прежний график", text)
             if not approved_only:
-                self.assertIn("График утверждён и опубликован", text)
-                self.assertIn("• Other", text)
-                self.assertTrue(self.button(sent, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
+                self.assertIn("График отправлен в чат служения", text)
+                self.assertEqual(self.r.get_schedule_plan("sound", self.month)["slots"], current["slots"])
             self.assertEqual([call.args for call in bot.delete_message.await_args_list
                               if call.args and call.args[0] == -100777], [(-100777, 66)])
             self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
         asyncio.run(run())
 
-    def test_approval_cleans_former_fragments_after_commit_and_max_outside_lock(self):
+    def test_explicit_send_after_approval_cleans_former_fragments_outside_lock(self):
         self._check_former_chat_cleanup_after_publication(approved_only=False)
 
     def test_repost_cleans_former_fragments_after_commit_and_max_outside_lock(self):
@@ -2544,24 +2566,26 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
             ask = await self.press(self.button(opened, "rdy:pok:"))
-            preview = await self.press(self.button(ask, "rdy:pformat:"))
-            self.assertEqual("Участники получат текстовое уведомление" in ask.message.answer.await_args.args[0], removed)
-            self.assertEqual("Текстовое уведомление об изменениях" in preview.message.answer.await_args.args[0], removed)
-            await self.press(self.button(preview, "rdy:pokok:"))
+            approved = await self.press(self.button(ask, "rdy:pokok:"))
+            self.assertFalse(any(c.args[0] == -100555 for c in bot.send_message.await_args_list))
+            bot.edit_message_text = AsyncMock()
+            composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+            preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
+            self.assertIn("Текстовое уведомление об изменениях", preview.message.answer.await_args.args[0])
+            await self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             posts = [call for call in bot.send_message.await_args_list if call.args[0] == -100555]
-            self.assertEqual(len(posts), 2 if removed else 1)
+            self.assertEqual(len(posts), 1)
             self.assertIn('href="tg://user?id=333"', posts[0].args[1])
-            self.assertIn("→ Other", posts[0].args[1])
             if removed:
-                self.assertIn('href="tg://user?id=111"', posts[1].args[1])
-                self.assertEqual(posts[1].kwargs["reply_parameters"].message_id, 99)
+                self.assertIn('href="tg://user?id=111"', posts[0].args[1])
+            self.assertEqual(posts[0].kwargs["reply_parameters"].message_id, 41)
 
         asyncio.run(run())
 
-    def test_guarded_text_skips_reply_already_in_new_post(self):
+    def test_explicit_text_update_mentions_added_member(self):
         self._check_guarded_text_update(removed=False)
 
-    def test_guarded_text_keeps_reply_mentioning_removed_member(self):
+    def test_explicit_text_update_mentions_removed_member(self):
         self._check_guarded_text_update(removed=True)
 
     def _check_edit_during_approval_summary(self, *, repeated):
@@ -2576,21 +2600,27 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         def edit(*args, **kwargs):
             self.assertFalse(readiness.service_lock("sound").locked())
             drafts.append(kwargs["draft"])
-            if len(drafts) == 1 or repeated:
+            if repeated:
                 self.r.set_schedule_slots(67890, "sound", self.month, {
-                    self.days[0]: {self.tasks["sound"]: ["Other" if len(drafts) == 1 else "Ivan"]},
+                    self.days[0]: {self.tasks["sound"]: ["Ivan" if len(drafts) == 1 else "Other"]},
                 })
             return summarize(*args, **kwargs)
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
-            ask = await self.press(self.button(opened, "rdy:pok:"))
-            preview = await self.press(self.button(ask, "rdy:pformat:"))
-            with patch.object(schedule_plan, "plan_summary", side_effect=edit):
+            preview = await self.press(self.button(opened, "rdy:pok:"))
+            async def concurrent_edit(*args, **kwargs):
+                self.r.set_schedule_slots(67890, "sound", self.month, {
+                    self.days[0]: {self.tasks["sound"]: ["Other"]},
+                })
+                return SimpleNamespace(message_id=98)
+
+            with (patch.object(schedule_plan, "plan_summary", side_effect=edit),
+                  patch.object(self.h.context.bot, "send_message", side_effect=concurrent_edit)):
                 result = await self.press(self.button(preview, "rdy:pokok:"))
-            self.assertEqual(drafts, [False, True])
+            self.assertEqual(drafts, [True, False] if repeated else [True])
             text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
-            self.assertIn("График утверждён и опубликован", text)
+            self.assertIn("График утверждён.", text)
             if repeated:
                 self.assertEqual(self.h.callback_data_list(result.message), [])
                 self.assertNotIn("• Other", text)
@@ -2615,16 +2645,16 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.r.set_member_together(67890, "sound", "Ivan")
         self.save("sound", self.days[0])
         self.h.context.bot.pin_chat_message = AsyncMock()
-        publish = schedule_plan.publish
+        approve = self.r.approve_schedule_without_publication
         load = self.r.get_schedule_plan
         shown = []
 
-        async def attempt(*args, **kwargs):
+        def attempt(*args, **kwargs):
             if stage in {"restore", "current_month"}:
                 with self.r._connection() as db:
                     db.execute("DELETE FROM schedule_plans WHERE service_id = 'sound'")
                 raise StaleTogetherConfirmation()
-            return await publish(*args, **kwargs)
+            return approve(*args, **kwargs)
 
         def read(*args, **kwargs):
             if stage == "read_error" and NAV_HINT in shown:
@@ -2648,8 +2678,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
-            ask = await self.press(self.button(opened, "rdy:pok:"))
-            preview = await self.press(self.button(ask, "rdy:pformat:"))
+            preview = await self.press(self.button(opened, "rdy:pok:"))
             handler = self.h.callback_handler("on_readiness")
             state = inspect.getclosurevars(handler).nonlocals
             state["nav_state"][67890]["hint_stale"] = True
@@ -2658,7 +2687,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             cb = SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
                                  message=message, answer=AsyncMock())
             with (
-                patch.object(schedule_plan, "publish", side_effect=attempt),
+                patch.object(self.r, "approve_schedule_without_publication", side_effect=attempt),
                 patch.object(self.r, "get_schedule_plan", side_effect=read),
                 patch("bot.handlers.render_screen_chunks", return_value=["часть 1", "часть 2"]),
                 patch("bot.handlers.clean_previous_message_by_id", new_callable=AsyncMock) as clean,
@@ -2674,7 +2703,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             if stage in {"restore", "current_month"}:
                 self.assertIn("связанные даты изменились", shown[-1])
             else:
-                self.assertIn("График утверждён и опубликован", shown[-1])
+                self.assertIn("График утверждён.", shown[-1])
             self.assertEqual(self.h.callback_data_list(message), [])
 
         asyncio.run(run())
@@ -2702,8 +2731,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.save("sound", self.days[0])
         self.h.context.bot.pin_chat_message = AsyncMock()
         opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
-        ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
-        preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
+        preview = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
         message = self.h.message(actor_id, "")
         return SimpleNamespace(data=self.button(preview, "rdy:pokok:"), from_user=message.from_user,
                                message=message, answer=AsyncMock())
@@ -2717,7 +2745,7 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             await self.h.callback_handler("on_readiness")(cb)
             screen, fallback = cb.message.answer.await_args_list
             self.assertIsNotNone(screen.kwargs.get("reply_markup"))
-            self.assertIn("График утверждён и опубликован", fallback.args[0])
+            self.assertIn("График утверждён.", fallback.args[0])
             self.assertNotIn("Ivan", fallback.args[0])
             self.assertIsNone(fallback.kwargs.get("reply_markup"))
             self.assertIsNotNone(self.r.get_schedule_plan("sound", self.month)["approved"])
@@ -2742,12 +2770,12 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
 
             cb.message.answer.side_effect = answer
             with (
-                patch.object(schedule_plan, "publish", return_value={**plan, "unsent_notice": changes}),
+                patch.object(self.r, "approve_schedule_without_publication", side_effect=ValueError(changes)),
                 patch.object(schedule_plan, "plan_summary", side_effect=RuntimeError("screen failed")),
                 patch("bot.handlers._notify_admin", new_callable=AsyncMock) as notify,
             ):
                 await self.h.callback_handler("on_readiness")(cb)
-            self.assertIn("График утверждён и опубликован", sent[0])
+            self.assertIn("Строка 0000", sent[0])
             self.assertTrue(all(visible_units(part.replace("<b>", "").replace("</b>", "")) <= 4096 for part in sent))
             if revoke:
                 self.assertEqual(sent[1:], ["❌ Недостаточно прав."])
@@ -2774,11 +2802,11 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         async def run():
             cb = await self._prepare_result_callback()
             cb.message.answer.side_effect = OSError("chat unavailable")
-            with patch.object(schedule_plan, "plan_summary", side_effect=RuntimeError("summary failed")):
+            with patch.object(schedule_editor, "publication_status", side_effect=RuntimeError("screen failed")):
                 await self.h.callback_handler("on_readiness")(cb)
             cb.message.answer.assert_awaited_once()
-            self.assertIn("График утверждён и опубликован", cb.message.answer.await_args.args[0])
-            self.h.context.debug_logger.exception.assert_any_call("Не удалось отправить итог публикации без экрана")
+            self.assertIn("График утверждён.", cb.message.answer.await_args.args[0])
+            self.h.context.debug_logger.exception.assert_any_call("Не удалось отправить итог утверждения без экрана")
         asyncio.run(run())
 
     def test_result_error_after_revocation_does_not_disclose_schedule(self):
@@ -2790,37 +2818,38 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 self.r.remove_service_admin(67890, "sound", 777)
                 raise OSError("render failed")
 
-            with patch.object(schedule_plan, "plan_summary", side_effect=revoke), \
+            with patch.object(schedule_editor, "publication_status", side_effect=revoke), \
                     patch("bot.handlers._notify_admin", new_callable=AsyncMock) as notify:
                 await self.h.callback_handler("on_readiness")(cb)
             notify.assert_awaited_once()
             self.assertEqual(notify.await_args.args[1], self.h.context.admin_id)
-            self.assertIn("График утверждён и опубликован", notify.await_args.args[2])
+            self.assertIn("График утверждён.", notify.await_args.args[2])
             cb.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
         asyncio.run(run())
 
-    def test_result_fragment_error_preserves_success_and_cleanup_warning(self):
+    def test_approval_does_not_clean_old_fragments(self):
         async def run():
             cb = await self._prepare_result_callback()
             self.r.retain_schedule_cleanup("sound", self.month, -100777, [66])
-            with patch.object(schedule_plan, "cleanup_former_fragments", side_effect=OSError("cleanup failed")):
+            with patch.object(schedule_plan, "cleanup_former_fragments", new=AsyncMock()) as cleanup:
                 await self.h.callback_handler("on_readiness")(cb)
+                cleanup.assert_not_awaited()
             text = cb.message.answer.await_args.args[0]
-            self.assertIn("График утверждён и опубликован", text)
-            self.assertIn("Не удалось убрать части неутверждённого графика", text)
+            self.assertIn("График утверждён.", text)
+            self.assertIn("Отправить в чат служения?", text)
             self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [66])
         asyncio.run(run())
 
     def test_result_render_cancellation_does_not_trigger_fallback(self):
         async def run():
             cb = await self._prepare_result_callback()
-            with patch.object(schedule_plan, "plan_summary", side_effect=asyncio.CancelledError()), \
+            with patch.object(schedule_editor, "publication_status", side_effect=asyncio.CancelledError()), \
                     self.assertRaises(asyncio.CancelledError):
                 await self.h.callback_handler("on_readiness")(cb)
             cb.message.answer.assert_not_awaited()
         asyncio.run(run())
 
-    def test_stale_after_telegram_send_reports_cleanup_and_keeps_old_publication(self):
+    def test_stale_after_approval_rejects_review_and_keeps_old_publication(self):
         self.r.set_member_together(67890, "sound", "Ivan")
         plan = self.save("sound", self.days[0])
         self.r.approve_schedule_plan(67890, "sound", self.month, plan["slots"],
@@ -2828,33 +2857,19 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.r.set_schedule_slots(67890, "sound", self.month, {
             self.days[0]: {self.tasks["sound"]: ["Other"]},
         })
-        bot = self.h.context.bot
-
-        async def send(*args, **kwargs):
-            self.r.set_service_task_day(67890, "sound", self.tasks["sound"], 1)
-            return SimpleNamespace(message_id=55)
-
-        async def delete(chat, message_id):
-            if chat == -100555:
-                raise RuntimeError("fragment remains")
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
             ask = await self.press(self.button(opened, "rdy:pok:"))
-            preview = await self.press(self.button(ask, "rdy:pformat:"))
-            bot.send_message.side_effect = send
-            bot.delete_message.side_effect = delete
-            result = await self.press(self.button(preview, "rdy:pokok:"))
-            text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
-            self.assertIn("Откройте предпросмотр заново", text)
-            self.assertIn("Не удалось убрать части неутверждённого графика. Сообщите суперадмину.", text)
+            done = await self.press(self.button(ask, "rdy:pokok:"))
+            self.r.set_service_task_day(67890, "sound", self.tasks["sound"], 1)
+            result = await self.press(self.button(done, "spub:review:"), "on_schedule_publication")
+            self.assertIn("График изменился", result.answer.await_args.args[0])
+            result.message.answer.assert_not_awaited()
             current = self.r.get_schedule_plan("sound", self.month)
             self.assertEqual(current["message_ids"], [41])
-            self.assertNotEqual(self.button(result, "rdy:pok:"), self.button(opened, "rdy:pok:"))
-            self.assertTrue(self.button(result, "rdy:pok:").endswith("." + schedule_plan.revision(current)))
-            self.assertEqual([row["message_id"] for row in self.r.list_schedule_cleanup("sound")], [55])
-            self.assertEqual([call.args for call in bot.delete_message.await_args_list
-                              if call.args and call.args[0] == -100555], [(-100555, 55)])
+            self.assertEqual(current["approved"][self.days[0]][self.tasks["sound"]], ["Other"])
+            self.assertFalse(any(call.args[0] == -100555 for call in self.h.context.bot.send_message.await_args_list))
 
         asyncio.run(run())
 
@@ -2862,17 +2877,16 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.save("kitchen", self.days[0], True)
         self.save("sound", self.days[0])
 
-        async def reject(*args, **kwargs):
+        def reject(*args, **kwargs):
             change()
             raise StaleTogetherConfirmation()
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=actor_id)
-            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
-            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=actor_id)
-            with patch.object(schedule_plan, "publish", side_effect=reject) as publish:
+            preview = await self.press(self.button(opened, "rdy:pok:"), actor_id=actor_id)
+            with patch.object(self.r, "approve_schedule_without_publication", side_effect=reject) as approve:
                 result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=actor_id)
-                publish.assert_awaited_once()
+                approve.assert_called_once()
             return ("\n".join(call.args[0] for call in result.message.answer.await_args_list),
                     self.h.callback_data_list(result.message))
 
@@ -2915,12 +2929,12 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         self.assertNotIn("Ivan", text)
         self.assertEqual(buttons, [])
 
-    def _check_revoked_publication(self, stage):
+    def _check_revoked_approval(self, stage):
         self.r.add_service_admin(67890, "sound", 777)
         self.save("kitchen", self.days[0], True)
         plan = self.save("sound", self.days[0])
         bot = self.h.context.bot
-        summary = schedule_plan.plan_summary
+        publication_status = schedule_editor.publication_status
         check = together_approval.check_plan
 
         def revoke(when):
@@ -2931,12 +2945,15 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             revoke("before")
             return check(*args, **kwargs)
 
-        async def publish(*args, **kwargs):
-            revoke("publish")
-            if stage == "cleanup":
-                revoke("cleanup")
-                raise schedule_plan.PublishedNotSaved(cleanup_pending=True)
-            return {**plan, "approved": plan["slots"], "unsent_notice": "Ivan → Other"}
+        approve_plan = self.r.approve_schedule_without_publication
+
+        def approve(*args, **kwargs):
+            if stage == "failure":
+                revoke("failure")
+                raise ValueError("Устаревший график")
+            result = approve_plan(*args, **kwargs)
+            revoke("approve")
+            return result
 
         async def send(chat_id, text, **kwargs):
             if chat_id == 777:
@@ -2947,31 +2964,30 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             revoke("file")
             return b"xlsx"
 
-        def plan_summary(*args, **kwargs):
+        def status(*args, **kwargs):
             revoke("summary")
-            return summary(*args, **kwargs)
+            return publication_status(*args, **kwargs)
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=777)
-            ask = await self.press(self.button(opened, "rdy:pok:"), actor_id=777)
-            preview = await self.press(self.button(ask, "rdy:pformat:"), actor_id=777)
+            preview = await self.press(self.button(opened, "rdy:pok:"), actor_id=777)
             bot.send_message.reset_mock()
             bot.send_message.side_effect = send
             with (
                 patch.object(together_approval, "check_plan", side_effect=check_plan),
-                patch.object(schedule_plan, "publish", side_effect=publish) as attempt,
+                patch.object(self.r, "approve_schedule_without_publication", side_effect=approve) as attempt,
                 patch.object(schedule_plan, "excel_text", return_value="Ivan\n" * 1000),
                 patch.object(schedule_plan, "has_sheet_columns", return_value=True),
                 patch.object(schedule_plan, "has_unresolved_range", return_value=False),
                 patch.object(schedule_plan, "excel_file", side_effect=excel_file),
-                patch.object(schedule_plan, "plan_summary", side_effect=plan_summary),
+                patch.object(schedule_editor, "publication_status", side_effect=status),
             ):
                 result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=777)
-            self.assertEqual(attempt.await_count, 0 if stage == "before" else 1)
+            self.assertEqual(attempt.call_count, 0 if stage == "before" else 1)
             result.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
             calls = bot.send_message.await_args_list
             sent = [call.args[1] for call in calls if call.args[0] == 777]
-            if stage in {"before", "publish", "cleanup"}:
+            if stage in {"before", "approve", "failure"}:
                 self.assertEqual(sent, [])
             elif stage == "chunk":
                 self.assertEqual(len(sent), 1)
@@ -2984,31 +3000,30 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertEqual(len(notices), 1)
             self.assertIn("ЗВУК", notices[0])
             self.assertIn(self.month, notices[0])
-            if stage == "cleanup":
-                self.assertIn("Не удалось убрать части неутверждённого графика", notices[0])
+            if stage == "failure":
+                self.assertIn("Устаревший график", notices[0])
             else:
-                self.assertIn("График утверждён и опубликован", notices[0])
-                self.assertIn("Ivan → Other", notices[0])
+                self.assertIn("График утверждён.", notices[0])
 
         asyncio.run(run())
 
-    def test_revocation_before_publish_does_not_notify_admin(self):
-        self._check_revoked_publication("before")
+    def test_revocation_before_approval_does_not_notify_admin(self):
+        self._check_revoked_approval("before")
 
     def test_revocation_forwards_success_without_sending_excel(self):
-        self._check_revoked_publication("publish")
+        self._check_revoked_approval("approve")
 
-    def test_revocation_forwards_cleanup_warning(self):
-        self._check_revoked_publication("cleanup")
+    def test_revocation_forwards_approval_error(self):
+        self._check_revoked_approval("failure")
 
     def test_revocation_stops_remaining_excel_chunks(self):
-        self._check_revoked_publication("chunk")
+        self._check_revoked_approval("chunk")
 
     def test_revocation_during_excel_generation_blocks_document(self):
-        self._check_revoked_publication("file")
+        self._check_revoked_approval("file")
 
     def test_revocation_during_summary_redirects_dialog_fallback(self):
-        self._check_revoked_publication("summary")
+        self._check_revoked_approval("summary")
 
     def test_excel_confirmation_refreshes_joint_warning_when_peer_changes(self):
         from bot.excel_parser import ServiceEvent, ServiceAssignment
@@ -3032,28 +3047,27 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             self.assertIsNotNone(self.r.get_schedule_plan("sound", self.month)["approved"])
         asyncio.run(run())
 
-    def test_publication_requires_acknowledgement_again_after_peer_changes(self):
+    def test_approval_requires_acknowledgement_again_after_peer_changes(self):
         self.save("kitchen", self.days[0], True)
         plan = self.save("sound", self.days[1])
 
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
-            ask = await self.press(self.button(opened, "rdy:pok:"))
-            preview = await self.press(self.button(ask, "rdy:pformat:"))
-            with patch.object(schedule_plan, "publish", new=AsyncMock(return_value=plan)) as publish:
+            preview = await self.press(self.button(opened, "rdy:pok:"))
+            with patch.object(self.r, "approve_schedule_without_publication", return_value=plan) as approve:
                 warning = await self.press(self.button(preview, "rdy:pokok:"))
                 self.assertIn("Luda", "\n".join(c.args[0] for c in warning.message.answer.await_args_list))
-                publish.assert_not_awaited()
+                approve.assert_not_called()
                 self.save("kitchen", self.days[2], True)
                 updated = await self.press(self.button(warning, "rdy:pokok:"))
                 text = "\n".join(c.args[0] for c in updated.message.answer.await_args_list)
                 self.assertIn(date.fromisoformat(self.days[2]).strftime("%d.%m.%Y"), text)
-                publish.assert_not_awaited()
+                approve.assert_not_called()
                 await self.press(self.button(updated, "rdy:pokok:"))
-                publish.assert_awaited_once()
-                self.assertEqual(publish.await_args.kwargs["expected_together"],
+                approve.assert_called_once()
+                self.assertEqual(approve.call_args.kwargs["expected_together"],
                                  together_approval.check_plan(self.r, plan).revisions)
-                self.assertNotIn("Luda", "\n".join(publish.await_args.kwargs["acknowledged_warnings"]))
+                self.assertNotIn("Luda", "\n".join(approve.call_args.kwargs["acknowledged_warnings"]))
 
         asyncio.run(run())
 

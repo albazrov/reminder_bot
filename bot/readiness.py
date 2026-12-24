@@ -405,10 +405,13 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
               last_served: dict[str, date] | None = None,
               assume_free: bool = False, catalog: list[dict] | None = None,
               settings: dict | None = None, with_together: bool = True,
-              input_revision: str | None = None, input_revision_checked: bool = False) -> Summary:
+              input_revision: str | None = None, input_revision_checked: bool = False,
+              include_unqualified: bool = False) -> Summary:
     """last_served — последнее служение человека (ключ) в прошлом
     месяце: для интервала между служениями. assume_free — график без
-    опроса: все из состава с задачами свободны во все даты."""
+    опроса: все из состава с задачами свободны во все даты.
+    Для ручного редактора учитываем и ответы участников без допусков,
+    сохраняя обычные правила при автоматическом распределении."""
     snapshot_method = getattr(registry, "together_revision", None)
     together_checked = bool(with_plan and with_together and snapshot_method is not None)
     revision = (input_revision if input_revision_checked else
@@ -443,7 +446,9 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
         [] if assume_free else registry.list_readiness_answers(run["id"])
     ):
         person = by_id.get(answer["telegram_id"])
-        if person is None or not person["tasks"]:
+        if person is None or (not person["tasks"] and not (
+            include_unqualified and not with_plan and person["in_roster"]
+        )):
             # Без задач человека некуда поставить — админ распределяет
             # его по задачам сам, как ответившего вне состава.
             if person is not None:

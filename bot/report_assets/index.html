@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Журнал напоминаний</title>
+  <link rel="stylesheet" href="/reports/report.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="/reports/report.js"></script>
+</head>
+<body>
+  <main>
+    <div class="section">О системе</div>
+    <header>
+      <div>
+        <h1>Журнал напоминаний</h1>
+        <small id="updated"></small>
+      </div>
+      <button id="refresh" hidden>Обновить</button>
+    </header>
+    <div class="filters" id="filters" hidden>
+      <label>Период
+        <select id="days">
+          <option value="1">24 часа</option>
+          <option value="7" selected>7 дней</option>
+          <option value="14">14 дней</option>
+          <option value="30">30 дней</option>
+          <option value="90">90 дней</option>
+        </select>
+      </label>
+      <label>Служение
+        <select id="service"><option value="">Все служения</option></select>
+      </label>
+      <label>Канал
+        <select id="channel">
+          <option value="">Все каналы</option>
+          <option value="telegram">Telegram</option>
+          <option value="max">MAX</option>
+        </select>
+      </label>
+      <label>Статус
+        <select id="state">
+          <option value="">Все статусы</option>
+          <option value="queue">В очереди</option>
+          <option value="pending">Ожидает удаления</option>
+          <option value="retry">Повтор</option>
+          <option value="deleted">Удалено</option>
+          <option value="missing">Уже отсутствует</option>
+          <option value="sent">Без удаления</option>
+          <option value="error">Ошибки</option>
+        </select>
+      </label>
+    </div>
+    <div id="status" role="status">Загрузка журнала…</div>
+    <section id="report" hidden>
+      <small>Доставки по каналам</small>
+      <div class="stats">
+        <div>В очереди<b id="queued"></b></div>
+        <div>Отправлены<b id="accepted"></b></div>
+        <div>Удалены ботом<b id="deleted"></b></div>
+        <div title="Включая повторы отправки и удаления">Ошибки<b id="errors"></b></div>
+      </div>
+      <div class="line">
+        <h2 id="count" aria-live="polite"></h2>
+        <small>Сначала новые</small>
+      </div>
+      <div id="rows"></div>
+      <nav class="line" id="pages" aria-label="Страницы журнала" hidden>
+        <button id="previous">Назад</button>
+        <small id="page"></small>
+        <button id="next">Далее</button>
+      </nav>
+      <footer>
+        Сводка учитывает все статусы и каждую часть сообщения в каждом канале.
+        В число ошибок входят повторы отправки и удаления.
+        В списке одна карточка объединяет каналы одного напоминания.
+        Отправку подтверждает Telegram или MAX.
+        Просмотр участниками не отслеживается. Текст хранится 7 дней после
+        отправки или отмены.
+      </footer>
+    </section>
+  </main>
+</body>
+</html>
