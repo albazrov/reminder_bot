@@ -710,13 +710,14 @@ def _approved_service_events(
     service_ids: set[str] | None = None,
 ) -> list:
     notes = _saved_note_events(registry, public_url, first, last)
-    events = _apply_bot_plans(notes, registry, first, last, approved_only=True)
+    one_off = {}
+    events = _apply_bot_plans(notes, registry, first, last, approved_only=True, one_off=one_off)
     if service_ids is not None:
         events = [event for event in events if event.service_id in service_ids]
     for service_id in sorted({event.service_id for event in events}):
         registry.ensure_member_contacts(service_id, _service_event_assignments([
             event for event in events if event.service_id == service_id
-        ]))
+        ]), one_off=one_off.get(service_id, ()))
     return _apply_event_replacements(events, registry) if with_replacements else events
 
 
@@ -790,10 +791,11 @@ async def _load_service_task_assignments(
     sunday_date = only_date or _next_sunday_in_tz(tz)
     planned: list = []
     covered: set = set()
+    one_off = {}
     if registry is not None and only_date is not None:
         planned, covered = _bot_plan_events(
             registry, only_date, only_date, service_id=service_id,
-            source_sundays=source_sundays,
+            source_sundays=source_sundays, one_off=one_off,
         )
     bot_plan = _covered(
         SimpleNamespace(service_id=service_id, event_date=only_date),
@@ -821,7 +823,7 @@ async def _load_service_task_assignments(
             saved_notes_out.extend(service_notes)
         events += service_notes
         result = _service_event_assignments(events)
-        registry.ensure_member_contacts(service_id, result)
+        registry.ensure_member_contacts(service_id, result, one_off=one_off.get(service_id, ()))
         if raw_out is not None:
             raw_out.clear()
             raw_out.update(result)
@@ -1044,7 +1046,7 @@ async def _load_upcoming_service_events(
 
 def _bot_plan_events(
     registry, first: date, last: date, *, service_id: str | None = None,
-    source_sundays: set[str] | None = None,
+    source_sundays: set[str] | None = None, one_off: dict | None = None,
 ) -> tuple[list, set]:
     """Утверждённые графики бота (решение 15) на месяцы окна: события и
     (служение, месяц) / (служение, дата), которые они заменяют в Excel."""
@@ -1075,6 +1077,12 @@ def _bot_plan_events(
                 if not approved:
                     continue
                 plan = {**plan, "approved": approved}
+            # Keep exceptions from the very same snapshot as the event. Reapproval
+            # between the read and contact sync must not grant permanent skills.
+            if one_off is not None:
+                for item in plan.get("approved_one_off", ()):
+                    if item["sunday"] in plan["approved"] and first.isoformat() <= item["date"] <= last.isoformat():
+                        one_off.setdefault(service["id"], set()).add((item["task"], item["name"]))
             if people is None:
                 people = registry.readiness_people(service["id"])
             covered.add((service["id"], key))
@@ -1109,7 +1117,7 @@ def _has_approved_schedule_for_event(
 
 def _approved_assignments_state(
     registry, service_id: str, event_date: date,
-) -> tuple[bool, tuple[ServiceEvent, ...]]:
+) -> tuple:
     events, covered = _bot_plan_events(
         registry, event_date, event_date, service_id=service_id
     )
@@ -1119,6 +1127,7 @@ def _approved_assignments_state(
             covered,
         ),
         tuple(event for event in events if event.event_date == event_date),
+        registry.one_off_recipients(service_id, event_date),
     )
 
 
@@ -1135,12 +1144,12 @@ def _covered(event, covered: set) -> bool:
 
 def _apply_bot_plans(
     events: list, registry, first: date, last: date, *,
-    approved_only: bool = False,
+    approved_only: bool = False, one_off: dict | None = None,
 ) -> list:
     """События Excel, где на месяц есть утверждённый график бота, заменяются
     его событиями: дальше график живёт в боте (решение 15)."""
     try:
-        planned, covered = _bot_plan_events(registry, first, last)
+        planned, covered = _bot_plan_events(registry, first, last, one_off=one_off)
     except Exception:
         if approved_only:
             raise
@@ -1363,6 +1372,22 @@ def _range_group_assignments(snapshot: tuple) -> dict:
     return merged
 
 
+def _range_task_responsibles(registry, service_id, snapshot, task, contacts, template):
+    """Keep distinct accounts even when two dates in the range have the same name."""
+    if not snapshot or not task or "{task_responsibles" not in template:
+        return None
+    participants = {}
+    for day, tasks in snapshot[2].items():
+        if not tasks.get(task):
+            continue
+        overrides = registry.one_off_contacts(service_id, day)
+        for name in tasks[task]:
+            key = task, name
+            contact = overrides.get(key, contacts.get(key)) or {}
+            participants.setdefault((name, contact.get("telegram_id")), (name, contact))
+    return list(participants.values())
+
+
 def _range_group_assignment_text(
     registry, service_id: str, sunday: date, snapshot: tuple,
     contacts_by_name: dict, display_names: dict[str, str] | None = None,
@@ -1383,6 +1408,7 @@ def _range_group_assignment_text(
         names = tasks.get(task, ())
         if not names:
             continue
+        day_contacts = {**contacts_by_name, **registry.one_off_contacts(service_id, event_date)}
         for name in names:
             for day_kind in roles[event_date, name]:
                 is_period = not day_kind and start != end
@@ -1396,7 +1422,7 @@ def _range_group_assignment_text(
                     f"{event_date:%d.%m} ({WEEKDAYS[event_date.weekday()]})"
                 )
                 label = person_label(
-                    task, name, contacts_by_name,
+                    task, name, day_contacts,
                     display_names=display_names,
                 )
                 lines.append(f"• {label} — {day_label}")
@@ -1441,7 +1467,9 @@ def _group_preview_state(registry, public_url: str, service_id: str,
         state = _approved_service_events(
             registry, public_url, event_date, event_date, service_ids={service_id},
         )
-    return state, tuple(sorted(group_task_labels(registry, service_id)))
+    days = state[2] if source_sunday is not None and state else (event_date,)
+    return (state, tuple(sorted(group_task_labels(registry, service_id))),
+            {day: registry.one_off_contacts(service_id, day) for day in days})
 
 
 def _withdrawn_reminder(event_date: date, date_text: str) -> dict:
@@ -1618,6 +1646,8 @@ async def get_group_reminder_preview(
     contacts_by_name = {
         (contact["task"], contact["name"]): contact for contact in contacts
     }
+    if range_snapshot is None:
+        contacts_by_name.update(registry.one_off_contacts(service["id"], event_date))
     result["event_date"] = event_date.isoformat()
     result["source_sunday"] = source_day.isoformat() if source_day else None
     result["assignment_source_sunday"] = assignment_source_sunday
@@ -1668,6 +1698,9 @@ async def get_group_reminder_preview(
                     contacts_by_name, registry.service_display_names(service["id"]),
                 )
                 if range_snapshot is not None else None
+            ),
+            range_responsibles=_range_task_responsibles(
+                registry, service["id"], range_snapshot, reminder.get("task"), contacts_by_name, template,
             ),
             event_notes=resolve_event_note(
                 registry, service["id"], event_date, reminder.get("task"),
@@ -1773,7 +1806,8 @@ async def get_template_preview(
                 {"task": None},
                 service,
                 assignments,
-                {(item["task"], item["name"]): item for item in contacts},
+                {(item["task"], item["name"]): item for item in contacts}
+                | registry.one_off_contacts(service_id, event_date),
                 date_text,
                 registry.service_display_names(service_id),
                 assignment_fields=field_values,
@@ -1836,6 +1870,7 @@ def _render_group_reminder(
     event_notes: str = "",
     assignment_fields: AssignmentFields | None = None,
     task_assignments_text: str | None = None,
+    range_responsibles: list[tuple[str, dict]] | None = None,
     informational_notes: str | None = None,
     visible_task_labels: set[str] | None = None,
 ) -> str:
@@ -1867,7 +1902,10 @@ def _render_group_reminder(
             service_assignments=assignment_fields.services if assignment_fields else {},
             task=task,
             task_responsibles=(
-                format_task_responsibles(
+                ", ".join(
+                    person_label(task, name, {(task, name): contact}, display_names=display_names)
+                    for name, contact in range_responsibles
+                ) if range_responsibles is not None else format_task_responsibles(
                     task, task_names, contacts_by_name, display_names=display_names,
                 ) if task_names else ""
             ),
@@ -2254,6 +2292,7 @@ async def _process_service_reminder(
         contacts = registry.list_responsible_contacts(
             credentials.admin_tg_id, service_id
         )
+        temporary_contacts = {} if range_week else registry.one_off_contacts(service_id, event_date)
     except Exception as exc:
         debug_logger.exception(
             "Не удалось загрузить контакты служения %s", service_id
@@ -2266,6 +2305,7 @@ async def _process_service_reminder(
     contacts_by_name = {
         (contact["task"], contact["name"]): contact for contact in contacts
     }
+    contacts_by_name.update(temporary_contacts)
     for task, task_info in assignments.items():
         if not task_is_informational(task_info):
             continue
@@ -2325,6 +2365,9 @@ async def _process_service_reminder(
                     if range_week and "{informational_notes" in group_template else None
                 ),
                 task_assignments_text=range_text,
+                range_responsibles=_range_task_responsibles(
+                    registry, service_id, range_snapshot, reminder.get("task"), contacts_by_name, group_template,
+                ),
                 event_notes=current_event_note(),
             )
             reminder_date_text = date_text
@@ -3199,6 +3242,12 @@ async def _process_user_reminder_schedule(
     if reason is not None:
         debug_logger.debug("Личное расписание %s пропущено: %s", schedule_id, reason)
         return
+    _, _, one_off_recipients = approved_state
+    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
+    if recipients is not None and not any(
+        person.get("telegram_id") == schedule["actor_id"] for person in recipients
+    ):
+        return
 
     service = registry.get_service(schedule["service_id"])
     if service is None or not service["enabled"]:
@@ -3462,6 +3511,7 @@ async def _prepare_service_test_previews(
     contacts_by_name = {
         (contact["task"], contact["name"]): contact for contact in contacts
     }
+    contacts_by_name.update(registry.one_off_contacts(service_id, sunday_date))
     rendered_assignment_names: dict[str, list[str]] = {}
     personal_messages = []
     issues = []
@@ -3483,7 +3533,7 @@ async def _prepare_service_test_previews(
         names = task_assignment_names(task_info)
         for name in names:
             contact = contacts_by_name.get((task, name))
-            if contact is None:
+            if not contact:
                 rendered_assignment_names.setdefault(task, []).append(name)
                 issues.append(
                     f"Не привязан Telegram-пользователь: {task} — {name}"

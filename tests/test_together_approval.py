@@ -67,6 +67,24 @@ class TogetherApprovalTest(unittest.TestCase):
             schedule_plan.window_of(self.r, "sound"), self.r.get_readiness_settings("sound"),
         ))
 
+    def test_ambiguous_prior_replacements_recheck_all_links_only_for_new_plan(self):
+        from bot.assignment_fields import AssignmentFieldResolutionError
+
+        self.save("kitchen", "2027-01-10", approved=True)
+        plan = self.save("sound", "2027-01-03", approved=True)
+        original = together_approval._assignments
+
+        def resolve(registry, source, *args, **kwargs):
+            if source is plan and not kwargs.get("draft"):
+                raise AssignmentFieldResolutionError("ambiguous")
+            return original(registry, source, *args, **kwargs)
+
+        with patch.object(together_approval, "_assignments", side_effect=resolve):
+            check = together_approval.check_plan(self.r, plan)
+            self.assertIn("10.01.2027", check.warnings[0])
+            with self.assertRaises(AssignmentFieldResolutionError):
+                together_approval._conflicts(self.r, plan, replacements=[])
+
     def test_unapproved_peer_does_not_require_confirmation(self):
         self.save("kitchen", "2027-01-10")
         plan = self.save("sound", "2027-01-03")
@@ -2484,8 +2502,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             await client.deliver(self.r, Mock())
             session.request.reset_mock()
             started, release = asyncio.Event(), asyncio.Event()
-            async def delete(chat, message_id):
-                if chat == -100777:
+            async def delete(chat_id, message_id):
+                if chat_id == -100777:
                     started.set()
                     await release.wait()
                     raise RuntimeError("no former-chat access")
@@ -2500,7 +2518,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
                 self.assertIn("Отправить в чат служения?", approved.message.answer.await_args.args[0])
                 self.assertFalse(started.is_set())
                 session.request.assert_not_called()
-                preview = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+                composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+                preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
                 send = self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             publishing = asyncio.create_task(send)
             try:
@@ -2550,7 +2569,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             approved = await self.press(self.button(ask, "rdy:pokok:"))
             self.assertFalse(any(c.args[0] == -100555 for c in bot.send_message.await_args_list))
             bot.edit_message_text = AsyncMock()
-            preview = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+            composer = await self.press(self.button(approved, "spub:review:"), "on_schedule_publication")
+            preview = await self.press(self.button(composer, "spub:open:"), "on_schedule_publication")
             self.assertIn("Текстовое уведомление об изменениях", preview.message.answer.await_args.args[0])
             await self.press(self.button(preview, "spub:send:"), "on_schedule_publication")
             posts = [call for call in bot.send_message.await_args_list if call.args[0] == -100555]

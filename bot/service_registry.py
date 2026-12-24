@@ -32,8 +32,8 @@ from .services import (
     task_day_key,
 )
 from .task_rules import (
-    AssignmentWarnings, assignment_issues, compatible, dependency_fields, dependency_rules,
-    dependent_tasks,
+    AssignmentWarnings, EditorAssignmentWarning, assignment_issues, compatible,
+    dependency_fields, dependency_rules, dependent_tasks,
 )
 
 
@@ -1408,6 +1408,8 @@ class ServiceRegistry:
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("max_messages", "schedule_approved_at", "TEXT"),
                 ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
+                ("schedule_plans", "approved_one_off_json", "TEXT"),
+                ("schedule_plans", "approved_exceptions_json", "TEXT"),
                 ("schedule_plans", "telegram_approved_at", "TEXT"),
                 ("schedule_plans", "max_approved_at", "TEXT"),
                 ("schedule_plans", "max_legacy_warnings_json", "TEXT"),
@@ -2708,11 +2710,76 @@ class ServiceRegistry:
                         {"task": task, "anchors": anchors, "mode": mode,
                          "replace_duty": replace_duty})
 
+    @staticmethod
+    def _former_roster_keys(people, slots, *, one_off=(), exceptions=()):
+        """Resolve saved keys for existing slots only, without guessing between namesakes."""
+        current = {value for person in people for value in (person["key"], person["name"])}
+        aliases = {}
+        owners = {}
+        for person in people:
+            if not person.get("in_roster") or not person.get("telegram_id"):
+                continue
+            owners[person["telegram_id"]] = person
+            if person["name"] == person["key"]:
+                old = f"{person['name']} · {person['telegram_id']}"
+                if old not in current:
+                    aliases[old] = person["key"]
+        # A plain key can identify the same person in the team and its extra
+        # duty. Its saved account applies only to that approved day's slots.
+        saved = {}
+        for item in one_off:
+            saved.setdefault((item["sunday"], item["key"]), set()).add(item["telegram_id"])
+        for issue in exceptions:
+            saved.setdefault((issue["day"], issue["person"]), set()).add(issue["telegram_id"])
+        result = {}
+        for day, assigned in slots.items():
+            for task, keys in assigned.items():
+                for key in keys:
+                    accounts = saved.get((day, key))
+                    if accounts:
+                        owner = owners.get(next(iter(accounts))) if len(accounts) == 1 else None
+                        if (owner and key != owner["key"]
+                                and key in (owner["name"], f"{owner['name']} · {owner['telegram_id']}")):
+                            result[day, task, key] = owner["key"]
+                    elif key in aliases:
+                        result[day, task, key] = aliases[key]
+        return result
+
+    def _approved_dependency_context(self, service_id, month, people, *, connection, effective=False):
+        """Only the account that held the approved assignment can keep its exception."""
+        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+            row = db.execute(
+                "SELECT approved_exceptions_json, approved_json, approved_one_off_json "
+                "FROM schedule_plans WHERE service_id=? AND month=? "
+                "AND approved_json IS NOT NULL", (service_id, month),
+            ).fetchone()
+        if not row:
+            return [], {}
+        exceptions = json.loads(row["approved_exceptions_json"] or "[]")
+        aliases = {} if effective else self._former_roster_keys(
+            people, json.loads(row["approved_json"]), one_off=json.loads(row["approved_one_off_json"] or "[]"),
+            exceptions=exceptions,
+        )
+        accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
+        by_id = {p["telegram_id"]: p for p in people if p["in_roster"] and p["telegram_id"]}
+        approved = []
+        for issue in exceptions:
+            account = issue.pop("telegram_id")
+            owner = by_id.get(account)
+            if owner and (effective or issue["person"] in (owner["name"], f"{owner['name']} · {account}")):
+                # Effective assignments use today's roster keys, including
+                # disambiguation added after the original approval.
+                issue["person"] = owner["key"]
+            if issue["person"] in accounts and accounts[issue["person"]] == account:
+                approved.append(issue)
+        return approved, aliases
+
     def task_assignment_warnings(
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
         complete: bool = False, month: str | None = None, days: dict | None = None,
         connection=None, approved_slot_days: dict | None = None,
-        excel_roster_changes: Sequence[dict] = (),
+        excel_roster_changes: Sequence[dict] = (), editor_override: bool = False,
+        reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
     ) -> list[str]:
         tasks = self.plan_tasks(service_id, connection=connection) if tasks is None else tasks
         if not dependent_tasks(tasks):
@@ -2725,7 +2792,41 @@ class ServiceRegistry:
         for change in excel_roster_changes:
             if change["kind"] == "assignment":
                 skills.setdefault(change["key"], set()).add(change["task"])
-        errors, warnings = assignment_issues(tasks, slots, skills, complete=complete)
+        approved = []
+        aliases = {}
+        check_slots = slots
+        if month and reuse_approved and not editor_override:
+            approved, aliases = self._approved_dependency_context(service_id, month, people, connection=connection)
+            if aliases:
+                # Keep the original keys for the day overrides and frozen offsets below.
+                check_slots = {
+                    day: {task: [aliases.get((day, task, key), key) for key in keys]
+                          for task, keys in assigned.items()}
+                    for day, assigned in slots.items()
+                }
+        accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
+
+        def accept_exception(issue):
+            # A matching name alone cannot authorize a different account. Only
+            # violations still present in this approval survive into the next.
+            if issue["person"] not in accounts:
+                return False
+            if not editor_override and issue not in approved:
+                return False
+            if exception_snapshot is not None:
+                # Persist the spelling that is actually in approved_json, so a
+                # second approval can still recover the original account.
+                day = issue["day"]
+                task = issue["roles"][0] if issue["kind"] == "overlap" else issue["task"]
+                key = next((raw for raw in slots[day][task]
+                            if aliases.get((day, task, raw), raw) == issue["person"]), issue["person"])
+                exception_snapshot.append({**issue, "person": key, "telegram_id": accounts[issue["person"]]})
+            return True
+
+        errors, warnings = assignment_issues(
+            tasks, check_slots, skills, complete=complete, editor_override=editor_override,
+            accept_exception=accept_exception,
+        )
         if complete and month:
             first = date.fromisoformat(month + "-01")
             sunday = first + timedelta(days=(6 - first.weekday()) % 7)
@@ -2755,11 +2856,13 @@ class ServiceRegistry:
         self, service_id: str, slots: dict, *, tasks: list[dict] | None = None,
         complete: bool = False, month: str | None = None, days: dict | None = None,
         connection=None, approved_slot_days: dict | None = None,
-        acknowledged_warnings: list[str] | None = None,
+        acknowledged_warnings: list[str] | None = None, editor_override: bool = False,
+        reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
     ) -> list[str]:
         warnings = self.task_assignment_warnings(
             service_id, slots, tasks=tasks, complete=complete, month=month,
             days=days, connection=connection, approved_slot_days=approved_slot_days,
+            editor_override=editor_override, reuse_approved=reuse_approved, exception_snapshot=exception_snapshot,
         )
         if warnings and warnings != acknowledged_warnings:
             raise AssignmentWarnings(warnings)
@@ -2799,12 +2902,23 @@ class ServiceRegistry:
             aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed else {}
         for row in rows:
             plan = self._schedule_plan(row)
+            # Compute actual dates with the frozen keys, then normalize approved
+            # slots before replay. A guest's display name must never be rekeyed.
+            former = {
+                (task, key): current
+                for (_, task, key), current in self._former_roster_keys(
+                    people, plan["approved"],
+                    one_off=(item for item in plan["approved_one_off"] if item["date"] == event_date),
+                    exceptions=(issue for issue in plan["approved_exceptions"] if issue["day"] == event_date),
+                ).items()
+            } if keyed else {}
             for event in plan_events(plan, people, keyed=keyed):
                 if event.event_date == target:
                     for assignment in event.assignments:
                         names = result.setdefault(assignment.task, [])
-                        if assignment.name not in names:
-                            names.append(assignment.name)
+                        name = former.get((assignment.task, assignment.name), assignment.name)
+                        if name not in names:
+                            names.append(name)
         effective = _apply_assignment_replacements(
             result, replacements, people, keyed=keyed,
             replacement_people=replacement_people, replacement_day=target,
@@ -2876,10 +2990,47 @@ class ServiceRegistry:
                 return []
         return list(keys) if unscheduled else [key for key in current if key in keys]
 
+    def _replacement_dependency_errors(
+        self, service_id, day, tasks, people, before, after, changed_tasks, *, connection,
+    ):
+        """A replacement can retain an existing exception, never revive a resolved one."""
+        rules = dependent_tasks(tasks)
+        if not rules:
+            return []
+        approved, _ = self._approved_dependency_context(
+            service_id, day[:7], people, connection=connection, effective=True,
+        )
+        retained = []
+
+        def remember(issue):
+            if issue not in approved:
+                return False
+            retained.append(issue)
+            return True
+
+        skills = {person["key"]: set(person["tasks"]) for person in people}
+        _, previous = assignment_issues(
+            tasks, {day: before}, skills, complete=False, accept_exception=remember,
+        )
+        errors, warnings = assignment_issues(
+            tasks, {day: after}, skills, complete=False, accept_exception=retained.__contains__,
+        )
+        # A newly chosen duty holder needs approval even if the legacy
+        # out-of-team warning text is unchanged.
+        if rules.keys() & changed_tasks:
+            previous = []
+        return errors + [warning for warning in warnings if warning not in previous]
+
     def replacement_assignment_errors(
         self, service_id: str, event_date: str, task: str, old_name: str, new_name: str,
         *, connection=None, telegram_id: int | None = None,
     ) -> list[str]:
+        if connection is None:
+            with self._connection(notify=False) as db:
+                db.execute("BEGIN")
+                return self.replacement_assignment_errors(
+                    service_id, event_date, task, old_name, new_name, connection=db, telegram_id=telegram_id,
+                )
         tasks = self.assignment_tasks(service_id, event_date, connection=connection)
         people = self.readiness_people(service_id, connection=connection)
         # A poll answer may use another assignee's roster name as its
@@ -2929,23 +3080,13 @@ class ServiceRegistry:
                 "Подключите его аккаунт в составе служения и выберите замену заново."
             ]
         new_key = candidates[0] if candidates else new_name
-        skills = {
-            person["key"]: set(person["tasks"]) for person in people
-        }
-        _, previous_warnings = assignment_issues(
-            tasks, {event_date: assigned}, skills, complete=False,
-        )
         changed = {
             **assigned,
             task: [new_key if key == old_keys[0] else key for key in current],
         }
-        errors, warnings = assignment_issues(
-            tasks, {event_date: changed}, skills, complete=False,
+        return self._replacement_dependency_errors(
+            service_id, event_date, tasks, people, assigned, changed, {task}, connection=connection,
         )
-        # A newly chosen duty holder needs approval even if the warning text is unchanged.
-        if task in rules:
-            previous_warnings = []
-        return errors + [warning for warning in warnings if warning not in previous_warnings]
 
     def assignment_tasks(self, service_id: str, event_date: str, *,
                          connection=None) -> list[dict]:
@@ -5351,7 +5492,6 @@ class ServiceRegistry:
                 return self.validate_replacement_batch(service_id, changes, connection=db)
         people = self.readiness_people(service_id, connection=connection)
         by_key = {person["key"]: person for person in people}
-        skills = {person["key"]: set(person["tasks"]) for person in people}
         # A task contact may have another name than the one readiness_people
         # keeps when it merges several bindings to the same Telegram account.
         aliases = {
@@ -5411,14 +5551,9 @@ class ServiceRegistry:
                     raise ValueError(f"{day} · {task}: {_REPLACEMENT_NAME_CONFLICT}")
                 incoming[task] = key
                 after[task] = [key if person == old_keys[0] else person for person in before[task]]
-            errors, warnings = assignment_issues(tasks, {day: after}, skills, complete=False)
-            # Legacy approvals could explicitly retain an out-of-team duty holder.
-            # Do not transfer that exception to a new person.
-            if warnings:
-                _, previous = assignment_issues(tasks, {day: before}, skills, complete=False)
-                if incoming.keys() & dependent_tasks(tasks).keys():
-                    previous = []
-                errors.extend(warning for warning in warnings if warning not in previous)
+            errors = self._replacement_dependency_errors(
+                service_id, day, tasks, people, before, after, incoming.keys(), connection=connection,
+            )
             if errors:
                 raise ValueError("\n".join(errors))
             for task, key in incoming.items():
@@ -8429,7 +8564,95 @@ class ServiceRegistry:
             (service_id, name),
         )
 
-    def ensure_member_contacts(self, service_id: str, assignments) -> None:
+    def _one_off_assignments(self, connection, service_id, day):
+        """Resolve saved owners on their actual dates, including shifted Sundays."""
+        from .schedule_plan import _approved_identities
+
+        rows = connection.execute(
+            "SELECT * FROM schedule_plans WHERE service_id=? AND approved_json IS NOT NULL "
+            "AND (approved_one_off_json IS NOT NULL OR approved_exceptions_json IS NOT NULL) "
+            "AND month BETWEEN ? AND ?",
+            (service_id, (day - timedelta(days=7)).strftime("%Y-%m"),
+             (day + timedelta(days=7)).strftime("%Y-%m")),
+        ).fetchall()
+        if not rows:
+            return [], {}
+        people = self.readiness_people(service_id, connection=connection)
+        items = [
+            item for row in rows for item in _approved_identities(self._schedule_plan(row), people)
+            if item["date"] == day.isoformat()
+        ]
+        return items, {person["key"]: person for person in people}
+
+    def one_off_contacts(self, service_id: str, day: date) -> dict:
+        """A single mention cannot choose between simultaneous namesakes."""
+        return {
+            key: contacts[0] if len(contacts) == 1 else {}
+            for key, contacts in self.one_off_recipients(service_id, day).items()
+        }
+
+    def one_off_recipients(self, service_id: str, day: date) -> dict:
+        """Keep all assigned accounts for personal reminders, including regular namesakes."""
+        with self._connection(notify=False) as db:
+            db.execute("BEGIN")
+            items, people = self._one_off_assignments(db, service_id, day)
+            if not items:
+                return {}
+            assigned = self.effective_assignments(service_id, day.isoformat(), keyed=True, connection=db)
+            replaced = {
+                (row["source_sunday"], row["task"], row["old_name"])
+                for row in self.list_replacements(service_id, day.isoformat(), connection=db, include_source=True)
+            }
+        recipients = {}
+        for item in items:
+            task, name = item["task"], item["name"]
+            if (item["sunday"], task, name) in replaced:
+                continue
+            # Keyed events already resolve each exception by its approved Telegram ID.
+            contacts = recipients.setdefault((task, name), [])
+            for key in assigned.get(task, ()):
+                person = people.get(key)
+                if not person or person["name"] != name or not person["in_roster"] or not person["telegram_id"]:
+                    continue
+                contact = {
+                    "task": task, "name": name, "telegram_id": person["telegram_id"],
+                    "username": person["username"], "short_name": person.get("short_name"),
+                }
+                if contact not in contacts:
+                    contacts.append(contact)
+            # A missing assignee must remain visible alongside any valid namesake.
+            account = item["telegram_id"] or people.get(item["key"], {}).get("telegram_id")
+            if not any(contact.get("telegram_id") == account for contact in contacts):
+                contacts.append({})
+        return recipients
+
+    @staticmethod
+    def _one_off_snapshot(plan, offsets, people, *, editor):
+        # Telegram may reapprove an unrelated edit or a move of an existing assignment.
+        prior = {(entry["sunday"], entry["task"], entry["key"]): entry
+                 for entry in plan.get("approved_one_off", ())}
+        if not editor and not prior:
+            return None
+        by_key = {person["key"]: person for person in people}
+        result = []
+        for day, tasks in offsets.items():
+            for task, members in tasks.items():
+                for key, offset in members.items():
+                    previous = prior.get((day, task, key))
+                    person = by_key.get(key)
+                    if (person and task in person["tasks"]
+                            and (editor or not previous or not previous["telegram_id"]
+                                 or previous["telegram_id"] == person["telegram_id"])):
+                        continue
+                    if editor and person:
+                        previous = {"sunday": day, "task": task, "key": key, "name": person["name"],
+                                    "telegram_id": person["telegram_id"]}
+                    if previous:
+                        actual = date.fromisoformat(day) + timedelta(days=offset)
+                        result.append({**previous, "date": actual.isoformat()})
+        return json.dumps(result, ensure_ascii=False) if result else None
+
+    def ensure_member_contacts(self, service_id: str, assignments, *, one_off=()) -> None:
         """Создаёт привязки «задача + имя» для привязанных людей служения.
 
         assignments — {задача: [имена] | {"names": [...]}} из графика. Новая
@@ -8445,6 +8668,8 @@ class ServiceRegistry:
                 else:
                     names = info
                 for name in names:
+                    if (task, name) in one_off:
+                        continue
                     self._ensure_member_task_contacts(
                         connection, service_id, name, (task,),
                         scheduled_names=names,
@@ -10223,6 +10448,8 @@ class ServiceRegistry:
         plan["approval_warnings"] = json.loads(
             plan.pop("approval_warnings_json", None) or "[]"
         )
+        plan["approved_one_off"] = json.loads(plan.pop("approved_one_off_json", None) or "[]")
+        plan["approved_exceptions"] = json.loads(plan.pop("approved_exceptions_json", None) or "[]")
         legacy_warnings = plan.pop("max_legacy_warnings_json", None)
         plan["max_legacy_warnings"] = json.loads(legacy_warnings) if legacy_warnings else None
         message_ids = plan.pop("message_ids_json", None)
@@ -10469,7 +10696,7 @@ class ServiceRegistry:
             if not days.get(day):
                 days.pop(day, None)
             self.task_assignment_warnings(
-                service_id, json.loads(row["slots_json"]), days=days,
+                service_id, json.loads(row["slots_json"]), days=days, month=month,
                 connection=connection,
             )
             connection.execute(
@@ -10655,7 +10882,7 @@ class ServiceRegistry:
                     raise ValueError("Проверьте день назначения перед переносом замены.")
                 days.setdefault(day, {})[task_day_key(key, task)] = offset
             self.task_assignment_warnings(
-                service_id, slots, days=days, connection=connection,
+                service_id, slots, days=days, month=month, connection=connection,
                 tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
             )
             connection.execute(
@@ -10931,7 +11158,7 @@ class ServiceRegistry:
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, tasks=tasks, approved_slot_days=approved_slot_days,
-                acknowledged_warnings=acknowledged_warnings,
+                acknowledged_warnings=acknowledged_warnings, reuse_approved=False,
             )
 
             def assignments_by_slot(assignments):
@@ -10985,7 +11212,8 @@ class ServiceRegistry:
                 "approved_tasks_json = excluded.approved_tasks_json, "
                 "approved_slot_days_json = excluded.approved_slot_days_json, "
                 "approved_fixed_days_json = NULL, "
-                "approval_warnings_json = excluded.approval_warnings_json, "
+                "approval_warnings_json = excluded.approval_warnings_json, approved_one_off_json = NULL, "
+                "approved_exceptions_json = NULL, "
                 "updated_at = excluded.updated_at",
                 (
                     service_id, month, values[0], values[1], values[2],
@@ -11028,7 +11256,8 @@ class ServiceRegistry:
                 "approved_days_json = NULL, approved_tasks_json = NULL, "
                 "served_offsets_json = NULL, approved_slot_days_json = NULL, "
                 "approved_fixed_days_json = NULL, "
-                "approval_warnings_json = NULL, "
+                "approval_warnings_json = NULL, approved_one_off_json = NULL, "
+                "approved_exceptions_json = NULL, "
                 "baseline_json = NULL, "
                 # Загруженный из Excel перестаёт быть итоговым: дальше
                 # график — по новому опросу.
@@ -11093,6 +11322,7 @@ class ServiceRegistry:
             run = self.get_readiness_run(service_id, month, connection=db)
             if not schedule_editor.plan_current(run, plan) or self.schedule_plan_version(plan) != expected_version:
                 raise StaleDraftRefresh("График изменился. Проверьте его заново.")
+            checked = None
             if plan["editor_draft"]:
                 # The Telegram approval path must enforce the same checks as the browser.
                 checked = schedule_editor._execute(self, db, actor_id, service_id, month, {"action": "load"})
@@ -11104,19 +11334,32 @@ class ServiceRegistry:
             people = self.readiness_people(service_id, connection=db)
             offsets = schedule_plan.approved_slot_days(plan, people)
             self._remember_telegram_schedule(db, plan, people=people)
+            snapshot = []
             warnings = self.validate_task_assignments(
                 service_id, plan["slots"], complete=True, month=month, days=plan["days"],
                 connection=db, approved_slot_days=offsets, acknowledged_warnings=acknowledged_warnings,
+                editor_override=checked is not None, exception_snapshot=snapshot,
             )
+            one_off = self._one_off_snapshot(plan, offsets, people, editor=checked is not None)
+            if checked is not None:
+                # Only pre-existing publication warnings belong in Telegram and MAX.
+                warnings = [item for item in warnings if not isinstance(item, EditorAssignmentWarning)]
+                exceptions = [item for item in checked["warnings"] if item not in warnings]
+                if exceptions:
+                    self._audit(db, actor_id, "schedule_editor_exceptions", service_id, {
+                        "month": month, "version": checked["version"], "warnings": exceptions,
+                    })
             db.execute(
                 "UPDATE schedule_plans SET approved_json=slots_json, approved_tasks_json=tasks_json, "
                 "approved_days_json=days_json, approved_by=?, approved_at=?, served_offsets_json=?, "
                 "approved_slot_days_json=?, approved_fixed_days_json=?, approval_warnings_json=?, "
-                "editor_draft=0, republish=0, publication_stale=(message_id IS NOT NULL) "
+                "approved_one_off_json=?, approved_exceptions_json=?, editor_draft=0, republish=0, "
+                "publication_stale=(message_id IS NOT NULL) "
                 "WHERE service_id=? AND month=?",
                 (actor_id, _utc_now(), json.dumps(schedule_plan.served_offsets(plan, people)),
                  json.dumps(offsets), json.dumps(schedule_plan.approved_fixed_days(plan, people)),
-                 json.dumps(warnings, ensure_ascii=False), service_id, month),
+                 json.dumps(warnings, ensure_ascii=False), one_off,
+                 json.dumps(snapshot, ensure_ascii=False) if snapshot else None, service_id, month),
             )
             self._refresh_replaced_reminders(db, service_id, month)
             self._audit(db, actor_id, "schedule_plan_approved", service_id, {
@@ -11169,11 +11412,21 @@ class ServiceRegistry:
             self.check_together_revision(service_id, expected_together, connection=connection)
             previous = self.get_schedule_plan(service_id, month, connection=connection)
             self.check_schedule_draft(previous, expected_draft, connection=connection)
+            snapshot = []
             warnings = self.validate_task_assignments(
                 service_id, slots, complete=True, month=month, days=days,
                 connection=connection, approved_slot_days=approved_slot_days,
-                acknowledged_warnings=acknowledged_warnings,
+                acknowledged_warnings=acknowledged_warnings, exception_snapshot=snapshot,
             )
+            one_off = None
+            if previous and previous["approved_one_off"]:
+                from . import schedule_plan
+
+                people = self.readiness_people(service_id, connection=connection)
+                offsets = approved_slot_days or schedule_plan.approved_slot_days(
+                    {**previous, "slots": slots, "days": days or {}}, people,
+                )
+                one_off = self._one_off_snapshot(previous, offsets, people, editor=False)
             cursor = connection.execute(
                 "UPDATE schedule_plans SET approved_json = ?, approved_by = ?, "
                 "approved_tasks_json = tasks_json, "
@@ -11184,7 +11437,7 @@ class ServiceRegistry:
                 "approved_days_json = ?, served_offsets_json = ?, "
                 "approved_slot_days_json = ?, "
                 "approved_fixed_days_json = ?, "
-                "approval_warnings_json = ?, "
+                "approval_warnings_json = ?, approved_one_off_json = ?, approved_exceptions_json = ?, "
                 "republish = CASE WHEN ? IS NULL OR updated_at = ? THEN 0 "
                 "ELSE republish END, publication_stale = CASE WHEN ? THEN 1 WHEN ? IS NULL OR updated_at = ? "
                 "THEN 0 ELSE publication_stale END "
@@ -11201,7 +11454,8 @@ class ServiceRegistry:
                     json.dumps(served_offsets or {}, ensure_ascii=False),
                     json.dumps(approved_slot_days or {}, ensure_ascii=False),
                     json.dumps(approved_fixed_days or {}, ensure_ascii=False),
-                    json.dumps(warnings, ensure_ascii=False),
+                    json.dumps(warnings, ensure_ascii=False), one_off,
+                    json.dumps(snapshot, ensure_ascii=False) if snapshot else None,
                     updated_at, updated_at, telegram_pending, updated_at, updated_at, service_id, month,
                 ),
             )
@@ -11510,6 +11764,15 @@ class ServiceRegistry:
             (service_id,),
         ).fetchone() is None:
             raise ValueError(f"Неизвестное служение: {service_id}")
+
+    def require_active_service_editor(self, actor_id: int, service_id: str) -> None:
+        with self._connection(notify=False) as db:
+            db.execute("BEGIN")
+            self._require_service_editor(db, actor_id, service_id)
+            if not db.execute(
+                "SELECT 1 FROM services WHERE id=? AND enabled=1 AND archived=0", (service_id,),
+            ).fetchone():
+                raise PermissionError
 
     @staticmethod
     def _require_service_editor(

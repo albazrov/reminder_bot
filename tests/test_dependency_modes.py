@@ -13,7 +13,8 @@ from bot.excel_parser import RosterMember
 from bot.member_together import coordinate
 from bot.schedule_planner import PlanInput, build_plan
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
-from bot.task_rules import dependency_modes, dependent_tasks
+from bot.services import task_day_key
+from bot.task_rules import AssignmentWarnings, dependency_modes, dependent_tasks
 
 
 HEAD, TEAM, DUTY = "старший", "в смене", "Скатерти"
@@ -91,6 +92,435 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.registry.set_task_dependency(
             1001, "kitchen", DUTY, [HEAD, TEAM], mode=mode, **kwargs,
         )
+
+    def approve_editor_exceptions(self, *, first_team="A", namesake=False):
+        from bot import schedule_editor
+
+        reg = self.registry
+        reg.set_group_chat(1001, "kitchen", -1005555, enabled=True)
+        self.set_mode("required")
+        for key, account, tasks in (("A", 501, [HEAD]), ("B", 502, [TEAM]),
+                                    ("C", 503, [DUTY, TEAM]), ("D", 504, [HEAD])):
+            reg.bind_service_member(1001, "kitchen", key, account, tasks=tasks)
+        first = next(iter(self.slots))
+        slots = {day: {HEAD: ["A"], TEAM: ["C"], DUTY: ["C"]} for day in self.slots}
+        slots[first] = {HEAD: ["A"], TEAM: [first_team], DUTY: ["B"]}
+        if namesake:
+            with reg._connection() as db:
+                reg._write_contact(db, 1001, "kitchen", DUTY, "B", 505, "")
+            slots[first] = {HEAD: ["A"], TEAM: ["B · 502"], DUTY: ["B · 502"]}
+            reg.set_service_task_enabled(1001, "kitchen", "пироги", True)
+            reg.bind_service_member(1001, "kitchen", "E", 506, tasks=["пироги"])
+            slots[first]["пироги"] = ["E"]
+        reg.save_schedule_draft(
+            "kitchen", "2099-01", run_id=None, dates=list(slots), tasks=reg.plan_tasks("kitchen"),
+            slots=slots, last_served={},
+        )
+        draft = schedule_editor.execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+        schedule_editor.execute(reg, 1001, "kitchen", "2099-01", {
+            "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+        })
+        return reg.get_schedule_plan("kitchen", "2099-01")
+
+    def test_batch_and_poll_keep_untouched_qualification_exception(self):
+        from bot import replacement
+        from bot.replacement_options import build_options
+
+        reg = self.registry
+        plan = self.approve_editor_exceptions(first_team="B")
+        first = next(iter(self.slots))
+        poll = {"poll_id": "test", "service_id": "kitchen", "event_date": first,
+                "task": HEAD, "old_name": "A", "old_telegram_id": 501}
+        answer = {"telegram_id": 504, "can": True, "full_name": "D", "username": ""}
+        with patch.object(reg, "list_poll_answers", return_value=[answer]):
+            self.assertEqual(replacement.choose_volunteer(reg, poll), answer)
+        option, = build_options(
+            reg, "kitchen", date.fromisoformat(first), HEAD, "A", {"name": "D", "telegram_id": 504},
+            schedule_plan.plan_events(plan, reg.readiness_people("kitchen")),
+        )
+        self.assertIsNone(option["error"])
+        expected = {HEAD: ["D"], TEAM: ["B"], DUTY: ["B"]}
+        self.assertEqual(reg.validate_replacement_batch("kitchen", option["changes"]), {first: expected})
+        self.assertEqual(reg.set_replacement_batch("kitchen", option["changes"], actor_id=1001), [])
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), expected)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"],
+                         plan["approved_exceptions"])
+
+    def test_replacements_recheck_actual_accounts_and_new_dependency_violations(self):
+        reg = self.registry
+        self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+
+        def check_blocked(day, task, old, name, account, reason):
+            change = {"event_date": date.fromisoformat(day), "task": task, "old_name": old,
+                      "substitute": {"name": name, "telegram_id": account}}
+            with self.assertRaisesRegex(ValueError, reason):
+                reg.set_replacement_batch("kitchen", [change], actor_id=1001)
+            with self.assertRaisesRegex(ValueError, reason):
+                reg.set_replacement("kitchen", day, task, old, name, account, "", "poll", None)
+            self.assertEqual(reg.list_replacements("kitchen", day), [])
+
+        check_blocked(first, TEAM, "B", "C", 503, "не входит в смену")
+        check_blocked(first, DUTY, "B", "C", 503, "не входит в смену")
+        self.assertIn("нет допуска", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", second, DUTY, "C", "B", telegram_id=502,
+        )))
+        reg.set_service_member_tasks(1001, "kitchen", "C", [TEAM])
+        check_blocked(second, HEAD, "A", "D", 504, "нет допуска")
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM])
+        check_blocked(first, HEAD, "A", "D", 504, "нет допуска")
+
+    def test_replacement_retains_the_original_account_when_a_qualified_namesake_joins(self):
+        reg = self.registry
+        self.approve_editor_exceptions(first_team="B")
+        first = next(iter(self.slots))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", DUTY, "B", 505, "")
+        after = reg.validate_replacement_batch("kitchen", [
+            {"event_date": date.fromisoformat(first), "task": HEAD, "old_name": "A",
+             "substitute": {"name": "D", "telegram_id": 504}},
+        ])
+        self.assertEqual(after[first][DUTY], ["B · 502"])
+        self.assertTrue(reg.set_replacement("kitchen", first, HEAD, "A", "D", 504, "", "poll", None))
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), after[first])
+
+    def test_telegram_reapproval_tracks_saved_account_when_plain_name_becomes_ambiguous(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", DUTY, "B", 505, "")
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, complete=True, month="2099-01"), [])
+        with self.assertRaisesRegex(ValueError, "в воскресенье"):
+            reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", -1, task=DUTY)
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", {**changed, second: slots[first]})
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(approved["approved_slot_days"][first], original["approved_slot_days"][first])
+        self.assertEqual(approved["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(approved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(approved["approved"][first], slots[first])
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None,
+                                             approved_slot_days=approved["approved_slot_days"])
+        self.assertEqual(repeated["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(repeated["approved_one_off"], original["approved_one_off"])
+        actual = reg.effective_assignments("kitchen", first, keyed=True)
+        self.assertEqual(actual[TEAM], ["B · 502"])
+        self.assertEqual(actual[DUTY], ["B · 502"])
+        # A second roster change must not require rewriting the saved month.
+        reg.set_responsible_contact(1001, "kitchen", DUTY, "Bob", 505)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, month="2099-01"), [])
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True)[DUTY], ["B"])
+
+    def test_reapproval_does_not_give_a_rebound_qualified_account_the_previous_one_off(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(first_team="B")
+        first, second, *_ = self.slots
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM, DUTY])
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(approved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(reg.one_off_contacts("kitchen", date.fromisoformat(first))[DUTY, "B"], {})
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None)
+        self.assertEqual(repeated["approved_one_off"], original["approved_one_off"])
+        self.assertNotIn("B", reg.effective_assignments("kitchen", first, keyed=True)[DUTY])
+
+    def approve_link_without_one_off(self):
+        reg = self.registry
+        self.approve_editor_exceptions()
+        reg.bind_service_member(1001, "kitchen", "B", 502, tasks=[TEAM, DUTY])
+        first = next(iter(self.slots))
+        reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 0)
+        draft = reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 0, task=DUTY)
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertNotIn(502, [entry["telegram_id"] for entry in approved["approved_one_off"]])
+        return approved
+
+    def test_approved_link_exception_keeps_its_account_without_a_one_off_contact(self):
+        reg = self.registry
+        approved = self.approve_link_without_one_off()
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", HEAD, "B", 505, "")
+        self.assertEqual(reg.task_assignment_warnings("kitchen", approved["slots"], month="2099-01"), [])
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", approved["slots"],
+                                             chat_id=None, message_id=None)
+        self.assertEqual(repeated["approved_exceptions"], approved["approved_exceptions"])
+
+    def test_editor_rekeys_link_exception_and_day_overrides_when_namesake_joins_and_leaves(self):
+        from bot.schedule_editor import execute
+
+        reg = self.registry
+        previous = self.approve_link_without_one_off()
+        first = next(iter(self.slots))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", HEAD, "B", 505, "")
+        for key in ("B · 502", "B"):
+            if key == "B":
+                reg.set_responsible_contact(1001, "kitchen", HEAD, "Bob", 505)
+            load = execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+            self.assertEqual(load["approved"][first][DUTY], [key])
+            draft = execute(reg, 1001, "kitchen", "2099-01", {"action": "create", "version": load["version"]})
+            self.assertEqual(draft["errors"], [])
+            self.assertEqual(draft["changes"], [])
+            self.assertTrue(any("не входит в смену" in text for text in draft["warnings"]))
+            stored = reg.get_schedule_plan("kitchen", "2099-01")
+            self.assertEqual(stored["days"][first], {key: 0, task_day_key(key, DUTY): 0})
+            for field in ("approved", "approved_days", "approved_slot_days", "approved_fixed_days"):
+                self.assertEqual(stored[field], previous[field])
+            execute(reg, 1001, "kitchen", "2099-01", {
+                "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+            })
+            previous = reg.get_schedule_plan("kitchen", "2099-01")
+            required, = [issue for issue in previous["approved_exceptions"] if issue["kind"] == "required"]
+            self.assertEqual((required["person"], required["telegram_id"]), (key, 502))
+            self.assertEqual(previous["approved_slot_days"][first][DUTY], {key: 0})
+            self.assertNotIn(502, [item["telegram_id"] for item in previous["approved_one_off"]])
+
+    def test_editor_does_not_transfer_link_exception_to_new_owner_of_name(self):
+        from bot.schedule_editor import execute
+
+        reg = self.registry
+        original = self.approve_link_without_one_off()
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM, DUTY])
+        load = execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+        draft = execute(reg, 1001, "kitchen", "2099-01", {"action": "create", "version": load["version"]})
+        self.assertNotEqual(draft["slots"][next(iter(self.slots))][DUTY], ["B"])
+        self.assertTrue(any("«B» нет в составе" in text for text in draft["errors"]))
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            execute(reg, 1001, "kitchen", "2099-01", {
+                "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+            })
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"],
+                         original["approved_exceptions"])
+
+    def test_namesake_rename_keeps_team_and_duty_together_for_replacements_and_day_edits(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(namesake=True)
+        first = next(iter(self.slots))
+        reg.set_responsible_contact(1001, "kitchen", DUTY, "Bob", 505)
+        change = {"event_date": date.fromisoformat(first), "task": HEAD, "old_name": "A",
+                  "substitute": {"name": "D", "telegram_id": 504}}
+        after = reg.validate_replacement_batch("kitchen", [change])
+        self.assertEqual(after[first][HEAD], ["D"])
+        self.assertEqual(reg.replacement_assignment_errors("kitchen", first, HEAD, "A", "D", telegram_id=504), [])
+        for role in (TEAM, DUTY):
+            with self.assertRaisesRegex(ValueError, "в воскресенье"):
+                reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B · 502", -1, task=role)
+        draft = reg.set_schedule_day(1001, "kitchen", "2099-01", first, "E", -1, task="пироги")
+        approved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(approved["approved"], original["approved"])
+        self.assertEqual(approved["approved_slot_days"][first]["пироги"], {"E": -1})
+        self.assertEqual(reg.effective_assignments("kitchen", "2099-01-03", keyed=True), {"пироги": ["E"]})
+        before = reg.effective_assignments("kitchen", first, keyed=True)
+        self.assertEqual(before[TEAM], ["B"])
+        self.assertEqual(before[DUTY], ["B"])
+        after = reg.validate_replacement_batch("kitchen", [change])
+        self.assertEqual(after[first], {**before, HEAD: ["D"]})
+        self.assertTrue(reg.set_replacement("kitchen", first, HEAD, "A", "D", 504, "", "poll", None))
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True), after[first])
+        old_name, = reg.effective_assignments("kitchen", first)[TEAM]
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            reg.validate_replacement_batch("kitchen", [
+                {**change, "task": TEAM, "old_name": old_name, "substitute": {"name": "C", "telegram_id": 503}},
+            ])
+        self.assertIn("не входит в смену", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", first, TEAM, old_name, "C", telegram_id=503,
+        )))
+        # A coordinated replacement of both roles must also survive the locked save.
+        pair = [{**change, "task": task, "old_name": "B", "old_telegram_id": 502,
+                 "substitute": {"name": "C", "telegram_id": 503}} for task in (TEAM, DUTY)]
+        self.assertEqual(reg.set_replacement_batch("kitchen", pair, actor_id=1001), [])
+        self.assertEqual(reg.effective_assignments("kitchen", first, keyed=True),
+                         {HEAD: ["D"], TEAM: ["C"], DUTY: ["C"]})
+
+    def test_stale_key_never_resolves_to_a_different_account_with_the_old_name(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions(namesake=True)
+        first, second, *_ = self.slots
+        reg.set_responsible_contact(1001, "kitchen", DUTY, "Bob", 505)
+        # A constructed key was never approved for this slot, even if its ID is genuine.
+        slots = original["slots"]
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", {
+                **slots, second: {**slots[second], DUTY: ["C · 503"]},
+            })
+        reg.bind_service_member(1001, "kitchen", "B", 507, tasks=[TEAM])
+        self.assertNotIn("B", reg.effective_assignments("kitchen", first, keyed=True)[TEAM])
+        self.assertIn("нет допуска", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", first, HEAD, "A", "D", telegram_id=504,
+        )))
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.validate_replacement_batch("kitchen", [
+                {"event_date": date.fromisoformat(first), "task": HEAD, "old_name": "A",
+                 "substitute": {"name": "D", "telegram_id": 504}},
+            ])
+
+    def test_replacement_does_not_restore_a_previously_resolved_team_violation(self):
+        reg = self.registry
+        self.approve_editor_exceptions()
+        first = next(iter(self.slots))
+        self.assertTrue(reg.set_replacement("kitchen", first, TEAM, "A", "B", 502, "", "poll", None))
+        self.assertIn("не входит в смену", "\n".join(reg.replacement_assignment_errors(
+            "kitchen", first, TEAM, "B", "C", telegram_id=503,
+        )))
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            reg.validate_replacement_batch("kitchen", [
+                {"event_date": date.fromisoformat(first), "task": TEAM, "old_name": "B",
+                 "substitute": {"name": "C", "telegram_id": 503}},
+            ])
+
+    def test_confirmed_exceptions_survive_telegram_edit_approval_and_publication(self):
+        from tests.test_schedule_plan import fake_bot
+
+        original = self.approve_editor_exceptions()
+        self.assertEqual({issue["kind"] for issue in original["approved_exceptions"]},
+                         {"qualification", "required", "overlap"})
+        self.assertEqual(original["approval_warnings"], [])
+        reg = ServiceRegistry(self.path)
+        reg.initialize(1001, -10001)
+        first, second, third, *_ = self.slots
+        slots = original["slots"]
+        changed = {**slots, second: {**slots[second], HEAD: ["D"]}}
+        reg.set_schedule_slots(1001, "kitchen", "2099-01", changed, validate_new_people=True)
+        draft = reg.set_schedule_day(1001, "kitchen", "2099-01", second, "D", None)
+        self.assertEqual(reg.task_assignment_warnings("kitchen", changed, complete=True, month="2099-01"), [])
+        saved = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(saved["approved"], changed)
+        self.assertEqual(saved["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(saved["approved_exceptions"], original["approved_exceptions"])
+        bot = fake_bot()
+        service = reg.get_service("kitchen")
+        with patch.object(reg, "validate_task_assignments", side_effect=AssertionError):
+            asyncio.run(schedule_plan.publish(
+                bot, reg, service, saved, 1001, logging.getLogger("test"), 4096, approved_only=True,
+            ))
+        bot.send_message.assert_awaited_once()
+        for text in ("нет допуска", "разными людьми", "не входит в смену"):
+            self.assertNotIn(text, bot.send_message.await_args.args[1])
+        changed[third] = {**slots[third], HEAD: ["D"]}
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+        published = asyncio.run(schedule_plan.publish(
+            bot, reg, service, draft, 1001, logging.getLogger("test"), 4096,
+        ))
+        self.assertEqual(published["approved"], changed)
+        self.assertEqual(published["approved_exceptions"], original["approved_exceptions"])
+        self.assertEqual(published["approved_one_off"], original["approved_one_off"])
+        self.assertEqual(published["approval_warnings"], [])
+        changed[first] = slots[second]
+        draft = reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+        fixed = reg.approve_schedule_without_publication(
+            1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
+        )
+        self.assertEqual(fixed["approved_exceptions"], [])
+        self.assertEqual(fixed["approved_one_off"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_confirmed_exceptions_do_not_transfer_to_new_people_dates_or_accounts(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions()
+        first, second, *_ = self.slots
+        slots = original["slots"]
+        for day, role, reason in (
+            (second, slots[first], "нет допуска"),
+            (first, {**slots[first], DUTY: ["D"]}, "нет допуска"),
+            (first, {**slots[first], DUTY: ["C"]}, "не входит в смену"),
+            (first, {**slots[first], HEAD: ["D"], TEAM: ["D"]}, "разными людьми"),
+            (first, {**slots[first], DUTY: ["B", "C"]}, "ровно один"),
+        ):
+            changed = {**slots, day: role}
+            with self.subTest(day=day, role=role):
+                with self.assertRaisesRegex(ValueError, reason):
+                    reg.set_schedule_slots(1001, "kitchen", "2099-01", changed)
+                with self.assertRaisesRegex(ValueError, reason):
+                    reg.approve_schedule_plan(1001, "kitchen", "2099-01", changed, chat_id=None, message_id=None)
+        with self.assertRaisesRegex(ValueError, "в воскресенье"):
+            reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 1)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01"), original)
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_new_excel_import_neither_inherits_nor_preserves_editor_exceptions(self):
+        reg = self.registry
+        original = self.approve_editor_exceptions()
+        first, second, *_ = self.slots
+        slots = original["slots"]
+        params = dict(dates=list(slots), days={}, tasks=original["tasks"])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.import_excel_plan(1001, "kitchen", "2099-01", slots=slots, **params)
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01"), original)
+        loaded = reg.import_excel_plan(
+            1001, "kitchen", "2099-01", slots={**slots, first: slots[second]}, **params,
+        )
+        self.assertEqual(loaded["approved_exceptions"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            reg.set_schedule_slots(1001, "kitchen", "2099-01", slots)
+
+    def test_cancel_clears_editor_exceptions(self):
+        original = self.approve_editor_exceptions()
+        self.registry.cancel_schedule_approval("kitchen", "2099-01")
+        self.assertEqual(self.registry.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"], [])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            self.registry.set_schedule_slots(1001, "kitchen", "2099-01", original["slots"])
+
+    def test_only_editor_can_acknowledge_dependency_exceptions(self):
+        self.set_mode("required")
+        day = next(iter(self.slots))
+        slots = {day: {HEAD: ["A"], TEAM: ["A"], DUTY: ["B"]}}
+        warnings = self.registry.task_assignment_warnings("kitchen", slots, editor_override=True)
+        self.assertEqual(len(warnings), 3)
+        for reason in ("не входит в смену", "нет допуска", "разными людьми"):
+            self.assertIn(reason, "\n".join(warnings))
+        for acknowledgement in (None, warnings[:1]):
+            with self.assertRaises(AssignmentWarnings):
+                self.registry.validate_task_assignments(
+                    "kitchen", slots, editor_override=True, acknowledged_warnings=acknowledgement,
+                )
+        self.registry.validate_task_assignments(
+            "kitchen", slots, editor_override=True, acknowledged_warnings=warnings,
+        )
+        ordinary = self.registry.save_schedule_draft(
+            "kitchen", "2099-01", run_id=None, dates=[day], tasks=self.registry.plan_tasks("kitchen"),
+            slots=slots, last_served={},
+        )
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            self.registry.approve_schedule_without_publication(
+                1001, "kitchen", "2099-01", expected_version=self.registry.schedule_plan_version(ordinary),
+                acknowledged_warnings=warnings, editor_warnings=warnings, expected_editor_version="forged",
+            )
+        self.assertIsNone(self.registry.get_schedule_plan("kitchen", "2099-01")["approved"])
+
+    def test_editor_cannot_override_invalid_assignment_structure(self):
+        self.set_mode("required")
+        day = next(iter(self.slots))
+        roles = self.slots[day]
+        tasks = [task for task in self.registry.plan_tasks("kitchen") if task["name"] != HEAD]
+        for slots, kwargs, reason in (
+            ({day: {**roles, TEAM: ["B", "B"]}}, {}, "дважды"),
+            ({day: {**roles, DUTY: ["C", "A"]}}, {}, "ровно один"),
+            ({day: roles}, {"tasks": tasks}, "отсутствует основная задача"),
+            ({"2099-01-01": roles}, {}, "в воскресенье"),
+            ({day: roles}, {"days": {day: {"A": 1}}}, "в воскресенье"),
+            ({day: roles}, {"approved_slot_days": {day: {TEAM: {"B": -2}}}}, "в воскресенье"),
+        ):
+            with self.subTest(slots=slots, kwargs=kwargs), self.assertRaisesRegex(ValueError, reason):
+                self.registry.task_assignment_warnings("kitchen", slots, editor_override=True, **kwargs)
 
     def test_mode_change_requires_approval_without_claiming_days_changed(self):
         self.set_mode("preferred")

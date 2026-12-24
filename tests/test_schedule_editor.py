@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bot import schedule_plan
+from bot import readiness, schedule_plan
+from bot.readiness import option_key
 from bot.schedule_editor import EditorConflict, execute
 from bot.service_registry import MaxSchedulePublication, ServiceRegistry, StaleDraftRefresh
 from bot.services import task_day_key
@@ -104,7 +105,7 @@ class ScheduleEditorTest(unittest.TestCase):
         load = self.call()
         add = {"op": "add", "day": ONE, "task": ROLE, "new_person": "C"}
         remove = {"op": "remove", "day": TWO, "task": ROLE, "person": "B"}
-        for bad in (add, dict(add, over_limit=1), self.replace("D"), self.replace("A")):
+        for bad in (add, dict(add, over_limit=1), self.replace("Гость"), self.replace("A")):
             with self.assertRaises(ValueError):
                 self.call("save", load, operations=[bad])
         operations = [dict(add, over_limit=True), remove]
@@ -118,15 +119,119 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(approved["approved"], preview["slots"])
         self.assertEqual(self.stored()["tasks"][0]["max"], 1)
 
-    def test_allow_saving_blocked_draft_but_approval_rechecks_both_dates(self):
+    def test_swap_overlapping_duties_requires_explicit_confirmation(self):
         self.slots[ONE][OTHER] = ["B"]
         self.draft()
         swap = {"op": "swap", "day": ONE, "task": ROLE, "person": "A", "other_day": TWO, "other_person": "B"}
         saved = self.call("save", self.call(), operations=[swap])
-        self.assertTrue(saved["errors"])
-        self.assertEqual(saved["issues"][0]["day"], ONE)
-        with self.assertRaisesRegex(ValueError, "занят"):
-            self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertFalse(saved["errors"])
+        self.assertTrue(any("занят" in warning for warning in saved["warnings"]))
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", saved)
+        self.assertIsNone(self.stored()["approved"])
+        approved = self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertEqual(approved["approved"][ONE], {ROLE: ["B"], OTHER: ["B"]})
+
+    def test_existing_unqualified_assignment_over_limit_is_confirmable(self):
+        self.slots[ONE][ROLE].append("D")
+        self.draft()
+        self.publish()
+        draft = self.call("create", self.call())
+        op = dict(self.replace("C"), task=OTHER, person="D")
+        preview = self.call("preview", draft, operations=[op])
+        self.assertFalse(preview["errors"])
+        self.assertTrue(any("нет допуска" in w for w in preview["warnings"]))
+        self.assertTrue(any("превышен максимум" in w for w in preview["warnings"]))
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", draft, operations=[op], acknowledged_warnings=preview["warnings"][:-1])
+        final = self.call("approve", draft, operations=[op], acknowledged_warnings=preview["warnings"])
+        self.assertEqual(final["approved"][ONE], {ROLE: ["A", "D"], OTHER: ["C"]})
+        self.assertEqual(next(p["tasks"] for p in final["people"] if p["key"] == "D"), [OTHER])
+        self.assertFalse(self.stored()["approval_warnings"])
+
+    def test_new_unqualified_assignment_and_double_duty_need_confirmation(self):
+        load = self.call()
+        op = self.replace("D")
+        preview = self.call("preview", load, operations=[op])
+        self.assertFalse(preview["errors"])
+        for expected in ("нет допуска", "занят"):
+            self.assertTrue(any(expected in w for w in preview["warnings"]))
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", load, operations=[op])
+        final = self.call("approve", load, operations=[op], acknowledged_warnings=preview["warnings"])
+        self.assertEqual(final["approved"][ONE], {ROLE: ["D"], OTHER: ["D"]})
+
+    def test_create_after_namesake_rekeys_approved_identity_and_personal_and_task_days(self):
+        self.slots[ONE][ROLE] = ["D"]
+        self.draft(days={ONE: {"D": -1, task_day_key("D", ROLE): -3}, TWO: {"D": -2}})
+        loaded = self.call()
+        self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        original = self.stored()
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", ROLE, "D", 515, "")
+        key = "D · 114"
+        draft = self.call("create", self.call())
+        self.assertEqual(draft["errors"], [])
+        self.assertEqual(draft["changes"], [])
+        self.assertEqual(draft["slots"][ONE], {ROLE: [key], OTHER: [key]})
+        self.assertEqual(draft["slots"][TWO][OTHER], [key])
+        self.assertEqual(draft["days"][ONE], {ROLE: "31.12", OTHER: "02.01"})
+        self.assertEqual(self.stored()["days"], {ONE: {key: -1, task_day_key(key, ROLE): -3}, TWO: {key: -2}})
+        for field in ("approved", "approved_days", "approved_slot_days", "approved_fixed_days"):
+            self.assertEqual(self.stored()[field], original[field])
+        op = dict(self.replace("C"), day=TWO, person="B")
+        preview = self.call("preview", draft, operations=[op])
+        self.call("approve", draft, operations=[op], acknowledged_warnings=preview["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+        self.assertEqual(self.stored()["approved_slot_days"][ONE][ROLE], {key: -3})
+
+    def test_approved_replacements_keep_the_new_owner_of_an_old_roster_key(self):
+        self.slots[ONE] = {ROLE: ["D"], OTHER: ["A"]}
+        self.slots[TWO][OTHER] = ["A"]
+        self.draft()
+        loaded = self.call()
+        self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE])
+        self.r.set_replacement("sound", ONE, ROLE, "D", "C", 113, "", "admin", ADMIN)
+        self.r.set_replacement("sound", TWO, ROLE, "B", "D", 515, "", "admin", ADMIN)
+        approved = self.call()
+        self.assertEqual(approved["slots"][ONE][ROLE], ["C"])
+        self.assertEqual(approved["slots"][TWO][ROLE], ["D"])
+        draft = self.call("create", approved)
+        self.assertEqual(draft["slots"], approved["slots"])
+        self.assertEqual(draft["errors"], [])
+        self.assertEqual(self.stored()["approved"][ONE][ROLE], ["D"])
+
+    def test_create_does_not_transfer_departed_person_to_new_owner_of_same_name(self):
+        saved = self.call("save", self.call(), operations=[self.replace("D")])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[OTHER])
+        draft = self.call("create", self.call())
+        self.assertNotEqual(draft["slots"][ONE][ROLE], ["D"])
+        self.assertTrue(any("нет в составе" in message for message in draft["errors"]))
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", draft, acknowledged_warnings=draft["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+
+    def test_duplicate_assignment_still_blocks_even_after_acknowledgment(self):
+        self.slots[ONE][ROLE].append("A")
+        self.draft()
+        state = self.call()
+        with self.assertRaisesRegex(ValueError, "дважды"):
+            self.call("approve", state, acknowledged_warnings=state["warnings"])
+
+    def test_member_without_qualifications_still_needs_monthly_limit_confirmation(self):
+        self.r.set_service_member_tasks(ADMIN, "sound", "C", [])
+        self.r.set_service_member_limit(ADMIN, "sound", "C", (1, 1))
+        load = self.call()
+        self.assertFalse(any("«C»" in text for text in load["warnings"]))
+        operations = [self.replace("C"), dict(self.replace("C"), day=TWO, person="B")]
+        preview = self.call("preview", load, operations=operations)
+        limit = "У «C» назначений за месяц вне лимита — 2."
+        self.assertIn(limit, preview["warnings"])
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", load, operations=operations,
+                      acknowledged_warnings=[text for text in preview["warnings"] if text != limit])
         self.assertIsNone(self.stored()["approved"])
 
     def test_revoke_and_competing_writers(self):
@@ -153,6 +258,40 @@ class ScheduleEditorTest(unittest.TestCase):
         self.r.set_service_member_day(ADMIN, "sound", "A", 0)
         with self.assertRaises(EditorConflict):
             self.call("approve", old, acknowledged_warnings=old["warnings"])
+
+    def test_picker_uses_poll_answer_for_selected_task_even_without_qualification(self):
+        options = [{"date": ONE, "task": task, "weeks": [ONE]} for task in (ROLE, OTHER)]
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO],
+                                          options=options, poll_id="tasks")
+        self.r.record_readiness_answer("tasks", 114, "", "D", [option_key(ONE, OTHER)])
+        self.r.close_readiness_run(run["id"])
+        self.draft(run_id=run["id"])
+        load = self.call()
+        person = next(p for p in load["people"] if p["key"] == "D")
+        self.assertEqual(person["tasks"], [OTHER])
+        self.assertEqual(person["answers_by_task"][ONE][OTHER], "Может")
+        self.assertEqual(person["answers_by_task"][ONE][ROLE], "Не может")
+        preview = self.call("preview", load, operations=[self.replace("D")])
+        self.assertIn(f"{ONE} · {ROLE}: «D» — не может.", preview["warnings"])
+
+    def test_only_editor_uses_reverse_poll_answers_of_members_without_tasks(self):
+        self.r.set_service_member_tasks(ADMIN, "sound", "C", [])
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO],
+                                          reverse_poll=True, poll_id="no-tasks")
+        self.r.record_readiness_answer("no-tasks", 113, "", "C", [ONE])
+        self.r.close_readiness_run(run["id"])
+        self.draft(run_id=run["id"])
+        for with_plan in (False, True):
+            ordinary = readiness.summarize(self.r, run, with_plan=with_plan)
+            self.assertNotIn("C", ordinary.answered)
+            self.assertEqual([answer["telegram_id"] for answer in ordinary.outside], [113])
+        load = self.call()
+        person = next(p for p in load["people"] if p["key"] == "C")
+        self.assertEqual(person["tasks"], [])
+        self.assertEqual(person["answers_by_task"][ONE][ROLE], "Не может")
+        self.assertEqual(person["answers_by_task"][TWO][ROLE], "Может")
+        preview = self.call("preview", load, operations=[self.replace("C")])
+        self.assertIn(f"{ONE} · {ROLE}: «C» — не может.", preview["warnings"])
 
     def test_create_from_effective_replacements_then_approval_preserves_post_and_no_delivery(self):
         self.r.redeem_max_link_code(self.r.issue_max_link_code(ADMIN, "sound"), -901, "Команда")
@@ -317,8 +456,9 @@ class ScheduleEditorTest(unittest.TestCase):
                 ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),
                 expected_editor_version=state["version"], **kwargs,
             )
-        with self.assertRaisesRegex(ValueError, "занят"):
-            telegram(blocked, editor_warnings=blocked["warnings"])
+        self.assertTrue(any("занят" in w for w in blocked["warnings"]))
+        with self.assertRaises(StaleDraftRefresh):
+            telegram(blocked)
         cleared = self.call("save", blocked, operations=[dict(op="remove", day=ONE, task=ROLE, person="C")])
         self.assertTrue(cleared["warnings"])
         with self.assertRaises(StaleDraftRefresh):
@@ -330,7 +470,7 @@ class ScheduleEditorTest(unittest.TestCase):
         fresh = self.call()
         self.assertIsNotNone(telegram(fresh, editor_warnings=fresh["warnings"])["approved"])
 
-    def test_strict_role_cannot_be_overfilled_and_required_link_may_only_be_saved_as_draft(self):
+    def test_strict_role_cannot_be_overfilled_but_link_can_be_acknowledged(self):
         self.r.add_service_task(ADMIN, "sound", "Дежурный")
         for i, name in enumerate("AC"):
             self.r.set_responsible_contact(ADMIN, "sound", "Дежурный", name, 111 + 2 * i)
@@ -345,9 +485,13 @@ class ScheduleEditorTest(unittest.TestCase):
                 "op": "add", "day": ONE, "task": "Дежурный", "new_person": "C", "over_limit": True,
             }])
         saved = self.call("save", load, operations=[dict(self.replace(), task="Дежурный")])
-        self.assertTrue(any("не входит" in text for text in saved["errors"]))
-        with self.assertRaisesRegex(ValueError, "не входит"):
-            self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertFalse(saved["errors"])
+        self.assertTrue(any("не входит" in text for text in saved["warnings"]))
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", saved)
+        final = self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertEqual(final["approved"][ONE]["Дежурный"], ["C"])
+        self.assertFalse(any("не входит" in w for w in self.stored()["approval_warnings"]))
 
     def test_reverse_poll_overlapping_windows_respects_explicit_exclusion(self):
         options = [
@@ -357,12 +501,31 @@ class ScheduleEditorTest(unittest.TestCase):
         run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO],
                                           options=options, reverse_poll=True, poll_id="reverse")
         self.draft(run_id=run["id"], days={TWO: {task_day_key("B", ROLE): -1}})
-        from bot.readiness import option_key
         self.r.record_readiness_answer("reverse", 112, "", "B", [option_key(ONE, ROLE)])
         self.r.close_readiness_run(run["id"])
         result = self.call()
         self.assertTrue(any(item["day"] == TWO and item["task"] == ROLE and "не может" in item["text"]
                             for item in result["issues"]))
+
+    def test_reverse_poll_exclusion_covers_shifted_day_without_qualification(self):
+        self.r.set_service_member_day(ADMIN, "sound", "D", -1)
+        options = [
+            {"date": ONE, "task": ROLE, "weeks": [ONE], "window": [0, 6], "date_only": True},
+            {"date": TWO, "task": ROLE, "weeks": [TWO], "window": [-1, 0], "date_only": True},
+        ]
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO],
+                                          options=options, reverse_poll=True, poll_id="overlap")
+        self.r.record_readiness_answer("overlap", 114, "", "D", [ONE])
+        self.r.close_readiness_run(run["id"])
+        self.draft(run_id=run["id"])
+        load = self.call()
+        person = next(p for p in load["people"] if p["key"] == "D")
+        self.assertEqual(person["tasks"], [OTHER])
+        self.assertEqual(person["answers_by_task"][TWO][ROLE], "Не может")
+        op = dict(self.replace("D"), day=TWO, person="B")
+        preview = self.call("preview", load, operations=[op])
+        self.assertEqual(preview["days"][TWO][ROLE], "09.01")
+        self.assertIn(f"{TWO} · {ROLE}: «D» — не может.", preview["warnings"])
 
     def test_excel_preserves_legacy_baseline_and_actual_source(self):
         self.publish()

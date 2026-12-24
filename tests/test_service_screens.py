@@ -262,6 +262,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertEqual(
                 [[button.text for button in row] for row in rows],
                 [
+                    ["✓ Нояб 2026", "Дек 2026 →", "Янв 2027 →"],
                     ["✏️ Изменить", "🔁 Замены", "🖼 картинка"],
                     ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"],
                     ["📊 Сводка", "📤 Отправить", "⚙️ Вид"],
@@ -2192,7 +2193,9 @@ class ServiceScreensTest(unittest.TestCase):
             for _ in range(10):
                 texts.append(self.text(shown))
                 buttons = self.buttons(shown)
-                self.assertLessEqual(len(buttons), 12)
+                self.assertLessEqual(len(buttons), 16)
+                self.assertEqual([item.text for item in buttons[:3]],
+                                 ["✓ Нояб 2026", "Дек 2026 →", "Янв 2027 →"])
                 self.assertTrue(all(len(item.callback_data.encode()) <= 64 for item in buttons))
                 self.assertIn(
                     "rdy:pedit:sound:202611",
@@ -2200,7 +2203,7 @@ class ServiceScreensTest(unittest.TestCase):
                 )
                 self.assertIn("rdy:open:sound", [b.callback_data for b in buttons])
                 self.assertIn("service:service_excel:sound", [b.callback_data for b in buttons])
-                self.assertIn("rdy:summary:sound", [b.callback_data for b in buttons])
+                self.assertIn("rdy:summary:sound:202611", [b.callback_data for b in buttons])
                 self.assertIn("spub:months:sound:202611", [b.callback_data for b in buttons])
                 self.assertIn("spub:settings:sound:202611", [b.callback_data for b in buttons])
                 self.assertTrue(any(b.text == "❓ Справка" for b in buttons))
@@ -2248,6 +2251,29 @@ class ServiceScreensTest(unittest.TestCase):
             self.registry, 1001, "sound", self.now.date(), include_load=True,
         ))
 
+    def test_excel_import_can_correct_an_ambiguous_previous_replacement(self):
+        from bot.assignment_fields import AssignmentFieldResolutionError
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+        from bot import schedule_plan
+
+        self.now = self.now.replace(month=12)
+        self.plan({"2027-01-03": {"Микшер": ["Анна"]}}, month="2027-01")
+        self.context.load_upcoming_service_events.return_value = [
+            ServiceEvent("sound", date(2027, 1, 3), (ServiceAssignment("Микшер", "Борис"),)),
+        ]
+        original = schedule_plan._max_schedule_assignments
+
+        def compare(*args, **kwargs):
+            if not kwargs.get("draft"):
+                raise AssignmentFieldResolutionError("ambiguous")
+            return original(*args, **kwargs)
+
+        with patch.object(schedule_plan, "_max_schedule_assignments", side_effect=compare):
+            preview = asyncio.run(self.press("xls:load:sound:202701"))
+        self.assertIn("Не удалось сравнить графики", self.text(preview))
+        self.assertNotIn("Назначения не изменились", self.text(preview))
+        self.assertTrue(any(b.callback_data.startswith("xls:ok:") for b in self.buttons(preview)))
+
     def test_excel_import_menu_preserves_month_and_formats_when_returning_from_help(self):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
         from bot.navigation import back_callback
@@ -2292,7 +2318,7 @@ class ServiceScreensTest(unittest.TestCase):
                            if button.callback_data.startswith("xls:ok:"))
             imported = await self.press(confirm, response_id=904)
             self.assertEqual(rows(imported), [
-                ["Декабрь", "Январь"], ["👁 Предпросмотр отправки"], ["Не отправлять"],
+                ["Декабрь", "Январь"], ["📤 Подготовить отправку"], ["Не отправлять"],
                 ["Текстом", "✅ Картинкой"],
                 ["У кого нет тг"], ["⬅️ Назад", "❓ Справка"],
             ])
@@ -2426,6 +2452,10 @@ class ServiceScreensTest(unittest.TestCase):
             chooser = await self.press("rdy:automonths:sound:202612")
             choices = {b.text: b.callback_data for b in self.buttons(chooser)}
             self.assertEqual(choices["🧮 Авто янв (след)"], "rdy:pfree:sound:202701")
+            third = await self.press("rdy:automonths:sound:202702")
+            self.assertIn("rdy:month:sound:202702.0", [b.callback_data for b in self.buttons(third)])
+            help_screen = await self.press("rdy:autohelp:sound:202702")
+            self.assertIn("rdy:automonths:sound:202702", [b.callback_data for b in self.buttons(help_screen)])
             shown = await self.press("rdy:pfree:sound:202612")
             button = next(b for b in self.buttons(shown) if b.text == "🧮 Авто янв")
             self.assertEqual(button.callback_data, "rdy:pfree:sound:202701")
@@ -2896,7 +2926,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Ноябрь", self.text(shown))
             self.assertIn("Нагрузка", self.text(shown))
             following = next(button.callback_data for button in self.buttons(shown)
-                             if button.text == "📅 Следующий месяц")
+                             if button.text == "Дек 2026 →")
             shown = await self.press(following, 2001)
             self.assertIn("Декабрь", self.text(shown))
             self.assertNotIn("Ноябрь", self.text(shown))
@@ -2904,8 +2934,8 @@ class ServiceScreensTest(unittest.TestCase):
                            if button.text == "🔄 Обновить")
             refreshed = await self.press(refresh, 2001)
             self.assertIn("Декабрь", self.text(refreshed))
-            self.assertIn("rdy:month:sound", [button.callback_data
-                                            for button in self.buttons(refreshed)])
+            self.assertIn("rdy:month:sound:202612.0", [button.callback_data
+                                                     for button in self.buttons(refreshed)])
             denied = await self.press(entry, 9999)
             self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
             self.context.load_upcoming_service_events.assert_not_awaited()
@@ -2928,8 +2958,8 @@ class ServiceScreensTest(unittest.TestCase):
             for _ in range(30):
                 texts.append(self.text(shown))
                 buttons = self.buttons(shown)
-                self.assertLessEqual(len(buttons), 6)
-                self.assertIn("rdy:month:sound", [button.callback_data for button in buttons])
+                self.assertLessEqual(len(buttons), 7)
+                self.assertIn("rdy:month:sound:202611.0", [button.callback_data for button in buttons])
                 self.assertTrue(all(len(button.callback_data.encode()) <= 64 for button in buttons))
                 self.assertLessEqual(visible_units(self.text(shown)), 4096)
                 forward = next((button for button in buttons if button.text == "➡️ Далее"), None)
@@ -2946,10 +2976,10 @@ class ServiceScreensTest(unittest.TestCase):
         async def run():
             empty = await self.press("rdy:summary:sound")
             self.assertIn("Графика на выбранный месяц пока нет", self.text(empty))
-            self.assertIn("rdy:month:sound", [button.callback_data for button in self.buttons(empty)])
+            self.assertIn("rdy:month:sound:202611.0", [button.callback_data for button in self.buttons(empty)])
             for value, error in (
                 ("202611.bad", "Некорректная страница"),
-                ("202710", "только за текущий и следующий"),
+                ("202702", "только за текущий и два следующих"),
                 ("202611.1.2", "Некорректная страница"),
             ):
                 rejected = await self.press(f"rdy:summary:sound:{value}")
@@ -2959,7 +2989,7 @@ class ServiceScreensTest(unittest.TestCase):
                 failed = await self.press("rdy:summary:sound")
             self.assertIn("Не удалось прочитать", self.text(failed))
             self.assertNotIn("пока нет", self.text(failed))
-            self.assertIn("rdy:month:sound", [button.callback_data for button in self.buttons(failed)])
+            self.assertIn("rdy:month:sound:202611.0", [button.callback_data for button in self.buttons(failed)])
         asyncio.run(run())
 
     def test_slow_summary_cannot_replace_newer_graph_screen(self):

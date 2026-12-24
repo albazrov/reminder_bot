@@ -157,6 +157,30 @@ class ReportTextTest(unittest.TestCase):
 
 
 class ReportAnswersTest(RegistryTestCase):
+    def test_range_report_resolves_one_off_contacts_per_actual_day(self):
+        from bot.admin_report import report_text
+
+        first, second = date(2026, 10, 29), date(2026, 10, 30)
+        assignments = {day.isoformat(): {"звук": ["Алексей"]} for day in (first, second)}
+        for day in (first, second):
+            self.registry.set_confirmation("sound", day.isoformat(), "звук", MEMBER, "confirmed")
+        roles = {(day, "Алексей"): (True,) for day in (first, second)}
+        with (
+            patch.object(schedule_plan, "approved_range_week", return_value=((-3, 1), "звук", {})),
+            patch.object(schedule_plan, "range_assignment_roles", return_value=roles),
+            patch.object(self.registry, "one_off_contacts", side_effect=[
+                {("звук", "Алексей"): {"telegram_id": 7007}}, {},
+            ]),
+        ):
+            text = report_text(
+                self.registry, self.registry.get_service("sound"), date(2026, 11, 1),
+                assignments, SUPER, 4096, source_sunday="2026-11-01",
+            )
+        self.assertIn("LINK:7007:", text)
+        self.assertIn(f"LINK:{MEMBER}:", text)
+        self.assertIn("📅 29.10 (чт)\n⏳ нет ответа", text)
+        self.assertIn("📅 30.10 (пт)\n✅ подтвердил(а)", text)
+
     def test_rebinding_name_does_not_inherit_old_answer(self):
         iso = FUTURE.isoformat()
         self.registry.set_confirmation("sound", iso, "звук", MEMBER, "confirmed")
