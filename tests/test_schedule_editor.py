@@ -397,6 +397,64 @@ class ScheduleEditorTest(unittest.TestCase):
         cleared = edit(TWO, [])
         self.assertEqual(cleared["slots"], {day: {ROLE: ["A"], OTHER: []} for day in (ONE, TWO)})
 
+    def test_parked_history_follows_returning_account_after_approval(self):
+        self.call("save", self.call())
+        with self.r._connection() as db:
+            db.execute("""UPDATE schedule_plans SET last_served_json='{"A":"2026-12-27"}'""")
+        saved = self.call("save", self.call(), operations=[self.replace()])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        plan = self.r.set_schedule_slots(ADMIN, "sound", MONTH, self.slots)
+        people = self.r.readiness_people("sound")
+        self.assertFalse(plan["editor_draft"])
+        self.assertEqual(schedule_plan.draft_display(plan, people)["last_served"]["A"], "2026-12-27")
+        self.r.bind_service_member(ADMIN, "sound", "A", 515, tasks=[ROLE])
+        people = self.r.readiness_people("sound")
+        self.assertNotIn("A", schedule_plan.draft_display(plan, people)["last_served"])
+
+    def test_web_removal_rebases_previous_owner_with_history(self):
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", OTHER, "A", 515, "")
+        self.slots[ONE][ROLE] = ["A · 111"]
+        self.draft()
+        self.call("save", self.call())
+        with self.r._connection() as db:
+            db.execute("""UPDATE schedule_plans SET last_served_json='{"A · 111":"2026-12-27"}'""")
+            db.execute("DELETE FROM responsible_contacts WHERE telegram_id=515")
+        self.call("save", self.call(), operations=[self.replace()])
+        self.assertNotIn("A", self.stored()["last_served"])
+        self.assertEqual(list(self.stored()["last_served"].values()), ["2026-12-27"])
+
+    def test_original_history_survives_removal_of_second_account_with_same_key(self):
+        self.slots = {ONE: {ROLE: ["A"]}, TWO: {ROLE: []}}
+        self.draft()
+        self.call("save", self.call())
+        with self.r._connection() as db:
+            db.execute("""UPDATE schedule_plans SET last_served_json='{"A":"2026-10-18"}'
+                          WHERE service_id='sound' AND month=?""", (MONTH,))
+        self.r.bind_service_member(ADMIN, "sound", "A", 515, tasks=[ROLE])
+        for keys in (["A"], [], ["A"]):
+            slots = self.stored()["slots"]
+            slots[TWO][ROLE] = keys
+            plan = self.r.set_schedule_slots(ADMIN, "sound", MONTH, slots)
+            shown = schedule_plan.draft_display(plan, self.r.readiness_people("sound"))
+            original, = shown["slots"][ONE][ROLE]
+            self.assertNotEqual(original, "A")
+            self.assertEqual(shown["last_served"], {original: "2026-10-18"})
+
+    def test_ambiguous_history_is_not_shared_between_draft_owners(self):
+        plan = {
+            "editor_draft": True, "days": {}, "last_served": {"A": "2026-10-18"},
+            "slots": {ONE: {ROLE: ["A"], OTHER: ["A"]}},
+            "editor_owners": [
+                {"sunday": ONE, "task": task, "key": "A", "name": "A", "telegram_id": uid}
+                for task, uid in ((ROLE, 111), (OTHER, 515))
+            ],
+        }
+        people = [{"key": "A", "name": "A", "in_roster": True, "telegram_id": 515}]
+        shown = schedule_plan.draft_display(plan, people)
+        self.assertEqual(shown["last_served"], {})
+        self.assertEqual(plan["last_served"], {"A": "2026-10-18"})
+
     def test_required_duty_accepts_team_account_after_namesake_changes_key(self):
         self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
         self.slots = {ONE: {ROLE: ["A"], OTHER: []}}

@@ -973,12 +973,31 @@ def plan_person_mark(plan: dict, summary: Summary, by_key: dict,
     return ""
 
 
+def _roster_history(plan, people):
+    """Resolve parked dates only for matching accounts, including after approval."""
+    history = plan.get("last_served") or {}
+    if not any(_FORMER_SUFFIX in key for key in history):
+        return history
+    result = dict(history)
+    for person in people:
+        if person.get("in_roster") and person.get("telegram_id"):
+            parked = _unlinked_one_off(person)
+            if parked in result:
+                date_value = result.pop(parked)
+                key = person["key"]
+                result[key] = max(result.get(key, ""), date_value)
+    return result
+
+
 def draft_display(plan: dict, people: list[dict]) -> dict:
     """Resolve saved owners for display only. Editing still uses the stored keys and revision."""
-    if not plan.get("editor_draft"):
-        return plan
-    from .schedule_editor import _draft_view
-    return _draft_view(plan, people)
+    if plan.get("editor_draft"):
+        from .schedule_editor import _draft_view
+        plan = _draft_view(plan, people)
+    history = _roster_history(plan, people)
+    if history and history is not plan.get("last_served"):
+        return {**plan, "last_served": history}
+    return plan
 
 
 def plan_text(service_label: str, plan: dict, summary: Summary, tz,
@@ -1163,6 +1182,7 @@ def candidates(
 def choice_notes(plan: dict, summary: Summary, key: str, day: str,
                  task: str) -> list[str]:
     """Предупреждения, когда админ ставит человека вручную."""
+    plan = draft_display(plan, summary.people)
     person = next(
         (item for item in summary.people if item["key"] == key), None
     )
@@ -2892,6 +2912,7 @@ def month_overview(
         if plan is not None:
             if draft:
                 plan = draft_display(plan, people)
+                selected = plan
             else:
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
@@ -2959,7 +2980,7 @@ def month_overview(
                     for key in resolved:
                         previous[key] = max(previous.get(key, ""), moment.isoformat())
         if selected and not any(plan["month"] < selected["month"] for plan in history):
-            for key, day in selected["last_served"].items():
+            for key, day in _roster_history(selected, people).items():
                 if day < first.isoformat():
                     previous[key] = max(previous.get(key, ""), day)
         lines += workload_lines(load, list(load_people.values()), previous)
@@ -2976,6 +2997,7 @@ def member_month_assignments(registry, service_id: str, month: date, people: lis
     )
     plans = [(plan, False) for plan in history]
     if selected is not None and selected["approved"] is None:
+        selected = draft_display(selected, people)
         plans.append((selected, True))
     dates: dict[str, set[date]] = {}
     previous: dict[str, date] = {}
@@ -2998,7 +3020,7 @@ def member_month_assignments(registry, service_id: str, month: date, people: lis
         for plan in history
     )
     if selected and not has_previous_plan:
-        for key, value in (selected.get("last_served") or {}).items():
+        for key, value in _roster_history(selected, people).items():
             moment = date.fromisoformat(value)
             if moment < first:
                 previous[key] = max(previous.get(key, moment), moment)

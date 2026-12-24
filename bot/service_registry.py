@@ -10593,6 +10593,28 @@ class ServiceRegistry:
         return json.dumps(owners, ensure_ascii=False)
 
     @staticmethod
+    def _removed_owner_history(history, previous, owners):
+        """Keep a removed owner's last date away from future users of the same key."""
+        from .schedule_plan import _unlinked_one_off
+
+        dates = json.loads(history)
+        # A newly shared key is already ambiguous before the last old
+        # assignment disappears. Only the previous snapshot can disambiguate it.
+        old, current = {}, {}
+        for snapshot, index in ((previous, old), (json.loads(owners), current)):
+            for item in snapshot:
+                if item["telegram_id"]:
+                    index.setdefault(item["key"], {})[item["telegram_id"]] = item
+        for key in old.keys() & dates.keys():
+            if old[key].keys() == current.get(key, {}).keys():
+                continue
+            value = dates.pop(key)
+            if len(old[key]) == 1:
+                target = _unlinked_one_off(next(iter(old[key].values())))
+                dates[target] = max(dates.get(target, ""), value)
+        return json.dumps(dates, ensure_ascii=False)
+
+    @staticmethod
     def save_editor_draft(connection, plan, people, *, edited):
         """Pin the selected accounts with the same transaction as the editor's slot changes."""
         from .schedule_plan import _approved_identities
@@ -10604,10 +10626,13 @@ class ServiceRegistry:
         owners = ServiceRegistry._editor_owners_json(plan["slots"], people, unlinked=unlinked)
         connection.execute(
             "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, editor_owners_json=?, "
+            "last_served_json=?, "
             "edited=CASE WHEN ? THEN 1 ELSE edited END, updated_at=CASE WHEN ? THEN ? ELSE updated_at END "
             "WHERE service_id=? AND month=?",
             (json.dumps(plan["slots"], ensure_ascii=False), json.dumps(plan["days"], ensure_ascii=False),
-             owners, edited, edited, _utc_now(), plan["service_id"], plan["month"]),
+             owners, ServiceRegistry._removed_owner_history(
+                 json.dumps(plan["last_served"], ensure_ascii=False), unlinked, owners),
+             edited, edited, _utc_now(), plan["service_id"], plan["month"]),
         )
 
     def save_schedule_draft(
@@ -10886,7 +10911,7 @@ class ServiceRegistry:
                 connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
-                "SELECT days_json, slots_json, editor_draft, editor_owners_json FROM schedule_plans "
+                "SELECT days_json, slots_json, editor_draft, editor_owners_json, last_served_json FROM schedule_plans "
                 "WHERE service_id = ? AND month = ?",
                 (service_id, month),
             ).fetchone()
@@ -10967,6 +10992,7 @@ class ServiceRegistry:
                     raise ValueError("Проверьте день назначения перед переносом замены.")
                 days.setdefault(day, {})[task_day_key(key, task)] = offset
             owners = row["editor_owners_json"]
+            history = row["last_served_json"]
             previous, checked, checked_days = old_slots, slots, days
             if row["editor_draft"]:
                 if owners is None:
@@ -11002,6 +11028,7 @@ class ServiceRegistry:
                         if not days[day]:
                             del days[day]
                 owners = self._editor_owners_json(slots, roster, retained)
+                history = self._removed_owner_history(history, retained, owners)
                 if dependent_tasks(plan_tasks):
                     from .schedule_editor import _draft_view
 
@@ -11017,10 +11044,10 @@ class ServiceRegistry:
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "
-                "editor_owners_json = ?, edited = 1, updated_at = ? WHERE service_id = ? AND month = ?",
+                "editor_owners_json = ?, last_served_json = ?, edited = 1, updated_at = ? WHERE service_id = ? AND month = ?",
                 (
                     json.dumps(slots, ensure_ascii=False),
-                    json.dumps(days, ensure_ascii=False), owners, _utc_now(),
+                    json.dumps(days, ensure_ascii=False), owners, history, _utc_now(),
                     service_id, month,
                 ),
             )
@@ -11462,10 +11489,13 @@ class ServiceRegistry:
                         or checked["warnings"] != (editor_warnings or [])):
                     raise StaleDraftRefresh("Проверьте график и предупреждения заново.")
             people = self.readiness_people(service_id, connection=db)
-            if checked is not None and checked["slots"] != plan["slots"]:
-                # Telegram can confirm a rebased view without saving it first.
-                plan = schedule_editor._draft_view(plan, people)
-                self.save_editor_draft(db, plan, people, edited=True)
+            if checked is not None:
+                # The roster key may already match while a returning owner's
+                # history still uses the former account key.
+                view = schedule_editor._draft_view(plan, people)
+                if checked["slots"] != plan["slots"] or view["last_served"] != plan["last_served"]:
+                    plan = view
+                    self.save_editor_draft(db, plan, people, edited=True)
             offsets = schedule_plan.approved_slot_days(plan, people)
             self._remember_telegram_schedule(db, plan, people=people)
             snapshot = []
