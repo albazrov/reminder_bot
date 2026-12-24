@@ -139,6 +139,35 @@ def _approved_aliases(plan, people):
     }
 
 
+def _with_draft_history(plan, shown):
+    history = plan.get("last_served")
+    if history:
+        # A reused name can represent different accounts on different duties.
+        # Never copy a single historical date to multiple possible owners.
+        targets = {}
+        for day, tasks in plan["slots"].items():
+            for task, keys in tasks.items():
+                for key, target in zip(keys, shown["slots"][day][task], strict=True):
+                    if key in history:
+                        targets.setdefault(key, set()).add(target)
+        for item in plan.get("editor_owners") or ():
+            if item["telegram_id"]:
+                former = schedule_plan._unlinked_one_off(item)
+                if former in history:
+                    day, task, key = item["sunday"], item["task"], item["key"]
+                    keys = plan["slots"].get(day, {}).get(task, [])
+                    if key in keys:
+                        targets.setdefault(former, set()).add(shown["slots"][day][task][keys.index(key)])
+        translated = {}
+        for key, value in history.items():
+            owners = targets.get(key, {key})
+            if len(owners) == 1:
+                owner = next(iter(owners))
+                translated[owner] = max(translated.get(owner, ""), value)
+        shown["last_served"] = translated
+    return shown
+
+
 def _draft_view(stored, people):
     """Only change the working keys. The approved slots and frozen dates are immutable."""
     plan = deepcopy(stored)
@@ -149,7 +178,7 @@ def _draft_view(stored, people):
     if owners is None:
         working = {"slots": plan["slots"], "days": plan["days"]}
         plan.update(schedule_plan.rekey_assignments(working, _approved_aliases(stored, people)))
-        return plan
+        return _with_draft_history(stored, plan)
     # A Telegram edit may explicitly assign a reused name to a different
     # account on one date or duty while the other slots retain the old owner.
     resolved = schedule_plan.approved_assignment_people({"approved_one_off": owners}, people)
@@ -165,7 +194,7 @@ def _draft_view(stored, people):
                 tasks[task] = [aliases.get((day, task, key), key) for key in keys]
         for day, offsets in plan["days"].items():
             plan["days"][day] = {day_keys.get((day, key), key): value for key, value in offsets.items()}
-    return plan
+    return _with_draft_history(stored, plan)
 
 
 def _approved(registry, db, plan, people):

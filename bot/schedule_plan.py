@@ -1163,6 +1163,7 @@ def candidates(
 def choice_notes(plan: dict, summary: Summary, key: str, day: str,
                  task: str) -> list[str]:
     """Предупреждения, когда админ ставит человека вручную."""
+    plan = draft_display(plan, summary.people)
     person = next(
         (item for item in summary.people if item["key"] == key), None
     )
@@ -2892,6 +2893,7 @@ def month_overview(
         if plan is not None:
             if draft:
                 plan = draft_display(plan, people)
+                selected = plan
             else:
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
@@ -2976,6 +2978,7 @@ def member_month_assignments(registry, service_id: str, month: date, people: lis
     )
     plans = [(plan, False) for plan in history]
     if selected is not None and selected["approved"] is None:
+        selected = draft_display(selected, people)
         plans.append((selected, True))
     dates: dict[str, set[date]] = {}
     previous: dict[str, date] = {}

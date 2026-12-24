@@ -8263,6 +8263,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             schedule_plan.slot_people(plan, day, task)
         )
 
+    def bulk_staged_keys(plan, working, day):
+        return {
+            key for task, keys in working.get(day, {}).items()
+            for key in keys if key not in plan["slots"].get(day, {}).get(task, ())
+        }
+
     def bulk_owner_conflict(plan, day, task, key, account):
         # Removing and re-adding the same key in one batch looks like an
         # unchanged slot to the registry, which keeps the original owner.
@@ -8324,10 +8330,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         shown = schedule_plan.draft_display(staged, summary.people)
         accounts = {p["key"]: p.get("telegram_id") for p in summary.people}
         previous = pending.get("candidate_accounts", {})
-        staged_keys = {
-            key for task, keys in staged["slots"].get(day, {}).items()
-            for key in keys if key not in plan["slots"].get(day, {}).get(task, ())
-        }
+        staged_keys = bulk_staged_keys(plan, staged["slots"], day)
         stale = {key for key in staged_keys if previous.get(key) != accounts.get(key)}
         by_key = {p["key"]: p for p in summary.people if p["key"] not in stale}
         token_arg = plan_arg(plan, pending["token"])
@@ -8739,6 +8742,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def change_slot(
         actor_id: int, service_id: str, key: str, pending: dict, action: str,
         person: str | None, token: str, new_member=None,
+        *, picked_account: int | None = None,
     ) -> tuple:
         """Правка задачи даты (padd / prem / pclear) на свежем графике под
         блокировкой; → (опрос, график, № даты, № задачи, пояснение).
@@ -8823,7 +8827,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if changed:
                 plan = registry.set_schedule_slots(
                     actor_id, service_id, key, slots,
-                    expected_accounts=pending.get("candidate_accounts"),
+                    expected_accounts=(
+                        {person: picked_account} if picked_account is not None
+                        else pending.get("candidate_accounts")
+                    ),
                     new_members=[new_member] if new_member is not None else (),
                 )
                 if action == "padd":
@@ -9022,13 +9029,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         raise ValueError("Выберите участника с допуском к этой задаче.")
                     if bulk_owner_conflict(plan, day, task["name"], key, user.user_id):
                         raise ValueError(bulk_owner_notice)
+                    # A duty and its anchor can share a key. Never replace the
+                    # account already selected for the other unsaved assignment.
+                    accounts = pending["candidate_accounts"]
+                    if key in bulk_staged_keys(plan, working, day) and accounts.get(key) != user.user_id:
+                        raise ValueError("Состав изменился — выберите участника заново.")
+                    accounts = {**accounts, key: user.user_id}
                     working.setdefault(day, {}).setdefault(
                         task["name"], []
                     ).append(key)
                     if pending.get("quick"):
                         plan = registry.set_schedule_slots(
                             actor_id, service_id, pending["month"], working,
-                            expected_accounts=pending.get("candidate_accounts"),
+                            expected_accounts=accounts,
                             validate_new_people=True,
                             new_members=[new_member] if new_member is not None else (),
                         )
@@ -9044,6 +9057,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         )
                         return
                     pending["working_slots"] = working
+                    pending["candidate_accounts"] = accounts
                     if new_member is not None:
                         pending.setdefault("new_members", {})[user.user_id] = new_member
                     elif staged_member is not None:
@@ -9070,7 +9084,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             run, plan, _, _, notice = await change_slot(
                 actor_id, service_id, pending["month"], pending, "padd", key,
                 token,
-                new_member=new_member,
+                new_member=new_member, picked_account=user.user_id,
             )
         except PlanEditorStale:
             await message.answer(
