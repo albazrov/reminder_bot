@@ -1997,7 +1997,7 @@ def plan_events(plan: dict, people: list[dict], *, keyed: bool = False) -> list[
 _AMBIGUOUS_REPLACEMENT = "Замена относится к нескольким назначениям с одинаковым именем. Уточните замену."
 
 
-def _draft_replacement_keys(moments, rows, task, people, source_names):
+def _draft_replacement_keys(moments, rows, task, people, source_names, saved_people):
     """Replay saved spellings first. Only the last substitute needs a roster key."""
     names = [source_names.get(key, key) for _, key in moments]
     changed = {}
@@ -2037,7 +2037,8 @@ def _draft_replacement_keys(moments, rows, task, people, source_names):
         if task not in person["tasks"]:
             raise ValueError(f"У «{person['name']}» нет допуска к задаче «{task}».")
         result[index] = person["key"]
-    if len(set(result)) != len(result):
+    # Compare identities without rewriting the retained keys or their dates.
+    if len({saved_people.get(key, {}).get("key", key) for key in result}) != len(result):
         raise ValueError("Один участник получит два назначения на эту задачу. Проверьте замены.")
     return result
 
@@ -2085,9 +2086,11 @@ def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[
     service_id = plan["service_id"]
     people = registry.readiness_people(service_id, connection=connection)
     by_key = {person["key"]: person for person in people}
-    # Replacement chains store plain names. An approved one-off's key may
-    # no longer exist in the roster after a namesake leaves.
+    # Replacement chains store plain names, including when a former
+    # disambiguated key is no longer present in the roster.
+    saved_people = _saved_roster_people(people, plan["approved"])
     source_names = _names(people)
+    source_names.update((key, person["name"]) for key, person in saved_people.items())
     source_names.update(_names(plan.get("approved_one_off", ())))
     copied = {}
     for item in plan.get("approved_one_off", ()):
@@ -2146,7 +2149,7 @@ def draft_replacement_options(registry, plan: dict, *, connection=None) -> list[
             try:
                 if day not in plan["dates"] or task not in draft_tasks:
                     raise ValueError("В черновике нет этой даты или задачи. Проверьте график.")
-                proposed = _draft_replacement_keys(moments, rows, task, people, source_names)
+                proposed = _draft_replacement_keys(moments, rows, task, people, source_names, saved_people)
                 if proposed == original:
                     continue
                 offsets = _draft_replacement_offsets(
@@ -2297,6 +2300,14 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
             "approved_tasks": plan["tasks"], "approved_days": plan["days"],
             "approved_slot_days": approved_slot_days(plan, people), "approved_one_off": [],
         }
+    # Frozen offsets still use the original keys. Only after plan_events
+    # computes each date can we merge aliases before the first replacement.
+    saved_people = _saved_roster_people(people, plan["approved"]) if keyed else {}
+
+    def event_key(assignment):
+        key = assignment.name
+        return saved_people.get(key, {}).get("key", key)
+
     if keyed and replacement_people is not None:
         # Keep the disambiguation key internal. Public templates show only the name.
         for item in plan.get("approved_one_off", ()):
@@ -2328,6 +2339,8 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
             )
             if candidate is None or candidate.get("approved") is None:
                 continue
+            if keyed and candidate is not plan:
+                saved_people.update(_saved_roster_people(people, candidate["approved"]))
             other_events.extend(plan_events({
                 **candidate, "approved": {
                     day: slots for day, slots in candidate["approved"].items()
@@ -2339,6 +2352,8 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
                 source_sunday: plan["approved"].get(source_sunday, {}),
             },
         }
+    if replacement_people is not None:
+        replacement_people.update(saved_people)
     tasks = {task["name"]: task for task in plan.get("approved_tasks") or []}
     for slots in plan["approved"].values():
         for task in slots:
@@ -2364,7 +2379,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
         day = assignments.setdefault(event.event_date, {})
         event_tasks: dict[str, list[str]] = {}
         for assignment in event.assignments:
-            event_tasks.setdefault(assignment.task, []).append(assignment.name)
+            event_tasks.setdefault(assignment.task, []).append(event_key(assignment))
         replacements = [] if draft or not with_replacements else registry.list_replacements(
             plan["service_id"], event.event_date.isoformat(), **replacement_scope,
         )
@@ -2377,7 +2392,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
             other_assignments=(
                 {
                     task: [
-                        assignment.name for other in other_events
+                        event_key(assignment) for other in other_events
                         if other.event_date == event.event_date
                         for assignment in other.assignments if assignment.task == task
                     ]
@@ -2573,6 +2588,7 @@ def _range_overview_entries(
                 replacement_people=replacement_people, connection=connection,
                 overview_warnings=overview_warnings,
             )
+            people_by_key.update(replacement_people)
         for moment, original_key in moments:
             original_person = one_off.get((sunday, task, original_key)) or people_by_key.get(
                 original_key,
@@ -2725,7 +2741,7 @@ def _saved_roster_people(people, slots):
 def _overview_assignments(registry, plan, people, draft, warnings):
     """Preserve roster keys until each assignment has its own display contact."""
     by_key = {person["key"]: person for person in people}
-    replacement_people = _saved_roster_people(people, plan["slots"] if draft else plan["approved"])
+    replacement_people = {}
     editor_draft = draft and plan.get("editor_draft")
     for moment, current in _effective_plan_assignments(
         registry, plan, people, draft=draft, keyed=True, replacement_people=replacement_people,
@@ -3486,7 +3502,7 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
                               draft: bool = False, connection=None, with_replacements: bool = True) -> dict:
     # Resolve exceptions and substitutions by identity first. Reducing the
     # list to names any earlier merges two different people called the same.
-    substitutes = _saved_roster_people(people, plan["slots"] if draft else plan["approved"])
+    substitutes = {}
     result = {}
     weeks = [None] if draft or not with_replacements else plan["approved"]
     for week in weeks:
@@ -3498,12 +3514,7 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
             merged = result.setdefault(day.isoformat(), {})
             for task, keys in tasks.items():
                 target = merged.setdefault(task, [])
-                for key in keys:
-                    # An incoming substitute may already be assigned under
-                    # their old roster key. Count that account only once.
-                    current = substitutes.get(key, {}).get("key", key)
-                    if current not in target:
-                        target.append(current)
+                target.extend(key for key in keys if key not in target)
     names = _names(people)
     names.update((key, person["name"]) for key, person in substitutes.items())
     for tasks in result.values():

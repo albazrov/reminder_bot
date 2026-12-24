@@ -13,6 +13,7 @@ from bot.excel_parser import RosterMember
 from bot.member_together import coordinate
 from bot.schedule_planner import PlanInput, build_plan
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
+from bot.services import task_day_key
 from bot.task_rules import AssignmentWarnings, dependency_modes, dependent_tasks
 
 
@@ -233,21 +234,75 @@ class DependencyModeRegistryTest(unittest.TestCase):
         self.assertEqual(repeated["approved_one_off"], original["approved_one_off"])
         self.assertNotIn("B", reg.effective_assignments("kitchen", first, keyed=True)[DUTY])
 
-    def test_approved_link_exception_keeps_its_account_without_a_one_off_contact(self):
+    def approve_link_without_one_off(self):
         reg = self.registry
-        original = self.approve_editor_exceptions()
+        self.approve_editor_exceptions()
         reg.bind_service_member(1001, "kitchen", "B", 502, tasks=[TEAM, DUTY])
-        draft = reg.get_schedule_plan("kitchen", "2099-01")
+        first = next(iter(self.slots))
+        reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 0)
+        draft = reg.set_schedule_day(1001, "kitchen", "2099-01", first, "B", 0, task=DUTY)
         approved = reg.approve_schedule_without_publication(
             1001, "kitchen", "2099-01", expected_version=reg.schedule_plan_version(draft),
         )
         self.assertNotIn(502, [entry["telegram_id"] for entry in approved["approved_one_off"]])
+        return approved
+
+    def test_approved_link_exception_keeps_its_account_without_a_one_off_contact(self):
+        reg = self.registry
+        approved = self.approve_link_without_one_off()
         with reg._connection() as db:
             reg._write_contact(db, 1001, "kitchen", HEAD, "B", 505, "")
-        self.assertEqual(reg.task_assignment_warnings("kitchen", original["slots"], month="2099-01"), [])
-        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", original["slots"],
+        self.assertEqual(reg.task_assignment_warnings("kitchen", approved["slots"], month="2099-01"), [])
+        repeated = reg.approve_schedule_plan(1001, "kitchen", "2099-01", approved["slots"],
                                              chat_id=None, message_id=None)
         self.assertEqual(repeated["approved_exceptions"], approved["approved_exceptions"])
+
+    def test_editor_rekeys_link_exception_and_day_overrides_when_namesake_joins_and_leaves(self):
+        from bot.schedule_editor import execute
+
+        reg = self.registry
+        previous = self.approve_link_without_one_off()
+        first = next(iter(self.slots))
+        with reg._connection() as db:
+            reg._write_contact(db, 1001, "kitchen", HEAD, "B", 505, "")
+        for key in ("B · 502", "B"):
+            if key == "B":
+                reg.set_responsible_contact(1001, "kitchen", HEAD, "Bob", 505)
+            load = execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+            self.assertEqual(load["approved"][first][DUTY], [key])
+            draft = execute(reg, 1001, "kitchen", "2099-01", {"action": "create", "version": load["version"]})
+            self.assertEqual(draft["errors"], [])
+            self.assertEqual(draft["changes"], [])
+            self.assertTrue(any("не входит в смену" in text for text in draft["warnings"]))
+            stored = reg.get_schedule_plan("kitchen", "2099-01")
+            self.assertEqual(stored["days"][first], {key: 0, task_day_key(key, DUTY): 0})
+            for field in ("approved", "approved_days", "approved_slot_days", "approved_fixed_days"):
+                self.assertEqual(stored[field], previous[field])
+            execute(reg, 1001, "kitchen", "2099-01", {
+                "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+            })
+            previous = reg.get_schedule_plan("kitchen", "2099-01")
+            required, = [issue for issue in previous["approved_exceptions"] if issue["kind"] == "required"]
+            self.assertEqual((required["person"], required["telegram_id"]), (key, 502))
+            self.assertEqual(previous["approved_slot_days"][first][DUTY], {key: 0})
+            self.assertNotIn(502, [item["telegram_id"] for item in previous["approved_one_off"]])
+
+    def test_editor_does_not_transfer_link_exception_to_new_owner_of_name(self):
+        from bot.schedule_editor import execute
+
+        reg = self.registry
+        original = self.approve_link_without_one_off()
+        reg.bind_service_member(1001, "kitchen", "B", 505, tasks=[TEAM, DUTY])
+        load = execute(reg, 1001, "kitchen", "2099-01", {"action": "load"})
+        draft = execute(reg, 1001, "kitchen", "2099-01", {"action": "create", "version": load["version"]})
+        self.assertNotEqual(draft["slots"][next(iter(self.slots))][DUTY], ["B"])
+        self.assertTrue(any("«B» нет в составе" in text for text in draft["errors"]))
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            execute(reg, 1001, "kitchen", "2099-01", {
+                "action": "approve", "version": draft["version"], "acknowledged_warnings": draft["warnings"],
+            })
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"],
+                         original["approved_exceptions"])
 
     def test_namesake_rename_keeps_team_and_duty_together_for_replacements_and_day_edits(self):
         reg = self.registry

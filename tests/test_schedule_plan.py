@@ -4261,21 +4261,80 @@ class SchedulePlanTest(unittest.TestCase):
     def test_departed_one_off_namesakes_and_incoming_substitute_keep_separate_ranges(self):
         self._check_departed_one_off_namesakes(ranged=True)
 
-    def test_max_counts_a_replacement_into_an_old_key_of_the_same_account_once(self):
+    def _check_replacement_chain_through_old_roster_key(self, *, ranged, fixed=False):
+        from bot import schedule_editor
+        from bot.assignment_fields import resolve_assignment_fields
+
         reg = self.registry
         reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["звук"])
         with reg._connection() as db:
             reg._write_contact(db, 1001, "sound", "звук", "Анна", 5007, "")
         day = "2027-01-03"
         slots = {day: {"звук": ["Анна · 5005", "Борис"]}}
+        tasks = schedule_plan.plan_tasks(reg, "sound")
+        if ranged:
+            reg.set_service_task_enabled(1001, "sound", "сборка", False)
+            tasks = [{"name": "звук", "needed": 1, "max": 2, "window": [0, 1], "default_day": 0}]
         reg.save_schedule_draft(
-            "sound", "2027-01", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(reg, "sound"),
+            "sound", "2027-01", run_id=None, dates=[day], tasks=tasks,
             slots=slots, last_served={},
         )
-        plan = reg.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        plan = reg.approve_schedule_plan(
+            1001, "sound", "2027-01", slots, chat_id=None, message_id=None,
+            approved_fixed_days={day: {"звук": {"Анна · 5005": 0}}} if fixed else {},
+        )
         reg.set_responsible_contact(1001, "sound", "звук", "Новый", 5007)
         reg.set_replacement("sound", day, "звук", "Борис", "Анна", 5005, "", "admin", 1001)
-        self.assertEqual(schedule_plan._max_schedule_assignments(reg, plan, self.people())[day]["звук"], ["Анна"])
+        moment = date.fromisoformat(day)
+        for expected, account in (("Анна", 5005), ("Глеб", 503)):
+            if expected == "Глеб":
+                reg.set_replacement("sound", day, "звук", "Анна", "Глеб", 503, "", "admin", 1001)
+            with self.subTest(expected=expected):
+                people = self.people()
+                _, assignments = schedule_plan.max_schedule_version(reg, plan, people)
+                self.assertEqual(assignments[day]["звук"], [expected])
+                body = (schedule_plan.max_approved_range_text(reg, plan, people) if ranged else
+                        schedule_plan.max_assignment_body("sound", assignments, reg.service_display_names("sound")))
+                self.assertEqual(plain_text(body).count(expected), 1)
+                if expected == "Глеб":
+                    self.assertNotIn("Анна", plain_text(body))
+                overview = schedule_plan.month_overview(reg, 1001, "sound", moment)
+                week = resolve_assignment_fields(reg, "sound", moment, "{week_task_assignments}", moment).week
+                # The weekly reminder lists separate fixed and flexible roles.
+                for text, count in ((overview, 1), (week, 2 if fixed else 1)):
+                    self.assertEqual(text.count(f"LINK:{account}:"), count)
+                    self.assertEqual(plain_text(text).count(expected), count)
+                    self.assertNotRegex(plain_text(text), "5005|5007|с одинаковым именем")
+                    if expected == "Глеб":
+                        self.assertNotIn("Анна", plain_text(text))
+                with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+                    schedule_plan.plan_png(reg, plan)
+                rows = str(render.call_args.args[2])
+                self.assertEqual(rows.count(expected), 1)
+                if expected == "Глеб":
+                    self.assertNotIn("Анна", rows)
+                web = schedule_editor.execute(reg, 1001, "sound", "2027-01", {"action": "load"})
+                self.assertEqual(web["approved"][day]["звук"], [expected])
+                self.assertEqual(web["approved_days"][day]["звук"], "03.01–04.01" if ranged else "03.01")
+                self.assertEqual(web["slots"], web["approved"])
+                self.assertTrue(web["errors"])
+                self.assertNotRegex(" ".join(web["errors"]), "5005|5007")
+                with self.assertRaisesRegex(ValueError, "назначени"):
+                    schedule_editor.execute(reg, 1001, "sound", "2027-01", {
+                        "action": "create", "version": web["version"],
+                    })
+        current = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(current["approved"], slots)
+        self.assertFalse(current["draft_changed"])
+
+    def test_max_counts_a_replacement_into_an_old_key_of_the_same_account_once(self):
+        self._check_replacement_chain_through_old_roster_key(ranged=False)
+
+    def test_range_chain_replaces_both_keys_of_one_account_after_roster_change(self):
+        self._check_replacement_chain_through_old_roster_key(ranged=True)
+
+    def test_web_preserves_flexible_period_when_replacement_merges_with_a_fixed_assignment(self):
+        self._check_replacement_chain_through_old_roster_key(ranged=True, fixed=True)
 
     def test_reminders_and_max_resolve_old_roster_key_after_computing_approved_date(self):
         reg = self.registry
@@ -4324,6 +4383,7 @@ class SchedulePlanTest(unittest.TestCase):
 
     def _check_external_replacement_chain(self, *, ranged):
         from bot import schedule_editor
+        from bot.assignment_fields import AssignmentFieldResolutionError
 
         reg = self.registry
         reg.bind_service_member(1001, "sound", "Анна", 5005, tasks=["сборка"])
@@ -4362,6 +4422,8 @@ class SchedulePlanTest(unittest.TestCase):
                     self.assertEqual(overview.count(f"LINK:{account}:"), int(account in active))
                 self.assertNotRegex(plain_text(overview), r"500[57]|guest:|replacement:")
                 self.assertEqual(overview.count("1 — Анна"), 2)
+                with self.assertRaises(AssignmentFieldResolutionError):
+                    schedule_plan.max_schedule_version(reg, plan, self.people())
 
     def test_month_overview_checks_namesakes_after_each_external_replacement(self):
         self._check_external_replacement_chain(ranged=False)
