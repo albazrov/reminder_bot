@@ -1,13 +1,14 @@
-"""Loopback-only Telegram Mini App. Reads the bot database without starting polling."""
+"""Loopback-only Mini App API for the bot and the standalone compatibility service."""
 import argparse
 import asyncio
 import json
+import logging
 import os
 import re
 import sqlite3
 import stat
 import time
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -265,9 +266,11 @@ async def security(request, handler):
     return response
 
 
-def create_app(path, token, admin_id, tz):
+def create_app(path, token, admin_id, tz, *, editor_handler=None):
     app = web.Application(middlewares=[security], client_max_size=editor_bridge.LIMIT)
     slots = asyncio.Semaphore(3)
+    # Acquire this first so queued editor calls cannot occupy the last journal slot.
+    editor_slots = asyncio.Semaphore(2)
 
     assets = Path(__file__).with_name("report_assets")
 
@@ -298,7 +301,14 @@ def create_app(path, token, admin_id, tz):
         return web.json_response(result)
 
     async def editor(request):
-        return await editor_bridge.forward(request, path, token, tz, slots)
+        if editor_handler is None:
+            return await editor_bridge.forward(request, path, token, tz, slots)
+
+        async def run(raw, args):
+            async with editor_slots, slots:
+                return await editor_handler(raw, args)
+
+        return await editor_bridge.checked_request(request, token, tz, run)
 
     app.router.add_post("/reports/editor-api", editor)
     app.router.add_get(r"/reports/{name:editor(?:\.(?:js|css))?}", asset)
@@ -307,6 +317,44 @@ def create_app(path, token, admin_id, tz):
     app.router.add_post("/reports/api", data)
     app.router.add_post(r"/reports/api/{delivery:[1-9][0-9]{0,17}}/body", data)
     return app
+
+
+@asynccontextmanager
+async def bot_web(registry, bot, credentials, tz):
+    """Serve both Mini Apps on the polling loop, or support a standalone frontend."""
+    url = getattr(credentials, "report_url", None)
+    if registry is None or not url:
+        yield None
+        return
+    port = getattr(credentials, "report_port", None)
+    if not port:
+        async with editor_bridge.editor_bridge(registry, bot, credentials.bot_token, tz, True):
+            yield url
+        return
+
+    logger = logging.getLogger("reminder_bot.debug.web")
+    if not re.fullmatch(r"[0-9]{4,5}", port) or not 1024 <= int(port) <= 65535:
+        logger.error("Встроенный API выключен. REMINDER_REPORT_PORT должен быть от 1024 до 65535.")
+        yield None
+        return
+
+    handler = await editor_bridge.editor_handler(registry, bot)
+    app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
+                     editor_handler=handler)
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
+    try:
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", int(port)).start()
+        except OSError as exc:
+            # A web configuration error must not stop scheduled reminders.
+            logger.error("Встроенный API недоступен на 127.0.0.1:%s (errno=%s)", port, exc.errno)
+            url = None
+        else:
+            logger.info("Журнал и редактор запущены на 127.0.0.1:%s", port)
+        yield url
+    finally:
+        await runner.cleanup()
 
 
 def main():
