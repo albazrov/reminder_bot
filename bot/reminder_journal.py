@@ -333,13 +333,13 @@ def _restore_send(db, row):
         if not row["edited"]:
             return
         edit = (existing["id"], row["edited"])
-        # A fallback can own the very same edit. Let it finish its event
-        # atomically with clearing edit_event_due. Distinct texts in the
-        # same second still represent two edits.
-        if db.execute("""SELECT 1 FROM reminder_journal WHERE id=? AND edit_event_due=?
-                         AND COALESCE(edit_body_due,body)=?""", (*edit, row["body"])).fetchone():
-            return
-        if record_edit_once(db, *edit) and row["body"] is not None:
+        added = record_edit_once(db, *edit)
+        # Consume an identical fallback only in the transaction that records
+        # its event. A later queued edit can otherwise discard that history.
+        if added and row["body"] is not None:
+            db.execute("""UPDATE reminder_journal SET edit_event_due=NULL,edit_body_due=NULL
+                          WHERE id=? AND edit_event_due=? AND COALESCE(edit_body_due,body)=?""",
+                       (*edit, row["body"]))
             # The fallback commits the new body before it can record its event.
             # For equal second-resolution stamps prefer the primary database.
             db.execute("""UPDATE reminder_journal SET body=?

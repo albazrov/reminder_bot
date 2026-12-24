@@ -8263,6 +8263,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             schedule_plan.slot_people(plan, day, task)
         )
 
+    def bulk_owner_conflict(plan, day, task, key, account):
+        # Removing and re-adding the same key in one batch looks like an
+        # unchanged slot to the registry, which keeps the original owner.
+        return any(
+            owner["sunday"] == day and owner["task"] == task and owner["key"] == key
+            and owner["telegram_id"] != account
+            for owner in plan.get("editor_owners") or ()
+        )
+
+    bulk_owner_notice = (
+        "У этого имени изменился аккаунт. Сначала сохраните удаление, "
+        "затем назначьте участника заново."
+    )
+
     async def show_plan_bulk_editor(
         message: Message, actor_id: int, service: dict, run: dict, plan: dict,
         day_index: int, task_index: int | None, *, pending: dict | None = None,
@@ -8306,12 +8320,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         names = {person["key"]: person["name"] for person in summary.people}
         day = pending["day"]
-        pending.setdefault("candidate_accounts", {p["key"]: p.get("telegram_id") for p in summary.people})
         staged = {**plan, "slots": pending["working_slots"]}
         shown = schedule_plan.draft_display(staged, summary.people)
+        accounts = {p["key"]: p.get("telegram_id") for p in summary.people}
+        previous = pending.get("candidate_accounts", {})
+        staged_keys = {
+            key for task, keys in staged["slots"].get(day, {}).items()
+            for key in keys if key not in plan["slots"].get(day, {}).get(task, ())
+        }
+        stale = {key for key in staged_keys if previous.get(key) != accounts.get(key)}
+        by_key = {p["key"]: p for p in summary.people if p["key"] not in stale}
         token_arg = plan_arg(plan, pending["token"])
         if pending["stage"] == "remove":
-            by_key = {person["key"]: person for person in summary.people}
             linked_names = {
                 key: user_link(person.get("telegram_id"), display_name(person))
                 for key, person in by_key.items()
@@ -8320,7 +8340,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines = schedule_plan.plan_day_lines(
                 shown, day, by_key, linked_names,
                 schedule_plan.window_of(registry, service["id"]),
-                lambda person, day, task: schedule_plan.plan_person_mark(
+                lambda person, day, task: "" if person in stale else schedule_plan.plan_person_mark(
                     shown, summary, by_key, person, day, task,
                 ),
                 numbered_assignments=assignments,
@@ -8429,7 +8449,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ]
             selected_keys = pending.get("selected_keys", [])
             if selected_keys:
-                if all(person in candidates for person in selected_keys):
+                if all(person in candidates and person in previous
+                       and previous[person] == accounts[person] for person in selected_keys):
                     pending["selected"] = [
                         candidates.index(person) for person in selected_keys
                     ]
@@ -8441,6 +8462,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         "заново."
                     )
             pending["candidate_keys"] = candidates
+            # Refresh the list but keep the account chosen for every unsaved addition.
+            pending["candidate_accounts"] = {
+                **{key: uid for key, uid in accounts.items() if key not in staged_keys},
+                **{key: uid for key, uid in previous.items() if key in staged_keys},
+            }
             assigned = {key for people in staged["slots"].get(day, {}).values() for key in people}
             lines = [
                 f"➕ {date.fromisoformat(day):%d.%m} · «{task_name}»",
@@ -8492,8 +8518,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         if notice:
             lines = [notice, ""] + lines
-        people = {person["key"]: person for person in summary.people}
-        period = schedule_plan.plan_period(shown, day, people)[1]
+        period = schedule_plan.plan_period(shown, day, by_key)[1]
         lines.insert(0, f"✏️ {service_label(service)} › График › Изменить › {period}")
         if back_text is not None:
             rows.append([readiness_button(
@@ -8995,6 +9020,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     elif (staged_member is None and task.get("requires_any")
                           and key not in pending.get("candidate_keys", [])):
                         raise ValueError("Выберите участника с допуском к этой задаче.")
+                    if bulk_owner_conflict(plan, day, task["name"], key, user.user_id):
+                        raise ValueError(bulk_owner_notice)
                     working.setdefault(day, {}).setdefault(
                         task["name"], []
                     ).append(key)
@@ -9648,6 +9675,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             "⚠️ Список участников изменился. Выберите номера "
                             "заново."
                         )
+                        pending["selected"] = []
+                        pending["selected_keys"] = []
+                    elif any(
+                        bulk_owner_conflict(plan, day, pending["task"], person,
+                                            pending["candidate_accounts"][person])
+                        for person in selected
+                    ):
+                        notice = "⚠️ " + bulk_owner_notice
                         pending["selected"] = []
                         pending["selected_keys"] = []
                     else:
@@ -19311,9 +19346,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if pending.get("quick"):
                     registry = service_registry()
                     service_id = pending["service_id"]
+                    render_token = pending["render_token"]
                     try:
                         async with readiness.service_lock(service_id):
-                            if pending_inputs.get(actor_id) is not pending:
+                            if (pending_inputs.get(actor_id) is not pending
+                                    or pending.get("render_token") != render_token):
                                 raise ValueError("Экран устарел — откройте график заново.")
                             run = registry.get_readiness_run(service_id, pending["month"])
                             plan = registry.get_schedule_plan(service_id, pending["month"])

@@ -363,6 +363,40 @@ class ScheduleEditorTest(unittest.TestCase):
                     self.assertEqual({o["task"]: o["telegram_id"] for o in updated["editor_owners"]
                                       if o["sunday"] == ONE and o["key"] == "A"}, {ROLE: 111, OTHER: 515})
 
+    def test_telegram_can_clear_missing_duties_one_sunday_at_a_time_after_rebind(self):
+        self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
+        self.slots = {day: {ROLE: ["A"], OTHER: ["A"]} for day in (ONE, TWO)}
+        self.draft()
+        self.call("save", self.call())
+        self.r.bind_service_member(ADMIN, "sound", "A", 515, tasks=[ROLE, OTHER])
+
+        def edit(day, duty, team=None):
+            slots = self.stored()["slots"]
+            slots[day][OTHER] = duty
+            if team is not None:
+                slots[day][ROLE] = team
+            return self.r.set_schedule_slots(ADMIN, "sound", MONTH, slots)
+
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            edit(ONE, ["A"])
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit(ONE, ["B"])
+        self.r.set_service_member_tasks(ADMIN, "sound", "C", [ROLE])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            edit(ONE, ["C"], ["C"])
+        self.assertEqual(self.stored()["slots"], self.slots)
+        partial = edit(ONE, [])
+        self.assertEqual(partial["slots"][TWO], self.slots[TWO])
+        self.assertEqual([o["telegram_id"] for o in partial["editor_owners"]], [111, 111, 111])
+        state = self.call()
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", state, acknowledged_warnings=state["warnings"])
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit(ONE, ["A"])
+        self.assertEqual(self.stored()["slots"], partial["slots"])
+        cleared = edit(TWO, [])
+        self.assertEqual(cleared["slots"], {day: {ROLE: ["A"], OTHER: []} for day in (ONE, TWO)})
+
     def test_required_duty_accepts_team_account_after_namesake_changes_key(self):
         self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
         self.slots = {ONE: {ROLE: ["A"], OTHER: []}}

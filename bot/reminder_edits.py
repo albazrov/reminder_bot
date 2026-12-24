@@ -137,12 +137,17 @@ def _queue_journal_edit(db, key, edited, now):
 def _save_edit_without_queue(db, key, edited, now):
     # The target can expire before a retry. Preserve the confirmed body on
     # its original delivery and append the event independently of the edit.
+    text, at = visible_telegram_text(edited), stamp(now)
+    # A retry from memory may follow successful recovery from the receipt.
     db.execute("""UPDATE reminder_journal SET edit_body_due=?,edit_event_due=?
-        WHERE body IS NOT NULL AND channel='telegram' AND (
+        WHERE body IS NOT NULL AND channel='telegram'
+        AND (body IS NOT ? OR NOT EXISTS (
+            SELECT 1 FROM reminder_journal_events e WHERE e.delivery_id=reminder_journal.id
+            AND e.status='edited' AND e.at=?)) AND (
             (chat_id=? AND message_id=? AND body_until>?) OR
             id IN (SELECT delivery_id FROM telegram_pending_receipts
                    WHERE chat_id=? AND message_id=? AND sent_at>?))""",
-        (visible_telegram_text(edited), stamp(now), *key, stamp(now), *key, stamp(now - timedelta(days=7))))
+        (text, at, text, at, *key, at, *key, stamp(now - timedelta(days=7))))
     db.execute("""DELETE FROM pending_reminder_edits WHERE delivery_id IN
         (SELECT id FROM reminder_journal WHERE channel='telegram' AND chat_id=? AND message_id=?
          UNION ALL SELECT delivery_id FROM telegram_pending_receipts WHERE chat_id=? AND message_id=?)""",

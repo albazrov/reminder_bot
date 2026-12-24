@@ -281,6 +281,42 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
     async def test_identical_spool_and_fallback_edit_logged_once(self):
         await self._recover_overlapping_edits(fallback=True, same_edit=True)
 
+    async def test_fallback_retry_after_spool_commit_does_not_duplicate_history(self):
+        from bot.reminder_edits import _reconcile_journal_edits, _save_edit_without_queue
+
+        delivery, sent = await self._lock_after_enqueue()
+        edited = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        key = (-99999, 128)
+        journal.flush_telegram_receipts(self.registry)
+        journal.update_deferred_send(self.registry, key, "Final", edited)
+        journal.reconcile_telegram(self.registry)
+        with self.registry._connection(notify=False) as db:
+            _save_edit_without_queue(db, key, "Final", edited)
+        _reconcile_journal_edits(self.registry, MagicMock())
+        self.assertEqual(message_body(self.path, delivery)["body"], "Final")
+        row, = self.rows()
+        self.assertEqual([e["at"] for e in row["events"] if e["status"] == "edited"], [journal.stamp(edited)])
+
+    async def test_matching_receipt_preserves_history_before_next_queued_edit(self):
+        from bot.reminder_edits import _queue_journal_edit, _reconcile_journal_edits, _save_edit_without_queue
+
+        delivery, sent = await self._lock_after_enqueue()
+        first = datetime.fromisoformat(sent) + timedelta(seconds=1)
+        last = first + timedelta(seconds=1)
+        key = (-99999, 128)
+        journal.flush_telegram_receipts(self.registry)
+        journal.update_deferred_send(self.registry, key, "First", first)
+        with self.registry._connection(notify=False) as db:
+            _save_edit_without_queue(db, key, "First", first)
+        journal.reconcile_telegram(self.registry)
+        with self.registry._connection(notify=False) as db:
+            _queue_journal_edit(db, key, "Second", last)
+        _reconcile_journal_edits(self.registry, MagicMock())
+        self.assertEqual(message_body(self.path, delivery)["body"], "Second")
+        row, = self.rows()
+        self.assertCountEqual([e["at"] for e in row["events"] if e["status"] == "edited"],
+                              [journal.stamp(first), journal.stamp(last)])
+
     async def test_deferred_receipt_limits_preview_without_replay(self):
         delivery, sent = await self._lock_after_enqueue()
         deadline = datetime.fromisoformat(sent) + timedelta(days=7)

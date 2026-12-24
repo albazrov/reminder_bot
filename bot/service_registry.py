@@ -2781,6 +2781,7 @@ class ServiceRegistry:
         connection=None, approved_slot_days: dict | None = None,
         excel_roster_changes: Sequence[dict] = (), editor_override: bool = False,
         reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
+        previous_draft: dict | None = None,
     ) -> list[str]:
         tasks = self.plan_tasks(service_id, connection=connection) if tasks is None else tasks
         if not dependent_tasks(tasks):
@@ -2800,14 +2801,23 @@ class ServiceRegistry:
             approved, aliases = self._approved_dependency_context(service_id, month, people, connection=connection)
             if aliases:
                 # Keep the original keys for the day overrides and frozen offsets below.
-                check_slots = {
-                    day: {task: [aliases.get((day, task, key), key) for key in keys]
-                          for task, keys in assigned.items()}
-                    for day, assigned in slots.items()
-                }
+                def resolved(schedule):
+                    return {
+                        day: {task: [aliases.get((day, task, key), key) for key in keys]
+                              for task, keys in assigned.items()}
+                        for day, assigned in schedule.items()
+                    }
+                check_slots = resolved(slots)
+                if previous_draft is not None:
+                    previous_draft = resolved(previous_draft)
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
+        deferred = []
+        if previous_draft is not None and not complete:
+            deferred = self._draft_edit_issues(tasks, previous_draft, check_slots, skills, approved)
 
         def accept_exception(issue):
+            if issue in deferred:
+                return True
             # A matching name alone cannot authorize a different account. Only
             # violations still present in this approval survive into the next.
             if issue["person"] not in accounts:
@@ -10781,27 +10791,22 @@ class ServiceRegistry:
         return self.get_schedule_plan(service_id, month)
 
     @staticmethod
-    def _draft_edit_tasks(tasks, previous, slots):
-        """Let an editor fix an existing required link one Sunday at a time."""
-        def outside_team(schedule, duty, anchors):
-            return {
-                day for day, assigned in schedule.items()
-                if any(not any(person in assigned.get(anchor, ()) for anchor in anchors)
-                       for person in assigned.get(duty, ()))
-            }
+    def _draft_edit_issues(tasks, previous, slots, skills, approved):
+        """Only defer existing duty errors on untouched Sundays while fixing another one."""
+        if previous.keys() != slots.keys():
+            return []
+        existing = []
 
-        result = []
-        for task in tasks:
-            if task.get("dependency_mode") == "required" and previous.keys() == slots.keys():
-                duty, anchors = task["name"], task["requires_any"]
-                remaining = outside_team(slots, duty, anchors)
-                if (remaining and remaining < outside_team(previous, duty, anchors)
-                        and all(slots[day] == previous[day] for day in remaining)):
-                    # Suppress only the team-membership error for unchanged dates.
-                    # All other checks and the stored rule stay in force.
-                    task = {**task, "dependency_mode": "preferred"}
-            result.append(task)
-        return result
+        def remember(issue):
+            if issue["kind"] in ("required", "qualification") and issue not in approved:
+                existing.append(issue)
+            return False
+
+        assignment_issues(tasks, previous, skills, complete=False, accept_exception=remember)
+        unchanged = [i for i in existing if previous[i["day"]] == slots[i["day"]]]
+        # Changed dates still undergo full validation, so at least one error
+        # must be fixed for this edit to succeed.
+        return unchanged if len(unchanged) < len(existing) else []
 
     def transfer_draft_replacements(
         self, actor_id: int, service_id: str, month: str, expected_revision: str,
@@ -11008,7 +11013,7 @@ class ServiceRegistry:
                     checked, checked_days = view["slots"], view["days"]
             self.task_assignment_warnings(
                 service_id, checked, days=checked_days, month=month, connection=connection,
-                tasks=self._draft_edit_tasks(plan_tasks, previous, checked),
+                tasks=plan_tasks, previous_draft=previous,
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "
