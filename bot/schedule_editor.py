@@ -186,6 +186,9 @@ def _draft_view(stored, people):
                if key != person["key"] and key in stored["slots"].get(day, {}).get(task, ())}
     if aliases:
         day_keys = {}
+        for item in plan["editor_owners"]:
+            slot = item["sunday"], item["task"], item["key"]
+            item["key"] = aliases.get(slot, item["key"])
         for (day, task, key), target in aliases.items():
             day_keys[day, key] = target
             day_keys[day, task_day_key(key, task)] = task_day_key(target, task)
