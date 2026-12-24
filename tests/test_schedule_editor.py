@@ -338,6 +338,80 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertNotEqual(rebound["slots"][ONE][OTHER], ["D"])
         self.assertEqual(rebound["days"][ONE], loaded["days"][ONE])
 
+    def test_duty_candidates_and_save_do_not_count_rebound_name_as_team_member(self):
+        self.slots[ONE] = {ROLE: ["A", "C"], OTHER: []}
+        self.slots[TWO] = {ROLE: ["B"], OTHER: ["B"]}
+        for mode in ("required", "preferred"):
+            with self.subTest(mode=mode):
+                self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode=mode)
+                self.r.bind_service_member(ADMIN, "sound", "A", 111, tasks=[ROLE, OTHER])
+                self.draft()
+                self.call("save", self.call())
+                self.r.bind_service_member(ADMIN, "sound", "A", 515, tasks=[ROLE, OTHER])
+                plan = self.stored()
+                summary = schedule_plan.plan_summary(self.r, plan, None)
+                free, quiet, rest = schedule_plan.candidates(plan, summary, ONE, OTHER)
+                self.assertEqual(free[0], "C")
+                self.assertEqual("A" in free + quiet + rest, mode == "preferred")
+                plan["slots"][ONE][OTHER] = ["A"]
+                if mode == "required":
+                    with self.assertRaisesRegex(ValueError, "не входит в смену"):
+                        self.r.set_schedule_slots(ADMIN, "sound", MONTH, plan["slots"], validate_new_people=True)
+                    self.assertEqual(self.stored()["slots"], self.slots)
+                else:
+                    updated = self.r.set_schedule_slots(ADMIN, "sound", MONTH, plan["slots"], validate_new_people=True)
+                    self.assertEqual({o["task"]: o["telegram_id"] for o in updated["editor_owners"]
+                                      if o["sunday"] == ONE and o["key"] == "A"}, {ROLE: 111, OTHER: 515})
+
+    def test_telegram_can_clear_missing_duties_one_sunday_at_a_time_after_rebind(self):
+        self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
+        self.slots = {day: {ROLE: ["A"], OTHER: ["A"]} for day in (ONE, TWO)}
+        self.draft()
+        self.call("save", self.call())
+        self.r.bind_service_member(ADMIN, "sound", "A", 515, tasks=[ROLE, OTHER])
+
+        def edit(day, duty, team=None):
+            slots = self.stored()["slots"]
+            slots[day][OTHER] = duty
+            if team is not None:
+                slots[day][ROLE] = team
+            return self.r.set_schedule_slots(ADMIN, "sound", MONTH, slots)
+
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            edit(ONE, ["A"])
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit(ONE, ["B"])
+        self.r.set_service_member_tasks(ADMIN, "sound", "C", [ROLE])
+        with self.assertRaisesRegex(ValueError, "нет допуска"):
+            edit(ONE, ["C"], ["C"])
+        self.assertEqual(self.stored()["slots"], self.slots)
+        partial = edit(ONE, [])
+        self.assertEqual(partial["slots"][TWO], self.slots[TWO])
+        self.assertEqual([o["telegram_id"] for o in partial["editor_owners"]], [111, 111, 111])
+        state = self.call()
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", state, acknowledged_warnings=state["warnings"])
+        with self.assertRaisesRegex(ValueError, "не входит в смену"):
+            edit(ONE, ["A"])
+        self.assertEqual(self.stored()["slots"], partial["slots"])
+        cleared = edit(TWO, [])
+        self.assertEqual(cleared["slots"], {day: {ROLE: ["A"], OTHER: []} for day in (ONE, TWO)})
+
+    def test_required_duty_accepts_team_account_after_namesake_changes_key(self):
+        self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
+        self.slots = {ONE: {ROLE: ["A"], OTHER: []}}
+        self.draft()
+        self.call("save", self.call())
+        self.r.add_service_task(ADMIN, "sound", "резерв")
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", "резерв", "A", 515, "")
+        plan = self.stored()
+        summary = schedule_plan.plan_summary(self.r, plan, None)
+        self.assertEqual(schedule_plan.candidates(plan, summary, ONE, OTHER), (["A · 111"], [], []))
+        plan["slots"][ONE][OTHER] = ["A · 111"]
+        updated = self.r.set_schedule_slots(ADMIN, "sound", MONTH, plan["slots"], validate_new_people=True)
+        self.assertEqual([o["telegram_id"] for o in updated["editor_owners"]], [111, 111])
+
     def test_draft_owners_follow_roster_removal_and_task_rename(self):
         self.call("save", self.call())
         self.r.remove_service_member(ADMIN, "sound", "D")

@@ -649,6 +649,287 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def prepare_editor_owners(self):
+        from bot import schedule_editor
+
+        self.registry.bind_service_member(1001, "sound", "A", 111, tasks=["звук"])
+        self.registry.bind_service_member(1001, "sound", "B", 112, tasks=["сборка"])
+        self.plan(
+            {"2026-11-15": {"звук": ["A"], "сборка": ["B"]}}, approved=False,
+            tasks=schedule_plan.plan_tasks(self.registry, "sound"),
+        )
+        args = self.registry, 1001, "sound", "2026-11"
+        version = schedule_editor.execute(*args, {"action": "load"})["version"]
+        schedule_editor.execute(*args, {"action": "save", "version": version})
+
+    async def open_editor_day_and_slot(self):
+        dates = await self.press("rdy:pedit:sound:202611")
+        day = await self.press(next(
+            b.callback_data for b in self.buttons(dates) if b.callback_data.startswith("rdy:pdate:")
+        ))
+        slot = await self.press(next(
+            b.callback_data for b in self.buttons(day)
+            if b.callback_data.startswith("rdy:ptask:") and "звук" in b.text
+        ))
+        return day, slot
+
+    def test_slot_rejects_rebound_candidate_after_render(self):
+        self.prepare_editor_owners()
+        self.registry.bind_service_member(1001, "sound", "C", 113, tasks=["звук"])
+
+        async def run():
+            _, slot = await self.open_editor_day_and_slot()
+            callback = next(b.callback_data for b in self.buttons(slot)
+                            if b.callback_data.startswith("rdy:padd:") and "C" in b.text)
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            result = await self.press(callback)
+            self.assertIn("Состав изменился", self.text(result))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"]["звук"], ["A"])
+
+        asyncio.run(run())
+
+    async def open_candidate_tasks(self, *, quick):
+        self.prepare_editor_owners()
+        self.registry.bind_service_member(1001, "sound", "C", 113, tasks=["звук"])
+        day, _ = await self.open_editor_day_and_slot()
+        add = next(b.callback_data for b in self.buttons(day) if b.callback_data.endswith(".add"))
+        if quick:
+            return await self.press(add)
+        remove = await self.press(add.replace("rdy:pquick:", "rdy:pbulkinit:").removesuffix(".add"))
+        return await self.press(next(b.callback_data for b in self.buttons(remove)
+                                     if b.callback_data.startswith("rdy:pbulkkeep:")))
+
+    async def enter_candidate_number(self):
+        handler = next(item.callback for item in self.router.message.handlers
+                       if item.callback.__name__ == "on_service_parameter")
+        message = self.message(1001, "1")
+        await handler(message)
+        return SimpleNamespace(message=message)
+
+    def test_quick_add_uses_account_from_the_displayed_candidate_list(self):
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=True)
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            candidates = await self.transfer_button(tasks, "звук")
+            self.assertIn("1. C", self.text(candidates))
+            await self.enter_candidate_number()
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual([o["telegram_id"] for o in after["editor_owners"] if o["key"] == "C"], [515])
+
+        asyncio.run(run())
+
+    def test_bulk_add_resets_stale_selection_and_accepts_fresh_number(self):
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=False)
+            candidates = await self.transfer_button(tasks, "звук")
+            self.assertIn("1. C", self.text(candidates))
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            refreshed = await self.enter_candidate_number()
+            self.assertIn("Список участников изменился", self.text(refreshed))
+            self.assertNotIn("Выбраны номера", self.text(refreshed))
+            selected = await self.enter_candidate_number()
+            added = await self.transfer_button(selected, "Добавить выбранных")
+            await self.transfer_button(added, "Сохранить")
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual([o["telegram_id"] for o in after["editor_owners"] if o["key"] == "C"], [515])
+
+        asyncio.run(run())
+
+    def test_quick_add_cannot_use_another_lists_accounts_after_waiting(self):
+        from contextlib import asynccontextmanager
+        from bot import readiness
+
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=True)
+            candidates = await self.transfer_button(tasks, "звук")
+            started, release = asyncio.Event(), asyncio.Event()
+
+            @asynccontextmanager
+            async def delay(service_id):
+                started.set()
+                await release.wait()
+                yield
+
+            with patch.object(readiness, "service_lock", delay):
+                old = asyncio.create_task(self.enter_candidate_number())
+                await asyncio.wait_for(started.wait(), timeout=2)
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            tasks = await self.transfer_button(candidates, "Выбрать другую задачу")
+            await self.transfer_button(tasks, "звук")
+            release.set()
+            self.assertIn("устарел", self.text(await old))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"]["звук"], ["A"])
+
+        asyncio.run(run())
+
+    def test_bulk_add_keeps_staged_account_when_issuing_another_list(self):
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=False)
+            await self.transfer_button(tasks, "звук")
+            selected = await self.enter_candidate_number()
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            added = await self.transfer_button(selected, "Добавить выбранных")
+            result = await self.transfer_button(added, "Сохранить")
+            self.assertIn("Состав изменился", self.text(result))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"]["звук"], ["A"])
+
+        asyncio.run(run())
+
+    def test_bulk_back_does_not_link_staged_assignment_to_rebound_account(self):
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=False)
+            await self.transfer_button(tasks, "звук")
+            selected = await self.enter_candidate_number()
+            added = await self.transfer_button(selected, "Добавить выбранных")
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            self.registry.set_service_member_short_name(1001, "sound", "C", "Новое")
+            tasks = await self.transfer_button(added, "Выбрать другую задачу")
+            remove = await self.transfer_button(tasks, "К участникам дня")
+            self.assertIn("2. C", self.text(remove))
+            self.assertNotIn("tg://user?id=515", self.text(remove))
+            self.assertNotIn("Новое", self.text(remove))
+            self.assertIn("tg://user?id=111", self.text(remove))
+            self.assertIn("tg://user?id=112", self.text(remove))
+
+        asyncio.run(run())
+
+    def test_bulk_rebound_name_requires_saving_removal_before_reassignment(self):
+        self.prepare_editor_owners()
+        self.registry.bind_service_member(1001, "sound", "A", 515, tasks=["звук"])
+
+        async def run():
+            day, _ = await self.open_editor_day_and_slot()
+            add = next(b.callback_data for b in self.buttons(day) if b.callback_data.endswith(".add"))
+            await self.press(add.replace("rdy:pquick:", "rdy:pbulkinit:").removesuffix(".add"))
+            selected = await self.enter_candidate_number()
+            tasks = await self.transfer_button(selected, "Удалить выбранных")
+            await self.transfer_button(tasks, "звук")
+            selected = await self.enter_candidate_number()
+            blocked = await self.transfer_button(selected, "Добавить выбранных")
+            self.assertIn("Сначала сохраните удаление", self.text(blocked))
+
+            picker = await self.press(next(
+                b.callback_data for b in self.buttons(blocked) if b.callback_data.startswith("rdy:pnew:")
+            ))
+            request = picker.message.answer.await_args.kwargs["reply_markup"].keyboard[0][0].request_users
+            message = self.message(text=None)
+            message.users_shared = SimpleNamespace(
+                request_id=request.request_id,
+                users=[SimpleNamespace(user_id=515, first_name="A", last_name="", username="")],
+            )
+            handler = next(item.callback for item in self.router.message.handlers
+                           if item.callback.__name__ == "on_users_shared")
+            await handler(message)
+            blocked = SimpleNamespace(message=message)
+            self.assertIn("Сначала сохраните удаление", self.text(blocked))
+            before = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual([o["telegram_id"] for o in before["editor_owners"] if o["key"] == "A"], [111])
+
+            await self.transfer_button(blocked, "Сохранить")
+            _, slot = await self.open_editor_day_and_slot()
+            await self.press(next(
+                b.callback_data for b in self.buttons(slot) if b.callback_data.startswith("rdy:padd:")
+            ))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual([o["telegram_id"] for o in after["editor_owners"] if o["key"] == "A"], [515])
+
+        asyncio.run(run())
+
+    def test_quick_add_rejects_rebound_candidate_after_render(self):
+        async def run():
+            tasks = await self.open_candidate_tasks(quick=True)
+            add = await self.transfer_button(tasks, "звук")
+            self.assertIn("1. C", self.text(add))
+            self.registry.bind_service_member(1001, "sound", "C", 515, tasks=["звук"])
+            result = await self.enter_candidate_number()
+            self.assertIn("Состав изменился", self.text(result))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"]["звук"], ["A"])
+
+        asyncio.run(run())
+
+    def test_rebound_name_does_not_inherit_web_draft_links_or_short_name(self):
+        self.prepare_editor_owners()
+        self.registry.bind_service_member(1001, "sound", "A", 515, tasks=["звук"])
+        self.registry.set_service_member_short_name(1001, "sound", "A", "Новое")
+        self.registry.set_service_member_day(1001, "sound", "A", -1)
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        overview = month_overview(self.registry, 1001, "sound", self.now.date())
+        self.assertNotIn("LINK:515:", overview)
+        self.assertIn("• A", overview)
+        summary = schedule_plan.plan_summary(self.registry, plan, None)
+        text = schedule_plan.plan_text("Звук", plan, summary, self.now.tzinfo)
+        self.assertIn("1 — A (без Telegram)", text)
+        self.assertIn("0 — Новое", text)
+        with patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.plan_png(self.registry, plan)
+        self.assertNotIn("Новое", str(render.call_args.args[2]))
+
+        async def run():
+            day, slot = await self.open_editor_day_and_slot()
+            self.assertIn("❌ A", [b.text for b in self.buttons(slot)])
+            self.assertFalse(any(b.callback_data.startswith("rdy:pday:") for b in self.buttons(slot)))
+            remove = await self.press(next(
+                b.callback_data for b in self.buttons(day) if b.callback_data.endswith(".remove")
+            ))
+            for screen in (day, slot, remove):
+                self.assertNotIn("tg://user?id=515", self.text(screen))
+                self.assertNotIn("Новое", self.text(screen))
+                self.assertNotIn("former:", self.text(screen))
+                self.assertIn("A", self.text(screen))
+            self.assertIn("tg://user?id=112", self.text(remove))
+            self.assertIn("1. A", self.text(remove))
+            handle_text = next(
+                item.callback for item in self.router.message.handlers
+                if item.callback.__name__ == "on_service_parameter"
+            )
+            await handle_text(self.message(text="1"))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"], {"звук": [], "сборка": ["B"]})
+            self.assertEqual([o["telegram_id"] for o in after["editor_owners"]], [112])
+
+        asyncio.run(run())
+
+    def test_web_draft_day_picker_rechecks_owner_after_opening_slot(self):
+        self.prepare_editor_owners()
+        self.registry.set_service_member_day(1001, "sound", "A", -1)
+
+        async def run():
+            _, slot = await self.open_editor_day_and_slot()
+            self.assertIn("tg://user?id=111", self.text(slot))
+            callback = next(
+                b.callback_data for b in self.buttons(slot) if b.callback_data.startswith("rdy:pday:")
+            )
+            self.registry.bind_service_member(1001, "sound", "A", 515, tasks=["звук"])
+            picker = await self.press(callback)
+            self.assertIn("A: в какой день", self.text(picker))
+            self.assertNotIn("tg://user?id=515", self.text(picker))
+            self.assertNotIn("former:", self.text(picker))
+
+        asyncio.run(run())
+
+    def test_web_draft_slot_preserves_owner_after_namesake_joins_and_removes_by_stored_key(self):
+        self.prepare_editor_owners()
+        with self.registry._connection() as db:
+            self.registry._write_contact(db, 1001, "sound", "сборка", "A", 515, "")
+
+        async def run():
+            day, slot = await self.open_editor_day_and_slot()
+            for screen in (day, slot):
+                self.assertIn("tg://user?id=111", self.text(screen))
+                self.assertNotIn("tg://user?id=515", self.text(screen))
+            self.assertFalse(any(b.callback_data.startswith("rdy:padd:") for b in self.buttons(slot)))
+            await self.press(next(
+                b.callback_data for b in self.buttons(slot) if b.callback_data.startswith("rdy:prem:")
+            ))
+            after = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(after["slots"]["2026-11-15"], {"звук": [], "сборка": ["B"]})
+
+        asyncio.run(run())
+
     def test_editing_approved_plan_saves_working_copy_immediately(self):
         from bot.excel_parser import RosterMember
 
