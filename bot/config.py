@@ -62,6 +62,7 @@ class Credentials:
     max_update_mode: str = "webhook"
     max_ca_file: str | None = None
     report_url: str | None = None
+    report_port: str | None = None
 
 
 def _report_url(value: str | None) -> str | None:
@@ -132,6 +133,7 @@ def load_credentials() -> Credentials:
     return Credentials(
         bot_token=token,
         report_url=_report_url(get("REMINDER_REPORT_URL")),
+        report_port=get("REMINDER_REPORT_PORT"),
         max_bot_token=get("MAX_BOT_TOKEN"),
         max_webhook_secret=get("MAX_WEBHOOK_SECRET"),
         max_ca_file=get("MAX_CA_FILE"),
