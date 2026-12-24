@@ -10563,15 +10563,20 @@ class ServiceRegistry:
         return row, failed is not None
 
     @staticmethod
-    def _editor_owners_json(slots, people, previous=()):
+    def _editor_owners_json(slots, people, previous=(), *, unlinked=()):
         """Only newly assigned slots can take the current owner of a roster key."""
+        from .schedule_plan import _unlinked_one_off
+
         roster = {p["key"]: p for p in people if p["in_roster"] and p["telegram_id"]}
         saved = {(item["sunday"], item["task"], item["key"]): item for item in previous}
+        # A missing person's temporary key encodes their original identity.
+        # Never match by the plain name, which may now belong to someone else.
+        former = {_unlinked_one_off(item): item for item in unlinked if item["telegram_id"]}
         owners = []
         for day, tasks in slots.items():
             for task, keys in tasks.items():
                 for key in keys:
-                    owner = saved.get((day, task, key)) or roster.get(key)
+                    owner = saved.get((day, task, key)) or roster.get(key) or former.get(key)
                     if owner:
                         owners.append({"sunday": day, "task": task, "key": key, "name": owner["name"],
                                        "telegram_id": owner["telegram_id"]})
@@ -10580,7 +10585,13 @@ class ServiceRegistry:
     @staticmethod
     def save_editor_draft(connection, plan, people, *, edited):
         """Pin the selected accounts with the same transaction as the editor's slot changes."""
-        owners = ServiceRegistry._editor_owners_json(plan["slots"], people)
+        from .schedule_plan import _approved_identities
+
+        unlinked = plan.get("editor_owners")
+        if unlinked is None:
+            # A copied approval or a legacy draft may already contain missing people.
+            unlinked = _approved_identities(plan, people)
+        owners = ServiceRegistry._editor_owners_json(plan["slots"], people, unlinked=unlinked)
         connection.execute(
             "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, editor_owners_json=?, "
             "edited=CASE WHEN ? THEN 1 ELSE edited END, updated_at=CASE WHEN ? THEN ? ELSE updated_at END "

@@ -212,6 +212,47 @@ class ScheduleEditorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "нет в составе"):
             self.call("approve", draft, acknowledged_warnings=draft["warnings"])
         self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+        self.r.bind_service_member(ADMIN, "sound", "D", 114, tasks=[OTHER])
+        restored = self.call()
+        self.assertEqual(restored["slots"][ONE][ROLE], ["D"])
+        self.assertEqual(restored["errors"], [])
+
+    def test_saving_invalid_draft_keeps_missing_owners_until_each_account_returns(self):
+        self.draft(days={ONE: {"D": -1}, TWO: {task_day_key("D", OTHER): -2}})
+        self.call("save", self.call())
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[OTHER])
+        invalid = self.call("save", self.call(), operations=[self.replace("C")])
+        self.assertEqual(len(invalid["errors"]), 2)
+        self.assertEqual(invalid["slots"][ONE][ROLE], ["C"])
+        former, = invalid["slots"][TWO][OTHER]
+        replace = {"op": "replace", "day": TWO, "task": OTHER, "person": former, "new_person": "D"}
+        self.call("save", invalid, operations=[replace])
+
+        self.r.bind_service_member(ADMIN, "sound", "D", 516, tasks=[OTHER])
+        invalid = self.call("save", self.call())
+        self.assertEqual(len(invalid["errors"]), 2)
+        self.assertNotEqual(invalid["slots"][ONE][OTHER], invalid["slots"][TWO][OTHER])
+        self.assertEqual({o["sunday"]: o["telegram_id"] for o in self.stored()["editor_owners"]
+                          if o["task"] == OTHER}, {ONE: 114, TWO: 515})
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.call("approve", invalid, acknowledged_warnings=invalid["warnings"])
+
+        self.r.bind_service_member(ADMIN, "sound", "D", 114, tasks=[OTHER])
+        partial = self.call()
+        self.assertEqual(partial["slots"][ONE][OTHER], ["D"])
+        self.assertEqual(partial["slots"][TWO][OTHER], invalid["slots"][TWO][OTHER])
+        self.assertEqual(len(partial["errors"]), 1)
+        with self.r._connection() as db:
+            self.r._write_contact(db, ADMIN, "sound", ROLE, "D", 515, "")
+        restored = self.call()
+        self.assertEqual(restored["errors"], [])
+        self.assertEqual(restored["slots"][ONE][OTHER], ["D · 114"])
+        self.assertEqual(restored["slots"][TWO][OTHER], ["D · 515"])
+        self.assertEqual(restored["days"][ONE][OTHER], "02.01")
+        self.assertEqual(restored["days"][TWO][OTHER], "10.01")
+        self.call("approve", restored, acknowledged_warnings=restored["warnings"])
+        self.assertEqual(self.stored()["approved_days"], {ONE: {"D · 114": -1}})
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 515)
 
     def test_saved_draft_blocks_rebound_account_until_explicit_replacement(self):
         for day in self.slots:
