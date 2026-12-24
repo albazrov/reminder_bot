@@ -244,6 +244,67 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 515)
         self.assertNotIn("editor_owners", self.stored())
 
+    def test_telegram_reassignment_updates_only_the_selected_draft_owner(self):
+        self.draft(days={ONE: {"D": -1}, TWO: {task_day_key("D", OTHER): -2}})
+        self.call("save", self.call())
+
+        def assign(day, keys):
+            slots = self.stored()["slots"]
+            slots[day][OTHER] = keys
+            return self.r.set_schedule_slots(ADMIN, "sound", MONTH, slots, validate_new_people=True)
+
+        removed = assign(ONE, [])
+        self.assertEqual([o["sunday"] for o in removed["editor_owners"] if o["key"] == "D"], [TWO])
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[OTHER])
+        mixed = assign(ONE, ["D"])
+        self.assertEqual({o["sunday"]: o["telegram_id"] for o in mixed["editor_owners"] if o["key"] == "D"},
+                         {ONE: 515, TWO: 114})
+        loaded = self.call()
+        self.assertEqual(loaded["slots"][ONE][OTHER], ["D"])
+        self.assertNotEqual(loaded["slots"][TWO][OTHER], ["D"])
+        self.assertEqual(loaded["days"][ONE][OTHER], "03.01")
+        self.assertEqual(loaded["days"][TWO][OTHER], "08.01")
+        self.assertEqual(len(loaded["errors"]), 1)
+        with self.assertRaisesRegex(ValueError, "нет в составе"):
+            self.r.approve_schedule_without_publication(
+                ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(mixed),
+                expected_editor_version=loaded["version"], editor_warnings=loaded["warnings"],
+            )
+        assign(TWO, [])
+        reassigned = assign(TWO, ["D"])
+        loaded = self.call()
+        self.assertEqual(loaded["errors"], [])
+        approved = self.r.approve_schedule_without_publication(
+            ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(reassigned),
+            expected_editor_version=loaded["version"], editor_warnings=loaded["warnings"],
+        )
+        self.assertEqual(approved["approved"], self.slots)
+        self.assertEqual(approved["approved_days"], {})
+
+    def test_telegram_new_assignment_does_not_replace_owner_of_another_duty(self):
+        self.slots[ONE] = {ROLE: ["D"], OTHER: ["A"]}
+        self.draft(days={ONE: {"D": -1}})
+        self.call("save", self.call())
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE, OTHER])
+        self.slots[ONE][OTHER] = ["D"]
+        self.r.set_schedule_slots(ADMIN, "sound", MONTH, self.slots, validate_new_people=True)
+        loaded = self.call()
+        self.assertEqual(loaded["slots"][ONE][OTHER], ["D"])
+        self.assertNotEqual(loaded["slots"][ONE][ROLE], ["D"])
+        self.assertEqual(loaded["days"][ONE], {ROLE: "02.01", OTHER: "03.01"})
+        self.r.bind_service_member(ADMIN, "sound", "D", 516, tasks=[ROLE, OTHER])
+        rebound = self.call()
+        self.assertNotEqual(rebound["slots"][ONE][OTHER], ["D"])
+        self.assertEqual(rebound["days"][ONE], loaded["days"][ONE])
+
+    def test_draft_owners_follow_roster_removal_and_task_rename(self):
+        self.call("save", self.call())
+        self.r.remove_service_member(ADMIN, "sound", "D")
+        self.assertFalse(any(o["key"] == "D" for o in self.stored()["editor_owners"]))
+        renamed = self.r.rename_plan_task("sound", MONTH, ROLE, "Монтаж")
+        self.assertEqual({(o["task"], o["key"], o["telegram_id"]) for o in renamed["editor_owners"]},
+                         {("Монтаж", "A", 111), ("Монтаж", "B", 112)})
+
     def test_legacy_draft_rechecks_retained_approved_one_off(self):
         saved = self.call("save", self.call(), operations=[self.replace("D")])
         self.call("approve", saved, acknowledged_warnings=saved["warnings"])
@@ -253,6 +314,14 @@ class ScheduleEditorTest(unittest.TestCase):
         self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE, OTHER])
         loaded = self.call()
         self.assertNotEqual(loaded["slots"][ONE][ROLE], ["D"])
+        previous = loaded["slots"][TWO][OTHER]
+        self.assertNotEqual(previous, ["D"])
+        slots = self.stored()["slots"]
+        slots[TWO][ROLE] = ["C"]
+        self.r.set_schedule_slots(ADMIN, "sound", MONTH, slots, validate_new_people=True)
+        loaded = self.call()
+        self.assertNotEqual(loaded["slots"][ONE][ROLE], ["D"])
+        self.assertEqual(loaded["slots"][TWO][OTHER], previous)
         with self.assertRaisesRegex(ValueError, "нет в составе"):
             self.call("approve", loaded, acknowledged_warnings=loaded["warnings"])
 

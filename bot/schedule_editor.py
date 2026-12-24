@@ -146,11 +146,25 @@ def _draft_view(stored, people):
         return plan
     owners = stored.get("editor_owners")
     # Drafts saved before owner snapshots can still recover retained exceptions.
-    source = stored if owners is None else {"approved_one_off": owners}
-    aliases = _approved_aliases(source, people)
-    if aliases:
+    if owners is None:
         working = {"slots": plan["slots"], "days": plan["days"]}
-        plan.update(schedule_plan.rekey_assignments(working, aliases))
+        plan.update(schedule_plan.rekey_assignments(working, _approved_aliases(stored, people)))
+        return plan
+    # A Telegram edit may explicitly assign a reused name to a different
+    # account on one date or duty while the other slots retain the old owner.
+    resolved = schedule_plan.approved_assignment_people({"approved_one_off": owners}, people)
+    aliases = {(day, task, key): person["key"] for (day, task, key), person in resolved.items()
+               if key != person["key"] and key in stored["slots"].get(day, {}).get(task, ())}
+    if aliases:
+        day_keys = {}
+        for (day, task, key), target in aliases.items():
+            day_keys[day, key] = target
+            day_keys[day, task_day_key(key, task)] = task_day_key(target, task)
+        for day, tasks in plan["slots"].items():
+            for task, keys in tasks.items():
+                tasks[task] = [aliases.get((day, task, key), key) for key in keys]
+        for day, offsets in plan["days"].items():
+            plan["days"][day] = {day_keys.get((day, key), key): value for key, value in offsets.items()}
     return plan
 
 

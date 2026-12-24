@@ -8504,7 +8504,7 @@ class ServiceRegistry:
             ))
 
         for row in connection.execute(
-            "SELECT month, slots_json, days_json FROM schedule_plans "
+            "SELECT month, slots_json, days_json, editor_owners_json FROM schedule_plans "
             "WHERE service_id = ?",
             (service_id,),
         ).fetchall():
@@ -8543,13 +8543,16 @@ class ServiceRegistry:
                 if kept_days:
                     days[day] = kept_days
             if changed:
+                owners = row["editor_owners_json"]
+                if owners is not None:
+                    owners = ServiceRegistry._editor_owners_json(slots, (), json.loads(owners))
                 connection.execute(
                     "UPDATE schedule_plans SET slots_json = ?, "
-                    "days_json = ?, edited = 1, updated_at = ? "
+                    "days_json = ?, editor_owners_json = ?, edited = 1, updated_at = ? "
                     "WHERE service_id = ? AND month = ?",
                     (
                         json.dumps(slots, ensure_ascii=False),
-                        json.dumps(days, ensure_ascii=False), _utc_now(),
+                        json.dumps(days, ensure_ascii=False), owners, _utc_now(),
                         service_id, row["month"],
                     ),
                 )
@@ -10560,21 +10563,30 @@ class ServiceRegistry:
         return row, failed is not None
 
     @staticmethod
+    def _editor_owners_json(slots, people, previous=()):
+        """Only newly assigned slots can take the current owner of a roster key."""
+        roster = {p["key"]: p for p in people if p["in_roster"] and p["telegram_id"]}
+        saved = {(item["sunday"], item["task"], item["key"]): item for item in previous}
+        owners = []
+        for day, tasks in slots.items():
+            for task, keys in tasks.items():
+                for key in keys:
+                    owner = saved.get((day, task, key)) or roster.get(key)
+                    if owner:
+                        owners.append({"sunday": day, "task": task, "key": key, "name": owner["name"],
+                                       "telegram_id": owner["telegram_id"]})
+        return json.dumps(owners, ensure_ascii=False)
+
+    @staticmethod
     def save_editor_draft(connection, plan, people, *, edited):
         """Pin the selected accounts with the same transaction as the editor's slot changes."""
-        roster = {p["key"]: p for p in people if p["in_roster"] and p["telegram_id"]}
-        owners = [
-            {"sunday": day, "task": task, "key": key, "name": roster[key]["name"],
-             "telegram_id": roster[key]["telegram_id"]}
-            for day, tasks in plan["slots"].items() for task, keys in tasks.items()
-            for key in keys if key in roster
-        ]
+        owners = ServiceRegistry._editor_owners_json(plan["slots"], people)
         connection.execute(
             "UPDATE schedule_plans SET slots_json=?, days_json=?, editor_draft=1, editor_owners_json=?, "
             "edited=CASE WHEN ? THEN 1 ELSE edited END, updated_at=CASE WHEN ? THEN ? ELSE updated_at END "
             "WHERE service_id=? AND month=?",
             (json.dumps(plan["slots"], ensure_ascii=False), json.dumps(plan["days"], ensure_ascii=False),
-             json.dumps(owners, ensure_ascii=False), edited, edited, _utc_now(), plan["service_id"], plan["month"]),
+             owners, edited, edited, _utc_now(), plan["service_id"], plan["month"]),
         )
 
     def save_schedule_draft(
@@ -10667,7 +10679,7 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT tasks_json, slots_json, days_json FROM schedule_plans "
+                "SELECT tasks_json, slots_json, days_json, editor_owners_json FROM schedule_plans "
                 "WHERE service_id = ? AND month = ?",
                 (service_id, month),
             ).fetchone()
@@ -10684,13 +10696,18 @@ class ServiceRegistry:
                 for key, offset in entries.items():
                     person, task = split_day_key(key)
                     days[day][task_day_key(person, new) if task == old else key] = offset
+            owners = row["editor_owners_json"]
+            if owners is not None:
+                owners = json.dumps([
+                    {**item, "task": new} if item["task"] == old else item for item in json.loads(owners)
+                ], ensure_ascii=False)
             connection.execute(
                 "UPDATE schedule_plans SET tasks_json = ?, slots_json = ?, days_json = ?, "
-                "updated_at = ? WHERE service_id = ? AND month = ?",
+                "editor_owners_json = ?, updated_at = ? WHERE service_id = ? AND month = ?",
                 (
                     json.dumps(tasks, ensure_ascii=False),
                     renamed(json.loads(row["slots_json"])),
-                    json.dumps(days, ensure_ascii=False), _utc_now(),
+                    json.dumps(days, ensure_ascii=False), owners, _utc_now(),
                     service_id, month,
                 ),
             )
@@ -10852,7 +10869,7 @@ class ServiceRegistry:
                 connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
-                "SELECT days_json, slots_json FROM schedule_plans "
+                "SELECT days_json, slots_json, editor_draft, editor_owners_json FROM schedule_plans "
                 "WHERE service_id = ? AND month = ?",
                 (service_id, month),
             ).fetchone()
@@ -10882,12 +10899,11 @@ class ServiceRegistry:
                     actor_id, service_id, name, telegram_id, member["username"],
                     tasks=member_tasks, from_readiness=True, connection=connection,
                 )
+            if validate_new_people or new_members or row["editor_draft"]:
+                roster = self.readiness_people(service_id, connection=connection)
             if validate_new_people or new_members:
                 eligible = {
-                    person["key"]: set(person["tasks"])
-                    for person in self.readiness_people(
-                        service_id, connection=connection
-                    )
+                    person["key"]: set(person["tasks"]) for person in roster
                 }
                 for day, tasks in slots.items():
                     for task, people in tasks.items():
@@ -10924,16 +10940,51 @@ class ServiceRegistry:
                         or type(offset) is not int or not -6 <= offset <= 6):
                     raise ValueError("Проверьте день назначения перед переносом замены.")
                 days.setdefault(day, {})[task_day_key(key, task)] = offset
+            owners = row["editor_owners_json"]
+            if row["editor_draft"]:
+                if owners is None:
+                    from .schedule_plan import _approved_identities
+
+                    plan = self.get_schedule_plan(service_id, month, connection=connection)
+                    # The legacy draft view applied each known approved
+                    # account to every retained occurrence of its key.
+                    by_key = {item["key"]: item for item in _approved_identities(plan, roster)}
+                    retained = [
+                        {**by_key[key], "sunday": day, "task": task}
+                        for day, tasks in old_slots.items() for task, keys in tasks.items()
+                        for key in keys if key in by_key
+                    ]
+                else:
+                    retained = [
+                        item for item in json.loads(owners)
+                        if item["key"] in old_slots.get(item["sunday"], {}).get(item["task"], ())
+                    ]
+                # If a reused key gains another duty, keep a personal date
+                # override only on the original account's retained duties.
+                current = {p["key"]: p["telegram_id"] for p in roster if p["in_roster"]}
+                for item in retained:
+                    day, key = item["sunday"], item["key"]
+                    if key not in days.get(day, {}) or item["telegram_id"] == current.get(key):
+                        continue
+                    assigned = {task for task, keys in slots[day].items() if key in keys}
+                    original = {task for task, keys in old_slots[day].items() if key in keys}
+                    if assigned - original:
+                        offset = days[day].pop(key)
+                        for task in assigned & original:
+                            days[day].setdefault(task_day_key(key, task), offset)
+                        if not days[day]:
+                            del days[day]
+                owners = self._editor_owners_json(slots, roster, retained)
             self.task_assignment_warnings(
                 service_id, slots, days=days, month=month, connection=connection,
                 tasks=self._draft_edit_tasks(plan_tasks, old_slots, slots),
             )
             connection.execute(
                 "UPDATE schedule_plans SET slots_json = ?, days_json = ?, "
-                "edited = 1, updated_at = ? WHERE service_id = ? AND month = ?",
+                "editor_owners_json = ?, edited = 1, updated_at = ? WHERE service_id = ? AND month = ?",
                 (
                     json.dumps(slots, ensure_ascii=False),
-                    json.dumps(days, ensure_ascii=False), _utc_now(),
+                    json.dumps(days, ensure_ascii=False), owners, _utc_now(),
                     service_id, month,
                 ),
             )
