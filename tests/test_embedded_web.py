@@ -64,7 +64,7 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
                 await client.get(self.url)
         self.bot.send_message.assert_not_called()
 
-    async def test_unsigned_requests_do_not_wait_for_busy_database_slots(self):
+    async def test_busy_editor_leaves_capacity_for_journal_and_authentication(self):
         started = asyncio.Event()
         release = asyncio.Event()
         calls = 0
@@ -72,7 +72,7 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
         async def busy(raw, args):
             nonlocal calls
             calls += 1
-            if calls == 3:
+            if calls == 2:
                 started.set()
             await release.wait()
             return report_server.web.json_response({})
@@ -89,9 +89,14 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
                 try:
                     await asyncio.wait_for(started.wait(), 3)
                     self.assertEqual(await asyncio.wait_for(post(dict(data, init_data="")), 2), 403)
+                    async with client.post(self.url + "api", headers={"X-Telegram-Init-Data": signed()},
+                                           timeout=3) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(calls, 2)
                 finally:
                     release.set()
-                    await asyncio.gather(*pending)
+                    results = await asyncio.gather(*pending)
+                self.assertEqual(results, [200, 200, 200])
 
     async def test_port_conflict_or_invalid_config_does_not_block_polling(self):
         with socket.socket() as sock:

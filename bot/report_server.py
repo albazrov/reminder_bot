@@ -269,6 +269,8 @@ async def security(request, handler):
 def create_app(path, token, admin_id, tz, *, editor_handler=None):
     app = web.Application(middlewares=[security], client_max_size=editor_bridge.LIMIT)
     slots = asyncio.Semaphore(3)
+    # Acquire this first so queued editor calls cannot occupy the last journal slot.
+    editor_slots = asyncio.Semaphore(2)
 
     assets = Path(__file__).with_name("report_assets")
 
@@ -303,7 +305,7 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None):
             return await editor_bridge.forward(request, path, token, tz, slots)
 
         async def run(raw, args):
-            async with slots:
+            async with editor_slots, slots:
                 return await editor_handler(raw, args)
 
         return await editor_bridge.checked_request(request, token, tz, run)
