@@ -178,6 +178,9 @@ Deployed environments:
   («ЗВУК › 📅 График › Замены»); «back» is named and behaves the same
   everywhere; same-meaning buttons have the same label; ≤ 6 buttons per screen
   without paging, 2–3 per row; dangerous actions in a separate bottom row.
+- In the approved #191 date editor, keep the transfer row above the tasks
+  and keep all task and navigation buttons together without pagination,
+  even when more than six buttons are visible. See `UI_SKETCHES.md`.
 - The user approved two more exceptions on 19.12.2026 after checking TEST2.
   Keep the action rows on «📅 График» and «📥 Загрузить» together as shown
   in `UI_SKETCHES.md`, even when more than six buttons are visible. Long

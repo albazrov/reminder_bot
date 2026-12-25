@@ -177,8 +177,8 @@ const date = day => day.slice(8) + "." + day.slice(5, 7);
 const assignments = (slots, day, task) => slots?.[day]?.[task] ?? [];
 const nameOf = key => people.get(key)?.name || "Участник вне состава";
 const names = keys => keys.map(nameOf).join(", ") || "Нет назначений";
-function actual(day, task) {
-  const period = plan.days?.[day]?.[task];
+function actual(day, task, snapshot = plan) {
+  const period = snapshot.days?.[day]?.[task];
   return !period || period === date(day) ? "вс " + date(day) : period;
 }
 const common = () => (plan.template || "").replace(/\{(service_name|month)\}/g,
@@ -355,36 +355,92 @@ function clearSelection() {
   dock.hidden = plan.status === "empty";
 }
 
-function swap(day, task, person) {
+function personPeriod(snapshot, day, task, key) {
+  const period = snapshot.person_periods?.[day]?.[task]?.[key];
+  return period === date(day) ? "вс " + period : period || actual(day, task, snapshot);
+}
+
+function swap(day, task, person, selected) {
   const other = el("select");
   const pairs = [];
+  const current = assignments(plan.slots, day, task);
+  const roles = plan.tasks.filter(role => role.enabled !== false && (selected || role.name === task));
   for (const other_day of plan.dates) {
-    if (day === other_day) continue;
-    const assigned = assignments(plan.slots, other_day, task);
-    if (assigned.includes(person)) continue;
-    for (const other_person of assigned) {
-      if (assignments(plan.slots, day, task).includes(other_person)) continue;
-      other.append(new Option(actual(other_day, task) + " · " + nameOf(other_person), String(pairs.length)));
-      pairs.push({op: "swap", day, task, person, other_day, other_person});
+    for (const {name: other_task} of roles) {
+      const assigned = assignments(plan.slots, other_day, other_task);
+      if (assigned.includes(person)) continue;
+      for (const other_person of assigned) {
+        if (selected && other_person !== selected) continue;
+        if (current.includes(other_person) || !people.get(other_person)?.in_roster) continue;
+        const label = personPeriod(plan, other_day, other_task, other_person) + " · " +
+          other_task + " · " + nameOf(other_person);
+        other.append(new Option(label, String(pairs.length)));
+        const pair = {day, task, person, other_day, other_person};
+        pairs.push(other_task === task ? {...pair, op: "swap"} :
+          {...pair, op: "swap_tasks", other_task, confirm_cross_task: true});
+      }
     }
   }
   const title = "Обмен · " + task;
-  if (!pairs.length) {
-    dialog(title, el("p", "Нет пары для обмена по этой задаче."), button("Назад", closeModal));
+  if (!pairs.length || !people.get(person)?.in_roster || !roles.some(role => role.name === task)) {
+    const reason = selected ? "Нет подходящего назначения для обмена с выбранным участником. Можно выбрать «Заменить»."
+      : "Нет пары для обмена по этой задаче.";
+    dialog(title, el("p", reason), button("Назад", closeModal));
     return;
   }
-  const field = el("label", "С кем поменять " + nameOf(person) + " за " + actual(day, task) + "?");
+  const field = el("label", selected ? "Выберите назначение для обмена" :
+    "С кем поменять " + nameOf(person) + " за " + personPeriod(plan, day, task, person) + "?");
   field.append(other);
+  field.hidden = pairs.length === 1;
   const review = el("div");
+  let prepared;
+  const confirm = button("Подтвердить обмен", () => {
+    if (prepared && prepared.pair === pairs[other.value]) install(prepared.result, prepared.pending);
+  }, "primary");
   function show() {
-    const {other_day, other_person} = pairs[other.value];
-    review.replaceChildren(el("p", actual(day, task) + " · " + nameOf(person) + " → " + nameOf(other_person)),
-      el("p", actual(other_day, task) + " · " + nameOf(other_person) + " → " + nameOf(person)));
+    modal.querySelector("[role=alert]")?.remove();
+    prepared = null;
+    confirm.disabled = true;
+    const pair = pairs[other.value];
+    const {other_day, other_task = task, other_person} = pair;
+    const pending = [...operations, pair];
+    review.replaceChildren(el("p", "Проверяем назначения…", "sub"));
+    run({action: "preview", version: plan.version, operations: pending}, result => {
+      if (!modal.open || !review.isConnected || pair !== pairs[other.value]) return;
+      const before = nameOf(person) + " («" + task + "», " + personPeriod(plan, day, task, person) + ") ↔ " +
+        nameOf(other_person) + " («" + other_task + "», " + personPeriod(plan, other_day, other_task, other_person) + ")";
+      review.replaceChildren(el("p", task !== other_task
+        ? "⚠️ Обмен между задачами. " + before + ". Подтвердите перестановку." : before,
+        task !== other_task ? "warn" : "sub"),
+        el("strong", "После обмена"),
+        el("p", personPeriod(result, day, task, other_person) + " · " + task + " — " + nameOf(other_person)),
+        el("p", personPeriod(result, other_day, other_task, person) + " · " + other_task + " — " + nameOf(person)));
+      for (const warning of result.warnings) {
+        if (!plan.warnings.includes(warning)) review.append(el("p", warning, "warn"));
+      }
+      prepared = {result, pending, pair};
+      confirm.disabled = false;
+    }).finally(() => {
+      if (!prepared && review.isConnected) review.replaceChildren(button("Повторить проверку", show));
+    });
   }
   other.addEventListener("change", show);
-  show();
   dialog(title, field, review, el("p", "Остальные задачи сохранятся.", "sub"),
-    actions(button("Назад", closeModal), button("Обменять", () => change(pairs[other.value]), "primary")));
+    actions(button("Назад", closeModal), confirm));
+  show();
+}
+
+function candidateDetails(user, day, task) {
+  const answer = user.answers_by_task?.[day]?.[task] || "Нет ответа";
+  const source = answer !== "Без опроса" ? answer :
+    ({auto: "авто", excel: "Яндекс Диск"}[plan.source] || answer);
+  const info = user.in_roster === false ? "Вне состава" :
+    user.tasks.includes(task) ? source : "Нет в задаче · " + source;
+  const months = ["янв.", "февр.", "мар.", "апр.", "мае", "июне", "июле", "авг.", "сент.", "окт.", "нояб.", "дек."];
+  const count = user.load;
+  const times = count % 10 >= 2 && count % 10 <= 4 && !(count % 100 >= 12 && count % 100 <= 14)
+    ? "раза" : "раз";
+  return "(" + info + ") · в " + months[Number(plan.month.slice(5)) - 1] + " — " + count + " " + times;
 }
 
 function edit(target, day, role, person) {
@@ -425,9 +481,13 @@ function edit(target, day, role, person) {
     choices.replaceChildren();
     confirm.disabled = true;
     const term = search.value.toLocaleLowerCase("ru").trim();
+    const groups = [
+      el("fieldset"), el("fieldset"), el("fieldset"),
+    ];
+    const titles = ["Назначена задача «" + task + "»", "Остальные участники служения", "Вне состава"];
+    groups.forEach((group, i) => group.append(el("legend", titles[i])));
     for (const user of plan.people) {
       if (assigned.includes(user.key) || !user.name.toLocaleLowerCase("ru").includes(term)) continue;
-      const allowed = user.tasks.includes(task);
       const label = el("label");
       const option = el("input");
       option.type = "radio";
@@ -435,11 +495,14 @@ function edit(target, day, role, person) {
       option.value = user.key;
       option.disabled = user.in_roster === false;
       const text = el("span", user.name);
-      text.append(el("small", [option.disabled ? "Вне состава" : allowed ? "Есть допуск" : "Нет допуска",
-        user.answers_by_task?.[day]?.[task] || "Нет ответа", "За месяц — " + user.load].join(" · ")));
+      text.append(el("small", candidateDetails(user, day, task)));
       label.append(option, text);
-      choices.append(label);
+      groups[option.disabled ? 2 : user.tasks.includes(task) ? 0 : 1].append(label);
     }
+    for (const group of groups) {
+      if (group.childElementCount > 1) choices.append(group);
+    }
+    choices.scrollTop = 0;
     if (!choices.childElementCount) choices.append(el("p", "Участники не найдены.", "sub"));
   }
   search.addEventListener("input", filter);
@@ -447,7 +510,8 @@ function edit(target, day, role, person) {
   filter();
   box.append(title, el("h2", add ? "Добавить участника" : nameOf(person)), field, choices, confirm);
   if (!add) {
-    box.append(el("hr"), button("⇄ Поменять местами", () => swap(day, task, person), "wide"),
+    box.append(el("hr"), button("⇄ Поменять местами", () =>
+      swap(day, task, person, choices.querySelector(":checked")?.value), "wide"),
       button("Снять с задачи", () => dialog("Снять с задачи?", el("p", context + " · " + nameOf(person)),
         el("p", "Остальные назначения сохранятся."), actions(button("Назад", closeModal),
           button("Снять", () => change({op: "remove", day, task, person}), "danger"))), "link danger wide"));

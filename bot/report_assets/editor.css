@@ -117,6 +117,10 @@ summary { font-weight: bold }
 .close { font-size: 22px; padding: 2px 8px }
 .row > h2, .row > .label { flex: 1; margin: 0 }
 .choices { overflow: auto; max-height: min(32vh, 295px); margin-bottom: 12px }
+.choices fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
+.choices fieldset + fieldset { margin-top: 8px }
+.choices legend { width: 100%; padding: 5px 8px; font-size: 13px; font-weight: 700; color: var(--green); background: #e5f4ed; border-radius: 6px }
+.choices label:has(:disabled) { color: #64737b; cursor: default }
 .choices label { padding: 8px; display: flex; gap: 6px; align-items: baseline; cursor: pointer }
 .choices input { flex-shrink: 0 }
 .choices label:has(:checked) { background: #e5f4ed; border-radius: 6px }

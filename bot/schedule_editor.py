@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 from . import readiness, schedule_plan, together_approval
 from .assignment_fields import AssignmentFieldResolutionError
-from .services import split_day_key, task_day_key
+from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
 
 
@@ -40,10 +40,10 @@ def _changes(before, after, before_days=None, after_days=None):
     return changes
 
 
-def _assign(plan, day, task, keys, offsets=None):
-    """Keep general one-off dates for other tasks, drop only the vacated slots."""
+def _set_slots(plan, day, changes):
+    """Apply all duties for the day before pruning vacated one-off dates."""
     slots = plan["slots"].setdefault(day, {})
-    slots[task] = keys
+    slots.update(changes)
     days = plan["days"].get(day, {})
     for saved in list(days):
         key, role = split_day_key(saved)
@@ -53,40 +53,76 @@ def _assign(plan, day, task, keys, offsets=None):
             stays = key in slots.get(role, [])
         if not stays:
             del days[saved]
-    for key, offset in (offsets or {}).items():
-        days[task_day_key(key, task)] = offset
-    if days:
-        plan["days"][day] = days
-    else:
+    if not days:
         plan["days"].pop(day, None)
+
+
+def _assign(plan, day, task, keys, offsets=None):
+    _set_slots(plan, day, {task: keys})
+    if offsets:
+        days = plan["days"].setdefault(day, {})
+        for key, offset in offsets.items():
+            days[task_day_key(key, task)] = offset
 
 
 def _maximum(task):
     return 1 if task.get("requires_any") else task.get("max") or task.get("needed", 1)
 
 
-def _edit(plan, operation, by_key):
+def _active_tasks(plan, catalog, service):
+    """Map the draft's spelling to the current catalog name used by the roster."""
+    if not catalog and schedule_plan.implicit_plan(plan):
+        return {plan["tasks"][0]["name"]: service["name"]}
+    enabled = {
+        normalized_name(name): item["name"] for item in catalog if item["enabled"]
+        for name in (item["name"], *item["aliases"])
+    } if catalog else {normalized_name(service["name"]): service["name"]}
+    hidden = schedule_plan.disabled_schedule_tasks(catalog)
+    result = {}
+    for role in plan["tasks"]:
+        name = normalized_name(role["name"])
+        if name in enabled and name not in hidden:
+            result[role["name"]] = enabled[name]
+    return result
+
+
+def _editor_people(people, active_tasks):
+    """Expose the same qualifications to the picker and validation without changing the roster."""
+    aliases = [(saved, current) for saved, current in active_tasks.items() if saved != current]
+    if not aliases:
+        return people
+    result = []
+    for person in people:
+        tasks = list(person["tasks"])
+        tasks.extend(saved for saved, current in aliases if current in person["tasks"])
+        result.append({**person, "tasks": tasks})
+    return result
+
+
+def _edit(plan, operation, by_key, active_tasks):
     kind = operation.get("op")
+    swap = kind in ("swap", "swap_tasks")
     day, task = operation.get("day"), operation.get("task")
     role = next((item for item in plan["tasks"] if item["name"] == task), None)
-    if day not in plan["dates"] or not role or kind not in ("replace", "remove", "add", "swap"):
+    if day not in plan["dates"] or not role or (not swap and kind not in ("replace", "remove", "add")):
         raise ValueError("Проверьте выбранное действие, дату и задачу.")
     current = list(plan["slots"].get(day, {}).get(task, []))
+    changes = {task: current}
     old = operation.get("person")
     if kind != "add" and old not in current:
         raise ValueError("В выбранной задаче нет такого назначения.")
     if kind == "remove":
         current.remove(old)
     else:
-        new = operation.get("other_person" if kind == "swap" else "new_person")
+        new = operation.get("other_person" if swap else "new_person")
 
-        def check(person, target):
+        def check(person, target, target_task):
             if not isinstance(person, str) or not by_key.get(person, {}).get("in_roster"):
-                raise ValueError(f"{target} · {task}: участника нет в составе служения.")
-            if person in plan["slots"].get(target, {}).get(task, []):
-                raise ValueError(f"{target} · {task}: участник уже назначен.")
+                raise ValueError(f"{target} · {target_task}: участника нет в составе служения.")
+            if person in plan["slots"].get(target, {}).get(target_task, []):
+                raise ValueError(f"{target} · {target_task}: участник уже назначен.")
 
-        check(new, day)
+        check(new, day, task)
         if kind == "add":
             if len(current) >= _maximum(role):
                 if role.get("requires_any"):
@@ -95,18 +131,30 @@ def _edit(plan, operation, by_key):
                     raise ValueError("Подтвердите добавление сверх лимита.")
             current.append(new)
         else:
-            if kind == "swap":
+            if swap:
                 other = operation.get("other_day")
-                if other == day or other not in plan["dates"]:
-                    raise ValueError("Для обмена выберите другую дату этой задачи.")
-                other_keys = list(plan["slots"].get(other, {}).get(task, []))
-                if new not in other_keys:
-                    raise ValueError("Проверьте второе назначение для обмена.")
-                check(old, other)
+                other_task = operation.get("other_task", task)
+                # Legacy servers only understand same-task swaps and ignore extra fields.
+                if (kind == "swap_tasks") != (other_task != task):
+                    raise ValueError("Проверьте выбранные для обмена задачи.")
+                if other not in plan["dates"] or (other == day and other_task == task):
+                    raise ValueError("Для обмена выберите другую дату или задачу этого графика.")
+                if (not isinstance(other_task, str) or task not in active_tasks
+                        or other_task not in active_tasks):
+                    raise ValueError("Для обмена выберите действующие задачи этого графика.")
+                if kind == "swap_tasks" and operation.get("confirm_cross_task") is not True:
+                    raise ValueError("Подтвердите обмен между разными задачами.")
+                other_keys = list(plan["slots"].get(other, {}).get(other_task, []))
+                if current.count(old) != 1 or other_keys.count(new) != 1:
+                    raise ValueError("Проверьте оба назначения для обмена.")
+                check(old, other, other_task)
                 other_keys[other_keys.index(new)] = old
-                _assign(plan, other, task, other_keys)
+                if other == day:
+                    changes[other_task] = other_keys
+                else:
+                    _set_slots(plan, other, {other_task: other_keys})
             current[current.index(old)] = new
-    _assign(plan, day, task, current)
+    _set_slots(plan, day, changes)
 
 
 def _options(registry, db, plan):
@@ -300,32 +348,42 @@ def _answer(summary, plan, person, day, task):
     return "Может" if schedule_plan._selected_slot(summary, key, day, task, actual) else "Не может"
 
 
-def _period(plan, by_key, day, role, names, *, frozen):
+def _period(plan, by_key, day, role, key, *, frozen):
     task = role["name"]
-    periods = []
-    keys = plan["slots"].get(day, {}).get(task) or [None]
-    for key in keys:
-        person = by_key.get(key) or {"key": key}
-        offset = schedule_plan.specified_slot_offset(plan, person, day, task)
-        if frozen:
-            snapshot = plan["approved_slot_days"].get(day, {}).get(task, {})
-            if key in snapshot:
-                fixed = plan["approved_fixed_days"].get(day, {}).get(task, {})
-                offset = snapshot[key] if not role.get("window") or key in fixed else None
-        default = role.get("default_day") or 0
-        start, end = (role.get("window") or (default, default)) if offset is None else (offset, offset)
-        sunday = date.fromisoformat(day)
-        start, end = (sunday + timedelta(days=n) for n in (start, end))
-        periods.append(f"{start:%d.%m}" if start == end else f"{start:%d.%m}–{end:%d.%m}")
-    if len(set(periods)) == 1:
-        return periods[0]
-    return ", ".join(f"{names.get(key, key)} — {period}" for key, period in zip(keys, periods))
+    person = by_key.get(key) or {"key": key}
+    offset = schedule_plan.specified_slot_offset(plan, person, day, task)
+    if frozen:
+        snapshot = plan["approved_slot_days"].get(day, {}).get(task, {})
+        if key in snapshot:
+            fixed = plan["approved_fixed_days"].get(day, {}).get(task, {})
+            offset = snapshot[key] if not role.get("window") or key in fixed else None
+    default = role.get("default_day") or 0
+    start, end = (role.get("window") or (default, default)) if offset is None else (offset, offset)
+    sunday = date.fromisoformat(day)
+    start, end = (sunday + timedelta(days=n) for n in (start, end))
+    return f"{start:%d.%m}" if start == end else f"{start:%d.%m}–{end:%d.%m}"
 
 
 def _periods(plan, by_key, names, *, frozen):
-    return {day: {
-        role["name"]: _period(plan, by_key, day, role, names, frozen=frozen) for role in plan["tasks"]
-    } for day in plan["dates"]}
+    days, person_periods = {}, {}
+    for day in plan["dates"]:
+        days[day], person_periods[day] = {}, {}
+        for role in plan["tasks"]:
+            task = role["name"]
+            periods = {
+                key: _period(plan, by_key, day, role, key, frozen=frozen)
+                for key in plan["slots"].get(day, {}).get(task, [])
+            }
+            person_periods[day][task] = periods
+            if not periods:
+                days[day][task] = _period(plan, by_key, day, role, None, frozen=frozen)
+            elif len(set(periods.values())) == 1:
+                days[day][task] = next(iter(periods.values()))
+            else:
+                days[day][task] = ", ".join(
+                    f"{names.get(key, key)} — {period}" for key, period in periods.items()
+                )
+    return days, person_periods
 
 
 def _validate(registry, db, plan, people, summary, bundles, settings, served, names):
@@ -476,6 +534,7 @@ def _execute(registry, db, actor, service_id, month, payload):
     result = {
         "version": token, "service": {"id": service_id, "name": service["name"]}, "month": month,
         "status": "empty", "has_approved": False, "tasks": [], "dates": [], "slots": {}, "days": {},
+        "person_periods": {},
         "approved": {}, "approved_days": {}, "people": [], "errors": [], "warnings": [], "issues": [], "changes": [],
         "transfers": [], "template": settings["plan_common_template"], "source": None,
         "publication": publication_status(registry, service, month, stored, connection=db),
@@ -503,11 +562,12 @@ def _execute(registry, db, actor, service_id, month, payload):
     else:
         plan = approved
 
+    active_tasks = _active_tasks(plan, catalog, service)
     for operation in operations:
         if operation.get("op") == "transfer":
             _transfer(plan, _options(registry, db, plan), operation)
         else:
-            _edit(plan, operation, by_key)
+            _edit(plan, operation, by_key, active_tasks)
 
     if summary and summary.reverse_poll and run["options"]:
         weeks = tuple(map(date.fromisoformat, plan["dates"]))
@@ -523,7 +583,8 @@ def _execute(registry, db, actor, service_id, month, payload):
         summary.unavailable = readiness._excluded_slot_availability(summary, candidates, weeks, actual, run["options"])
 
     served = schedule_plan.served_days(plan, people)
-    cards = _people(plan, people, summary, served)
+    editor_people = _editor_people(people, active_tasks)
+    cards = _people(plan, editor_people, summary, served)
     missing = {key for snapshot in (plan, approved) for tasks in snapshot["slots"].values()
                for keys in tasks.values() for key in keys if key not in by_key}
     for key in sorted(missing):
@@ -531,7 +592,7 @@ def _execute(registry, db, actor, service_id, month, payload):
                       "in_roster": False, "load": len(served.get(key, ())), "answers": {}})
     names = {card["key"]: card["name"] for card in cards}
     issues, dependencies = _validate(
-        registry, db, plan, people, summary, bundles, settings, served, names,
+        registry, db, plan, editor_people, summary, bundles, settings, served, names,
     ) if draft else ([], [])
     errors = [item["text"] for item in issues if item["level"] == "error"]
     warnings = [item["text"] for item in issues if item["level"] == "warning"]
@@ -561,15 +622,18 @@ def _execute(registry, db, actor, service_id, month, payload):
         result.update(version=version(), publication=publication_status(registry, service, month, stored, connection=db))
 
     roles = schedule_plan.display_tasks(plan)
-    approved_days = _periods(approved, by_key, names, frozen=True)
-    days = _periods(plan, by_key, names, frozen=False) if draft else approved_days
+    approved_days, person_periods = _periods(approved, by_key, names, frozen=True)
+    days = approved_days
+    if draft:
+        days, person_periods = _periods(plan, by_key, names, frozen=False)
     result.update(
         status="draft" if draft else "approved", has_approved=stored["approved"] is not None,
         source=schedule_plan.plan_source_mode(plan), people=cards, dates=plan["dates"],
-        tasks=[{"name": role["name"], "needed": role.get("needed", 1), "max": _maximum(role),
+        tasks=[{"name": role["name"], "enabled": role["name"] in active_tasks,
+                "needed": role.get("needed", 1), "max": _maximum(role),
                 "strict_max": bool(role.get("requires_any")), "color": role.get("color")} for role in roles],
         slots=plan["slots"], approved=approved["slots"],
-        days=days, approved_days=approved_days,
+        days=days, approved_days=approved_days, person_periods=person_periods,
         errors=errors if draft else unavailable, warnings=warnings, issues=issues,
         changes=_changes(approved["slots"], plan["slots"], approved_days, days),
         transfers=_transfers(plan, _options(registry, db, plan)) if draft else [],
