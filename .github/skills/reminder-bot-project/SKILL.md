@@ -178,8 +178,15 @@ Deployed environments:
   («ЗВУК › 📅 График › Замены»); «back» is named and behaves the same
   everywhere; same-meaning buttons have the same label; ≤ 6 buttons per screen
   without paging, 2–3 per row; dangerous actions in a separate bottom row.
+- On 25.12.2026 the user approved one four-button row on the monthly
+  schedule: [🗳 Опрос] [🧮 Авто] [📥 Yandex] [📝 Тексты]. On the service
+  card keep six actions in three pairs, with a seventh button on its own
+  row only when the admin can return to multiple services.
+- In the approved #191 date editor, keep the transfer row above the tasks
+  and keep all task and navigation buttons together without pagination,
+  even when more than six buttons are visible. See `UI_SKETCHES.md`.
 - The user approved two more exceptions on 19.12.2026 after checking TEST2.
-  Keep the action rows on «📅 График» and «📥 Загрузить» together as shown
+  Keep the action rows on «📅 График» and «📥 Yandex» together as shown
   in `UI_SKETCHES.md`, even when more than six buttons are visible. Long
   schedule content may still be paged. Preserve conditional visibility of
   the Excel publication formats and keep the month choices side by side.

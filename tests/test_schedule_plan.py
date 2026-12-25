@@ -489,6 +489,8 @@ class SchedulePlanTest(unittest.TestCase):
             await client.deliver(self.registry, LOG)
             session.request.reset_mock()
             self.bot.send_message.reset_mock()
+            self.registry.set_service_task_schedule_label(1001, "sound", "звук", True)
+            self.registry.set_service_task_schedule_label(1001, "sound", "сборка", False)
             plan = self.max_schedule_draft()
             published = await schedule_plan.publish(
                 self.bot, self.registry, self.service(), plan, 1001, LOG, 4096,
@@ -507,8 +509,8 @@ class SchedulePlanTest(unittest.TestCase):
             text = session.request.call_args.kwargs["json"]["text"]
             self.assertIn("График на ноябрь 2026 обновлён", text)
             self.assertIn("→ Новый участник", text)
-            self.assertIn("01.11.2026", text)
-            self.assertIn("08.11.2026", text)
+            self.assertIn("🗓 01.11\n  🎚️ звук\n    • Новый участник\n  • Дмитрий", text)
+            self.assertIn("🗓 08.11\n  🎚️ звук\n    • Алексей", text)
 
             current = self.registry.get_schedule_plan("sound", "2026-11")
             with unittest.mock.patch.object(
@@ -2346,6 +2348,80 @@ class SchedulePlanTest(unittest.TestCase):
                          [(date(2026, 12, 2), "Алексей")])
         self.assertIn("вт 01.12", schedule_plan.approved_publication_preview(self.registry, self.service(), draft))
 
+    def test_same_sunday_assignment_lines_in_all_schedule_views(self):
+        day = "2026-11-01"
+        self.registry.set_service_member_short_name(1001, "sound", "Алексей", "Лёша")
+        self.registry.set_service_task_schedule_label(1001, "sound", "звук", False)
+        self.registry.set_service_task_schedule_label(1001, "sound", "сборка", True)
+        self.registry.set_readiness_phrase(1001, "sound", "empty", "нужна помощь")
+        plan = self.registry.save_schedule_draft(
+            "sound", "2026-11", run_id=None, dates=[day],
+            tasks=schedule_plan.plan_tasks(self.registry, "sound"),
+            slots={day: {"звук": ["Алексей"], "сборка": []}}, last_served={},
+        )
+        plan = schedule_plan.visible_schedule(self.registry, plan)
+        people = self.people()
+        summary = schedule_plan.plan_summary(self.registry, plan, None)
+        settings = self.registry.get_readiness_settings("sound")
+        empty = readiness.phrase(settings, "empty")
+        expected = "🗓 01.11\n  • Лёша\n  🧰 сборка: нужна помощь"
+        draft = schedule_plan.plan_text("ЗВУК", plan, summary, TZ, empty=empty)
+        telegram = schedule_plan.publication_text(self.service(), plan, people, settings=settings)
+        overview = schedule_plan.month_overview(self.registry, 1001, "sound", date(2026, 11, 1))
+        excel = "\n".join(schedule_plan.excel_preview_lines(plan, people, (0, 0), empty=empty))
+        max_body = schedule_plan.max_assignment_body(
+            "sound", plan["slots"], self.registry.service_display_names("sound"),
+            schedule_labels=plan["schedule_labels"], empty=empty,
+        )
+        for text in (draft, telegram, overview, excel, max_body):
+            with self.subTest(text=text):
+                self.assertIn(expected, plain_text(text))
+        self.assertIn("LINK:501:", telegram)
+        self.assertIn("LINK:501:", overview)
+        self.assertIn("⚠️ 01.11 «сборка»: никого", draft)
+        self.assertNotIn("⚠️", telegram)
+
+    def test_weekly_renderer_preserves_removal_order_marks_and_shortages(self):
+        day = "2027-01-03"
+        plan = {
+            "service_id": "sound", "month": "2027-01", "dates": [day], "days": {},
+            "tasks": [{"name": "звук", "needed": 2}, {"name": "сборка", "needed": 2, "day": -4}],
+            "slots": {day: {"звук": ["Борис"], "сборка": ["Алексей"]}},
+            "schedule_labels": {"звук"}, "approved": None,
+        }
+        numbered = []
+        lines = schedule_plan.plan_day_lines(
+            plan, day, {}, {"Алексей": "Лёша"}, (0, 0),
+            lambda key, *_: "°" if key == "Алексей" else "*", numbered_assignments=numbered,
+        )
+        self.assertEqual(lines, [
+            "🗓 Неделя 28.12–03.01", "  ср 30.12", "    • 1. Лёша°", "    ⚠️ 1 из 2",
+            "  вс 03.01", "    🎚️ звук · ⚠️ 1 из 2", "      • 2. Борис*",
+        ])
+        self.assertEqual(numbered, [("сборка", "Алексей"), ("звук", "Борис")])
+        published = schedule_plan.publication_text(self.service(), plan, self.people())
+        self.assertIn("  ср 30.12\n    • Алексей\n  вс 03.01\n    🎚️ звук\n      • Борис", plain_text(published))
+        self.assertNotIn("⚠️", published)
+
+    def test_hidden_task_labels_keep_personal_dates_and_distinct_assignments(self):
+        day = "2027-01-03"
+        plan = {
+            "service_id": "sound", "month": "2027-01", "dates": [day], "approved": None,
+            "days": {day: {schedule_plan.task_day_key("Алексей", "сборка"): 1}},
+            "tasks": [{"name": "звук", "needed": 1}, {"name": "сборка", "needed": 1, "day": -4}],
+            "slots": {day: {"звук": ["Борис"], "сборка": ["Алексей"]}},
+            "schedule_labels": set(),
+        }
+        published = schedule_plan.publication_text(self.service(), plan, self.people())
+        self.assertIn("🗓 Неделя 28.12–04.01", published)
+        self.assertIn("  ср 30.12\n    • Алексей (пн 04.01)\n  вс 03.01\n    • Борис", plain_text(published))
+        actual = schedule_plan.excel_preview_lines(plan, self.people(), (0, 0))
+        self.assertEqual(actual, ["", "🗓 вс 03.01", "  • Борис", "", "🗓 пн 04.01", "  • Алексей"])
+        self.assertEqual(
+            schedule_plan.schedule_week_label(date(2027, 1, 3), date(2027, 1, 4)),
+            "Неделя 28.12–04.01",
+        )
+
     def test_excel_candidate_shows_one_sunday_and_one_person_per_line(self):
         day = "2027-01-03"
         roles = {"старший": ["Анна"], "в смене": ["Борис", "Вера"], "скатерти": [], "пироги": ["Галина"]}
@@ -2355,8 +2431,8 @@ class SchedulePlanTest(unittest.TestCase):
         text = "\n".join(lines)
         self.assertEqual(text.count("03.01"), 1)
         self.assertIn("🗓 03.01", lines)
-        self.assertIn("в смене\n• Борис\n• Вера", text)
-        self.assertIn("скатерти\n• Пусто", text)
+        self.assertIn("в смене\n    • Борис\n    • Вера", text)
+        self.assertIn("скатерти: —", text)
         self.assertNotIn(";", text)
         self.assertNotIn("утверждён", text)
 
@@ -2370,7 +2446,7 @@ class SchedulePlanTest(unittest.TestCase):
         text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (0, 0)))
         self.assertEqual(text.count("03.01"), 1)
         self.assertNotIn("30.12", text)
-        self.assertIn("спевка\n• Борис", text)
+        self.assertIn("спевка\n    • Борис", text)
         self.assertEqual(plan["tasks"][1]["day"], -4)
         plan["slots"][day]["спевка"].append("Вера")
         text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (0, 0)))
@@ -2386,8 +2462,8 @@ class SchedulePlanTest(unittest.TestCase):
                 "slots": {first: {"звук": ["Анна"]}, second: {"спевка": ["Борис"]}}}
         text = "\n".join(schedule_plan.excel_preview_lines(plan, [], (-2, 1)))
         self.assertEqual(text.count("🗓 пт 08.01\n"), 1)
-        self.assertIn("звук\n• Анна", text)
-        self.assertIn("спевка\n• Борис", text)
+        self.assertIn("звук\n    • Анна", text)
+        self.assertIn("спевка\n    • Борис", text)
         self.assertIn("пт 08.01 – пн 11.01", text)
         self.assertNotIn("пт 01.01 – пн 04.01", text)
 
@@ -2396,8 +2472,8 @@ class SchedulePlanTest(unittest.TestCase):
         plan = {"service_id": "office_cleaning", "month": "2027-01", "dates": [day],
                 "days": {}, "tasks": [{"name": "Уборка"}], "slots": {day: {"Уборка": []}}}
         lines = schedule_plan.excel_preview_lines(plan, [], (-4, 1))
-        self.assertIn("🗓 ср 06.01 – пн 11.01", lines)
-        self.assertIn("• Пусто", lines)
+        self.assertIn("🗓 6–11 янв.", lines)
+        self.assertIn("  —", lines)
 
     def test_excel_candidate_preserves_distinct_dates_and_sheet_boundary(self):
         day = "2027-01-03"
@@ -3081,7 +3157,10 @@ class SchedulePlanTest(unittest.TestCase):
         changed = import_plan(2)
         self.assertTrue(changed["dirty"])
         self.assertEqual(changed["message_ids"], [11])
-        self.assertIn("1 из 2", schedule_plan.approved_publication_preview(self.registry, service, changed))
+        self.assertNotIn("1 из 2", schedule_plan.approved_publication_preview(self.registry, service, changed))
+        self.assertIn("1 из 2", schedule_plan.plan_text(
+            service["name"], changed, schedule_plan.plan_summary(self.registry, changed, None), TZ,
+        ))
 
     def test_office_png_shows_only_actual_days_from_excel(self):
         service_id, month = "office_cleaning", "2026-12"
@@ -3112,7 +3191,7 @@ class SchedulePlanTest(unittest.TestCase):
         text = schedule_plan.approved_publication_preview(
             self.registry, self.registry.get_service(service_id), plan,
         )
-        self.assertIn("🗓 10 дек.\n   • Борис", text)
+        self.assertIn("🗓 10 дек.\n  • Борис", text)
         self.assertNotIn("13.12", text)
 
     def test_office_text_and_png_group_personal_date_and_range_in_january(self):
@@ -3135,8 +3214,8 @@ class SchedulePlanTest(unittest.TestCase):
         opened_month = date(2027, 1, 1)
 
         def verify(text: str):
-            self.assertIn("🗓 7 янв.\n   • Анна", text)
-            self.assertIn("🗓 9–11 янв.\n   • Борис", text)
+            self.assertIn("🗓 7 янв.\n  • Анна", text)
+            self.assertIn("🗓 9–11 янв.\n  • Борис", text)
             self.assertNotIn("Анна —", text)
 
         verify(schedule_plan.month_overview(self.registry, 1001, service_id, opened_month))
@@ -3813,8 +3892,8 @@ class SchedulePlanTest(unittest.TestCase):
         summary = schedule_plan.plan_summary(self.registry, plan, None)
         text = schedule_plan.plan_text("УБОРКА", plan, summary, TZ)
         self.assertIn("📋 УБОРКА › График › Авто › ноябрь 2026", text)
-        self.assertNotIn(f"   {task_emoji(name)} {name}", text)
-        self.assertIn("🗓 вс 01.11\n   • ", text)
+        self.assertNotIn(f"  {task_emoji(name)} {name}", text)
+        self.assertIn("🗓 01.11\n  • ", text)
         published = schedule_plan.publication_text(
             self.registry.get_service("books"), plan,
             self.registry.readiness_people("books"),
@@ -3823,7 +3902,7 @@ class SchedulePlanTest(unittest.TestCase):
         overview = schedule_plan.month_overview(
             self.registry, 1001, "books", date(2026, 11, 1),
         )
-        self.assertIn("🗓 01.11.2026\n• ", overview)
+        self.assertIn("🗓 01.11\n  • ", overview)
         self.assertNotIn(name, overview)
         with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
             schedule_plan.month_png(self.registry, "books", date(2026, 11, 1))
@@ -3943,13 +4022,13 @@ class SchedulePlanTest(unittest.TestCase):
         )
         # У единственного на дату свой день — общий период не показывается.
         self.assertIn(
-            "🗓 Неделя 26.10–01.11\n   сб 31.10\n     🎚️ звук",
+            "🗓 Неделя 26.10–01.11\n  сб 31.10\n    🎚️ звук",
             text,
         )
         self.assertIn("      • Алексей° (чт 05.11)", text)
         # Рядом служит Глеб без своего дня — период для него показывается.
         self.assertIn(
-            "🗓 Неделя 02.11–08.11\n   сб 07.11", text
+            "🗓 Неделя 02.11–08.11\n  сб 07.11", text
         )
         published = schedule_plan.publication_text(
             self.service(), plan, self.people(), (-1, 1)
@@ -4013,6 +4092,45 @@ class SchedulePlanTest(unittest.TestCase):
         self.registry.set_service_member_day(1001, "sound", "Борис", 0)
         self.assertTrue(self.registry.get_schedule_plan("sound", "2026-11")["dirty"])
 
+    def test_window_shortages_only_on_admin_screens_and_existing_png_rows(self):
+        day = "2026-11-15"
+        for service_id, task, expected in (
+            ("sound", "звук", "14.11 (сб) – 16.11 (пн)"),
+            ("office_cleaning", self.registry.get_service("office_cleaning")["name"], "14–16 нояб."),
+        ):
+            with self.subTest(service=service_id):
+                people = self.registry.readiness_people(service_id)
+                service = self.registry.get_service(service_id)
+                plan = self.registry.import_excel_plan(
+                    1001, service_id, "2026-11", dates=[day],
+                    tasks=[{"name": task, "window": [-1, 1], "default_day": -1, "needed": 2, "max": 2}],
+                    slots={day: {task: ["Алексей"]}}, days={},
+                )
+                telegram = schedule_plan.publication_text(service, plan, people, update=False)
+                max_body = schedule_plan.max_approved_range_text(self.registry, plan, people)
+                excel = "\n".join(schedule_plan.excel_preview_lines(plan, people, (-1, 1)))
+                for text in telegram, max_body, excel:
+                    self.assertIn("🗓 " + expected, text)
+                    self.assertNotIn("⚠️ 1 из 2", text)
+                overview = schedule_plan.month_overview(self.registry, 1001, service_id, date(2026, 11, 1))
+                self.assertIn("⚠️ 1 из 2", overview)
+                with unittest.mock.patch("bot.schedule_png.render_month_png") as render:
+                    schedule_plan.plan_png(self.registry, plan)
+                self.assertIn("⚠️ 1 из 2", str(render.call_args.args[2]))
+
+    def test_window_preview_keeps_fixed_and_flexible_dates_in_publication_format(self):
+        day = "2026-12-20"
+        plan = {
+            "month": "2026-12", "dates": [day], "service_id": "sound", "approved": None,
+            "tasks": [{"name": "звук", "needed": 1, "window": [-3, 1]}],
+            "slots": {day: {"звук": ["Анна", "Борис"]}}, "days": {day: {"Анна": -5}},
+        }
+        published = schedule_plan.publication_text(self.service(), plan, [])
+        lines = schedule_plan.excel_preview_lines(plan, [], (-3, 1))
+        for label in "15.12 (вт)", "17.12 (чт) – 21.12 (пн)":
+            self.assertIn("🗓 " + label, lines)
+            self.assertIn(" — " + label, published)
+
     def test_range_graph_uses_individual_days_or_window(self):
         plan = {
             "tasks": [{"name": "уборка", "needed": 1, "window": [-3, 1]}],
@@ -4028,13 +4146,13 @@ class SchedulePlanTest(unittest.TestCase):
         lines = schedule_plan.plan_day_lines(
             plan, "2026-12-20", people, names, (-3, 1), mark,
         )
-        self.assertEqual(lines, ["🗓 15.12 (вт)", "   • Анна"])
+        self.assertEqual(lines, ["🗓 15.12 (вт)", "  • Анна"])
         plan["slots"]["2026-12-20"]["уборка"] = ["Борис"]
         lines = schedule_plan.plan_day_lines(
             plan, "2026-12-20", people, names, (-3, 1), mark,
         )
         self.assertEqual(lines, [
-            "🗓 17.12 (чт) – 21.12 (пн)", "   • Борис",
+            "🗓 17.12 (чт) – 21.12 (пн)", "  • Борис",
         ])
         plan["slots"]["2026-12-20"]["уборка"] = ["Анна", "Борис"]
         lines = schedule_plan.plan_day_lines(
@@ -4042,8 +4160,8 @@ class SchedulePlanTest(unittest.TestCase):
         )
         self.assertEqual(lines, [
             "🗓 К воскресенью 20.12",
-            "   • Анна — 15.12 (вт)",
-            "   • Борис — 17.12 (чт) – 21.12 (пн)",
+            "  • Анна — 15.12 (вт)",
+            "  • Борис — 17.12 (чт) – 21.12 (пн)",
         ])
 
     def test_published_fixed_day_snapshot_survives_member_changes(self):
@@ -5614,14 +5732,14 @@ class SchedulePlanTest(unittest.TestCase):
             ]
 
         for text in texts():
-            self.assertEqual(text.count("вс 06.12"), 1)
-            self.assertIn("🗓 вс 06.12", text)
+            self.assertEqual(text.count("06.12"), 1)
+            self.assertIn("🗓 06.12", text)
             self.assertNotIn("Неделя", text)
             self.assertIn("Анна", text)
             self.assertIn("Борис", text)
         plan["days"][day] = {"Борис": 1}
         for text in texts():
-            self.assertIn("🗓 Неделя 30.11–06.12", text)
+            self.assertIn("🗓 Неделя 30.11–07.12", text)
             self.assertIn("пн 07.12", text)
 
     @unittest.mock.patch("bot.service_registry._current_month", return_value="2026-11")
@@ -5659,9 +5777,9 @@ class SchedulePlanTest(unittest.TestCase):
         summary = readiness.summarize(self.registry, self.run, with_plan=False)
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
         self.assertIn(
-            "🗓 Неделя 26.10–01.11\n   ср 28.10\n     🧰 сборка\n"
-            f"        • {assembly_person}°\n   вс 01.11\n     🎚️ звук\n"
-            f"        • {sound_person}",
+            "🗓 Неделя 26.10–01.11\n  ср 28.10\n    🧰 сборка\n"
+            f"      • {assembly_person}°\n  вс 01.11\n    🎚️ звук\n"
+            f"      • {sound_person}",
             text,
         )
         published = schedule_plan.publication_text(
@@ -5896,11 +6014,11 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertIn("📋 ЗВУК › График › Опрос › ноябрь 2026", text)
         self.assertIn("📝 Черновик", text)
         self.assertIn("Ответили 3 из 4", text)
-        self.assertIn("🗓 вс 01.11", text)
+        self.assertIn("🗓 01.11", text)
         self.assertIn("👥 Нагрузка (дней служения в месяце):", text)
         # Глеб отметил 01 и 08 — подряд не ставится, 01.11 у Дмитрия.
         self.assertIn("   3 — Дмитрий (без Telegram)", text)
-        self.assertIn("   🎚️ звук\n      • Борис", text)
+        self.assertIn("  🎚️ звук\n    • Борис", text)
         self.assertIn("Дмитрий", text)
 
         day = "2026-11-08"
@@ -5909,8 +6027,8 @@ class SchedulePlanTest(unittest.TestCase):
         summary.answered["Алексей"] = [alex_option]
         summary.available["Алексей"] = [alex_option]
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        sound_week = text.split("🗓 вс 08.11", 1)[1].split("🗓 вс 15.11", 1)[0]
-        self.assertIn("🎚️ звук\n      • Алексей\n", sound_week)
+        sound_week = text.split("🗓 08.11", 1)[1].split("🗓 15.11", 1)[0]
+        self.assertIn("🎚️ звук\n    • Алексей\n", sound_week)
         self.assertNotIn(
             "⚠️ не отметил(а)",
             schedule_plan.choice_notes(plan, summary, "Алексей", day, "звук"),
@@ -5943,7 +6061,7 @@ class SchedulePlanTest(unittest.TestCase):
         # Ответивший на неотмеченной дате (решение 16) — «°» и сноска.
         plan["slots"][day] = {"звук": ["Борис"], "сборка": []}
         text = schedule_plan.plan_text("ЗВУК", plan, summary, TZ)
-        self.assertIn("🗓 вс 01.11\n   🎚️ звук\n      • Борис\n", text)
+        self.assertIn("🗓 01.11\n  🎚️ звук\n    • Борис\n", text)
         self.assertIn("• Борис°", text)
         self.assertIn("° не отмечал(а) эту дату в опросе", text)
 

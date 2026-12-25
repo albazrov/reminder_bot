@@ -244,7 +244,7 @@ class ServiceScreensTest(unittest.TestCase):
             shown = await self.press("rdy:month:sound", 2001, response_id=601)
             text = self.text(shown)
             self.assertIn("ЗВУК › График", text)
-            self.assertIn("15.11.2026", text)
+            self.assertIn('🗓 15.11\n  • <a href="tg://user?id=3002">Мария</a>', text)
             self.assertIn("Мария", text)
             self.assertNotIn("Мария Полная", text)
             self.assertNotIn("Алексей Полный", text)
@@ -264,7 +264,7 @@ class ServiceScreensTest(unittest.TestCase):
                 [
                     ["✓ Нояб 2026", "Дек 2026 →", "Янв 2027 →"],
                     ["✏️ Изменить", "🔁 Замены", "🖼 картинка"],
-                    ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"],
+                    ["🗳 Опрос", "🧮 Авто", "📥 Yandex", "📝 Тексты"],
                     ["📊 Сводка", "📤 Отправить", "⚙️ Вид"],
                     ["⬅️ К служению", "❓ Справка"],
                 ],
@@ -289,8 +289,106 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("График › Опрос", self.text(poll))
             self.assertIn("rdy:month:sound", [b.callback_data for b in self.buttons(poll)])
             back = await self.press("rdy:month:sound", 2001)
-            self.assertIn("15.11.2026", self.text(back))
+            self.assertIn("🗓 15.11\n", self.text(back))
             denied = await self.press("rdy:month:sound", 9999)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+
+        asyncio.run(run())
+
+    def test_long_service_text_buttons_round_trip_and_check_permissions(self):
+        service = "a" * 30
+        with self.registry._connection() as db:
+            db.execute(
+                "INSERT INTO services(id, name, aliases_json, assignment_layout) VALUES (?, ?, '[]', 'single')",
+                (service, "Длинное имя"),
+            )
+        self.registry.set_readiness_phrase(1001, service, "free_days_vote", "Ответьте")
+
+        async def run():
+            async def click(screen, prefix):
+                buttons = self.buttons(screen)
+                self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in buttons))
+                return await self.press(next(b.callback_data for b in buttons if b.text.startswith(prefix)))
+
+            phrases = await self.press(f"rdy:phr:{service}:~202701.0")
+            phrase = await click(phrases, "🔤 Ответьте")
+            edit = await click(phrase, "✏️ Изменить")
+            phrase = await click(edit, "⬅️ Назад")
+            reset = next(b.callback_data for b in self.buttons(phrase) if "Вернуть встроенный" in b.text)
+            denied = await self.press(reset, 9999)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+            self.assertEqual(self.registry.get_readiness_settings(service)["phrases"]["free_days_vote"], "Ответьте")
+            restored = await self.press(reset)
+            self.assertNotIn("free_days_vote", self.registry.get_readiness_settings(service)["phrases"])
+            phrases = await click(restored, "⬅️ К фразам")
+            texts = await click(phrases, "⬅️ К текстам")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, f"rdy:month:{service}:202701.0")
+            stale = await self.press("rdy:tplreset:!unknown:ph.free_days_vote~202701.0")
+            self.assertIn("заново", stale.answer.await_args.args[0])
+
+        asyncio.run(run())
+
+    def test_graph_template_access_revoked_while_removing_previous_menu(self):
+        async def run():
+            async def revoke(*args, **kwargs):
+                self.registry.remove_service_admin(1001, "sound", 2001)
+
+            with patch("bot.handlers.clean_previous_message", side_effect=revoke):
+                denied = await self.press("rdy:tpl:sound:intro~202701.0", 2001)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+            self.assertFalse(self.text(denied))
+
+        asyncio.run(run())
+
+    def test_texts_shorten_return_buttons_for_long_catalog_ids(self):
+        service = "b" * 56
+        with self.registry._connection() as db:
+            db.execute(
+                "INSERT INTO services(id, name, aliases_json, assignment_layout) VALUES (?, ?, '[]', 'single')",
+                (service, "Длинное имя"),
+            )
+
+        async def run():
+            from hashlib import sha256
+            ref = "!" + sha256(service.encode()).hexdigest()[:16]
+            for suffix, target in [(":~202701.0", f"rdy:month:{ref}:202701.0"), ("", f"rdy:open:{ref}")]:
+                screen = await self.press(f"rdy:texts:{ref}{suffix}")
+                self.assertEqual(self.buttons(screen)[-1].callback_data, target)
+                denied = await self.press(target, 9999)
+                self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+
+        asyncio.run(run())
+
+    def test_graph_texts_preserve_origin_through_template_and_phrase(self):
+        async def run():
+            async def click(screen, prefix):
+                button = next(b for b in self.buttons(screen) if b.text.startswith(prefix))
+                self.assertLessEqual(len(button.callback_data.encode()), 64)
+                return await self.press(button.callback_data, 2001)
+
+            graph = await self.press("rdy:month:sound:202701.0", 2001)
+            texts = await click(graph, "📝 Тексты")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202701.0")
+            intro = await click(texts, "📝 Текст опроса")
+            edit = await click(intro, "✏️ Изменить")
+            intro = await click(edit, "⬅️ Назад")
+            texts = await click(intro, "⬅️ К текстам")
+            phrases = await click(texts, "🔤 Фразы")
+            phrase = await click(phrases, "🔤 📣 Ещё не заняты дни")
+            edit = await click(phrase, "✏️ Изменить")
+            self.assertIn("{days}", self.text(edit))
+            phrase = await click(edit, "⬅️ Назад")
+            phrases = await click(phrase, "⬅️ К фразам")
+            texts = await click(phrases, "⬅️ К текстам")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202701.0")
+            for kind in ("pub", "pubupd"):
+                preview = await self.press(f"rdy:tplprev:sound:{kind}~202701.0", 2001)
+                self.assertIn("январь 2027", self.text(preview).split("────")[-1])
+                self.assertNotIn("декабрь", self.text(preview))
+                self.assertEqual(self.buttons(preview)[-1].callback_data, f"rdy:tpl:sound:{kind}~202701.0")
+            poll = await self.press("rdy:texts:sound", 2001)
+            self.assertEqual(self.buttons(poll)[-1].callback_data, "rdy:open:sound")
+            denied = await self.press("rdy:texts:sound:~202701.0", 9999)
             self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
 
         asyncio.run(run())
@@ -301,7 +399,7 @@ class ServiceScreensTest(unittest.TestCase):
             help_button = next(b for b in self.buttons(main) if b.text == "❓ Справка")
             self.assertEqual(help_button.callback_data, "rdy:graphhelp:sound:202611.0")
             help_screen = await self.press(help_button.callback_data, 2001)
-            for name in ("Изменить", "Замены", "Загрузить с диска", "Опрос", "Авто", "Сводка"):
+            for name in ("Изменить", "Замены", "Yandex", "Тексты", "Опрос", "Авто", "Сводка"):
                 self.assertIn(name, self.text(help_screen))
             self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:202611.0")
             back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
@@ -313,6 +411,10 @@ class ServiceScreensTest(unittest.TestCase):
             self.plan({"2026-11-15": {"Микшер": names}})
             page = await self.press("rdy:month:sound:1", 2001)
             self.assertIn("Страница 2/", self.text(page))
+            texts_button = next(b for b in self.buttons(page) if b.text == "📝 Тексты")
+            texts = await self.press(texts_button.callback_data, 2001)
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202611.1")
+            page = await self.press(self.buttons(texts)[-1].callback_data, 2001)
             help_button = next(b for b in self.buttons(page) if b.text == "❓ Справка")
             help_screen = await self.press(help_button.callback_data, 2001)
             back_data = self.buttons(help_screen)[0].callback_data
@@ -448,8 +550,182 @@ class ServiceScreensTest(unittest.TestCase):
             week = await self.transfer_button(dates, "15.11")
             self.assertIn("Есть неутверждённые правки", self.text(week))
             draft = await self.transfer_button(week, "Открыть черновик")
-            self.assertIn("Есть действующие замены", self.text(draft))
+            self.assertIn("Текущий Черновик отличается", self.text(draft))
             self.assertTrue(any("Перенести замены" in b.text for b in self.buttons(draft)))
+
+        asyncio.run(run())
+
+    def test_replacement_view_keeps_published_owner_after_qualification_and_departure(self):
+        day = "2026-11-15"
+        slots = {day: {"звук": ["Анна"]}}
+        self.registry.bind_service_member(1001, "sound", "Анна", 5005, tasks=["звук"])
+        self.plan(slots, approved=False, tasks=[{"name": "звук", "needed": 1, "max": 1}])
+        # A previously one-off participant qualified before the new approval.
+        # Only the published snapshot still identifies the original account.
+        published = {"slots": slots, "days": {}, "approved_one_off": [{
+            "sunday": day, "date": day, "task": "звук", "key": "Анна", "name": "Анна", "telegram_id": 5005,
+        }]}
+        self.registry.approve_schedule_plan(
+            1001, "sound", "2026-11", slots, chat_id=-10055, message_id=15,
+            baseline={"slots": slots, "days": {}, "last_telegram": published},
+        )
+        self.registry.remove_service_member(1001, "sound", "Анна")
+        self.registry.bind_service_member(1001, "sound", "Анна", 5007, tasks=["звук"])
+        self.registry.set_service_member_short_name(1001, "sound", "Анна", "Аня")
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.assertEqual(plan["approved_one_off"], [])
+        self.context.load_upcoming_service_events.return_value = plan_events(
+            plan, self.registry.readiness_people("sound"),
+        )
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            week = await self.transfer_button(dates, "15.11")
+            self.assertIn("  • Анна\n", self.text(week))
+            self.assertNotIn("tg://user?id=5007", self.text(week))
+            self.assertNotIn("Аня", self.text(week))
+
+        asyncio.run(run())
+
+    def test_replacement_view_does_not_attach_reapproved_contacts_to_old_events(self):
+        def assign(account):
+            self.registry.bind_service_member(1001, "sound", "Анна", account, tasks=["звук"])
+            self.plan({"2026-11-15": {"звук": ["Анна"]}}, tasks=[{"name": "звук", "needed": 1}])
+
+        assign(5005)
+        self.context.load_upcoming_service_events.return_value = plan_events(
+            self.registry.get_schedule_plan("sound", "2026-11"), self.registry.readiness_people("sound"),
+        )
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            assign(5007)
+            week = await self.transfer_button(dates, "15.11")
+            self.assertIn("  • Анна\n", self.text(week))
+            self.assertNotIn("tg://user?id=5007", self.text(week))
+
+        asyncio.run(run())
+
+    def test_replacement_window_uses_publication_dates_and_keeps_short_button(self):
+        day = "2026-11-15"
+        self.registry.bind_service_member(1001, "sound", "Анна", 501, tasks=["звук"])
+        self.plan({day: {"звук": ["Анна"]}}, tasks=[
+            {"name": "звук", "needed": 1, "max": 1, "window": [-1, 1], "default_day": -1},
+        ])
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.context.load_upcoming_service_events.return_value = plan_events(
+            plan, self.registry.readiness_people("sound"),
+        )
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            week = await self.transfer_button(dates, "14.11–16.11")
+            self.assertIn("▶️ 14.11 (сб) – 16.11 (пн)", self.text(week))
+
+        asyncio.run(run())
+
+    def test_replacement_and_edit_share_labels_empty_slots_and_current_contacts(self):
+        day = "2026-11-15"
+        self.registry.bind_service_member(1001, "sound", "Анна Полная", 501, tasks=["звук"])
+        self.registry.set_service_member_short_name(1001, "sound", "Анна Полная", "Аня")
+        self.registry.set_service_task_schedule_label(1001, "sound", "сборка", True)
+        self.registry.set_readiness_phrase(1001, "sound", "empty", "Не занято")
+        self.plan({
+            day: {"звук": ["Анна Полная"], "сборка": []},
+            "2026-11-22": {"звук": [], "сборка": []},
+        }, tasks=[
+            {"name": "звук", "needed": 1, "max": 1},
+            {"name": "сборка", "needed": 1, "max": 1},
+        ])
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.context.load_upcoming_service_events.return_value = plan_events(
+            plan, self.registry.readiness_people("sound"),
+        )
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            week = await self.transfer_button(dates, "15.11")
+            self.assertFalse(any("22.11" in button.text for button in self.buttons(dates)))
+            self.assertIn("🗓 22.11\n  Не занято\n  🧰 сборка: Не занято", self.text(week))
+            edit = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(edit, "15.11")
+            for screen in week, detail:
+                body = self.text(screen)
+                self.assertEqual(body.count('  • <a href="tg://user?id=501">Аня</a>'), 1)
+                self.assertNotIn("🎚️ звук", body)
+                self.assertIn("  🧰 сборка: Не занято", body)
+            items = [b.text for b in self.buttons(week) if ":item:" in b.callback_data]
+            self.assertEqual(items, ["🎚️ звук · вс 15.11"])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), plan)
+
+        asyncio.run(run())
+
+    def test_transfer_reloads_dates_when_task_disabled_after_opening_replacements(self):
+        day = "2026-11-15"
+        self.plan({day: {"звук": ["Анна"], "сборка": ["Борис"]}},
+                  tasks=schedule_plan.plan_tasks(self.registry, "sound"))
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.context.load_upcoming_service_events.return_value = plan_events(plan, [])
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+            updated = await self.transfer_button(dates, "15.11")
+            self.assertIn("Состав задач изменился", self.text(updated))
+            week = await self.transfer_button(updated, "15.11")
+            self.assertIn("Борис", self.text(week))
+            self.assertNotIn("Анна", self.text(week))
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), plan)
+
+        asyncio.run(run())
+
+    def test_replacements_hide_disabled_assignments_and_keep_button_indices(self):
+        day = "2026-11-15"
+        self.plan({
+            day: {"звук": ["Анна"], "сборка": ["Борис"]},
+            "2026-11-22": {"звук": ["Виктор"], "сборка": []},
+        }, tasks=schedule_plan.plan_tasks(self.registry, "sound"))
+        self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.context.load_upcoming_service_events.return_value = plan_events(plan, [])
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            self.assertFalse(any("22.11" in button.text for button in self.buttons(dates)))
+            week = await self.transfer_button(dates, "15.11")
+            self.assertIn("Борис", self.text(week))
+            for name in ("Анна", "Виктор"):
+                self.assertNotIn(name, self.text(week))
+            items = [b for b in self.buttons(week) if ":item:" in b.callback_data]
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0].text.endswith("🧰 сборка · вс 15.11"))
+            candidates = await self.press(items[0].callback_data)
+            self.assertIn("Вместо: Борис", self.text(candidates))
+
+        asyncio.run(run())
+
+    def test_custom_task_order_with_empty_slots_matches_publication(self):
+        day = "2026-11-15"
+        slots = {"Микшер": ["Анна"], "Запись": [], "Камера": ["Борис"]}
+        for task in slots:
+            self.registry.add_service_task(1001, "sound", task)
+            self.registry.set_service_task_schedule_label(1001, "sound", task, True)
+        self.plan({day: slots}, tasks=[{"name": name, "needed": 1} for name in slots])
+        plan = self.registry.get_schedule_plan("sound", "2026-11")
+        self.context.load_upcoming_service_events.return_value = plan_events(plan, [])
+
+        async def run():
+            dates = await self.press("service:service_replace:sound")
+            week = await self.transfer_button(dates, "15.11")
+            _, assignments = schedule_plan.max_schedule_version(self.registry, plan, [])
+            for view in (
+                self.overview(), self.text(week),
+                schedule_plan.max_assignment_body("sound", assignments, {}),
+                schedule_plan.approved_publication_preview(self.registry, self.registry.get_service("sound"), plan),
+            ):
+                with self.subTest(view=view):
+                    self.assertLess(view.index("Микшер"), view.index("Запись"))
+                    self.assertLess(view.index("Запись"), view.index("Камера"))
 
         asyncio.run(run())
 
@@ -479,12 +755,65 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_day_transfer_is_first_and_returns_to_date_without_publishing(self):
+        self.prepare_transfer()
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            self.assertTrue(self.text(detail).endswith("от актуального Графика с выполненными заменами."))
+            label = "Перенести замены за 15.11"
+            self.assertTrue(self.buttons(detail)[0].text.endswith(label))
+            result = await self.transfer_button(detail, label)
+            self.assertIn("Изменить › 15.11", self.text(result))
+            self.assertIn("перенесены", self.text(result))
+            self.assertNotIn("отличается", self.text(result))
+            self.assertFalse(any(b.text.endswith(label) for b in self.buttons(result)))
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Оля"])
+            self.assertEqual(plan["approved"]["2026-11-15"]["звук"], ["Аня"])
+            self.context.bot.send_message.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_long_day_transfer_warning_stays_with_keyboard(self):
+        self.prepare_transfer()
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            with patch("bot.handlers.schedule_plan.plan_day_lines",
+                       return_value=["Участник графика"] * 80):
+                detail = await self.transfer_button(dates, "15.11")
+            messages = detail.message.answer.await_args_list
+            self.assertGreater(len(messages), 1)
+            self.assertIn("🔁 Текущий Черновик отличается", messages[-1].args[0])
+            self.assertTrue(self.buttons(detail)[0].text.endswith("Перенести замены за 15.11"))
+
+        asyncio.run(run())
+
+    def test_day_transfer_conflict_back_preserves_draft_and_scope(self):
+        self.prepare_transfer(conflict=True)
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            choice = await self.transfer_button(detail, "Перенести замены за 15.11")
+            back = await self.transfer_button(choice, "Назад")
+            self.assertIn("Изменить › 15.11", self.text(back))
+            self.assertIn("Мария", self.text(back))
+            again = await self.transfer_button(back, "Перенести замены за 15.11")
+            result = await self.transfer_button(again, "Взять замену")
+            self.assertIn("перенесены", self.text(result))
+            self.assertIn("Оля", self.text(result))
+
+        asyncio.run(run())
+
     def test_transfer_button_changes_only_working_copy_and_rejects_replay(self):
         self.prepare_transfer()
 
         async def run():
             dates = await self.press("rdy:pedit:sound:202611")
-            self.assertIn("Есть действующие замены", self.text(dates))
+            self.assertTrue(self.text(dates).endswith("от актуального Графика с выполненными заменами."))
             label = "Перенести замены в черновик"
             result = await self.transfer_button(dates, label)
             self.assertIn("перенесены", self.text(result))
@@ -608,6 +937,43 @@ class ServiceScreensTest(unittest.TestCase):
             plan = self.registry.get_schedule_plan("sound", "2026-11")
             self.assertEqual(plan["slots"]["2026-11-15"]["звук"], ["Аня"])
             result = await self.press(data, source_id=601)
+            self.assertIn("перенесены", self.text(result))
+
+        asyncio.run(run())
+
+    def test_stale_day_back_cannot_cancel_newer_transfer(self):
+        self.prepare_transfer(conflict=True)
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            choice = await self.transfer_button(detail, "Перенести замены за 15.11")
+            back = next(b.callback_data for b in self.buttons(choice) if ":pdate:" in b.callback_data)
+            current = await self.press("rdy:pedit:sound:202611", response_id=602)
+            stale = await self.press(back, source_id=601)
+            self.assertIn("устарел", str(stale.answer.await_args))
+            result = await self.transfer_button(current, "Перенести замены в черновик")
+            self.assertIn("В черновике", self.text(result))
+
+        asyncio.run(run())
+
+    def test_delayed_day_cannot_replace_newer_transfer_session(self):
+        self.prepare_transfer()
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            lock = asyncio.Lock()
+            await lock.acquire()
+            with patch("bot.handlers.readiness.service_lock", return_value=lock):
+                slow = asyncio.create_task(self.transfer_button(dates, "15.11"))
+                await asyncio.sleep(0)
+            try:
+                newer = await self.press("rdy:pedit:sound:202611", response_id=602)
+            finally:
+                lock.release()
+            old = await slow
+            self.assertNotIn("Перенести замены", self.text(old))
+            result = await self.transfer_button(newer, "Перенести замены в черновик")
             self.assertIn("перенесены", self.text(result))
 
         asyncio.run(run())
@@ -2252,7 +2618,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("⚠️ Анна", labels)
             self.assertIn("⚪ Борис", labels)
             self.assertIn("✅ Вера", labels)
-            self.assertIn("Никого", self.text(slot))
+            self.assertIn("Сейчас:\n  —\n", self.text(slot))
 
         asyncio.run(run_test())
 
@@ -2399,6 +2765,127 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_disabled_task_is_absent_from_edit_periods_and_buttons_without_renumbering(self):
+        day = "2026-11-15"
+        tasks = schedule_plan.plan_tasks(self.registry, "sound")
+        for task in tasks:
+            if task["name"] == "звук":
+                task["day"] = -4
+        self.plan({day: {"звук": [], "сборка": ["Борис"]}}, approved=False, tasks=tasks)
+        self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+        original = self.registry.get_schedule_plan("sound", "2026-11")
+        index = next(i for i, t in enumerate(tasks) if t["name"] == "сборка")
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            button, = [b for b in self.buttons(dates) if ":pdate:" in b.callback_data]
+            self.assertTrue(button.text.endswith("🗓 15.11"))
+            self.assertNotIn("⚠️", button.text)
+            detail = await self.press(button.callback_data)
+            task, = [b for b in self.buttons(detail) if ":ptask:" in b.callback_data]
+            self.assertTrue(task.text.endswith("сборка"))
+            self.assertTrue(task.callback_data.endswith(f".{index}"))
+            slot = await self.press(task.callback_data)
+            self.assertIn("Изменить › 15.11 › сборка", self.text(slot))
+            detail = await self.transfer_button(slot, "К дате")
+            help_screen = await self.transfer_button(detail, "Справка")
+            self.assertIn("Изменить › 15.11 › Справка", self.text(help_screen))
+            detail = await self.transfer_button(help_screen, "К дате")
+            self.assertIn("Изменить › 15.11", self.text(detail))
+            add = await self.transfer_button(detail, "Добавить")
+            self.assertIn("Изменить › 15.11", self.text(add))
+            role, = [b for b in self.buttons(add) if ":pbulktask:" in b.callback_data]
+            self.assertTrue(role.text.endswith("сборка"))
+            self.assertTrue(role.callback_data.endswith(f".{index}"))
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), original)
+
+        asyncio.run(run())
+
+    def test_disabled_task_cannot_be_opened_from_old_task_buttons(self):
+        day = "2026-11-15"
+        self.plan({day: {"звук": ["Анна"]}}, approved=False,
+                  tasks=[{"name": "звук", "needed": 1, "max": 1}])
+        original = self.registry.get_schedule_plan("sound", "2026-11")
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            add = await self.transfer_button(detail, "Добавить")
+            self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+            stale = await self.transfer_button(add, "звук")
+            self.assertNotIn("Анна", self.text(stale))
+            self.assertFalse(any(":pbulktask:" in b.callback_data for b in self.buttons(stale)))
+            stale = await self.transfer_button(detail, "звук")
+            self.assertIn("Все задачи графика выключены", self.text(stale))
+            self.assertNotIn("Анна", self.text(stale))
+            actions = [b.callback_data.split(":")[1] for b in self.buttons(stale)]
+            self.assertEqual(actions, ["pedit", "pdayhelp"])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), original)
+
+        asyncio.run(run())
+
+    def test_disabling_task_rejects_old_clear_and_day_buttons(self):
+        day = "2026-11-15"
+        self.registry.bind_service_member(1001, "sound", "Анна", 3001, tasks=["звук"])
+        self.registry.set_service_member_day(1001, "sound", "Анна", -1)
+        self.plan({day: {"звук": ["Анна"]}}, approved=False,
+                  tasks=[{"name": "звук", "needed": 1, "max": 1}])
+        original = self.registry.get_schedule_plan("sound", "2026-11")
+
+        async def run():
+            for action in ("pclear", "pdset"):
+                with self.subTest(action=action):
+                    self.registry.set_service_task_enabled(1001, "sound", "звук", True)
+                    _, slot = await self.open_editor_day_and_slot()
+                    if action == "pdset":
+                        slot = await self.press(next(
+                            b.callback_data for b in self.buttons(slot) if ":pday:" in b.callback_data
+                        ))
+                    data = next(b.callback_data for b in self.buttons(slot)
+                                if f":{action}:" in b.callback_data)
+                    self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+                    stale = await self.press(data)
+                    self.assertIn("выключена", self.text(stale) + str(stale.answer.await_args))
+                    self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), original)
+
+        asyncio.run(run())
+
+    def test_disabling_task_while_removal_is_open_preserves_its_saved_slot(self):
+        day = "2026-11-15"
+        self.plan({day: {"звук": ["Анна"], "сборка": ["Борис"]}}, approved=False,
+                  tasks=schedule_plan.plan_tasks(self.registry, "sound"))
+        original = self.registry.get_schedule_plan("sound", "2026-11")
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            removal = await self.transfer_button(detail, "Удалить")
+            self.assertIn("1. Анна", self.text(removal))
+            self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+            result = await self.enter_candidate_number()
+            self.assertIn("выключена", self.text(result))
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11"), original)
+
+        asyncio.run(run())
+
+    def test_quick_remove_skips_disabled_task_without_removing_its_assignment(self):
+        day = "2026-11-15"
+        self.plan({day: {"звук": ["Анна"], "сборка": ["Борис"]}}, approved=False,
+                  tasks=schedule_plan.plan_tasks(self.registry, "sound"))
+        self.registry.set_service_task_enabled(1001, "sound", "звук", False)
+
+        async def run():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            removal = await self.transfer_button(detail, "Удалить")
+            self.assertIn("1. Борис", self.text(removal))
+            self.assertNotIn("Анна", self.text(removal))
+            await self.enter_candidate_number()
+            plan = self.registry.get_schedule_plan("sound", "2026-11")
+            self.assertEqual(plan["slots"][day], {"звук": ["Анна"], "сборка": []})
+
+        asyncio.run(run())
+
     def test_removal_numbers_follow_the_displayed_order_of_cleaning_dates(self):
         day, task = "2026-11-15", "Уборка"
         plan = {
@@ -2436,6 +2923,8 @@ class ServiceScreensTest(unittest.TestCase):
             link = '<a href="tg://user?id=3001">Ольга</a>'
             for line in ("1. Анна", f"2. {link}", f"3. {link}", "У каждого назначения свой номер"):
                 self.assertIn(line, self.text(removal))
+            self.assertIn(f"Микшер\n    • 1. Анна\n    • 2. {link}", self.text(removal))
+            self.assertIn(f"Скатерти\n    • 3. {link}", self.text(removal))
             message = self.message(text=numbers)
             await handler(message)
             if numbers == "2":
@@ -2455,6 +2944,10 @@ class ServiceScreensTest(unittest.TestCase):
 
         self.registry.add_service_task(1001, "sound", "Микшер")
         self.registry.add_service_task(1001, "sound", "Запись")
+        self.registry.add_service_task(1001, "sound", "Пустая задача")
+        for task in ("Микшер", "Запись", "Пустая задача"):
+            self.registry.set_service_task_schedule_label(1001, "sound", task, True)
+        self.registry.set_readiness_phrase(1001, "sound", "empty", "Пока нет")
         self.registry.sync_service_rosters({"sound": [
             RosterMember("Анна", ("Микшер", "Запись")),
             RosterMember("Борис", ("Микшер",)),
@@ -2490,7 +2983,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("🗓 Неделя", text)
             self.assertIn("Микшер", text)
             self.assertIn("Запись", text)
-            self.assertIn("Пустая задача", text)
+            self.assertIn("Пустая задача: Пока нет", text)
             self.assertIn('1. <a href="tg://user?id=3001">Анна</a>', text)
             self.assertIn('2. <a href="tg://user?id=3001">Анна</a>', text)
             self.assertIn("3. Борис", text)
@@ -2536,11 +3029,11 @@ class ServiceScreensTest(unittest.TestCase):
             ],
         )
         text = self.overview()
-        self.assertIn("01.01.2027", text)
+        self.assertIn("🗓 пт 01.01\n", text)
         self.assertIn("На границе", text)
         self.assertNotIn("Пульт", text)
-        self.assertIn("Ответственные не указаны", text)
-        self.assertNotIn("27.12.2026", text)
+        self.assertIn("\n  —", text)
+        self.assertNotIn("27.12", text)
         self.assertIn("соседних утверждённых", text)
 
     def test_empty_tasks_remain_visible_in_draft_and_approved_snapshots(self):
@@ -2554,8 +3047,7 @@ class ServiceScreensTest(unittest.TestCase):
         self.registry.set_service_task_schedule_label(1001, "sound", "Пульт", True)
         draft = self.overview()
         self.assertIn("Пульт", draft)
-        self.assertIn("12.11.2026", draft)
-        self.assertIn("Ответственные не указаны", draft)
+        self.assertIn("🗓 чт 12.11\n  🎛️ Пульт: —", draft)
         self.plan(slots, tasks=tasks)
         self.plan(
             {"2026-11-15": {"Черновая задача": ["Черновик"]}},
@@ -2563,7 +3055,7 @@ class ServiceScreensTest(unittest.TestCase):
         )
         approved = self.overview()
         self.assertIn("Пульт", approved)
-        self.assertIn("12.11.2026", approved)
+        self.assertIn("🗓 чт 12.11\n  🎛️ Пульт: —", approved)
         self.assertIn("Человек", approved)
         self.assertNotIn("Черновая задача", approved)
         self.assertNotIn("Черновик", approved)
@@ -2577,9 +3069,9 @@ class ServiceScreensTest(unittest.TestCase):
                     approved=approved, tasks=tasks,
                 )
                 text = self.overview()
-                self.assertIn("12.11.2026", text)
+                self.assertIn("🗓 чт 12.11\n  • Человек", text)
                 self.assertIn("Человек", text)
-                self.assertNotIn("15.11.2026", text)
+                self.assertNotIn("15.11", text)
                 self.assertNotIn("Назначений нет.", text)
 
     def test_big_graph_pages_keep_actions_and_all_people(self):
@@ -2841,23 +3333,32 @@ class ServiceScreensTest(unittest.TestCase):
         self.plan({"2026-12-06": {"Микшер": ["A"]}}, month="2026-12")
 
         async def run():
-            chooser = await self.press("rdy:automonths:sound:202612")
-            choices = {b.text: b.callback_data for b in self.buttons(chooser)}
-            self.assertEqual(choices["🧮 Авто янв (след)"], "rdy:pfree:sound:202701")
-            third = await self.press("rdy:automonths:sound:202702")
-            self.assertIn("rdy:month:sound:202702.0", [b.callback_data for b in self.buttons(third)])
-            help_screen = await self.press("rdy:autohelp:sound:202702")
-            self.assertIn("rdy:automonths:sound:202702", [b.callback_data for b in self.buttons(help_screen)])
             shown = await self.press("rdy:pfree:sound:202612")
             button = next(b for b in self.buttons(shown) if b.text == "🧮 Авто янв")
             self.assertEqual(button.callback_data, "rdy:pfree:sound:202701")
             self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in self.buttons(shown)))
-            await self.press("rdy:pfree:sound:202702")
+            graph = await self.press("rdy:month:sound:202702.0", response_id=601)
+            auto = next(b.callback_data for b in self.buttons(graph) if b.text == "🧮 Авто")
+            self.assertEqual(auto, "rdy:pfree:sound:202702")
+            for action in ("automonths:sound:202702", "autohelp:sound:202702", "pfree:sound:202611",
+                           "pfree:sound:202703", "pfree:sound:202701", "pfree:sound:202702.0"):
+                expired = await self.press(f"rdy:{action}", source_id=601)
+                self.assertIn("устарел", expired.answer.await_args.args[0])
+                expired.message.answer.assert_not_awaited()
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-02"))
-            expired = await self.press("rdy:pfree:sound:202611")
-            self.assertIn("текущий или следующий месяц", self.text(expired))
-            self.assertIn("rdy:pfree:sound:202701", [b.callback_data for b in self.buttons(expired)])
+            third = await self.press(auto, source_id=601)
+            self.assertIn("График › Авто › февраль 2027", self.text(third))
+            self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2027-02"))
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-01"))
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+            help_screen = await self.press(next(
+                b.callback_data for b in self.buttons(third) if b.text == "❓ Справка"
+            ))
+            self.assertIn("февраль 2027 › Справка", self.text(help_screen))
+            returned = await self.press(self.buttons(help_screen)[0].callback_data)
+            back = next(b.callback_data for b in self.buttons(returned) if b.text == "⬅️ К графику")
+            self.assertEqual(back, "rdy:month:sound:202702.0")
+            self.assertIn("✓ Февр 2027", [b.text for b in self.buttons(await self.press(back))])
         asyncio.run(run())
 
     def test_auto_layout_and_breadcrumb_preserve_draft_and_approved_data(self):
@@ -2888,7 +3389,7 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_auto_refreshes_only_selected_unedited_month_from_current_catalog(self):
+    def test_auto_preserves_unedited_month_until_explicit_recalculation(self):
         self.registry.set_service_task_enabled(1001, "sound", "сборка", False)
         self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
         self.plan(
@@ -2899,10 +3400,8 @@ class ServiceScreensTest(unittest.TestCase):
 
         async def run():
             november = self.registry.get_schedule_plan("sound", "2026-11")
-            chooser = await self.press("rdy:automonths:sound:202611")
-            buttons = {b.text: b.callback_data for b in self.buttons(chooser)}
-            self.assertEqual(buttons["🧮 Авто ноя (тек)"], "rdy:pfree:sound:202611")
-            next_month = buttons["🧮 Авто дек (след)"]
+            graph = await self.press("rdy:month:sound:202612.0")
+            next_month = next(b.callback_data for b in self.buttons(graph) if b.text == "🧮 Авто")
             self.assertEqual(next_month, "rdy:pfree:sound:202612")
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-12"))
             await self.press(next_month)
@@ -2912,10 +3411,14 @@ class ServiceScreensTest(unittest.TestCase):
 
             self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
             self.registry.set_responsible_contact(1001, "sound", "спевка", "Борис", 3002)
-            shown = await self.press(next_month)
+            with patch("bot.schedule_plan.prepare_draft") as prepare:
+                shown = await self.press(next_month)
+                prepare.assert_not_awaited()
+            self.assertIn("График уже составлен", self.text(shown))
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12"), initial)
+            recalc = next(b.callback_data for b in self.buttons(shown) if b.text == "🔄 Пересчитать")
+            await self.press(recalc)
             refreshed = self.registry.get_schedule_plan("sound", "2026-12")
-            self.assertIn("Черновик обновлён", self.text(shown))
-            self.assertIn("декабрь 2026", self.text(shown))
             self.assertEqual(refreshed["slots"]["2026-12-06"]["спевка"], ["Борис"])
             self.assertIsNone(refreshed["approved"])
             with patch.object(
@@ -2994,8 +3497,8 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Ход опроса", self.text(shown))
             self.assertIn("ноябрь 2026", self.text(shown))
             self.assertNotIn("декабрь 2026", self.text(shown))
-            back = next(b.callback_data for b in self.buttons(shown) if b.text == "⬅️ К выбору месяца")
-            self.assertEqual(back, "rdy:automonths:sound:202611")
+            back = next(b.callback_data for b in self.buttons(shown) if b.text == "⬅️ К графику")
+            self.assertEqual(back, "rdy:month:sound:202611.0")
 
             self.registry.close_readiness_run(run["id"])
             shown = await self.press("rdy:pfree:sound:202611")
@@ -3007,7 +3510,120 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
-    def test_auto_current_poll_does_not_replace_newer_screen(self):
+    def test_auto_opens_saved_poll_or_excel_plan_before_poll_progress(self):
+        self.registry.bind_service_member(1001, "sound", "Анна", 501, tasks=["звук"])
+
+        async def check(month, day, source):
+            run = self.registry.create_readiness_run(
+                "sound", month, status="open", dates=[day],
+                deadline="2026-11-25T18:00:00+00:00",
+            )
+            slots = {day: {"звук": ["Анна"]}}
+            if source == "Excel":
+                self.registry.import_excel_plan(
+                    1001, "sound", month, dates=[day], tasks=self.registry.plan_tasks("sound"),
+                    slots=slots, days={},
+                )
+            else:
+                self.registry.close_readiness_run(run["id"])
+                self.registry.save_schedule_draft(
+                    "sound", month, run_id=run["id"], dates=[day], slots=slots,
+                    tasks=[{"name": "звук", "needed": 1}], last_served={},
+                )
+            before = self.registry.get_schedule_plan("sound", month)
+            arg = month.replace("-", "")
+            with patch("bot.schedule_plan.prepare_draft") as prepare:
+                shown = await self.press(f"rdy:pfree:sound:{arg}")
+                self.assertIn(f"График › {source} ›", self.text(shown))
+                help_screen = await self.press(next(
+                    b.callback_data for b in self.buttons(shown) if b.text == "❓ Справка"
+                ))
+                self.assertIn(f"График › {source} ›", self.text(help_screen))
+                returned = await self.press(self.buttons(help_screen)[0].callback_data)
+                self.assertIn(f"График › {source} ›", self.text(returned))
+                if source == "Опрос":
+                    back = next(b.callback_data for b in self.buttons(returned) if b.text == "⬅️ К опросу")
+                    returned = await self.press(back)
+                    self.assertIn("завершён", self.text(returned))
+                back = next(b.callback_data for b in self.buttons(returned) if b.text == "⬅️ К графику")
+                self.assertEqual(back, f"rdy:month:sound:{arg}.0")
+                self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
+                prepare.assert_not_awaited()
+
+        for month, day, source in (
+            ("2026-11", "2026-11-22", "Excel"), ("2026-12", "2026-12-06", "Опрос"),
+            ("2027-01", "2027-01-03", "Опрос"),
+        ):
+            with self.subTest(month=month):
+                asyncio.run(check(month, day, source))
+
+    def test_auto_help_and_back_do_not_rebuild_a_restarted_poll(self):
+        async def check():
+            self.plan({"2026-12-06": {"звук": []}}, approved=False, month="2026-12")
+            shown = await self.press("rdy:pfree:sound:202612")
+            help_data = next(b.callback_data for b in self.buttons(shown) if b.text == "❓ Справка")
+            help_screen = await self.press(help_data)
+            run = self.registry.create_readiness_run(
+                "sound", "2026-12", status="open", dates=["2026-12-06"],
+                deadline="2026-11-25T18:00:00+00:00",
+            )
+            self.registry.close_readiness_run(run["id"])
+            before = self.registry.get_schedule_plan("sound", "2026-12")
+            with patch("bot.schedule_plan.prepare_draft") as prepare:
+                for data in (self.buttons(help_screen)[0].callback_data, help_data):
+                    stale = await self.press(data)
+                    self.assertIn("График изменился", self.text(stale))
+                    self.assertIn("✓ Дек 2026", [b.text for b in self.buttons(stale)])
+                prepare.assert_not_awaited()
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-12"), before)
+
+        asyncio.run(check())
+
+    def test_previous_month_poll_card_returns_to_available_poll_menu(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2026-10", status="open", dates=["2026-10-25"],
+            deadline="2026-10-24T18:00:00+00:00",
+        )
+        self.registry.close_readiness_run(run["id"])
+        self.registry.save_schedule_draft(
+            "sound", "2026-10", run_id=run["id"], dates=["2026-10-25"],
+            tasks=[{"name": "звук", "needed": 1}], slots={"2026-10-25": {"звук": []}},
+            last_served={},
+        )
+
+        async def check():
+            card = await self.press("rdy:plan:sound:202610")
+            help_data = next(b.callback_data for b in self.buttons(card) if b.text == "❓ Справка")
+            help_screen = await self.press(help_data)
+            self.assertIn("К опросу — открыть раздел опросов", self.text(help_screen))
+            card = await self.press(self.buttons(help_screen)[0].callback_data)
+            back = next(b.callback_data for b in self.buttons(card) if b.text == "⬅️ К опросу")
+            self.assertEqual(back, "rdy:open:sound")
+            menu = await self.press(back)
+            self.assertIn("Опрос готовности", self.text(menu))
+            self.assertNotIn("устарел", self.text(menu))
+
+        asyncio.run(check())
+
+    def test_stale_auto_help_and_back_leave_new_editor_intact(self):
+        day = "2026-11-15"
+        self.plan({day: {"звук": ["Анна"]}}, approved=False, tasks=[{"name": "звук", "needed": 1}])
+
+        async def check():
+            dates = await self.press("rdy:pedit:sound:202611")
+            detail = await self.transfer_button(dates, "15.11")
+            remove = next(b.callback_data for b in self.buttons(detail) if b.callback_data.endswith(".remove"))
+            await self.press(remove, response_id=905)
+            for action in ("phelp", "pview", "open", "help"):
+                stale = await self.press(f"rdy:{action}:sound:202612", source_id=901)
+                self.assertIn("устарел", stale.answer.await_args.args[0])
+                stale.message.answer.assert_not_awaited()
+            await self.enter_candidate_number()
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["slots"][day]["звук"], [])
+
+        asyncio.run(check())
+
+    def test_auto_and_back_do_not_replace_newer_screen(self):
         from bot import readiness
 
         run = self.registry.create_readiness_run(
@@ -3015,35 +3631,63 @@ class ServiceScreensTest(unittest.TestCase):
             deadline="2026-11-25T18:00:00+00:00",
         )
         self.registry.close_readiness_run(run["id"])
+        self.plan({"2026-12-06": {"звук": []}}, approved=False, month="2026-12")
         to_thread = asyncio.to_thread
 
-        async def check():
+        async def check(data):
             started = asyncio.Event()
             release = asyncio.Event()
 
             async def delay_summary(func, *args, **kwargs):
-                if func is readiness.summarize:
+                if func in (readiness.summarize, schedule_plan.plan_summary):
                     started.set()
                     await release.wait()
                 return await to_thread(func, *args, **kwargs)
 
-            await self.press("rdy:automonths:sound:202611", response_id=901)
+            await self.press("rdy:month:sound:202611.0", response_id=901)
             with patch("bot.handlers.asyncio.to_thread", side_effect=delay_summary):
-                old = asyncio.create_task(
-                    self.press("rdy:pfree:sound:202611", source_id=901, response_id=902)
-                )
+                old = asyncio.create_task(self.press(data, source_id=901, response_id=902))
                 await asyncio.wait_for(started.wait(), timeout=3)
-                await self.press("rdy:automonths:sound:202612", response_id=903)
+                await self.press("rdy:month:sound:202612.0", response_id=903)
                 release.set()
                 old_response = await old
             old_response.message.answer.assert_not_awaited()
 
-        asyncio.run(check())
+        for data in ("rdy:pfree:sound:202611", "rdy:open:sound:202611", "rdy:pview:sound:202612"):
+            with self.subTest(data=data):
+                asyncio.run(check(data))
+
+    def test_auto_does_not_show_plan_if_admin_access_revoked_during_summary(self):
+        self.plan({"2026-11-15": {"звук": []}}, approved=False)
+        original = schedule_plan.plan_summary
+
+        def revoke_during_summary(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.registry.remove_service_admin(1001, "sound", 2001)
+            return result
+
+        with patch("bot.schedule_plan.plan_summary", side_effect=revoke_during_summary) as summary:
+            result = asyncio.run(self.press("rdy:pfree:sound:202611", actor=2001))
+        summary.assert_called_once()
+        result.message.answer.assert_not_awaited()
+
+    def test_auto_rechecks_admin_inside_draft_write_transaction(self):
+        original = self.registry.save_schedule_draft
+
+        def revoke_before_write(*args, **kwargs):
+            self.registry.remove_service_admin(1001, "sound", 2001)
+            return original(*args, **kwargs)
+
+        with patch.object(self.registry, "save_schedule_draft", side_effect=revoke_before_write) as save:
+            result = asyncio.run(self.press("rdy:pfree:sound:202611", actor=2001))
+        save.assert_called_once()
+        self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
+        result.message.answer.assert_not_awaited()
 
     def test_auto_rejects_a_month_button_from_an_obsolete_screen(self):
         async def check():
-            await self.press("rdy:automonths:sound:202611", response_id=901)
-            await self.press("rdy:automonths:sound:202612", response_id=903)
+            await self.press("rdy:month:sound:202611.0", response_id=901)
+            await self.press("rdy:month:sound:202612.0", response_id=903)
             with patch("bot.handlers.clean_previous_message", new=AsyncMock()) as clean:
                 old = await self.press("rdy:pfree:sound:202611", source_id=901, response_id=904)
                 clean.assert_not_awaited()
@@ -3058,7 +3702,7 @@ class ServiceScreensTest(unittest.TestCase):
 
     def test_auto_stops_if_screen_changes_during_cleanup(self):
         async def check():
-            await self.press("rdy:automonths:sound:202611", response_id=901)
+            await self.press("rdy:month:sound:202611.0", response_id=901)
             started = asyncio.Event()
             release = asyncio.Event()
 
@@ -3073,7 +3717,7 @@ class ServiceScreensTest(unittest.TestCase):
                 )
                 try:
                     await asyncio.wait_for(started.wait(), timeout=3)
-                    await self.press("rdy:automonths:sound:202612", response_id=903)
+                    await self.press("rdy:month:sound:202612.0", response_id=903)
                 finally:
                     release.set()
                     stale = await old
@@ -3082,17 +3726,15 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
-    def test_auto_refresh_neither_saves_nor_replaces_newer_screen_after_navigation(self):
+    def test_auto_creation_neither_saves_nor_replaces_newer_screen_after_navigation(self):
         from bot import schedule_plan
 
         prepare_draft = schedule_plan.prepare_draft
 
         async def check():
-            self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
-            await self.press("rdy:pfree:sound:202612")
             before = self.registry.get_schedule_plan("sound", "2026-12")
             self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
-            await self.press("rdy:automonths:sound:202612", response_id=901)
+            await self.press("rdy:month:sound:202612.0", response_id=901)
             started = asyncio.Event()
             release = asyncio.Event()
 
@@ -3108,7 +3750,7 @@ class ServiceScreensTest(unittest.TestCase):
                     self.press("rdy:pfree:sound:202612", source_id=901, response_id=902)
                 )
                 await asyncio.wait_for(started.wait(), timeout=3)
-                await self.press("rdy:automonths:sound:202611", response_id=903)
+                await self.press("rdy:month:sound:202611.0", response_id=903)
                 release.set()
                 old_response = await old
             old_response.message.answer.assert_not_awaited()
@@ -3116,28 +3758,26 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(check())
 
-    def test_auto_refresh_preserves_member_removal_during_preparation(self):
+    def test_auto_creation_preserves_concurrent_draft_during_preparation(self):
         from bot import schedule_plan
 
         self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
         self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
         prepare_draft = schedule_plan.prepare_draft
 
-        async def remove_after_calculation(*args, **kwargs):
+        async def save_after_calculation(*args, **kwargs):
             result = await prepare_draft(*args, **kwargs)
             self.assertIn("Анна", result[0]["slots"]["2026-12-06"]["звук"])
-            self.registry.remove_service_member(2001, "sound", "Анна")
+            self.plan({"2026-12-06": {"звук": []}}, approved=False, month="2026-12",
+                      tasks=[{"name": "звук", "needed": 1}])
             return result
 
         async def check():
-            await self.press("rdy:pfree:sound:202612")
-            self.registry.set_service_task_enabled(1001, "sound", "спевка", True)
-            with patch("bot.schedule_plan.prepare_draft", side_effect=remove_after_calculation):
+            with patch("bot.schedule_plan.prepare_draft", side_effect=save_after_calculation):
                 result = await self.press("rdy:pfree:sound:202612")
             self.assertIn("График изменился во время расчёта", self.text(result))
             stored = self.registry.get_schedule_plan("sound", "2026-12")
-            self.assertEqual(stored["slots"]["2026-12-06"]["звук"], [])
-            self.assertTrue(stored["edited"])
+            self.assertEqual(stored["slots"], {"2026-12-06": {"звук": []}})
 
         asyncio.run(check())
 
@@ -3147,11 +3787,8 @@ class ServiceScreensTest(unittest.TestCase):
         self.registry.set_service_task_enabled(1001, "sound", "спевка", False)
         prepare_draft = schedule_plan.prepare_draft
 
-        async def check(month, day, existing_draft):
+        async def check(month, day):
             self.registry.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
-            if existing_draft:
-                self.plan({day: {"звук": []}}, approved=False, month=month,
-                          tasks=[{"name": "звук", "needed": 1}])
             before = self.registry.get_schedule_plan("sound", month)
 
             async def remove_after_calculation(*args, **kwargs):
@@ -3166,9 +3803,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIn("Состав изменился во время расчёта", self.text(result))
             self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
 
-        for month, day, existing in (("2026-11", "2026-11-01", True), ("2026-12", "2026-12-06", False)):
-            with self.subTest(existing_draft=existing):
-                asyncio.run(check(month, day, existing))
+        asyncio.run(check("2026-12", "2026-12-06"))
 
     def test_auto_next_month_does_not_bypass_existing_readiness_poll(self):
         run = self.registry.create_readiness_run(
@@ -3277,7 +3912,7 @@ class ServiceScreensTest(unittest.TestCase):
         self.assertIn("2 — A (без Telegram) · интервалы, нед.: нет данных, 1", text)
         self.registry.set_schedule_day(1001, "sound", "2026-11", "2026-11-08", "A", 3)
         text = self.summary()
-        self.assertIn("11.11.2026", text)
+        self.assertIn("🗓 ср 11.11\n", text)
         self.assertIn("нет данных, 1.4", text)
 
     def test_summary_uses_saved_history_when_no_prior_approved_graph(self):

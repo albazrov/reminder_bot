@@ -816,6 +816,11 @@ class DirectChangeTest(HandlersTest):
         """Решение 17, 5в: неделя → задача (с датой и людьми) → кто
         заменит; над кнопками — график месяца; внизу — к неделе и к
         графику."""
+        self.registry.set_service_task_enabled(SUPER, "sound", "спевка", True)
+        for task in ("сборка", "спевка"):
+            self.registry.set_service_task_schedule_label(SUPER, "sound", task, True)
+        self.registry.set_service_member_short_name(SUPER, "sound", "Алексей", "Лёша")
+
         async def run():
             card = self._callback(SimpleNamespace(
                 callback_data="service:service_replace:sound"
@@ -826,9 +831,14 @@ class DirectChangeTest(HandlersTest):
             week = await self._press(weeks, f"🗓 {self.day:%d.%m}")
             text = week.answer.await_args.args[0]
             self.assertIn("📋 График на", text)
-            self.assertIn(f"{self.day:%d.%m}:", text)
-            self.assertIn("🧰 сборка — Алексей", text)
-            self.assertIn("🎶 спевка — Вера, Глеб", text)
+            self.assertIn(f"{self.day:%d.%m}\n", text)
+            self.assertIn(f'  • <a href="tg://user?id={OLD}">Лёша</a>', text)
+            self.assertNotIn("🎚️ звук", text)
+            self.assertIn("  🧰 сборка\n    • Лёша", text)
+            self.assertIn("  🎶 спевка\n    • Вера\n    • Глеб", text)
+            self.assertEqual(text.count("Вера"), 1)
+            self.assertEqual(text.count("Глеб"), 1)
+            self.assertEqual(text.count("▶️"), 1)
             labels = [
                 item.text for row in
                 week.answer.await_args.kwargs["reply_markup"].inline_keyboard
@@ -889,6 +899,45 @@ class DirectChangeTest(HandlersTest):
 
         asyncio.run(run())
 
+    def test_replace_schedule_does_not_link_a_namesake_to_the_regular_contact(self):
+        self.registry.set_service_member_short_name(SUPER, "sound", "Алексей", "Лёша")
+
+        async def run():
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
+            text = week.answer.await_args.args[0]
+            self.assertNotIn(f"tg://user?id={OLD}", text)
+            self.assertIn("  • Алексей\n", text)
+            self.assertIn("  • Лёша\n", text)  # другая задача без конфликта
+
+        with patch.object(self.registry, "one_off_contacts", return_value={("звук", "Алексей"): {}}):
+            asyncio.run(run())
+
+    def test_guest_does_not_inherit_the_short_name_of_a_contact_on_another_task(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+
+        self.registry.set_service_member_short_name(SUPER, "sound", "Алексей", "Лёша")
+        self.registry.set_service_task_schedule_label(SUPER, "sound", "сборка", True)
+        self.registry.set_replacement(
+            "sound", self.day.isoformat(), "сборка", "Борис", "Алексей", OUTSIDER,
+            "guest_user", "poll", None,
+        )
+        self.events[:] = [ServiceEvent("sound", self.day, (
+            ServiceAssignment("сборка", "Алексей"), ServiceAssignment("звук", "Алексей"),
+        ))]
+
+        async def run():
+            card = self._callback(SimpleNamespace(callback_data="service:service_replace:sound"))
+            await self._handler("on_service_selected")(card)
+            week = await self._press(card.message, f"🗓 {self.day:%d.%m}")
+            text = week.answer.await_args.args[0]
+            self.assertIn(f'<a href="tg://user?id={OLD}">Лёша</a>', text)
+            self.assertIn("🧰 сборка\n    • Алексей\n", text)
+            self.assertEqual(text.count("Лёша"), 1)
+
+        asyncio.run(run())
+
     def test_flexible_assignment_shows_approved_window_after_sunday(self):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
         today = datetime.now(TZ).date()
@@ -902,6 +951,10 @@ class DirectChangeTest(HandlersTest):
             await self._handler("on_service_selected")(card)
             detail = await self._press(card.message, f"🗓 {label}")
             self.assertIn(f"› Замены › {label}", detail.answer.await_args.args[0])
+            self.assertIn(
+                f"▶️ пн {start:%d.%m} – ср {end:%d.%m}\n  • Алексей",
+                detail.answer.await_args.args[0],
+            )
             selected = await self._press(detail, f"сборка · {label}")
             self.assertIn(f"«сборка» · {label}", selected.answer.await_args.args[0])
 

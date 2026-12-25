@@ -5838,6 +5838,7 @@ class ServiceRegistry:
         return signature, assignments, (plan, people)
 
     def _record_max_replacement(self, connection, service_id, month, event_date, task, old_name, new_name, previous):
+        from .readiness import phrase
         from .schedule_plan import max_approved_range_text, max_assignment_body, max_text_signature
 
         chat = connection.execute(
@@ -5853,7 +5854,11 @@ class ServiceRegistry:
         text = max_approved_range_text(self, plan, people, connection=connection)
         if text is None:
             names = self.service_display_names(service_id, connection=connection)
-            text = max_assignment_body(service_id, assignments, names)
+            settings = self.get_readiness_settings(service_id, connection=connection)
+            text = max_assignment_body(
+                service_id, assignments, names,
+                schedule_labels=plan["schedule_labels"], empty=phrase(settings, "empty"),
+            )
         signature = max_text_signature(signature, text)
         return self._record_max_schedule(
             connection, service_id, month,
@@ -7812,7 +7817,7 @@ class ServiceRegistry:
                 (service_id, name),
             ).fetchone()
             # Имя уже у другого Telegram — в составе или в привязках
-            # «👥 Ответственные»: чужие привязки не перезаписываются.
+            # «👥 Команда»: чужие привязки не перезаписываются.
             if from_readiness and (
                 (member is not None and member["telegram_id"] not in (
                     None, telegram_id,
@@ -7825,7 +7830,7 @@ class ServiceRegistry:
             ):
                 raise ValueError(
                     f"«{name}» в составе уже привязан к другому Telegram — "
-                    "добавьте через «👥 Ответственные»."
+                    "добавьте через «👥 Команда»."
                 )
             now = _utc_now()
             if member is None:
@@ -7924,7 +7929,7 @@ class ServiceRegistry:
             telegram_id = bound["telegram_id"] if bound else None
             username = (bound["username"] if bound else "") or ""
             if member is None:
-                # Был только в привязках «👥 Ответственные» или в графике —
+                # Был только в привязках «👥 Команда» или в графике —
                 # в состав.
                 connection.execute(
                     "INSERT INTO service_members (service_id, name, "
@@ -10650,11 +10655,14 @@ class ServiceRegistry:
         expected_people: list[dict] | None = None,
         expected_together=_UNSET,
         days: dict | None = None,
+        actor_id: int | None = None,
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if actor_id is not None:
+                self._require_service_editor(connection, actor_id, service_id)
             if expected_together is not _UNSET and expected_together != self.together_revision(
                 service_id, month, connection=connection,
             ):
@@ -10759,9 +10767,17 @@ class ServiceRegistry:
             )
         return self.get_schedule_plan(service_id, month)
 
+    def _require_enabled_editor_tasks(self, connection, service_id, names):
+        """A task may have been disabled since the Telegram editor was opened."""
+        from .schedule_plan import disabled_schedule_tasks
+
+        hidden = disabled_schedule_tasks(self.list_service_tasks(service_id, connection=connection))
+        if any(normalized_name(name) in hidden for name in names):
+            raise ValueError("Задача выключена. Откройте редактирование графика заново.")
+
     def set_schedule_day(
         self, actor_id: int, service_id: str, month: str, day: str, key: str,
-        offset: int | None, *, task: str | None = None,
+        offset: int | None, *, task: str | None = None, only_enabled_tasks: bool = False,
     ) -> dict:
         """Разовый день человека или одного назначения; None — как обычно."""
         _validate_positive_id(actor_id, "actor_id")
@@ -10782,6 +10798,8 @@ class ServiceRegistry:
                 raise ValueError("График не найден — откройте его заново.")
             days = json.loads(row["days_json"] or "{}")
             if task is not None:
+                if only_enabled_tasks:
+                    self._require_enabled_editor_tasks(connection, service_id, [task])
                 slots = json.loads(row["slots_json"])
                 if key not in slots.get(day, {}).get(task, []):
                     raise ValueError("Участник больше не назначен на эту задачу.")
@@ -10836,6 +10854,7 @@ class ServiceRegistry:
     def transfer_draft_replacements(
         self, actor_id: int, service_id: str, month: str, expected_revision: str,
         expected_options: list[dict], choices: dict[int, bool],
+        *, source_day: str | None = None,
     ) -> dict:
         """Перенести подтверждённые замены только в рабочую копию графика."""
         from . import schedule_plan
@@ -10850,7 +10869,11 @@ class ServiceRegistry:
             if (plan is None or plan["approved"] is None
                     or schedule_plan.revision(plan) != expected_revision):
                 raise StaleDraftRefresh("График изменился. Откройте перенос замен заново.")
-            options = schedule_plan.draft_replacement_options(self, plan, connection=connection)
+            if source_day is not None and source_day not in plan["dates"]:
+                raise StaleDraftRefresh("Дата изменилась. Откройте черновик заново.")
+            options = schedule_plan.draft_replacement_options(
+                self, plan, connection=connection, source_day=source_day,
+            )
             if options != expected_options:
                 raise StaleDraftRefresh("Замены изменились. Откройте перенос замен заново.")
             for option in options:
@@ -10901,6 +10924,7 @@ class ServiceRegistry:
         *, validate_new_people: bool = False, new_members: Sequence[dict] = (),
         assignment_days: dict[tuple[str, str, str], int] | None = None, connection=None,
         expected_accounts: dict[str, int | None] | None = None,
+        only_enabled_tasks: bool = False,
     ) -> dict:
         """Ручная правка графика админом служения («✏️ Изменить»). Разовые
         дни убранных из даты людей отбрасываются. Привязки новых участников
@@ -10918,6 +10942,14 @@ class ServiceRegistry:
             if row is None:
                 raise ValueError("График не найден — откройте его заново.")
             old_slots = json.loads(row["slots_json"])
+            if only_enabled_tasks:
+                changed_tasks = set()
+                for day in old_slots.keys() | slots.keys():
+                    old, new = old_slots.get(day, {}), slots.get(day, {})
+                    changed_tasks.update(
+                        task for task in old.keys() | new.keys() if old.get(task, []) != new.get(task, [])
+                    )
+                self._require_enabled_editor_tasks(connection, service_id, changed_tasks)
             plan_tasks = self.plan_tasks(service_id, connection=connection)
             for member in new_members:
                 day, name = member["day"], member["name"]
