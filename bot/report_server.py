@@ -323,16 +323,18 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None):
 async def bot_web(registry, bot, credentials, tz):
     """Serve both Mini Apps on the polling loop, or support a standalone frontend."""
     url = getattr(credentials, "report_url", None)
+    port = getattr(credentials, "report_port", None)
+    logger = logging.getLogger("reminder_bot.debug.web")
+    if port and not url:
+        logger.error("Встроенный API выключен. Для REMINDER_REPORT_PORT нужен корректный REMINDER_REPORT_URL.")
     if registry is None or not url:
         yield None
         return
-    port = getattr(credentials, "report_port", None)
     if not port:
         async with editor_bridge.editor_bridge(registry, bot, credentials.bot_token, tz, True):
             yield url
         return
 
-    logger = logging.getLogger("reminder_bot.debug.web")
     if not re.fullmatch(r"[0-9]{4,5}", port) or not 1024 <= int(port) <= 65535:
         logger.error("Встроенный API выключен. REMINDER_REPORT_PORT должен быть от 1024 до 65535.")
         yield None

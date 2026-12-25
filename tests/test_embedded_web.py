@@ -1,7 +1,9 @@
 import asyncio
+import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientSession, ClientConnectorError
-from aiohttp.test_utils import unused_port
+from aiohttp.test_utils import make_mocked_request, unused_port
 
 from bot import config, editor_bridge, readiness, report_server
 from bot.service_registry import ServiceRegistry
@@ -98,6 +100,48 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
                     results = await asyncio.gather(*pending)
                 self.assertEqual(results, [200, 200, 200])
 
+    async def test_cancelled_save_holds_service_lock_and_slots_until_worker_exits(self):
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def save(*args):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(10):
+                raise TimeoutError
+            return {}
+
+        data = dict(service="sound", month=datetime.now(timezone.utc).strftime("%Y-%m"),
+                    payload={"action": "save"}, init_data=signed())
+        request = make_mocked_request("POST", "/reports/editor-api",
+                                      headers={"Content-Type": "application/json"})
+        request.read = AsyncMock(return_value=json.dumps(data).encode())
+        with patch("bot.schedule_editor.execute", side_effect=save):
+            handler = await editor_bridge.editor_handler(self.registry, self.bot)
+            # Reserve the remaining capacity so the save takes the last permit of each pool.
+            shared, editor = asyncio.Semaphore(3), asyncio.Semaphore(2)
+            with patch.object(asyncio, "Semaphore", side_effect=[shared, editor]):
+                app = report_server.create_app(self.path, "fixture", 1001, timezone.utc,
+                                               editor_handler=handler)
+            route = await app.router.resolve(request)
+            async with shared, shared, editor:
+                task = asyncio.create_task(route.handler(request))
+                try:
+                    await asyncio.wait_for(started.wait(), 3)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertTrue(readiness.service_lock("sound").locked())
+                    self.assertTrue(shared.locked())
+                    self.assertTrue(editor.locked())
+                finally:
+                    release.set()
+                    await asyncio.gather(task, return_exceptions=True)
+                self.assertTrue(task.cancelled())
+                self.assertFalse(readiness.service_lock("sound").locked())
+                self.assertFalse(shared.locked())
+                self.assertFalse(editor.locked())
+
     async def test_port_conflict_or_invalid_config_does_not_block_polling(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", self.port))
@@ -111,8 +155,11 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_and_disabled_modes(self):
         self.credentials.report_url = None
-        async with self.serve():
-            self.bot.me.assert_not_called()
+        with self.assertLogs("reminder_bot.debug.web", "ERROR") as warnings:
+            async with self.serve() as url:
+                self.assertIsNone(url)
+                self.bot.me.assert_not_called()
+        self.assertIn("REMINDER_REPORT_URL", warnings.output[0])
         self.credentials.report_url = "https://example.org/reports/"
         self.credentials.report_port = None
         async with self.serve() as url:
