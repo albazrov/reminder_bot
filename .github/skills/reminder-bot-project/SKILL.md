@@ -861,7 +861,7 @@ Deployed environments:
   chat and admin add/remove moved into «⚙️ Настройки»
   (`service:service_setup`, `service_setup_keyboard`); the delivery check
   is in the chat screen (`service_chat_keyboard(service_id, actor_id)`);
-  «❓ Помощь» = `service:service_help` (`SERVICE_HELP`). `/service_contact`
+  «? Справка» = `service:service_help` (`SERVICE_HELP`). `/service_contact`
   opens the member list first (`offer_contact_overview(members_first=True)`),
   the date overview via «🗓 По датам графика».
 - Readiness poll texts: `question_template` (`readiness.question_text`, fields
