@@ -235,29 +235,31 @@ function reviewAssignments() {
     const removed = before.filter(key => !after.includes(key));
     const previous = key => plan.approved_person_periods?.[day]?.[task]?.[key] || from || date(day);
     const current = key => plan.person_periods?.[day]?.[task]?.[key] || to || date(day);
-    const rosterChanged = added.length || removed.length;
-    const periods = new Set(rosterChanged ? [...removed.map(previous), ...added.map(current)] : after.map(current));
     const prefix = period => period + " · " + task + " — ";
-    const label = (keys, period) => keys.map(key =>
+    const heading = periods => prefix(periods.size === 1 ? periods.values().next().value : date(day));
+    const label = (keys, period, periods) => keys.map(key =>
       nameOf(key) + (periods.size > 1 ? " (" + period(key) + ")" : "")
     ).join(", ");
-    const heading = prefix(periods.size === 1 ? periods.values().next().value : date(day));
-    if (rosterChanged) {
-      const line = el("p", heading);
+    if (added.length || removed.length) {
+      const periods = new Set([...removed.map(previous), ...added.map(current)]);
+      const line = el("p", heading(periods));
       if (added.length === 1 && removed.length === 1) {
-        line.append(el("strong", label(added, current)), " - вместо: " + label(removed, previous));
+        line.append(el("strong", label(added, current, periods)), " - вместо: " + label(removed, previous, periods));
       } else {
-        if (added.length) line.append("Добавлено: ", el("strong", label(added, current)));
-        if (removed.length) line.append((added.length ? ". " : "") + "Снято: " + label(removed, previous));
+        if (added.length) line.append("Добавлено: ", el("strong", label(added, current, periods)));
+        if (removed.length) line.append((added.length ? ". " : "") + "Снято: " + label(removed, previous, periods));
       }
       log.append(line);
     }
-    const moved = after.filter(key => before.includes(key) && previous(key) !== current(key));
-    for (const key of moved) {
+    const oldOrder = before.filter(key => after.includes(key));
+    const newOrder = after.filter(key => before.includes(key));
+    for (const key of newOrder) {
+      if (previous(key) === current(key)) continue;
       log.append(el("p", prefix(current(key)) + nameOf(key) + " · вместо " + previous(key)));
     }
-    if (!rosterChanged && !moved.length && after.length) {
-      log.append(el("p", heading + "Новый порядок: " + label(after, current)));
+    if (newOrder.some((key, index) => key !== oldOrder[index])) {
+      const periods = new Set(after.map(current));
+      log.append(el("p", heading(periods) + "Новый порядок: " + label(after, current, periods)));
     }
   }
   return [el("b", "Изменения к действующему графику"), log];

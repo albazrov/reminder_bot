@@ -52,5 +52,18 @@ plan.person_periods[day][task] = {a: "30.12", c: "30.12"};
 plan.approved_person_periods[day][task] = {a: "30.12", c: "30.12"};
 plan.changes = [{day, task, before: ["a", "c"], after: ["c", "a"]}];
 assert.deepEqual(rows().map(text), ["30.12 · старший — Новый порядок: Мария, Ания"]);
+plan.approved_person_periods[day][task].a = "29.12";
+assert.deepEqual(rows().map(text), ["30.12 · старший — Ания · вместо 29.12",
+  "30.12 · старший — Новый порядок: Мария, Ания"]);
+plan.changes[0].after = ["a", "c"];
+assert.deepEqual(rows().map(text), ["30.12 · старший — Ания · вместо 29.12"]);
+plan.person_periods[day][task].b = "03.01";
+plan.changes[0].after = ["b", "c", "a"];
+assert.deepEqual(rows().map(text), ["03.01 · старший — Добавлено: Инна",
+  "30.12 · старший — Ания · вместо 29.12",
+  "03.01 · старший — Новый порядок: Инна (03.01), Мария (30.12), Ания (30.12)"]);
+plan.changes[0].after = ["b", "a", "c"];
+assert.deepEqual(rows().map(text), ["03.01 · старший — Добавлено: Инна",
+  "30.12 · старший — Ания · вместо 29.12"]);
 """
         subprocess.run(["node"], input=harness + script + scenarios, text=True, check=True)
