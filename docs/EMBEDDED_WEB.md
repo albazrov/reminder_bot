@@ -83,7 +83,7 @@ location ^~ /reports/ {
         types { text/css css; application/javascript js; }
         alias /var/www/reminderbot-prod/current/$1;
     }
-    location ~ "^/reports/(?:editor-api|api(?:/[1-9][0-9]{0,17}/body)?)$" {
+    location ~ "^/reports/(?:editor-api|api(?:/forecast|/[1-9][0-9]{0,17}/body)?)$" {
         proxy_pass http://127.0.0.1:8096;
         proxy_set_header Host $host;
         proxy_cache off;
@@ -97,6 +97,12 @@ location ^~ /reports/ {
 Перед применением выполните `nginx -t`, затем reload и повторите проверку
 HTTPS, включая типы файлов CSS и JS. Не включайте запись тел запросов,
 заголовков авторизации и ответов API в журналы.
+
+При прямой раздаче статики добавьте `/reports/api/forecast` в список
+проксируемых маршрутов перед обновлением журнала. После установки POST
+без данных Telegram должен вернуть 403. Ответ 404 означает, что запрос
+не попал в новый обработчик. При проксировании всего `/reports/`
+дополнительное правило не требуется.
 
 ## Откат
 

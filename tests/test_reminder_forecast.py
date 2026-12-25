@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from bot.assignment_fields import assignment_field
 from bot.excel_parser import RosterMember
 from bot.reminder_forecast import forecast
 from bot.app import _range_reminder_week
@@ -207,6 +208,23 @@ class ReminderForecastTest(unittest.TestCase):
             card, = self.read()["cards"]
         self.assertEqual(card["event_date"], SUNDAY)
         self.assertEqual(visited, [NOW.date() + timedelta(days=d) for d in range(1, 8)])
+
+    def test_unicode_digits_match_scheduled_time(self):
+        self.add(clock="1８:0０")
+        self.add(clock="20:00")
+        self.assertEqual([c["planned_at"] for c in self.read()["cards"]],
+                         ["2026-12-26T15:00:00+00:00", "2026-12-26T17:00:00+00:00"])
+
+    def test_missing_schedule_warnings_survive_long_or_empty_preview(self):
+        self.plan()
+        field = assignment_field("kitchen")
+        self.add(body="📅" * 2100 + field)
+        self.add(clock="20:00", body=field)
+        long, empty = self.read()["cards"]
+        for card, reason in ((long, "Telegram"), (empty, "пропустит")):
+            data = self.read(preview=card["key"])
+            self.assertIn("нет утверждённого графика", data["warnings"][0])
+            self.assertIn(reason, data["warning"])
 
     def test_preview_explains_empty_text_and_telegram_limit(self):
         self.plan()

@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from . import app
-from .scheduler import in_reminder_period, is_reminder_event_date, reminder_send_datetime
+from .reminder_journal import planned_time
+from .scheduler import in_reminder_period, is_reminder_event_date
 from .service_registry import ServiceRegistry
 from .ui import plain_text
 
@@ -43,8 +44,8 @@ def _occurrences(registry, reminder, start, end, events, covered):
     run_day = start.date()
     while run_day <= end.astimezone(start.tzinfo).date():
         anchor = run_day + timedelta(days=days)
+        local = planned_time(run_day, clock, start.tzinfo)
         run_day += timedelta(days=1)
-        local = reminder_send_datetime(anchor, days, clock, start.tzinfo)
         planned = local.astimezone(timezone.utc)
         if not first <= planned < end:
             continue
@@ -126,13 +127,15 @@ def _preview(registry, reminder_id, occurrence, tz, admin_id, public_url, channe
         reminder_id, SimpleNamespace(admin_tg_id=admin_id, yandex_public_url=public_url),
         registry.path.parent, tz, registry, logger, saved_occurrence=occurrence,
     ))
+    data = {"warnings": result["warnings"]} if result.get("warnings") else {}
     if result["has_data"]:
-        data = {"text": plain_text(result["text"])}
+        data["text"] = plain_text(result["text"])
         if "telegram" in channels and app.visible_units(result["text"]) > app.TELEGRAM_TEXT_LIMIT:
             data["warning"] = "Текст слишком длинный для Telegram. Сократите его перед отправкой."
         return data
     if result.get("empty_text"):
-        return {"warning": "После подстановки полей текст пуст. Бот пропустит отправку."}
+        data["warning"] = "После подстановки полей текст пуст. Бот пропустит отправку."
+        return data
     return None
 
 

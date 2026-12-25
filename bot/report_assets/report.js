@@ -192,6 +192,7 @@ function messagePanel(row) {
       if (signal.aborted || !details.open || !details.isConnected || !checkExpiry()) return;
       if (row.key) {
         body.replaceChildren();
+        for (const warning of data.warnings || []) body.append(element("div", warning, "warning"));
         if (data.warning) body.append(element("div", data.warning, "warning"));
         if (data.text) body.append(element("small", "До отправки текст может измениться"), element("div", data.text));
         return;
