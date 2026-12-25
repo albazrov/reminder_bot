@@ -3978,7 +3978,7 @@ async def _run_locked(args: CliArgs) -> None:
             confirmation_locks={},
             service_registry=service_registry,
             system_info=system_info,
-            report_url=getattr(credentials, "report_url", None),
+            report_url=None,
             schedule_source_key=hashlib.sha256(credentials.yandex_public_url.encode()).hexdigest(),
         )
         if service_registry is not None:
@@ -4845,9 +4845,9 @@ async def _run_locked(args: CliArgs) -> None:
             debug_logger.info("Остановка до подключения к Telegram")
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
-        from .editor_bridge import editor_bridge
-        editor_enabled = service_registry is not None and bool(getattr(credentials, "report_url", None))
-        async with editor_bridge(service_registry, bot, credentials.bot_token, tz, editor_enabled):
+        from .report_server import bot_web
+        async with bot_web(service_registry, bot, credentials, tz) as report_url:
+            context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;

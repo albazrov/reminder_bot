@@ -1,4 +1,4 @@
-"""Private bridge from the read-only Mini App frontend to the running bot."""
+"""Shared editor handler for embedded HTTP and legacy Unix socket mode."""
 import asyncio
 import json
 import logging
@@ -74,11 +74,7 @@ async def forward(request, path, token, tz, slots):
     return await checked_request(request, token, tz, proxy)
 
 
-@asynccontextmanager
-async def editor_bridge(registry, bot, token, tz, enabled):
-    if not enabled:
-        yield
-        return
+async def editor_handler(registry, bot):
     from .schedule_editor import EditorConflict, execute
     from .service_registry import ServiceRegistry
     from .readiness import service_lock
@@ -133,6 +129,16 @@ async def editor_bridge(registry, bot, token, tz, enabled):
             if username and len(start) <= 64:
                 result["publish_url"] = f"https://t.me/{username}?start={start}"
         return web.json_response(result)
+
+    return run
+
+
+@asynccontextmanager
+async def editor_bridge(registry, bot, token, tz, enabled):
+    if not enabled:
+        yield
+        return
+    run = await editor_handler(registry, bot)
 
     async def endpoint(request):
         return await checked_request(request, token, tz, run)
