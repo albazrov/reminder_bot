@@ -328,7 +328,7 @@ def group_reminder_ttl_text(reminder: dict, service: dict) -> str:
 
 
 TEMPLATE_FIELD_HELP = {
-    "days": "даты, на которые ещё никто не записался",
+    "days": "даты, на которые остались незакрытые задачи",
     "service_name": "название служения",
     "sunday_date": "дата собрания (воскресенье)",
     "task_assignments": "задачи и ответственные",
@@ -7554,10 +7554,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 actor_id, service_id, **{READINESS_TEXTS[kind][0]: text}
             )
 
+    def text_service_ref(service_id: str) -> str:
+        # "!" cannot occur in a catalog ID. Resolve before checking admin rights.
+        return "!" + hashlib.sha256(service_id.encode()).hexdigest()[:16]
+
     def text_button(label, action, service_id, kind=None, *, origin=None):
         # Keep the graph month and page through nested template screens.
         arg = f"{kind or ''}~{origin}" if origin else kind
-        return readiness_button(label, action, service_id, arg)
+        button = readiness_button(label, action, service_id, arg)
+        if len(button.callback_data.encode()) > 64:
+            return readiness_button(label, action, text_service_ref(service_id), arg)
+        return button
 
     async def show_readiness_phrases(message: Message, service_id: str, *, origin=None) -> None:
         """«🔤 Фразы»: короткие слова и фразы в сообщениях участникам."""
@@ -7608,8 +7615,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         rows.append([text_button("🔤 Фразы", "phr", service_id, origin=origin)])
         rows.append([
-            readiness_button("⬅️ К графику", "month", service_id, origin)
-            if origin else readiness_button("⬅️ К опросу", "open", service_id)
+            text_button("⬅️ К графику", "month", service_id, origin)
+            if origin else text_button("⬅️ К опросу", "open", service_id)
         ])
         await _send_dialog(
             message, "\n".join(lines),
@@ -10335,6 +10342,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ) if publication_owner is not None else None
         registry = service_registry()
         try:
+            text_action = action in {"texts", "phr", "tpl", "tplprev", "tplreset", "tpledit"}
+            if registry is not None and (text_action or action in {"month", "open"}) and service_id.startswith("!"):
+                matches = [
+                    item["id"] for item in registry.list_services()
+                    if text_service_ref(item["id"]) == service_id
+                ]
+                if len(matches) != 1:
+                    await _answer_callback(callback, "⚠️ Откройте тексты заново.")
+                    return
+                service_id = matches[0]
             if registry is None or not is_service_admin(actor_id, service_id):
                 await _answer_callback(callback, "❌ Недостаточно прав.")
                 return
@@ -10345,7 +10362,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             tz = context.timezone
             now = datetime.now(tz)
             origin = None
-            text_action = action in {"texts", "phr", "tpl", "tplprev", "tplreset", "tpledit"}
             if text_action and arg and "~" in arg:
                 arg, origin = arg.split("~", 1)
                 if (not re.fullmatch(r"[0-9]{6}\.[0-9]{1,6}", origin)

@@ -295,6 +295,39 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_long_service_text_buttons_round_trip_and_check_permissions(self):
+        service = "a" * 30
+        with self.registry._connection() as db:
+            db.execute(
+                "INSERT INTO services(id, name, aliases_json, assignment_layout) VALUES (?, ?, '[]', 'single')",
+                (service, "Длинное имя"),
+            )
+        self.registry.set_readiness_phrase(1001, service, "free_days_vote", "Ответьте")
+
+        async def run():
+            async def click(screen, prefix):
+                buttons = self.buttons(screen)
+                self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in buttons))
+                return await self.press(next(b.callback_data for b in buttons if b.text.startswith(prefix)))
+
+            phrases = await self.press(f"rdy:phr:{service}:~202701.0")
+            phrase = await click(phrases, "🔤 Ответьте")
+            edit = await click(phrase, "✏️ Изменить")
+            phrase = await click(edit, "⬅️ Назад")
+            reset = next(b.callback_data for b in self.buttons(phrase) if "Вернуть встроенный" in b.text)
+            denied = await self.press(reset, 9999)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+            self.assertEqual(self.registry.get_readiness_settings(service)["phrases"]["free_days_vote"], "Ответьте")
+            restored = await self.press(reset)
+            self.assertNotIn("free_days_vote", self.registry.get_readiness_settings(service)["phrases"])
+            phrases = await click(restored, "⬅️ К фразам")
+            texts = await click(phrases, "⬅️ К текстам")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, f"rdy:month:{service}:202701.0")
+            stale = await self.press("rdy:tplreset:!unknown:ph.free_days_vote~202701.0")
+            self.assertIn("заново", stale.answer.await_args.args[0])
+
+        asyncio.run(run())
+
     def test_graph_template_access_revoked_while_removing_previous_menu(self):
         async def run():
             async def revoke(*args, **kwargs):
@@ -304,6 +337,25 @@ class ServiceScreensTest(unittest.TestCase):
                 denied = await self.press("rdy:tpl:sound:intro~202701.0", 2001)
             self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
             self.assertFalse(self.text(denied))
+
+        asyncio.run(run())
+
+    def test_texts_shorten_return_buttons_for_long_catalog_ids(self):
+        service = "b" * 56
+        with self.registry._connection() as db:
+            db.execute(
+                "INSERT INTO services(id, name, aliases_json, assignment_layout) VALUES (?, ?, '[]', 'single')",
+                (service, "Длинное имя"),
+            )
+
+        async def run():
+            from hashlib import sha256
+            ref = "!" + sha256(service.encode()).hexdigest()[:16]
+            for suffix, target in [(":~202701.0", f"rdy:month:{ref}:202701.0"), ("", f"rdy:open:{ref}")]:
+                screen = await self.press(f"rdy:texts:{ref}{suffix}")
+                self.assertEqual(self.buttons(screen)[-1].callback_data, target)
+                denied = await self.press(target, 9999)
+                self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
 
         asyncio.run(run())
 
