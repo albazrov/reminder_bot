@@ -534,7 +534,7 @@ def _execute(registry, db, actor, service_id, month, payload):
     result = {
         "version": token, "service": {"id": service_id, "name": service["name"]}, "month": month,
         "status": "empty", "has_approved": False, "tasks": [], "dates": [], "slots": {}, "days": {},
-        "person_periods": {},
+        "person_periods": {}, "approved_person_periods": {},
         "approved": {}, "approved_days": {}, "people": [], "errors": [], "warnings": [], "issues": [], "changes": [],
         "transfers": [], "template": settings["plan_common_template"], "source": None,
         "publication": publication_status(registry, service, month, stored, connection=db),
@@ -622,7 +622,8 @@ def _execute(registry, db, actor, service_id, month, payload):
         result.update(version=version(), publication=publication_status(registry, service, month, stored, connection=db))
 
     roles = schedule_plan.display_tasks(plan)
-    approved_days, person_periods = _periods(approved, by_key, names, frozen=True)
+    approved_days, approved_person_periods = _periods(approved, by_key, names, frozen=True)
+    person_periods = approved_person_periods
     days = approved_days
     if draft:
         days, person_periods = _periods(plan, by_key, names, frozen=False)
@@ -634,6 +635,7 @@ def _execute(registry, db, actor, service_id, month, payload):
                 "strict_max": bool(role.get("requires_any")), "color": role.get("color")} for role in roles],
         slots=plan["slots"], approved=approved["slots"],
         days=days, approved_days=approved_days, person_periods=person_periods,
+        approved_person_periods=approved_person_periods,
         errors=errors if draft else unavailable, warnings=warnings, issues=issues,
         changes=_changes(approved["slots"], plan["slots"], approved_days, days),
         transfers=_transfers(plan, _options(registry, db, plan)) if draft else [],
