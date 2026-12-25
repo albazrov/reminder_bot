@@ -3305,15 +3305,20 @@ class ServiceScreensTest(unittest.TestCase):
             help_button = next(b for b in buttons if b.text == "❓ Справка")
             help_screen = await self.press(help_button.callback_data, 2001)
             for text in ("Изменить", "Пересчитать", "ручные правки", "Утвердить",
-                         "До утверждения", "другого месяца"):
+                         "До утверждения", "К графику"):
                 self.assertIn(text, self.text(help_screen))
             returned = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
             self.assertIn("График", self.text(returned))
-            next_button = next(b for b in self.buttons(returned) if b.text == "🧮 Авто дек")
+            self.assertNotIn("Авто с названием месяца", self.text(help_screen))
+            back = next(b for b in self.buttons(returned) if b.text == "⬅️ К графику")
+            graph = await self.press(back.callback_data, 2001)
+            december = next(b for b in self.buttons(graph) if b.callback_data == "rdy:month:sound:202612.0")
+            selected = await self.press(december.callback_data, 2001)
+            next_button = next(b for b in self.buttons(selected) if b.text == "🧮 Авто")
             self.assertEqual(next_button.callback_data, "rdy:pfree:sound:202612")
             following = await self.press(next_button.callback_data, 2001)
             self.assertIn("декабрь 2026", self.text(following))
-            self.assertIn("🧮 Авто ноя", [b.text for b in self.buttons(following)])
+            self.assertFalse(any(b.callback_data.startswith("rdy:pfree:") for b in self.buttons(following)))
             draft = self.registry.get_schedule_plan("sound", "2026-12")
             self.assertIsNone(draft["run_id"])
             self.assertIsNone(draft["approved"])
@@ -3334,8 +3339,7 @@ class ServiceScreensTest(unittest.TestCase):
 
         async def run():
             shown = await self.press("rdy:pfree:sound:202612")
-            button = next(b for b in self.buttons(shown) if b.text == "🧮 Авто янв")
-            self.assertEqual(button.callback_data, "rdy:pfree:sound:202701")
+            self.assertFalse(any(b.callback_data.startswith("rdy:pfree:") for b in self.buttons(shown)))
             self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in self.buttons(shown)))
             graph = await self.press("rdy:month:sound:202702.0", response_id=601)
             auto = next(b.callback_data for b in self.buttons(graph) if b.text == "🧮 Авто")
@@ -3348,6 +3352,7 @@ class ServiceScreensTest(unittest.TestCase):
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-02"))
             third = await self.press(auto, source_id=601)
             self.assertIn("График › Авто › февраль 2027", self.text(third))
+            self.assertFalse(any(b.callback_data.startswith("rdy:pfree:") for b in self.buttons(third)))
             self.assertIsNotNone(self.registry.get_schedule_plan("sound", "2027-02"))
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-01"))
             self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11"))
@@ -3380,10 +3385,10 @@ class ServiceScreensTest(unittest.TestCase):
                         [b.text for b in rows[-1]], ["⬅️ К графику", "❓ Справка"],
                     )
                     self.assertEqual([b.text for b in rows[0]], ["✏️ Изменить", "🔄 Пересчитать"])
+                    self.assertEqual(len(rows), 2 if state == "approved" else 3)
                     if state != "approved":
-                        self.assertEqual(len(rows[1]), 2)
+                        self.assertEqual(len(rows[1]), 1)
                         self.assertTrue(rows[1][0].text.startswith("✅ Утвердить"))
-                        self.assertTrue(rows[1][1].text.startswith("🧮 Авто"))
                     self.assertEqual(self.registry.get_schedule_plan("sound", month), before)
             self.context.bot.send_message.assert_not_awaited()
 

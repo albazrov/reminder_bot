@@ -7938,16 +7938,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         back_month = month_arg if graph_month(month_arg, current) else None
         if plan.get("run_id") is None:
             back_month = f"{month_arg}.0" if back_month else None
-            following = month_end(current.year, current.month) + timedelta(days=1)
-            other = following if month_arg == current.strftime("%Y%m") else current
-            auto_button = readiness_button(
-                f"🧮 Авто {month_title(other.year, other.month).split()[0][:3]}",
-                "pfree", service_id, other.strftime("%Y%m"),
-            )
-            if len(rows) > 1 and len(rows[1]) == 1 and rows[1][0].text.startswith("✅"):
-                rows[1].append(auto_button)
-            else:
-                rows.append([auto_button])
         rows = editor_rows(message, service_id, plan["month"]) + rows
         rows.append([readiness_button("❓ Справка", "phelp", service_id, month_arg)])
         rows.append([readiness_button(
@@ -9436,9 +9426,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "Если есть ручные правки, бот попросит подтвердить их сброс.\n\n"
                 "✅ Утвердить / Утвердить изменения — сохранить проверенный "
                 "график как действующий. Отправку в чат можно подтвердить отдельно. "
-                "До утверждения правки не заменяют прежний утверждённый график.\n\n"
-                "🧮 Авто с названием месяца — открыть или составить график "
-                f"другого месяца отдельно, не меняя этот.\n\n{back}",
+                f"До утверждения правки не заменяют прежний утверждённый график.\n\n{back}",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [readiness_button("⬅️ К графику месяца", "pview", service_id,
                                       key.replace("-", ""))],
