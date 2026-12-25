@@ -815,6 +815,46 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message_body(self.path, cards[0]["id"])["body"], "A\nB")
         self.assertNotIn("request30", str(first))
 
+    async def test_legacy_max_filter_never_inherits_a_telegram_deletion(self):
+        rule = self.registry.add_group_reminder(1001, "sound", 4, "19:00", allow_duplicate=True)
+        with self.registry._connection() as db:
+            delivery = journal.attach_telegram(db, dict(
+                service_id="sound", reminder_id=rule, event_date="2026-12-27", chat_id=-99999,
+                message_id=15, delete_at=journal.stamp(self.now), attempts=0,
+                next_attempt_at=None, failed_at=None,
+            ))
+            db.execute("INSERT INTO group_reminder_deliveries VALUES(?,?,?,?)",
+                       (rule, "2026-12-27", "max:-9001", journal.stamp(self.now - timedelta(hours=2))))
+            journal.deletion(db, delivery, "deleted")
+        result = report(self.path, {"channel": "max"}, timezone.utc)
+        card, = result["cards"]
+        self.assertIn("max", card["legacy_receipts"])
+        self.assertNotIn("-9001", str(result))
+        self.assertFalse(card["deliveries"])
+        self.assertEqual(result["counts"]["deleted"], 0)
+        self.assertFalse(report(self.path, {"channel": "max", "state": "deleted"}, timezone.utc)["cards"])
+        self.assertEqual(len(self.rows(channel="telegram", state="deleted")), 1)
+
+    async def test_forecast_api_checks_auth_for_list_and_text(self):
+        client = TestClient(TestServer(create_app(self.path, "fixture", 1001, timezone.utc)))
+        endpoint = "/reports/api/forecast"
+        preview = endpoint + "?preview=" + "a" * 32
+        async with client:
+            for path in (endpoint, preview):
+                for raw in ("", signed(45), signed(age=1000)):
+                    response = await client.post(path, headers={"X-Telegram-Init-Data": raw})
+                    self.assertEqual(response.status, 403)
+            headers = {"X-Telegram-Init-Data": signed()}
+            response = await client.post(endpoint, headers=headers)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            data = await response.json()
+            self.assertIn("cards", data)
+            self.assertNotIn("-99999", str(data))
+            self.assertEqual((await client.post(preview, headers=headers)).status, 404)
+            self.assertEqual((await client.post(endpoint + "?days=90", headers=headers)).status, 400)
+            self.assertFalse(self.rows())
+
     async def test_signed_report(self):
         self.seed()
         client = TestClient(TestServer(create_app(self.path, "fixture", 1001, timezone.utc)))

@@ -64,6 +64,10 @@ def initialize(db):
     db.execute("CREATE INDEX IF NOT EXISTS journal_due ON reminder_journal(channel,status,delete_at)")
     db.execute("CREATE INDEX IF NOT EXISTS journal_dispatch ON reminder_journal(COALESCE(dispatch_key,id))")
     db.execute("CREATE INDEX IF NOT EXISTS journal_dates ON reminder_journal(queued_at)")
+    db.execute("""CREATE INDEX IF NOT EXISTS journal_legacy_due
+                  ON reminder_journal(delete_at,service_id) WHERE source='legacy'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS journal_rule_day
+                  ON reminder_journal(service_id,reminder_id,event_date)""")
     # A previous release kept pending Telegram deletions, but no send timestamps.
     for row in db.execute("""SELECT x.* FROM group_reminder_message_expirations x
             WHERE NOT EXISTS (SELECT 1 FROM reminder_journal j WHERE j.channel='telegram'

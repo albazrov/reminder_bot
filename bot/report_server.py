@@ -19,6 +19,8 @@ from aiohttp import web
 from . import editor_bridge
 from .config import load_credentials, load_timezone, service_registry_path
 from .reminder_journal import receipt_file_path
+from .reminder_history import legacy_receipts
+from .reminder_forecast import forecast
 
 PAGE_SIZE = 30
 MAX_AGE = 900
@@ -86,11 +88,21 @@ def report(path, query, tz):
         if query.get(key):
             scope += f" AND j.{column}=?"
             args.append(query[key])
-    scope += ") "
     with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
+        if channel == "max":
+            # A historical mark is searchable, but is not a tracked MAX
+            # delivery. Never carry the Telegram deletion into MAX totals.
+            legacy = db.execute("""
+                SELECT id FROM reminder_journal
+                WHERE source='legacy' AND delete_at>=? AND (?='' OR service_id=?)
+            """, (cutoff, query.get("service", ""), query.get("service", "")))
+            ids = [row[0] for row in legacy if "max" in legacy_receipts(db, row[0])]
+            scope += """ UNION ALL SELECT value,'legacy_mark',NULL,value FROM json_each(?)"""
+            args.append(json.dumps(ids))
+        scope += ") "
         # Match ServiceRegistry.list_services. Keep past deliveries in the
         # unfiltered report even when their service has since been archived.
         services = [dict(row) for row in db.execute(
@@ -132,6 +144,13 @@ def _card(db, dispatch, channel):
         WHERE COALESCE(j.dispatch_key,j.id)=? ORDER BY j.id""", (dispatch,))]
     first = rows[0]
     card = {k: first[k] for k in ("id", "service", "source", "reminder_id", "event_date", "queued_at", "ttl_hours")}
+    if first["source"] == "legacy":
+        card["legacy_receipts"] = {
+            key: value for key, value in legacy_receipts(db, first["id"]).items()
+            if not channel or key == channel
+        }
+        if channel == "max":
+            return dict(card, deliveries=[], status="legacy_mark", ttl_hours=None)
     rows = [r for r in rows if r["reason"] != "superseded"]
     card["ttl_hours"] = rows[0]["ttl_hours"]
     card["status"] = _shared_status(rows)
@@ -266,11 +285,12 @@ async def security(request, handler):
     return response
 
 
-def create_app(path, token, admin_id, tz, *, editor_handler=None):
+def create_app(path, token, admin_id, tz, *, editor_handler=None, public_url=""):
     app = web.Application(middlewares=[security], client_max_size=editor_bridge.LIMIT)
     slots = asyncio.Semaphore(3)
     # Acquire this first so queued editor calls cannot occupy the last journal slot.
     editor_slots = asyncio.Semaphore(2)
+    forecast_lock = asyncio.Lock()
 
     assets = Path(__file__).with_name("report_assets")
 
@@ -310,11 +330,28 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None):
 
         return await editor_bridge.checked_request(request, token, tz, run)
 
+    async def upcoming(request):
+        if not authorized(request.headers.get("X-Telegram-Init-Data"), token, admin_id):
+            raise web.HTTPForbidden()
+        try:
+            async with forecast_lock, slots:
+                result = await asyncio.to_thread(
+                    forecast, path, dict(request.query), tz, admin_id=admin_id, public_url=public_url,
+                )
+        except ValueError:
+            raise web.HTTPBadRequest() from None
+        except (OSError, sqlite3.Error):
+            raise web.HTTPServiceUnavailable() from None
+        if result is None:
+            raise web.HTTPNotFound()
+        return web.json_response(result)
+
     app.router.add_post("/reports/editor-api", editor)
     app.router.add_get(r"/reports/{name:editor(?:\.(?:js|css))?}", asset)
     app.router.add_get("/reports/", asset)
     app.router.add_get(r"/reports/{name:report\.(?:js|css)}", asset)
     app.router.add_post("/reports/api", data)
+    app.router.add_post("/reports/api/forecast", upcoming)
     app.router.add_post(r"/reports/api/{delivery:[1-9][0-9]{0,17}}/body", data)
     return app
 
@@ -342,7 +379,7 @@ async def bot_web(registry, bot, credentials, tz):
 
     handler = await editor_bridge.editor_handler(registry, bot)
     app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
-                     editor_handler=handler)
+                     editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:
         await runner.setup()
@@ -367,7 +404,7 @@ def main():
         parser.error("Нужен порт 1024–65535")
     credentials = load_credentials()
     app = create_app(service_registry_path(), credentials.bot_token,
-                     credentials.admin_tg_id, load_timezone())
+                     credentials.admin_tg_id, load_timezone(), public_url=credentials.yandex_public_url)
     web.run_app(app, host="127.0.0.1", port=args.port, access_log=None)
 
 
