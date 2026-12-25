@@ -226,6 +226,18 @@ class ReminderForecastTest(unittest.TestCase):
             self.assertIn("нет утверждённого графика", data["warnings"][0])
             self.assertIn(reason, data["warning"])
 
+    def test_preview_returns_corrective_warning_for_a_stale_task_field(self):
+        self.plan()
+        self.add(body=assignment_field("sound", "сборка"))
+        card, = self.read()["cards"]
+        data = self.read(preview=card["key"])
+        self.assertIn("Выберите поле заново", data["warning"])
+        self.assertNotIn("text", data)
+        with patch("bot.app.get_group_reminder_preview", return_value={
+            "has_data": False, "error": "Нет данных из графика.",
+        }):
+            self.assertIsNone(self.read(preview=card["key"]))
+
     def test_preview_explains_empty_text_and_telegram_limit(self):
         self.plan()
         self.add(body="{informational_notes}")

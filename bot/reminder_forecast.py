@@ -136,6 +136,11 @@ def _preview(registry, reminder_id, occurrence, tz, admin_id, public_url, channe
     if result.get("empty_text"):
         data["warning"] = "После подстановки полей текст пуст. Бот пропустит отправку."
         return data
+    # The renderer sets event_date only after finding a current assignment.
+    # Earlier failures mean the occurrence is no longer available.
+    if result.get("event_date") and result.get("error") and not result.get("assignment_removed"):
+        data["warning"] = plain_text(result["error"])
+        return data
     return None
 
 
