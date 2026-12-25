@@ -912,6 +912,8 @@ class ScheduleEditorTest(unittest.TestCase):
         self.r.set_schedule_day(ADMIN, "sound", MONTH, ONE, "A", -1, task=ROLE)
         result = self.call()
         self.assertEqual(result["approved_days"][ONE][ROLE], "03.01")
+        self.assertEqual(result["approved_person_periods"][ONE][ROLE], {"A": "03.01"})
+        self.assertEqual(result["person_periods"][ONE][ROLE], {"A": "02.01"})
         self.assertEqual(result["changes"], [{
             "day": ONE, "task": ROLE, "before": ["A"], "after": ["A"],
             "before_period": "03.01", "after_period": "02.01",

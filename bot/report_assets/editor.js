@@ -209,13 +209,60 @@ function comparison(day, task, before, after, from, to, format) {
   return el("p", date(day) + " · " + task + " — " + left + " → " + right);
 }
 
-function differences(changes) {
+function reviewAssignments() {
   const log = el("div", "", "logs");
-  if (!changes.length) log.append(el("p", "Назначения без изменений.", "sub"));
-  for (const {day, task, before, after, before_period, after_period} of changes) {
-    log.append(comparison(day, task, before, after, before_period, after_period, names));
+  if (!plan.has_approved) {
+    for (const day of plan.dates) {
+      for (const {name: task} of plan.tasks) {
+        const keys = assignments(plan.slots, day, task);
+        const groups = new Map();
+        for (const key of keys) {
+          const period = plan.person_periods?.[day]?.[task]?.[key] || plan.days?.[day]?.[task] || date(day);
+          if (!groups.has(period)) groups.set(period, []);
+          groups.get(period).push(key);
+        }
+        if (!keys.length) groups.set(plan.days?.[day]?.[task] || date(day), []);
+        for (const [period, assigned] of groups) {
+          log.append(el("p", period + " · " + task + " — " + (assigned.length ? names(assigned) : "Свободное место")));
+        }
+      }
+    }
+    return [el("b", "Назначения"), log];
   }
-  return log;
+  if (!plan.changes.length) log.append(el("p", "Назначения без изменений.", "sub"));
+  for (const {day, task, before, after, before_period: from, after_period: to} of plan.changes) {
+    const added = after.filter(key => !before.includes(key));
+    const removed = before.filter(key => !after.includes(key));
+    const previous = key => plan.approved_person_periods?.[day]?.[task]?.[key] || from || date(day);
+    const current = key => plan.person_periods?.[day]?.[task]?.[key] || to || date(day);
+    const prefix = period => period + " · " + task + " — ";
+    const heading = periods => prefix(periods.size === 1 ? periods.values().next().value : date(day));
+    const label = (keys, period, periods) => keys.map(key =>
+      nameOf(key) + (periods.size > 1 ? " (" + period(key) + ")" : "")
+    ).join(", ");
+    if (added.length || removed.length) {
+      const periods = new Set([...removed.map(previous), ...added.map(current)]);
+      const line = el("p", heading(periods));
+      if (added.length === 1 && removed.length === 1) {
+        line.append(el("strong", label(added, current, periods)), " - вместо: " + label(removed, previous, periods));
+      } else {
+        if (added.length) line.append("Добавлено: ", el("strong", label(added, current, periods)));
+        if (removed.length) line.append((added.length ? ". " : "") + "Снято: " + label(removed, previous, periods));
+      }
+      log.append(line);
+    }
+    const oldOrder = before.filter(key => after.includes(key));
+    const newOrder = after.filter(key => before.includes(key));
+    for (const key of newOrder) {
+      if (previous(key) === current(key)) continue;
+      log.append(el("p", prefix(current(key)) + nameOf(key) + " · вместо " + previous(key)));
+    }
+    if (newOrder.some((key, index) => key !== oldOrder[index])) {
+      const periods = new Set(after.map(current));
+      log.append(el("p", heading(periods) + "Новый порядок: " + label(after, current, periods)));
+    }
+  }
+  return [el("b", "Изменения к действующему графику"), log];
 }
 
 function checks() {
@@ -636,7 +683,7 @@ function review() {
     buttons.append(button(plan.warnings.length ? "Принять предупреждения и утвердить" : "Утвердить", approve, "primary"));
   }
   dialog("Проверка · " + monthName(), checks(),
-    el("b", plan.has_approved ? "Изменения к действующему графику" : "Назначения"), differences(plan.changes), note(),
+    ...reviewAssignments(), note(),
     el("p", plan.errors.length ? "Пока есть ошибки, можно сохранить черновик и исправить его позже."
       : "График станет действующим для напоминаний. Если включено автообновление, уже отправленные напоминания могут измениться. Публикации и закрепления останутся прежними."),
     buttons);
@@ -670,7 +717,7 @@ function render(message) {
   const details = el("details");
   details.open = !mobile.matches || !draft;
   details.append(el("summary", "Проверка · " + (count ? "Внимание — " + count : "В порядке")), checks());
-  if (draft) details.append(el("hr"), el("b", "Изменения"), differences(plan.changes));
+  if (draft) details.append(el("hr"), ...reviewAssignments());
   panel.replaceChildren(details);
   const buttons = byId("buttons");
   buttons.replaceChildren();
