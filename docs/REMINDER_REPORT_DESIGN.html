@@ -31,11 +31,13 @@ footer{margin:18px 0}h2{font-size:17px;margin:0}.channel{color:#106295;font-weig
 .delivery>summary::before{content:'▸'}.delivery[open]>summary::before{content:'▾'}
 .delivery .tag{margin-left:auto;text-align:right}
 .delivery .note{font-size:14px}
+[hidden]{display:none!important}.views{display:flex;gap:6px;margin-top:16px}.views button{flex:auto}.views [aria-pressed=false]{background:white;color:#096974}
 </style>
 <main>
 <nav>О системе &nbsp; / &nbsp; Макет · пример данных</nav>
 <header><div><h1>Журнал напоминаний</h1><small>23 декабря 2026 · 19:05 МСК</small></div>
 <button id="reset">Сбросить</button></header>
+<div class="views"><button id="past" aria-pressed="true">История</button><button id="future" aria-pressed="false">Ближайшие 7 дней</button></div>
 <div class="filters">
 <label>Период<select id="period"><option value="1">24 часа</option><option value="7" selected>7 дней</option><option value="30">30 дней</option></select></label>
 <label>Служение<select id="service"><option value="">Все служения</option><option>Кухня</option><option>Звук</option><option>Трансляция</option></select></label>
@@ -43,7 +45,7 @@ footer{margin:18px 0}h2{font-size:17px;margin:0}.channel{color:#106295;font-weig
 <label>Статус<select id="state"><option value="">Все статусы</option></select></label>
 </div>
 <small>Доставки по каналам</small><div class="stats" id="stats"></div>
-<div class="line"><h2 id="count" aria-live="polite"></h2><small>Сначала новые</small></div>
+<div class="line"><h2 id="count" aria-live="polite"></h2><small id="order">Сначала новые</small></div>
 <section id="rows"></section>
 <footer>Данные вымышлены. Макет работает автономно. В сводке считаются доставки по каналам. В списке одна карточка объединяет каналы одного напоминания. Отправка означает подтверждение API. Просмотр участниками не отслеживается.</footer>
 </main>
@@ -82,7 +84,22 @@ function card({message,channels}){
     <ol>${h.map(v=>'<li><time>'+v.slice(0,8)+'</time>'+v.slice(9)+'</li>').join('')}</ol>
   </details>`).join('')}</article>`;
 }
+let future=false;
+el('past').onclick=()=>{future=false;render()};
+el('future').onclick=()=>{future=true;render()};
 function render(){
+ el('past').setAttribute('aria-pressed',String(!future));
+ el('future').setAttribute('aria-pressed',String(future));
+ el('period').parentNode.hidden=el('state').parentNode.hidden=el('stats').hidden=el('stats').previousElementSibling.hidden=future;
+ el('order').textContent=future?'Сначала ближайшие':'Сначала новые';
+ if(future){
+   const plan=[['Кухня','26.12 в 19:30','Telegram и MAX',kitchen],['Звук','27.12 в 08:00','Telegram',null]]
+    .filter(([name,,channels])=>(!el('service').value||el('service').value===name)&&channels.includes(el('channel').value));
+   el('count').textContent='План на 7 дней · '+plan.length;
+   el('rows').innerHTML=plan.map(([name,time,channels,text])=>`<article><strong>${time} · ${name} · Напоминание на 27.12</strong>
+    <div class="meta">${el('channel').value||channels}</div>${text?`Расчётное удаление 27.12 в 19:30 · срок 24 ч<details><summary>Предпросмотр</summary><div class="body">${text}</div></details>`:'⚠️ Нет утверждённого графика'}</article>`).join('')||'<article>Нет напоминаний по этим фильтрам.</article>';
+   return;
+ }
  const groups=dispatches.filter(m=>(!el('service').value||el('service').value===m.service)&&23-m.day<Number(el('period').value))
    .map(message=>({message,channels:message.channels.filter(([c])=>!el('channel').value||el('channel').value===c)})).filter(g=>g.channels.length);
  const all=groups.flatMap(g=>g.channels);

@@ -16,6 +16,7 @@ const interrupted = "Отправка прервана, результат не�
 let locked = false;
 let expiryTimer;
 let page = 0;
+let upcoming = false;
 let request;
 let dateFormat;
 let dayFormat;
@@ -84,7 +85,7 @@ function plan(card) {
     start = (card.source === "manual" ? "Вручную " : "В очереди с ") + format(card.queued_at);
   }
   const end = [];
-  if (card.planned_delete_at) end.push("Удалить " + format(card.planned_delete_at));
+  if (card.planned_delete_at) end.push("По плану удалить " + format(card.planned_delete_at));
   if (card.ttl_hours) end.push("срок " + card.ttl_hours + " ч");
   if (!end.length && card.source !== "legacy") end.push("Без удаления");
   return [start, end.join(" · ")].filter(Boolean).join("\n");
@@ -185,8 +186,16 @@ function messagePanel(row) {
     current = new AbortController();
     const { signal } = current;
     try {
-      const data = await post("/reports/api/" + row.id + "/body", signal);
+      const path = row.key ? "/reports/api/forecast?preview=" + encodeURIComponent(row.key)
+        : "/reports/api/" + row.id + "/body";
+      const data = await post(path, signal);
       if (signal.aborted || !details.open || !details.isConnected || !checkExpiry()) return;
+      if (row.key) {
+        body.replaceChildren();
+        if (data.warning) body.append(element("div", data.warning, "warning"));
+        if (data.text) body.append(element("small", "До отправки текст может измениться"), element("div", data.text));
+        return;
+      }
       summary.textContent = messageTitle(data.status);
       const preview = data.status === "queued" || data.status === "send_retry";
       if (data.expired) {
@@ -201,7 +210,8 @@ function messagePanel(row) {
       }
     } catch {
       if (!signal.aborted && details.isConnected) {
-        body.textContent = "Не удалось загрузить текст. Сверните и снова раскройте сообщение.";
+        body.textContent = row.key ? "Предпросмотр недоступен. Обновите план."
+          : "Не удалось загрузить текст. Сверните и снова раскройте сообщение.";
       }
     }
   });
@@ -212,12 +222,57 @@ function card(row) {
   const article = element("article");
   const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(row.event_date);
   const title = row.service + " · Напоминание" + (date ? " на " + date[3] + "." + date[2] : "");
-  article.append(element("strong", title), element("div", plan(row), "meta"), messagePanel(row));
+  article.append(element("strong", title), element("div", plan(row), "meta"));
+  if (row.source === "legacy") {
+    article.append(element("div", "В прежнем журнале текст не сохранялся.", "meta"));
+    for (const [channel, at] of Object.entries(row.legacy_receipts || {})) {
+      const when = new Date(at);
+      const name = channel === "max" ? "MAX" : "Telegram";
+      article.append(element("div", name + " · Отправка отмечена " + dayFormat.format(when)
+        + " в " + timeFormat.format(when), "meta"));
+      if (channel === "max") article.append(element("div", "Удаление в MAX не отслеживалось.", "meta"));
+    }
+  } else {
+    article.append(messagePanel(row));
+  }
   for (const channel of ["telegram", "max"]) {
     const parts = row.deliveries.filter(item => item.channel === channel);
     if (parts.length) article.append(channelPanel(channel, parts, row.planned_at || row.queued_at));
   }
   return article;
+}
+
+function renderForecast(data) {
+  const rows = byId("rows");
+  const weekday = new Intl.DateTimeFormat("ru-RU", { timeZone: data.timezone, weekday: "long" });
+  const clock = new Intl.DateTimeFormat("ru-RU", { timeZone: data.timezone, hour: "2-digit", minute: "2-digit" });
+  let day;
+  for (const row of data.cards) {
+    const when = new Date(row.planned_at);
+    if (day !== dayFormat.format(when)) {
+      day = dayFormat.format(when);
+      rows.append(element("h3", day + ", " + weekday.format(when)));
+    }
+    const article = element("article");
+    const time = element("time", clock.format(when), "forecast-time");
+    time.dateTime = row.planned_at;
+    const event = row.event_date.split("-").reverse().slice(0, 2).join(".");
+    article.append(time, element("strong", row.service + " · " + (row.task || "Напоминание") + " на " + event));
+    const channels = row.channels.map(value => value === "max" ? "MAX" : "Telegram");
+    if (channels.length) article.append(element("div", channels.join(" и ") +
+      (row.ttl_hours ? " · срок " + row.ttl_hours + " ч" : " · без удаления"), "meta"));
+    if (row.warning) {
+      const explanation = row.warning === "Нет утверждённого графика"
+        ? row.warning + ". Отправка возможна после утверждения." : row.warning;
+      article.append(element("div", explanation, "warning"));
+    } else {
+      if (row.planned_delete_at) {
+        article.append(element("div", "Расчётное удаление " + dateTime(row.planned_delete_at), "meta"));
+      }
+      article.append(messagePanel({ key: row.key, status: "queued" }));
+    }
+    rows.append(article);
+  }
 }
 
 function render(data) {
@@ -233,14 +288,25 @@ function render(data) {
   service.replaceChildren(new Option("Все служения", ""),
     ...data.services.map(item => new Option(item.name, item.id)));
   service.value = selected;
-  byId("queued").textContent = data.counts.queue;
-  byId("accepted").textContent = data.accepted;
-  byId("deleted").textContent = data.counts.deleted;
-  byId("errors").textContent = data.counts.error + (data.counts.retry || 0);
-  byId("count").textContent = "Напоминания · " + data.total + " из " + data.all_cards;
-  byId("rows").replaceChildren(...data.cards.map(card));
+  byId("views").hidden = false;
+  byId("summary").hidden = upcoming;
+  byId("historyNote").hidden = upcoming;
+  byId("forecastNote").hidden = !upcoming;
+  byId("order").textContent = upcoming ? "Сначала ближайшие" : "Сначала новые";
+  if (upcoming) {
+    byId("count").textContent = "План на 7 дней · " + data.total;
+    renderForecast(data);
+  } else {
+    byId("queued").textContent = data.counts.queue;
+    byId("accepted").textContent = data.accepted;
+    byId("deleted").textContent = data.counts.deleted;
+    byId("errors").textContent = data.counts.error + (data.counts.retry || 0);
+    byId("count").textContent = "Напоминания · " + data.total + " из " + data.all_cards;
+    byId("rows").replaceChildren(...data.cards.map(card));
+  }
   if (!data.cards.length) {
-    byId("rows").append(element("article", "Нет напоминаний с такими параметрами. Измените период или фильтры."));
+    byId("rows").append(element("article", upcoming ? "На ближайшие 7 дней по этим фильтрам напоминаний нет."
+      : "Нет напоминаний с такими параметрами. Измените период или фильтры."));
   }
   const pages = Math.ceil(data.total / data.page_size);
   byId("pages").hidden = pages <= 1;
@@ -263,11 +329,11 @@ async function load(target) {
   byId("refresh").disabled = true;
   byId("status").textContent = "Загрузка журнала…";
   const query = new URLSearchParams({ page: target });
-  for (const id of ["days", "service", "channel", "state"]) {
+  for (const id of upcoming ? ["service", "channel"] : ["days", "service", "channel", "state"]) {
     if (byId(id).value) query.set(id, byId(id).value);
   }
   try {
-    const data = await post("/reports/api?" + query, signal);
+    const data = await post((upcoming ? "/reports/api/forecast?" : "/reports/api?") + query, signal);
     if (signal.aborted || !checkExpiry()) return;
     if (target && !data.cards.length) return load(0);
     page = target;
@@ -281,6 +347,17 @@ async function load(target) {
   }
 }
 
+function switchView(future) {
+  upcoming = future;
+  page = 0;
+  byId("past").setAttribute("aria-pressed", String(!future));
+  byId("future").setAttribute("aria-pressed", String(future));
+  byId("periodFilter").hidden = future;
+  byId("stateFilter").hidden = future;
+  byId("filters").classList.toggle("upcoming", future);
+  load(0);
+}
+
 function applyTheme() {
   document.documentElement.dataset.theme = app?.colorScheme || "light";
 }
@@ -291,6 +368,8 @@ app?.ready();
 document.addEventListener("visibilitychange", checkExpiry);
 window.addEventListener("pageshow", checkExpiry);
 byId("filters").addEventListener("change", () => load(0));
+byId("past").addEventListener("click", () => switchView(false));
+byId("future").addEventListener("click", () => switchView(true));
 byId("refresh").addEventListener("click", () => load(page));
 byId("previous").addEventListener("click", () => load(page - 1));
 byId("next").addEventListener("click", () => load(page + 1));

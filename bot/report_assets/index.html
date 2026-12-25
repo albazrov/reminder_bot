@@ -18,8 +18,12 @@
       </div>
       <button id="refresh" hidden>Обновить</button>
     </header>
+    <div id="views" role="group" aria-label="Раздел журнала" hidden>
+      <button id="past" aria-pressed="true">История</button>
+      <button id="future" aria-pressed="false">Ближайшие 7 дней</button>
+    </div>
     <div class="filters" id="filters" hidden>
-      <label>Период
+      <label id="periodFilter">Период
         <select id="days">
           <option value="1">24 часа</option>
           <option value="7" selected>7 дней</option>
@@ -38,7 +42,7 @@
           <option value="max">MAX</option>
         </select>
       </label>
-      <label>Статус
+      <label id="stateFilter">Статус
         <select id="state">
           <option value="">Все статусы</option>
           <option value="queue">В очереди</option>
@@ -53,16 +57,18 @@
     </div>
     <div id="status" role="status">Загрузка журнала…</div>
     <section id="report" hidden>
-      <small>Доставки по каналам</small>
-      <div class="stats">
-        <div>В очереди<b id="queued"></b></div>
-        <div>Отправлены<b id="accepted"></b></div>
-        <div>Удалены ботом<b id="deleted"></b></div>
-        <div title="Включая повторы отправки и удаления">Ошибки<b id="errors"></b></div>
+      <div id="summary">
+        <small>Доставки по каналам</small>
+        <div class="stats">
+          <div>В очереди<b id="queued"></b></div>
+          <div>Отправлены<b id="accepted"></b></div>
+          <div>Удалены ботом<b id="deleted"></b></div>
+          <div title="Включая повторы отправки и удаления">Ошибки<b id="errors"></b></div>
+        </div>
       </div>
       <div class="line">
         <h2 id="count" aria-live="polite"></h2>
-        <small>Сначала новые</small>
+        <small id="order">Сначала новые</small>
       </div>
       <div id="rows"></div>
       <nav class="line" id="pages" aria-label="Страницы журнала" hidden>
@@ -70,7 +76,10 @@
         <small id="page"></small>
         <button id="next">Далее</button>
       </nav>
-      <footer>
+      <footer id="forecastNote" hidden>План на следующие 168 часов по текущим настройкам.
+        Утверждение графика или замена могут изменить текст и состав отправок.
+        Просмотр не ставит сообщения в очередь.</footer>
+      <footer id="historyNote">
         Сводка учитывает все статусы и каждую часть сообщения в каждом канале.
         В число ошибок входят повторы отправки и удаления.
         В списке одна карточка объединяет каналы одного напоминания.

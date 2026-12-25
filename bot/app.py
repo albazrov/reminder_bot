@@ -1727,6 +1727,7 @@ async def get_group_reminder_preview(
         result["error"] = "Ошибка в синтаксисе шаблона."
         return result
     if not plain_text(result["text"]).strip():
+        result["empty_text"] = True
         result["error"] = "После подстановки полей текст пуст. Проверьте текст напоминания."
         return result
     result["has_data"] = True
