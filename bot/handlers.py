@@ -328,6 +328,7 @@ def group_reminder_ttl_text(reminder: dict, service: dict) -> str:
 
 
 TEMPLATE_FIELD_HELP = {
+    "days": "даты, на которые ещё никто не записался",
     "service_name": "название служения",
     "sunday_date": "дата собрания (воскресенье)",
     "task_assignments": "задачи и ответственные",
@@ -834,7 +835,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return None
         kwargs.setdefault("link_preview_options", LinkPreviewOptions(is_disabled=True))
         keyboard_limit = kwargs.pop("_dialog_keyboard_limit", 6)
+        columns = kwargs.pop("_dialog_max_columns", 3)
         keep_rows = kwargs.pop("_dialog_keep_rows", False)
+        default_back = kwargs.pop("_dialog_default_back", None)
         add_button_icons = kwargs.pop("_dialog_add_button_icons", True)
         text_limit = kwargs.pop("_dialog_text_limit", 500)
         error_navigation = kwargs.pop("_dialog_error_navigation", True)
@@ -922,7 +925,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     )
                     keyboard_limit = total
                 validate_inline_keyboard(
-                    markup.inline_keyboard, max_buttons=keyboard_limit
+                    markup.inline_keyboard, max_buttons=keyboard_limit, max_columns=columns
                 )
             elif len(buttons) > keyboard_limit:
                 pinned_buttons = [
@@ -1009,7 +1012,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
         if isinstance(markup, InlineKeyboardMarkup):
             rows = pair_back_help(markup.inline_keyboard)
-            validate_inline_keyboard(rows, max_buttons=keyboard_limit)
+            validate_inline_keyboard(rows, max_buttons=keyboard_limit, max_columns=columns)
             markup = InlineKeyboardMarkup(inline_keyboard=rows)
 
         nav_actor = (
@@ -1043,7 +1046,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if nav_actor is not None and isinstance(markup, InlineKeyboardMarkup):
             # Со второго уровня (есть «⬅️ …») — навигация внизу,
             # на корневых экранах она убирается.
-            nav_back = back_callback(markup)
+            nav_back = back_callback(markup) or default_back
             if nav_back is not None:
                 nav_action = "показать"
                 await show_nav_keyboard(
@@ -1335,27 +1338,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return None
         return getattr(chat, "title", None) or None
 
-    def settings_text(
-        registry: Any,
-        actor_id: int,
-        service_id: str,
-        chat_title: str | None = None,
-    ) -> str:
-        if not is_service_admin(actor_id, service_id):
-            raise PermissionError(
-                "Настройки доступны только администратору этого служения."
-            )
-        service = service_by_id(registry, service_id)
-        if service is None:
-            raise ValueError("Служение не найдено.")
-        enabled_status = "🟢 включено" if service["enabled"] else "🔴 выключено"
+    def admin_services(registry, actor_id: int) -> list[dict]:
+        is_super = registry.is_super_admin(actor_id)
+        return [
+            service for service in registry.list_services()
+            if is_super or registry.is_service_admin(actor_id, service["id"])
+        ]
+
+    def service_status(service: dict) -> str:
+        return "🟢 включено" if service["enabled"] else "🔴 выключено"
+
+    def settings_text(registry, service: dict, chat_label: str) -> str:
+        service_id = service["id"]
         chat_id = service["group_chat_id"]
-        if chat_id is None:
-            chat_status = "⚪ не задан"
-        elif chat_title:
-            chat_status = f"«{chat_title}»"
-        else:
-            chat_status = ui_code(chat_id)
         reminders = registry.list_group_reminders(service_id)
         enabled_reminders = [item for item in reminders if item["enabled"]]
         if not reminders:
@@ -1367,12 +1362,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 f"🟢 {len(enabled_reminders)} из {len(reminders)} включены"
             )
         lines = [
-            f"⚙️ {service_label(service)} · {enabled_status}",
+            f"⚙️ {service_label(service)} › Настройки · {service_status(service)}",
             "",
-            f"📡 Групповой чат · {chat_status}",
+            f"📡 Telegram · {chat_label}",
         ]
-        if service.get("max_chat_title"):
-            lines.append(f"MAX · «{service['max_chat_title']}»")
         if chat_id is not None:
             thread_id = service.get("group_thread_id")
             lines.append(
@@ -1380,7 +1373,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if thread_id
                 else f"🧵 Тема · общая ({ui_code(f'/here {service_id}')} в нужной теме — сменить)"
             )
-        lines.append(f"⏰ Напоминания групп · {reminders_status}")
+        if service.get("max_chat_title"):
+            lines.append(f"MAX · «{service['max_chat_title']}»")
+        lines.extend(["", f"⏰ Напоминания групп · {reminders_status}"])
         now = datetime.now(context.timezone)
         upcoming = []
         occurrence_conflicts = []
@@ -1423,10 +1418,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "период напоминания.",
             ])
         personal_templates = service["personal_templates"]
-        admins_count = len(registry.list_service_admins(service_id))
+        admins = registry.list_service_admin_details(service_id)
+        admin_names = registry.service_admin_display_names(service_id)
+        admin_links = [
+            user_link(item["telegram_id"], (
+                admin_names.get(item["telegram_id"])
+                or (f"@{item['username']}" if item["username"] else "Имя неизвестно")
+            ))
+            for item in admins
+        ]
+        lines.extend(["", f"👤 Администраторы · {len(admins) or '⚪ не назначены'}"])
+        if admin_links:
+            lines.append(", ".join(admin_links))
         lines.extend(
             [
-                f"👤 Администраторы · {admins_count or '⚪ не назначены'}",
                 "📝 Шаблон по умолчанию · "
                 + ("🟢 свой" if service["group_template"] else "⚪ встроенный"),
                 "📝 Личные шаблоны · "
@@ -1435,8 +1440,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if personal_templates
                     else "⚪ не заданы"
                 ),
-                "",
-                "ℹ️ Выберите параметр для изменения.",
             ]
         )
         return "\n".join(lines)
@@ -1492,19 +1495,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if service is None:
                     raise ValueError("Служение не найдено.")
                 if operation == "service_settings":
-                    chat_title = await group_chat_title(
-                        service["group_chat_id"]
-                    )
-                    keyboard = settings_keyboard(service_id, actor_id)
-                    await run_registry_command(
-                        message,
-                        lambda user_id: settings_text(
-                            registry, user_id, service_id, chat_title
-                        ),
-                        reply_markup=keyboard,
-                        success_icon=None,
-                        keyboard_limit=keyboard_size(keyboard),
-                    )
+                    await send_service_card(message, actor_id, service)
                     return
                 if operation in ADMIN_OPERATIONS:
                     if not registry.is_super_admin(actor_id):
@@ -1560,7 +1551,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
         keyboard = service_selection_keyboard(services, operation)
         descriptions = {
-            "service_settings": "ℹ️ Выберите служение для просмотра настроек.",
             "service_admin_add": "ℹ️ Выберите служение для назначения администратора.",
             "service_admin_remove": "ℹ️ Выберите служение для снятия администратора.",
             "service_chat": "ℹ️ Выберите служение для настройки группового чата.",
@@ -1740,64 +1730,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 _dialog_keyboard_limit=keyboard_limit,
             )
 
-    def settings_keyboard(
-        service_id: str, actor_id: int
-    ) -> InlineKeyboardMarkup:
-        # Групповой чат (с проверкой доставки) и админы — в «⚙️ Настройки».
-        items = [
-            ("👥 Ответственные", "service_contact"),
-        ]
+    def service_card_keyboard(service_id: str, *, show_list: bool) -> InlineKeyboardMarkup:
         rows = [
             [
-                InlineKeyboardButton(
-                    text=label,
-                    callback_data=f"service:{operation}:{service_id}",
-                )
-            ]
-            for label, operation in items
+                InlineKeyboardButton(text="👥 Команда", callback_data=f"service:service_contact:{service_id}"),
+                InlineKeyboardButton(text="📅 График", callback_data=f"rdy:month:{service_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="📋 Задачи", callback_data=f"svc_tasks:open:{service_id}"),
+                InlineKeyboardButton(text="🔔 Напомнить", callback_data=f"service:service_reminders:{service_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"service:service_setup:{service_id}"),
+                InlineKeyboardButton(text="? Справка", callback_data=f"service:service_help:{service_id}"),
+            ],
         ]
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📅 График",
-                    callback_data=f"rdy:month:{service_id}",
-                )
-            ]
-        )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="🔔 Напомнить",
-                    callback_data=f"service:service_reminders:{service_id}",
-                )
-            ]
-        )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📋 Задачи служения",
-                    callback_data=f"svc_tasks:open:{service_id}",
-                )
-            ]
-        )
-        rows.append([
-            InlineKeyboardButton(
-                text="⚙️ Настройки",
-                callback_data=f"service:service_setup:{service_id}",
-            ),
-            InlineKeyboardButton(
-                text="❓ Помощь",
-                callback_data=f"service:service_help:{service_id}",
-            ),
-        ])
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="⬅️ К списку служений",
-                    callback_data="service:back_to_services:list",
-                )
-            ]
-        )
+        if show_list:
+            rows.append([InlineKeyboardButton(
+                text="⬅️ К списку служений", callback_data="service:back_to_services:list",
+            )])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def service_setup_keyboard(
@@ -1834,7 +1785,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 callback_data=f"service:service_chat_disable:{service_id}",
             )])
         rows.append([InlineKeyboardButton(
-            text="⬅️ К карточке служения",
+            text="⬅️ К служению",
             callback_data=f"service:service_settings:{service_id}",
         )])
         return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1845,46 +1796,46 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         registry = service_registry()
         pending = {"operation": "service_setup", "service_id": service["id"]}
         pending_inputs[actor_id] = pending
-        chat_label = "не подключён"
+        chat_label = "⚪ не задан"
         chat_id = service.get("group_chat_id")
         if chat_id is not None:
-            chat_label = "подключён"
+            chat_label = ui_code(chat_id)
             get_chat = getattr(context.bot, "get_chat", None)
-            if get_chat is not None:
+            if callable(get_chat):
                 try:
                     chat = await get_chat(chat_id)
                 except (TelegramAPIError, OSError, asyncio.TimeoutError):
                     debug.exception("Не удалось прочитать название чата служения")
-                    chat_label = "подключён; название сейчас недоступно"
                 else:
                     title = getattr(chat, "title", None) or "Групповой чат"
                     username = getattr(chat, "username", None)
                     invite = getattr(chat, "invite_link", None)
                     url = f"https://t.me/{username}" if username else invite
-                    chat_label = telegram_link(url, title) if isinstance(url, str) else title
+                    link = telegram_link(url, title) if isinstance(url, str) else title
+                    chat_label = f"«{link}»"
             if pending_inputs.get(actor_id) is not pending:
                 debug.debug("Экран настроек служения сменился во время чтения чата")
                 return
             if not is_service_admin(actor_id, service["id"]):
                 raise PermissionError("Недостаточно прав.")
-        admins = registry.list_service_admin_details(service["id"])
-        admin_names = registry.service_admin_display_names(service["id"])
-        admin_lines = [
-            user_link(item["telegram_id"], (
-                admin_names.get(item["telegram_id"])
-                or (f"@{item['username']}" if item["username"] else "Имя неизвестно")
-            ))
-            for item in admins
-        ]
+            service = registry.get_service(service["id"])
+            if service is None or service.get("group_chat_id") != chat_id:
+                raise ValueError("Настройки изменились. Откройте их заново.")
+
+        def owns_settings():
+            if pending_inputs.get(actor_id) is not pending or not is_service_admin(actor_id, service["id"]):
+                return False
+            latest = registry.get_service(service["id"])
+            return latest is not None and latest.get("group_chat_id") == chat_id and (
+                latest.get("max_chat_id") == service.get("max_chat_id")
+            )
+
         await _send_dialog(
             message,
-            f"⚙️ {service_label(service)} › Настройки\n\n"
-            f"📡 Чат: {chat_label}\n"
-            + (f"MAX · «{service['max_chat_title']}»\n" if service.get("max_chat_title") else "")
-            + "👤 Администраторы: " + (", ".join(admin_lines) or "не назначены")
-            + ("\n⛔ Служение выключено." if not service["enabled"] else "")
+            settings_text(registry, service, chat_label)
             + (f"\n\n{notice}" if notice else ""),
             reply_markup=service_setup_keyboard(service["id"], actor_id),
+            _dialog_guard=owns_settings,
             parse_mode=None, _dialog_text_limit=2000,
         )
 
@@ -2041,23 +1992,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         await _answer_callback(callback)
 
-    # «❓ Помощь» карточки служения: что делает каждая кнопка.
     SERVICE_HELP = (
-        "❓ Кнопки карточки служения\n\n"
-        "👥 Ответственные — список братьев и сестер служения:\n"
-        "Telegram, задачи, свой день, сколько раз в месяц;\n\n"
+        "? Справка · Карточка служения\n\n"
+        "👥 Команда — участники служения, их Telegram, задачи, дни и число "
+        "служений в месяц.\n\n"
         "«🗓 По датам графика» — кто служит в ближайшие даты.\n\n"
-        "📅 График — текущий месяц: даты, задачи и люди; замены, загрузка "
-        "с диска с подтверждением.\n\n"
+        "📅 График — даты, задачи и участники, замены и загрузка "
+        "с Яндекс Диска с подтверждением.\n\n"
         "За кнопкой «🗳 Опрос» — составить, править и утвердить график, "
         "настройки опроса и тексты для сообщений в чат.\n\n"
+        "📋 Задачи — сколько ответственных требуется, дни задач, "
+        "задачи «в одну неделю» и настройки напоминаний конкретной задачи.\n\n"
         "🔔 Напомнить — выбрать общие напоминания служения или напоминания "
         "конкретной задачи.\n\n"
-        "📋 Задачи служения — задачи, сколько ответственных требуется, дни задач, "
-        "задачи «в одну неделю» и настройки напоминаний конкретной задачи.\n\n"
-        "⚙️ Настройки — групповой чат и проверка доставки; у "
-        "супер-администратора — назначить и снять админа, отключить служение.\n\n"
-        "⬅️ К списку служений — выбрать другое служение."
+        "⚙️ Настройки — групповые чаты, проверка доставки, ближайшая отправка, "
+        "администраторы и шаблоны. Супер-администратор может назначать и "
+        "снимать администраторов и отключать служение."
     )
 
     def plan_version(plan: dict | None) -> str:
@@ -2240,15 +2190,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def send_service_card(
         message: Message, actor_id: int, service: dict, *, refresh_valid=None,
+        visible: list[dict] | None = None,
     ) -> bool:
-        response = settings_text(
-            service_registry(),
-            actor_id,
-            service["id"],
-            await group_chat_title(service["group_chat_id"]),
-        )
-        chunks = _telegram_text_chunks(response)
-        keyboard = settings_keyboard(service["id"], actor_id)
+        if visible is None:
+            visible = admin_services(service_registry(), actor_id)
+        service_id = service["id"]
+        service = next((item for item in visible if item["id"] == service_id), None)
+        if service is None:
+            raise PermissionError(
+                "Настройки доступны только администратору этого служения."
+            )
+        response = f"📋 {service_label(service)} · {service_status(service)}"
+        keyboard = service_card_keyboard(service_id, show_list=len(visible) > 1)
         if refresh_valid is not None:
             # Отдельные префиксы позволяют отвергнуть кнопку даже после перезапуска
             # процесса или отказа Telegram удалить устаревшее сообщение.
@@ -2261,15 +2214,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         key = (actor_id, service["id"])
         chat_id = getattr(message.chat, "id", actor_id)
         try:
-            for index, chunk in enumerate(chunks):
-                await _send_dialog(message, chunk,
-                    parse_mode=None,
-                    reply_markup=(
-                        keyboard if index == len(chunks) - 1 else None
-                    ),
-                    _dialog_keyboard_limit=keyboard_size(keyboard),
-                    _dialog_sent_ids=sent_ids,
-                )
+            sent = await _send_dialog(
+                message, response,
+                reply_markup=keyboard,
+                _dialog_keep_rows=True, _dialog_add_button_icons=False,
+                _dialog_keyboard_limit=keyboard_size(keyboard),
+                _dialog_default_back="menu:start",
+                _dialog_guard=lambda: is_service_admin(actor_id, service_id),
+                _dialog_sent_ids=sent_ids,
+            )
         except Exception:
             if refresh_valid is not None:
                 for part in sent_ids:
@@ -2282,6 +2235,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             elif sent_ids:
                 last_service_cards[key] = (chat_id, sent_ids)
             raise
+        if sent is None:
+            return False
         if refresh_valid is not None and not refresh_valid():
             for part in sent_ids:
                 await clean_previous_menu_by_id(context.bot, chat_id, part, debug)
@@ -2714,7 +2669,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             ),
         ])
         if "overview_events" in pending:
-            # «👥 Ответственные» открывается списком людей; кто служит по
+            # «👥 Команда» открывается списком людей; кто служит по
             # датам графика — отдельной кнопкой.
             rows.append([
                 contact_navigation_button(
@@ -5972,7 +5927,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines += [
                 "",
                 "🔴 Выключенную задачу сначала включите через "
-                "«📋 Задачи служения».",
+                "«📋 Задачи».",
             ]
         buttons = [
             InlineKeyboardButton(
@@ -6054,7 +6009,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines += [
                 "",
                 "🔴 Выключенную задачу сначала включите через "
-                "«📋 Задачи служения».",
+                "«📋 Задачи».",
             ]
         await _send_dialog(
             message,
@@ -6139,7 +6094,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "ℹ️ Отмеченные задачи один человек берёт вместе в одну неделю "
             "(звук в вс и спевка в ср) — у всех, у кого есть обе. Если "
             "вместе некем — по отдельности. Для одного человека — "
-            "«🔗 В одну неделю» в его карточке («👥 Ответственные»).",
+            "«🔗 В одну неделю» в его карточке («👥 Команда»).",
         ]
         if notice:
             lines = [notice, ""] + lines
@@ -6400,9 +6355,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             readiness_button("🗳 Опрос", "open", service_id),
             readiness_button("🧮 Авто", "pfree", service_id, month_key),
             InlineKeyboardButton(
-                text="📥 Загрузить",
+                text="📥 Yandex",
                 callback_data=f"service:service_excel:{service_id}",
             ),
+            text_button("📝 Тексты", "texts", service_id, origin=f"{month_key}.{page}"),
         ], [
             readiness_button("📊 Сводка", "summary", service_id, month_key),
             publication_button("📤 Отправить", "months", service_id, month_key),
@@ -6468,6 +6424,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             parse_mode=None, _dialog_text_limit=4000,
             _dialog_keyboard_limit=max(6, sum(len(row) for row in rows)),
             _dialog_keep_rows=True, _dialog_add_button_icons=False,
+            _dialog_max_columns=3 if summary else 4,
         )
 
     @admin_router.callback_query(F.data.startswith("gpng:"))
@@ -7597,7 +7554,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 actor_id, service_id, **{READINESS_TEXTS[kind][0]: text}
             )
 
-    async def show_readiness_phrases(message: Message, service_id: str) -> None:
+    def text_button(label, action, service_id, kind=None, *, origin=None):
+        # Keep the graph month and page through nested template screens.
+        arg = f"{kind or ''}~{origin}" if origin else kind
+        return readiness_button(label, action, service_id, arg)
+
+    async def show_readiness_phrases(message: Message, service_id: str, *, origin=None) -> None:
         """«🔤 Фразы»: короткие слова и фразы в сообщениях участникам."""
         settings = service_registry().get_readiness_settings(service_id)
         lines = [
@@ -7611,12 +7573,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             lines.append(
                 f"{'✏️' if own else '⚪'} {label}: «{own or default}»"
             )
-            rows.append([readiness_button(
-                f"🔤 {own or default}"[:40], "tpl", service_id, f"ph.{name}"
+            rows.append([text_button(
+                f"🔤 {own or default}"[:40], "tpl", service_id, f"ph.{name}", origin=origin
             )])
-        rows.append([readiness_button("⬅️ К текстам", "texts", service_id)])
+        rows.append([text_button("⬅️ К текстам", "texts", service_id, origin=origin)])
         await _send_dialog(
             message, "\n".join(lines),
+            _dialog_guard=lambda: is_service_admin(message.chat.id, service_id),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -7625,7 +7588,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
 
     async def show_readiness_texts(
-        message: Message, service_id: str,
+        message: Message, service_id: str, *, origin=None,
     ) -> None:
         """«📝 Тексты» раздела «📅 График»: все шаблоны опроса."""
         registry = service_registry()
@@ -7637,16 +7600,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             field, title, about, _ = READINESS_TEXTS[kind]
             mark = "✏️" if settings[field] else "⚪"
             lines.append(f"{mark} {title} — {about}")
-            rows.append([readiness_button(title, "tpl", service_id, kind)])
+            rows.append([text_button(title, "tpl", service_id, kind, origin=origin)])
         own_phrases = len(settings["phrases"])
         lines.append(
             "🔤 Фразы — короткие слова в сообщениях участникам"
             + (f" (своих: {own_phrases})" if own_phrases else "") + "."
         )
-        rows.append([readiness_button("🔤 Фразы", "phr", service_id)])
-        rows.append([readiness_button("⬅️ К опросу", "open", service_id)])
+        rows.append([text_button("🔤 Фразы", "phr", service_id, origin=origin)])
+        rows.append([
+            readiness_button("⬅️ К графику", "month", service_id, origin)
+            if origin else readiness_button("⬅️ К опросу", "open", service_id)
+        ])
         await _send_dialog(
             message, "\n".join(lines),
+            _dialog_guard=lambda: is_service_admin(message.chat.id, service_id),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_keyboard_limit=sum(len(row) for row in rows),
@@ -7656,7 +7623,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def show_readiness_text(
         message: Message, service_id: str, kind: str,
-        notice: str | None = None,
+        notice: str | None = None, *, origin=None,
     ) -> None:
         registry = service_registry()
         service = registry.get_service(service_id) if registry else None
@@ -7678,7 +7645,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "pubupd": readiness.DEFAULT_PLAN_UPDATE_TITLE,
         }[kind]
         lines = [
-            f"{service_label(service)} › График › Опрос › {title}",
+            f"{service_label(service)} › График › {'Тексты' if origin else 'Опрос'} › {title}",
             "",
             f"ℹ️ {about}",
             "",
@@ -7688,23 +7655,24 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if notice:
             lines = [notice, ""] + lines
         rows = [[
-            readiness_button("✏️ Изменить", "tpledit", service_id, kind),
+            text_button("✏️ Изменить", "tpledit", service_id, kind, origin=origin),
         ]]
         if not phrase_kind:
             rows[0].append(
-                readiness_button("👁 Предпросмотр", "tplprev", service_id, kind)
+                text_button("👁 Предпросмотр", "tplprev", service_id, kind, origin=origin)
             )
         if template:
             rows[0].append(
-                readiness_button("🔄 Вернуть встроенный", "tplreset",
-                                 service_id, kind)
+                text_button("🔄 Вернуть встроенный", "tplreset",
+                                 service_id, kind, origin=origin)
             )
         rows.append([
-            readiness_button("⬅️ К фразам", "phr", service_id) if phrase_kind
-            else readiness_button("⬅️ К текстам", "texts", service_id)
+            text_button("⬅️ К фразам", "phr", service_id, origin=origin) if phrase_kind
+            else text_button("⬅️ К текстам", "texts", service_id, origin=origin)
         ])
         await _send_dialog(
             message, "\n".join(lines),
+            _dialog_guard=lambda: is_service_admin(message.chat.id, service_id),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             _dialog_keep_rows=True,
             _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
@@ -7713,11 +7681,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def ask_readiness_text(
         message: Message, actor_id: int, service_id: str, kind: str,
-        notice: str | None = None,
+        notice: str | None = None, *, origin=None,
     ) -> None:
         _, title, _, fields = READINESS_TEXTS[kind]
         pending_inputs[actor_id] = {
             "operation": "readiness_text",
+            "origin": origin,
             "service_id": service_id,
             "kind": kind,
             "step": "readiness_text",
@@ -7731,9 +7700,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             text = f"{notice}\n\n{text}"
         await _send_dialog(
             message, text,
+            _dialog_guard=lambda: is_service_admin(message.chat.id, service_id),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                readiness_button(
-                    "⬅️ Назад без изменения", "tpl", service_id, kind
+                text_button(
+                    "⬅️ Назад без изменения", "tpl", service_id, kind, origin=origin
                 )
             ]]),
             parse_mode=None,
@@ -8955,7 +8925,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if not name:
                     raise ValueError(
                         "У пользователя нет имени в Telegram — добавьте его "
-                        "через «👥 Ответственные»."
+                        "через «👥 Команда»."
                     )
                 # Имя из Telegram может совпасть с чужим в составе —
                 # привязка ушла бы к однофамильцу.
@@ -8975,7 +8945,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if unique in taken:
                         raise ValueError(
                             f"«{name}» уже есть в составе — добавьте через "
-                            "«👥 Ответственные»."
+                            "«👥 Команда»."
                         )
                     name = unique
 
@@ -10374,6 +10344,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             tz = context.timezone
             now = datetime.now(tz)
+            origin = None
+            text_action = action in {"texts", "phr", "tpl", "tplprev", "tplreset", "tpledit"}
+            if text_action and arg and "~" in arg:
+                arg, origin = arg.split("~", 1)
+                if (not re.fullmatch(r"[0-9]{6}\.[0-9]{1,6}", origin)
+                        or graph_month(origin[:6], now.date()) is None):
+                    await _answer_callback(callback, "⚠️ Откройте график заново.")
+                    return
             if action in {"automonths", "autohelp"} or (
                 action == "pfree" and graph_month(arg, now.date()) is None
             ):
@@ -10520,6 +10498,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             else:
                 await clean_and_clear_pending_actor(actor_id)
                 await clean_previous_menu(callback.message, debug)
+            if text_action and not is_service_admin(actor_id, service_id):
+                await _answer_callback(callback, "❌ Недостаточно прав.")
+                return
             notice = None
             if action == "summary":
                 current = now.date().replace(day=1)
@@ -10559,7 +10540,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     "✏️ Изменить — исправить рабочую копию графика; "
                     "она станет действующей после утверждения.\n\n"
                     "🔁 Замены — заменить участника в утверждённом графике.\n\n"
-                    "📥 Загрузить с диска — загрузить график из Excel.\n\n"
+                    "📥 Yandex — загрузить график из Excel на Яндекс Диске.\n\n"
+                    "📝 Тексты — шаблоны опроса и публикации графика.\n\n"
                     "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
                     "🧮 Авто — открыть график выбранного месяца без пересчёта. "
                     "Если графика нет, бот покажет опрос этого месяца или составит "
@@ -10978,11 +10960,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             elif action == "texts":
-                await show_readiness_texts(callback.message, service_id)
+                await show_readiness_texts(callback.message, service_id, origin=origin)
                 await _answer_callback(callback)
                 return
             elif action == "phr":
-                await show_readiness_phrases(callback.message, service_id)
+                await show_readiness_phrases(callback.message, service_id, origin=origin)
                 await _answer_callback(callback)
                 return
             elif action == "own":
@@ -11104,7 +11086,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _answer_callback(callback)
                 return
             elif action == "tpl" and arg in READINESS_TEXTS:
-                await show_readiness_text(callback.message, service_id, arg)
+                await show_readiness_text(callback.message, service_id, arg, origin=origin)
                 await _answer_callback(callback)
                 return
             elif action == "addm" and arg and arg.count(".") == 1 and (
@@ -11147,7 +11129,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 elif not name:
                     notice = (
                         "⚠️ У человека нет имени в Telegram — добавьте его "
-                        "через «👥 Ответственные»"
+                        "через «👥 Команда»"
                     )
                 else:
                     pending_inputs[actor_id] = {
@@ -11329,12 +11311,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             elif action == "tplprev" and arg in READINESS_TEXTS and not (
                 arg.startswith("ph.")
             ):
-                # Как сообщение будет выглядеть: месяц и срок опроса этого
-                # месяца (идущего или по расписанию), упоминания состава.
-                run = registry.get_readiness_run(service_id, key)
-                deadline = readiness.preview_deadline(
-                    run, settings, year, month, now
-                )
+                if arg in {"pub", "pubupd"}:
+                    if origin:
+                        year, month = int(origin[:4]), int(origin[4:6])
+                        key = f"{year:04d}-{month:02d}"
+                    note = f"График на {month_title(year, month)}."
+                else:
+                    # Шаблоны опроса относятся к месяцу самого опроса.
+                    run = registry.get_readiness_run(service_id, key)
+                    deadline = readiness.preview_deadline(run, settings, year, month, now)
+                    note = readiness.preview_note(run, settings, year, month, now)
                 if arg == "intro":
                     range_poll = readiness.uses_window_options(
                         registry.plan_tasks(service_id), settings,
@@ -11385,17 +11371,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 await _send_dialog(
                     callback.message,
                     f"👁 Предпросмотр · {where}\n"
-                    "ℹ️ " + readiness.preview_note(
-                        run, settings, year, month, now
-                    )
+                    f"ℹ️ {note}"
                     + (
                         " Упоминания — текущий состав."
                         if arg == "intro" else ""
                     )
                     + "\n\n──────────────────\n\n" + body,
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        readiness_button("⬅️ К тексту", "tpl", service_id, arg)
+                        text_button("⬅️ К тексту", "tpl", service_id, arg, origin=origin)
                     ]]),
+                    _dialog_guard=lambda: is_service_admin(actor_id, service_id),
                     _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                     parse_mode=None,
                 )
@@ -11403,7 +11388,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             elif action == "tpledit" and arg in READINESS_TEXTS:
                 await ask_readiness_text(
-                    callback.message, actor_id, service_id, arg
+                    callback.message, actor_id, service_id, arg, origin=origin
                 )
                 await _answer_callback(callback)
                 return
@@ -11411,7 +11396,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 save_readiness_text(registry, actor_id, service_id, arg, None)
                 await show_readiness_text(
                     callback.message, service_id, arg,
-                    "🔄 Возвращён встроенный текст",
+                    "🔄 Возвращён встроенный текст", origin=origin,
                 )
                 await _answer_callback(callback)
                 return
@@ -11494,7 +11479,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     @admin_router.callback_query(F.data.startswith("xls:"))
     async def on_excel_schedule(callback: CallbackQuery) -> None:
-        """«📊 График Excel»: «📥 Загрузить» месяц → предпросмотр →
+        """«📊 График Excel»: «📥 Yandex» месяц → предпросмотр →
         «✅ Подтвердить» (график из Excel — итоговый в боте) / «❌ Отмена»."""
         if (
             not callback.from_user
@@ -11913,7 +11898,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     callback.message,
                     "❓ Задачи служения\n\nВыберите задачу для настройки дня, "
                     "команды и напоминаний. «В одну неделю» связывает задачи. "
-                    "Участников можно изменить в разделе «Ответственные».",
+                    "Участников можно изменить в разделе «Команда».",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         InlineKeyboardButton(
                             text="⬅️ К задачам",
@@ -14783,24 +14768,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             or message.chat.type != ChatType.PRIVATE
         ):
             return
-        if service_registry() is None:
+        await clean_and_clear_pending_actor(message.from_user.id)
+        await show_services(message, message.from_user.id)
+
+    async def show_services(message: Message, actor_id: int) -> None:
+        registry = service_registry()
+        if registry is None:
             await _send_dialog(message, "Реестр настроек служений недоступен. "
                 "Попробуйте позже или сообщите супер-администратору.",
                 parse_mode=None,
             )
             return
-
-        registry = service_registry()
         try:
-            is_super_admin = registry.is_super_admin(message.from_user.id)
-            services = registry.list_services()
-            visible = [
-                service for service in services
-                if is_super_admin
-                or registry.is_service_admin(
-                    message.from_user.id, service["id"]
-                )
-            ]
+            visible = admin_services(registry, actor_id)
+            if len(visible) == 1:
+                await send_service_card(message, actor_id, visible[0], visible=visible)
+                return
             if not visible:
                 await _send_dialog(message, "ℹ️ Вы не назначены администратором служений.",
                     parse_mode=None,
@@ -14809,6 +14792,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             keyboard = service_selection_keyboard(
                 visible, "service_settings"
             )
+        except PermissionError as exc:
+            await _send_dialog(message, f"❌ {exc}", parse_mode=None)
+            return
         except sqlite3.Error:
             debug.exception("Не удалось прочитать список служений")
             await _send_dialog(message, "Не удалось прочитать реестр служений.", parse_mode=None
@@ -14816,7 +14802,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         await _send_dialog(
             message,
-            "📋 Служения\nℹ️ Выберите служение для просмотра настроек.",
+            "📋 Служения\nℹ️ Выберите служение.",
             reply_markup=keyboard,
             _dialog_keyboard_limit=8,
         )
@@ -14828,7 +14814,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await clean_and_clear_pending_actor(message.from_user.id)
         parts = (message.text or "").split()
         if len(parts) == 1:
-            await request_service_input(message, "service_settings")
+            await show_services(message, message.from_user.id)
             return
         await request_service_input(
             message, "service_settings", parts[1]
@@ -15106,7 +15092,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     start_menu_items = {
         "service_settings": "📋 Служения",
         "service_notify": "🔔 Напоминания групп",
-        "service_contact": "👥 Ответственные",
+        "service_contact": "👥 Команда",
         "service_admins": "👤 Администраторы",
         "service_admin_add": "👤 Назначить админа",
         "service_admin_remove": "➖ Снять админа",
@@ -15135,7 +15121,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return operations
 
     def start_menu_keyboard(
-        operations: list[str],
+        operations: list[str], *, service_name: str | None = None,
     ) -> InlineKeyboardMarkup | None:
         if not operations:
             return None
@@ -15143,7 +15129,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=start_menu_items[operation],
+                        text=(
+                            f"📋 {service_name}" if operation == "service_settings" and service_name
+                            else start_menu_items[operation]
+                        ),
                         callback_data=f"menu:{operation}",
                     )
                 ]
@@ -15223,7 +15212,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
 
     def start_text(
-        actor_id: int, user_name: str, role: str, linked: bool
+        actor_id: int, user_name: str, role: str, linked: bool, services: list[dict],
     ) -> str:
         if role == ROLE_SUPER_ADMIN:
             return (
@@ -15231,16 +15220,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "Вы — супер-администратор: вам доступны все служения.\n\n"
                 "ℹ️ Выберите раздел кнопкой ниже или командой из меню.\n"
                 "💡 Новое служение настраивается в его карточке "
-                "(«📋 Служения»): групповой чат и проверка доставки → "
-                "ответственные → напоминания групп."
+                "через «⚙️ Настройки». Затем настройте команду и напоминания групп."
             )
         if role == ROLE_SERVICE_ADMIN:
-            registry = service_registry()
-            names = [
-                service_label(service)
-                for service in registry.list_services()
-                if registry.is_service_admin(actor_id, service["id"])
-            ]
+            names = [service_label(service) for service in services]
             return (
                 f"👋 Здравствуйте, {user_name}!\n"
                 f"Вы — администратор служений: {', '.join(names)}.\n\n"
@@ -15352,11 +15335,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             role = ROLE_USER
         linked = is_user_linked(actor_id)
         try:
-            text = start_text(actor_id, user_name, role, linked)
+            services = admin_services(service_registry(), actor_id) if role != ROLE_USER else []
         except sqlite3.Error:
             debug.exception("Ошибка при чтении служений в /start")
             role = ROLE_USER
-            text = start_text(actor_id, user_name, role, linked)
+            services = []
+        text = start_text(actor_id, user_name, role, linked, services)
         if linked:
             text += "\n\n" + notifications_hint(actor_id)
         operations = start_menu_operations(actor_id, role, linked)
@@ -15366,7 +15350,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await _send_dialog(
             message,
             text,
-            reply_markup=start_menu_keyboard(operations),
+            reply_markup=start_menu_keyboard(
+                operations, service_name=services[0]["name"] if len(services) == 1 else None,
+            ),
             _dialog_keyboard_limit=max(6, len(operations)),
         )
         # Меню без кнопок (_send_dialog скрывает навигацию только у экранов
@@ -15435,6 +15421,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await open_my_month(callback.message, actor_id)
         elif operation == "start":
             await show_start(callback.message, callback.from_user)
+        elif operation == "service_settings":
+            await show_services(callback.message, actor_id)
         elif operation == "service_admins":
             await open_service_admins_menu(callback.message, actor_id)
         elif operation in {"system_info", "system_info_help"}:
@@ -15499,39 +15487,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(callback, "⚠️ Экран устарел. Откройте настройки заново.")
             return
         if operation == "back_to_services":
-            registry = service_registry()
-            if registry is None:
-                await _send_dialog(callback.message, "Реестр настроек служений недоступен.",
-                    parse_mode=None,
-                )
-            else:
-                try:
-                    is_super_admin = registry.is_super_admin(
-                        callback.from_user.id
-                    )
-                    services = registry.list_services()
-                    services = [
-                        service for service in services
-                        if is_super_admin
-                        or registry.is_service_admin(
-                            callback.from_user.id, service["id"]
-                        )
-                    ]
-                    keyboard = service_selection_keyboard(
-                        services, "service_settings"
-                    )
-                    await _send_dialog(callback.message, "📋 Служения\nℹ️ Выберите служение для просмотра настроек.",
-                        reply_markup=keyboard,
-                        parse_mode=None,
-                        _dialog_keyboard_limit=8,
-                    )
-                except sqlite3.Error:
-                    debug.exception(
-                        "Не удалось загрузить список служений для возврата"
-                    )
-                    await _send_dialog(callback.message, "Не удалось прочитать реестр служений.",
-                        parse_mode=None,
-                    )
+            await show_services(callback.message, actor_id)
             await _answer_callback(callback,)
             return
         max_confirm_token = operation.removeprefix("maxok_") if operation.startswith("maxok_") else None
@@ -15617,13 +15573,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     callback.message, callback.from_user.id, service
                 )
             elif operation == "service_help":
+                visible = admin_services(registry, actor_id)
+                if not any(item["id"] == service_id for item in visible):
+                    raise PermissionError("Недостаточно прав.")
+                help_text = SERVICE_HELP
+                if len(visible) > 1:
+                    help_text += "\n\n⬅️ К списку служений — выбрать другое служение."
                 await _send_dialog(
                     callback.message,
-                    SERVICE_HELP,
+                    help_text,
                     _dialog_text_limit=TELEGRAM_TEXT_LIMIT,
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         InlineKeyboardButton(
-                            text="⬅️ К карточке служения",
+                            text="⬅️ К служению",
                             callback_data=f"service:service_settings:{service_id}",
                         )
                     ]]),
@@ -19799,7 +19761,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             except ValueError as exc:
                 await ask_readiness_text(
                     message, message.from_user.id, service_id, kind,
-                    _status_text(str(exc), "⚠️"),
+                    _status_text(str(exc), "⚠️"), origin=pending.get("origin"),
                 )
                 return
             except sqlite3.Error:
@@ -19811,7 +19773,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 return
             await clean_and_clear_pending_actor(message.from_user.id)
             await show_readiness_text(
-                message, service_id, kind, "✅ Текст сохранён"
+                message, service_id, kind, "✅ Текст сохранён", origin=pending.get("origin")
             )
             return
         try:

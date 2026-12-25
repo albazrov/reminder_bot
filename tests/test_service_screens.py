@@ -264,7 +264,7 @@ class ServiceScreensTest(unittest.TestCase):
                 [
                     ["✓ Нояб 2026", "Дек 2026 →", "Янв 2027 →"],
                     ["✏️ Изменить", "🔁 Замены", "🖼 картинка"],
-                    ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"],
+                    ["🗳 Опрос", "🧮 Авто", "📥 Yandex", "📝 Тексты"],
                     ["📊 Сводка", "📤 Отправить", "⚙️ Вид"],
                     ["⬅️ К служению", "❓ Справка"],
                 ],
@@ -295,13 +295,59 @@ class ServiceScreensTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_graph_template_access_revoked_while_removing_previous_menu(self):
+        async def run():
+            async def revoke(*args, **kwargs):
+                self.registry.remove_service_admin(1001, "sound", 2001)
+
+            with patch("bot.handlers.clean_previous_message", side_effect=revoke):
+                denied = await self.press("rdy:tpl:sound:intro~202701.0", 2001)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+            self.assertFalse(self.text(denied))
+
+        asyncio.run(run())
+
+    def test_graph_texts_preserve_origin_through_template_and_phrase(self):
+        async def run():
+            async def click(screen, prefix):
+                button = next(b for b in self.buttons(screen) if b.text.startswith(prefix))
+                self.assertLessEqual(len(button.callback_data.encode()), 64)
+                return await self.press(button.callback_data, 2001)
+
+            graph = await self.press("rdy:month:sound:202701.0", 2001)
+            texts = await click(graph, "📝 Тексты")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202701.0")
+            intro = await click(texts, "📝 Текст опроса")
+            edit = await click(intro, "✏️ Изменить")
+            intro = await click(edit, "⬅️ Назад")
+            texts = await click(intro, "⬅️ К текстам")
+            phrases = await click(texts, "🔤 Фразы")
+            phrase = await click(phrases, "🔤 📣 Ещё не заняты дни")
+            edit = await click(phrase, "✏️ Изменить")
+            self.assertIn("{days}", self.text(edit))
+            phrase = await click(edit, "⬅️ Назад")
+            phrases = await click(phrase, "⬅️ К фразам")
+            texts = await click(phrases, "⬅️ К текстам")
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202701.0")
+            for kind in ("pub", "pubupd"):
+                preview = await self.press(f"rdy:tplprev:sound:{kind}~202701.0", 2001)
+                self.assertIn("январь 2027", self.text(preview).split("────")[-1])
+                self.assertNotIn("декабрь", self.text(preview))
+                self.assertEqual(self.buttons(preview)[-1].callback_data, f"rdy:tpl:sound:{kind}~202701.0")
+            poll = await self.press("rdy:texts:sound", 2001)
+            self.assertEqual(self.buttons(poll)[-1].callback_data, "rdy:open:sound")
+            denied = await self.press("rdy:texts:sound:~202701.0", 9999)
+            self.assertIn("Недостаточно прав", denied.answer.await_args.args[0])
+
+        asyncio.run(run())
+
     def test_graph_help_works_without_plan_and_preserves_page(self):
         async def run():
             main = await self.press("rdy:month:sound", 2001)
             help_button = next(b for b in self.buttons(main) if b.text == "❓ Справка")
             self.assertEqual(help_button.callback_data, "rdy:graphhelp:sound:202611.0")
             help_screen = await self.press(help_button.callback_data, 2001)
-            for name in ("Изменить", "Замены", "Загрузить с диска", "Опрос", "Авто", "Сводка"):
+            for name in ("Изменить", "Замены", "Yandex", "Тексты", "Опрос", "Авто", "Сводка"):
                 self.assertIn(name, self.text(help_screen))
             self.assertEqual(self.buttons(help_screen)[0].callback_data, "rdy:month:sound:202611.0")
             back = await self.press(self.buttons(help_screen)[0].callback_data, 2001)
@@ -313,6 +359,10 @@ class ServiceScreensTest(unittest.TestCase):
             self.plan({"2026-11-15": {"Микшер": names}})
             page = await self.press("rdy:month:sound:1", 2001)
             self.assertIn("Страница 2/", self.text(page))
+            texts_button = next(b for b in self.buttons(page) if b.text == "📝 Тексты")
+            texts = await self.press(texts_button.callback_data, 2001)
+            self.assertEqual(self.buttons(texts)[-1].callback_data, "rdy:month:sound:202611.1")
+            page = await self.press(self.buttons(texts)[-1].callback_data, 2001)
             help_button = next(b for b in self.buttons(page) if b.text == "❓ Справка")
             help_screen = await self.press(help_button.callback_data, 2001)
             back_data = self.buttons(help_screen)[0].callback_data

@@ -466,6 +466,9 @@ function edit(target, day, role, person) {
   search.placeholder = "Поиск по имени";
   field.append(search);
   const choices = el("div", "", "choices");
+  let selectedKey;
+  const swapLabel = "⇄ Поменять местами";
+  const exchange = add ? null : button(swapLabel, () => swap(day, task, person, selectedKey), "wide");
   const confirm = button(add ? "Добавить" : "Заменить", () => {
     const key = choices.querySelector(":checked").value;
     if (over) {
@@ -494,6 +497,8 @@ function edit(target, day, role, person) {
       option.name = "person";
       option.value = user.key;
       option.disabled = user.in_roster === false;
+      option.checked = !option.disabled && user.key === selectedKey;
+      if (option.checked) confirm.disabled = false;
       const text = el("span", user.name);
       text.append(el("small", candidateDetails(user, day, task)));
       label.append(option, text);
@@ -502,16 +507,23 @@ function edit(target, day, role, person) {
     for (const group of groups) {
       if (group.childElementCount > 1) choices.append(group);
     }
+    if (exchange) {
+      exchange.textContent = confirm.disabled && selectedKey != null
+        ? swapLabel + " · " + nameOf(selectedKey) : swapLabel;
+    }
     choices.scrollTop = 0;
     if (!choices.childElementCount) choices.append(el("p", "Участники не найдены.", "sub"));
   }
   search.addEventListener("input", filter);
-  choices.addEventListener("change", () => { confirm.disabled = false; });
+  choices.addEventListener("change", event => {
+    selectedKey = event.target.value;
+    if (exchange) exchange.textContent = swapLabel;
+    confirm.disabled = false;
+  });
   filter();
   box.append(title, el("h2", add ? "Добавить участника" : nameOf(person)), field, choices, confirm);
   if (!add) {
-    box.append(el("hr"), button("⇄ Поменять местами", () =>
-      swap(day, task, person, choices.querySelector(":checked")?.value), "wide"),
+    box.append(el("hr"), exchange,
       button("Снять с задачи", () => dialog("Снять с задачи?", el("p", context + " · " + nameOf(person)),
         el("p", "Остальные назначения сохранятся."), actions(button("Назад", closeModal),
           button("Снять", () => change({op: "remove", day, task, person}), "danger"))), "link danger wide"));

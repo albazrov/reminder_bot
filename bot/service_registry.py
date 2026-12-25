@@ -7817,7 +7817,7 @@ class ServiceRegistry:
                 (service_id, name),
             ).fetchone()
             # Имя уже у другого Telegram — в составе или в привязках
-            # «👥 Ответственные»: чужие привязки не перезаписываются.
+            # «👥 Команда»: чужие привязки не перезаписываются.
             if from_readiness and (
                 (member is not None and member["telegram_id"] not in (
                     None, telegram_id,
@@ -7830,7 +7830,7 @@ class ServiceRegistry:
             ):
                 raise ValueError(
                     f"«{name}» в составе уже привязан к другому Telegram — "
-                    "добавьте через «👥 Ответственные»."
+                    "добавьте через «👥 Команда»."
                 )
             now = _utc_now()
             if member is None:
@@ -7929,7 +7929,7 @@ class ServiceRegistry:
             telegram_id = bound["telegram_id"] if bound else None
             username = (bound["username"] if bound else "") or ""
             if member is None:
-                # Был только в привязках «👥 Ответственные» или в графике —
+                # Был только в привязках «👥 Команда» или в графике —
                 # в состав.
                 connection.execute(
                     "INSERT INTO service_members (service_id, name, "

@@ -1262,7 +1262,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                  for button in row],
             )
             self.assertIn(
-                "⚙️ ЗВУК", close_callback.message.answer.await_args.args[0]
+                "📋 ЗВУК", close_callback.message.answer.await_args.args[0]
             )
             self.assertEqual(
                 [
@@ -2468,7 +2468,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             closed = await self._click(
                 current.message, lambda button: button.text == "✖️ Закрыть настройку"
             )
-            self.assertIn("⚙️ ЗВУК", closed.message.answer.await_args.args[0])
+            self.assertIn("📋 ЗВУК", closed.message.answer.await_args.args[0])
             self.assertIn("svc_tasks:open:sound", self.callback_data_list(closed.message))
             root = await self._open_task_notifications()
             self.registry.remove_service_admin(67890, "sound", 12345)
@@ -2952,7 +2952,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             card.message.answer.return_value = SimpleNamespace(message_id=77)
             await self.callback_handler("on_service_selected")(card)
-            self.assertIn("<code>/here sound</code>", card.message.answer.await_args.args[0])
+            self.assertEqual(card.message.answer.await_args.args[0], "<b>📋 ЗВУК · 🟢 включено</b>")
             other = SimpleNamespace(
                 data="service:service_settings:broadcast",
                 from_user=SimpleNamespace(id=67890),
@@ -2961,7 +2961,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             other.message.answer.return_value = SimpleNamespace(message_id=88)
             await self.callback_handler("on_service_selected")(other)
-            self.assertIn("<code>/here broadcast</code>", other.message.answer.await_args.args[0])
+            self.assertNotIn("/here", other.message.answer.await_args.args[0])
             notification = self.message(67890, "/service_notify broadcast")
             notification.answer.return_value = SimpleNamespace(message_id=89)
             await self.message_handler("on_service_notify")(notification)
@@ -2988,7 +2988,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 if call.args[0] == 67890
             ]
             self.assertIn("✅ Тема чата сохранена", private_texts[0])
-            self.assertIn("🧵 Тема", private_texts[-1])
+            self.assertEqual(private_texts[-1], "<b>📋 ЗВУК · 🟢 включено</b>")
             self.context.bot.delete_message.assert_awaited()
             self.assertEqual(
                 self.registry.get_service("sound")["group_thread_id"], 42
@@ -4977,7 +4977,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertTrue(
                 all(len(chunk.encode("utf-16-le")) // 2 <= 500 for chunk in chunks)
             )
-            self.assertIn("📡 Групповой чат", "".join(chunks))
+            self.assertEqual(chunks, ["<b>📋 ЗВУК · 🔴 выключено</b>"])
             self.assertNotIn("Ответственный 59", "".join(chunks))
 
         asyncio.run(run())
@@ -5057,9 +5057,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_settings_command_without_arguments_offers_service_buttons(self):
+    def test_settings_command_without_arguments_offers_multiple_services(self):
         async def run():
             self.registry.add_service_admin(67890, "sound", 12345)
+            self.registry.add_service_admin(67890, "books", 12345)
             message = self.message(12345, "/service_settings")
 
             await self.admin_router.message.handlers[1].callback(message)
@@ -5075,7 +5076,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("Выберите служение", text)
             self.assertEqual(
                 [button.callback_data for button in buttons],
-                ["service:service_settings:sound"],
+                ["service:service_settings:sound", "service:service_settings:books"],
             )
 
             callback = SimpleNamespace(
@@ -5784,15 +5785,11 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(
                 edit_button.callback_data, "svc_tasks:open:sound"
             )
-            self.assertIn(
-                "выберите параметр для изменения",
-                selection_message.answer.await_args.args[0].lower(),
-            )
-            self.assertIn(
-                "⚙️ ЗВУК",
+            self.assertEqual(
                 selection_message.answer.await_args.args[0],
+                "<b>📋 ЗВУК · 🔴 выключено</b>",
             )
-            settings_response = selection_message.answer.await_args.args[0]
+            settings_response = await self.open_service_setup()
             self.assertIn("⏰ Напоминания групп · 🟢 1", settings_response)
             self.assertIn(
                 "⚠️ Отправка не выполняется: служение выключено",
@@ -5902,6 +5899,90 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 ["menu:service_settings", "menu:service_notify",
                  "menu:service_contact"],
             )
+
+        asyncio.run(run())
+
+    def test_single_service_opens_from_start_and_services_with_bottom_navigation(self):
+        async def run():
+            actor_id = 24680
+            self.registry.add_service_admin(67890, "kitchen", actor_id)
+            self.registry.set_group_chat(67890, "kitchen", -200, enabled=True)
+            start = self.start_message(actor_id)
+            await self.message_handler("on_start")(start)
+            buttons = {
+                b.callback_data: b.text
+                for row in start.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                for b in row
+            }
+            self.assertEqual(buttons["menu:service_settings"], "📋 Кухня")
+            self.assertEqual(buttons["menu:service_contact"], "👥 Команда")
+
+            def check_card(message):
+                sent = message.answer.await_args
+                self.assertEqual(sent.args[0], "<b>📋 КУХНЯ · 🟢 включено</b>")
+                rows = sent.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual([[b.text for b in row] for row in rows], [
+                    ["👥 Команда", "📅 График"],
+                    ["📋 Задачи", "🔔 Напомнить"],
+                    ["⚙️ Настройки", "? Справка"],
+                ])
+
+            callback = SimpleNamespace(
+                data="menu:service_settings", from_user=start.from_user,
+                message=self.message(actor_id, ""), answer=AsyncMock(),
+            )
+            await self.callback_handler("on_start_menu")(callback)
+            check_card(callback.message)
+            hint = callback.message.answer.await_args_list[0]
+            self.assertEqual(hint.args[0], NAV_HINT)
+            self.assertIn(NAV_HOME_TEXT, [b.text for b in hint.kwargs["reply_markup"].keyboard[0]])
+            home = self.message(actor_id, NAV_HOME_TEXT)
+            await self.message_handler("on_nav_button")(home)
+            self.assertIn("menu:service_settings", self.callback_data_list(home))
+
+            for name in ("services", "service_settings"):
+                command = self.message(actor_id, f"/{name}")
+                await self.message_handler(f"on_{name}")(command)
+                check_card(command)
+            callback.data = "service:service_help:kitchen"
+            callback.message = self.message(actor_id, "")
+            await self.callback_handler("on_service_selected")(callback)
+            self.assertNotIn("К списку служений", callback.message.answer.await_args.args[0])
+
+        asyncio.run(run())
+
+    def test_services_recheck_access_when_entering_and_returning_to_list(self):
+        async def run():
+            actor_id = 24680
+            self.registry.add_service_admin(67890, "kitchen", actor_id)
+            start = self.start_message(actor_id)
+            await self.message_handler("on_start")(start)
+
+            async def press(data):
+                callback = SimpleNamespace(
+                    data=data, from_user=start.from_user,
+                    message=self.message(actor_id, ""), answer=AsyncMock(),
+                )
+                handler = "on_start_menu" if data.startswith("menu:") else "on_service_selected"
+                await self.callback_handler(handler)(callback)
+                return callback.message
+
+            self.registry.add_service_admin(67890, "sound", actor_id)
+            choices = await press("menu:service_settings")
+            self.assertEqual(self.callback_data_list(choices), [
+                "service:service_settings:kitchen", "service:service_settings:sound",
+            ])
+            card = await press("service:service_settings:kitchen")
+            self.assertEqual(self.callback_data_list(card)[-1], "service:back_to_services:list")
+            self.registry.remove_service_admin(67890, "kitchen", actor_id)
+            direct = await press("service:back_to_services:list")
+            self.assertEqual(direct.answer.await_args.args[0], "<b>📋 ЗВУК · 🔴 выключено</b>")
+            self.assertNotIn("service:back_to_services:list", self.callback_data_list(direct))
+            self.registry.remove_service_admin(67890, "sound", actor_id)
+            for data in ("menu:service_settings", "service:back_to_services:list"):
+                denied = await press(data)
+                self.assertIn("не назначены администратором", denied.answer.await_args.args[0])
+                self.assertEqual(self.callback_data_list(denied), [])
 
         asyncio.run(run())
 
@@ -6250,70 +6331,137 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_settings_card_shows_group_chat_title(self):
+    async def open_service_setup(self, service_id="sound", actor_id=67890):
+        callback = SimpleNamespace(
+            data=f"service:service_setup:{service_id}",
+            from_user=SimpleNamespace(id=actor_id),
+            message=self.message(actor_id, ""),
+            answer=AsyncMock(),
+        )
+        await self.callback_handler("on_service_selected")(callback)
+        return callback.message.answer.await_args.args[0]
+
+    def test_settings_show_linked_group_chat_title_and_admin(self):
         async def run():
             self.registry.set_group_chat(67890, "sound", -100777, enabled=True)
+            self.registry.add_service_admin(67890, "sound", 24680, display_name="Ольга")
             self.context.bot.get_chat = AsyncMock(
-                return_value=SimpleNamespace(title="Звук <команда>")
+                return_value=SimpleNamespace(title="Звук <команда>", username="sound_chat")
             )
             message = self.message(67890, "/service_settings sound")
             await self.message_handler("on_service_settings")(message)
+            self.context.bot.get_chat.assert_not_awaited()
 
-            text = message.answer.await_args.args[0]
-            self.assertIn("📡 Групповой чат · «Звук &lt;команда&gt;»", text)
+            text = await self.open_service_setup()
+            self.assertIn("⚙️ ЗВУК › Настройки · 🟢 включено", text)
+            self.assertIn('📡 Telegram · «<a href="https://t.me/sound_chat">Звук &lt;команда&gt;</a>»', text)
+            self.assertIn("<code>/here sound</code>", text)
+            self.assertIn('👤 Администраторы · 1\n<a href="tg://user?id=24680">Ольга</a>', text)
             self.assertNotIn("-100777", text)
             self.context.bot.get_chat.assert_awaited_once_with(-100777)
 
         asyncio.run(run())
 
-    def test_settings_card_shows_next_send_only_when_deliverable(self):
+    def test_service_setup_shows_next_send_only_when_deliverable(self):
         async def run():
             self.registry.set_group_chat(67890, "sound", -100777, enabled=True)
-            message = self.message(67890, "/service_settings sound")
-            await self.message_handler("on_service_settings")(message)
-            self.assertIn("✉️ Ближайшая отправка", message.answer.await_args.args[0])
+            text = await self.open_service_setup()
+            self.assertIn("✉️ Ближайшая отправка", text)
 
             self.registry.set_service_enabled(67890, "sound", False)
-            message = self.message(67890, "/service_settings sound")
-            await self.message_handler("on_service_settings")(message)
-            text = message.answer.await_args.args[0]
+            text = await self.open_service_setup()
             self.assertNotIn("Ближайшая отправка", text)
             self.assertIn("служение выключено", text)
 
         asyncio.run(run())
 
-    def test_settings_card_warns_when_group_chat_missing(self):
+    def test_single_service_rechecks_access_after_navigation_hint(self):
+        async def run():
+            actor = 24680
+            self.registry.add_service_admin(67890, "sound", actor)
+            message = self.message(actor, "/services")
+
+            async def answer(text, **kwargs):
+                if text == NAV_HINT:
+                    self.registry.remove_service_admin(67890, "sound", actor)
+                return SimpleNamespace(message_id=701)
+
+            message.answer.side_effect = answer
+            await self.message_handler("on_services")(message)
+            self.assertEqual([x.args[0] for x in message.answer.await_args_list], [NAV_HINT])
+
+        asyncio.run(run())
+
+    def test_service_setup_rechecks_access_after_navigation_hint(self):
+        async def run():
+            actor = 24680
+            self.registry.set_group_chat(67890, "sound", -100777, enabled=True)
+            self.registry.add_service_admin(67890, "sound", actor)
+            self.context.bot.get_chat = AsyncMock(return_value=SimpleNamespace(
+                title="Закрытая группа", invite_link="https://t.me/+example",
+            ))
+            message = self.message(actor, "")
+
+            async def answer(text, **kwargs):
+                if text == NAV_HINT:
+                    self.registry.remove_service_admin(67890, "sound", actor)
+                return SimpleNamespace(message_id=701)
+
+            message.answer.side_effect = answer
+            callback = SimpleNamespace(
+                data="service:service_setup:sound", from_user=message.from_user,
+                message=message, answer=AsyncMock(),
+            )
+            await self.callback_handler("on_service_selected")(callback)
+            self.assertEqual([x.args[0] for x in message.answer.await_args_list], [NAV_HINT])
+
+        asyncio.run(run())
+
+    def test_service_setup_rechecks_access_after_reading_chat_title(self):
+        async def run():
+            self.registry.set_group_chat(67890, "sound", -100777, enabled=True)
+            self.registry.add_service_admin(67890, "sound", 24680)
+
+            async def revoke_access(chat_id):
+                self.registry.remove_service_admin(67890, "sound", 24680)
+                return SimpleNamespace(title="Закрытая группа", invite_link="https://t.me/+example")
+
+            self.context.bot.get_chat = AsyncMock(side_effect=revoke_access)
+            text = await self.open_service_setup(actor_id=24680)
+            self.assertIn("Недостаточно прав", text)
+            self.assertNotIn("Закрытая группа", text)
+            self.assertNotIn("https://t.me/", text)
+            self.assertNotIn("Администраторы", text)
+
+        asyncio.run(run())
+
+    def test_service_setup_warns_when_group_chat_missing(self):
         async def run():
             self.registry.set_service_enabled(67890, "sound", True)
-            message = self.message(67890, "/service_settings sound")
-            await self.message_handler("on_service_settings")(message)
-            text = message.answer.await_args.args[0]
+            text = await self.open_service_setup()
             self.assertNotIn("Ближайшая отправка", text)
             self.assertIn("не задан групповой чат", text)
 
             code = self.registry.issue_max_link_code(67890, "sound")
             self.registry.redeem_max_link_code(code, -100778, "Команда MAX")
-            message = self.message(67890, "/service_settings sound")
-            await self.message_handler("on_service_settings")(message)
-            text = message.answer.await_args.args[0]
+            text = await self.open_service_setup()
             self.assertIn("MAX · «Команда MAX»", text)
             self.assertIn("✉️ Ближайшая отправка", text)
             self.assertNotIn("не задан групповой чат", text)
 
         asyncio.run(run())
 
-    def test_settings_card_falls_back_to_chat_id(self):
+    def test_service_setup_falls_back_to_chat_id(self):
         async def run():
             self.registry.set_group_chat(67890, "sound", -100777, enabled=True)
             self.context.bot.get_chat = AsyncMock(
                 side_effect=TelegramAPIError(method=MagicMock(), message="no")
             )
-            message = self.message(67890, "/service_settings sound")
-            await self.message_handler("on_service_settings")(message)
+            text = await self.open_service_setup()
 
             self.assertIn(
-                "📡 Групповой чат · <code>-100777</code>",
-                message.answer.await_args.args[0],
+                "📡 Telegram · <code>-100777</code>",
+                text,
             )
 
         asyncio.run(run())
@@ -7022,17 +7170,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 [
                     "service:service_contact:sound",
                     "rdy:month:sound",
-                    "service:service_reminders:sound",
                     "svc_tasks:open:sound",
+                    "service:service_reminders:sound",
                     "service:service_setup:sound",
-                    "service:back_to_services:list",
                     "service:service_help:sound",
+                    "service:back_to_services:list",
                 ],
             )
-            self.assertIn(
-                "👤 Администраторы · ⚪ не назначены",
-                message.answer.await_args.args[0],
-            )
+            self.assertEqual(message.answer.await_args.args[0], "<b>📋 ЗВУК · 🔴 выключено</b>")
 
             def callback(data, actor_id=67890):
                 return SimpleNamespace(
@@ -7043,6 +7188,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             # «⚙️ Настройки»: групповой чат и админы (у суперадмина).
             setup = callback("service:service_setup:sound")
             await self.callback_handler("on_service_selected")(setup)
+            self.assertIn("👤 Администраторы · ⚪ не назначены", setup.message.answer.await_args.args[0])
             self.assertEqual(
                 self.callback_data_list(setup.message),
                 ["service:service_chat:sound", "service:service_admin_add:sound",
@@ -7098,18 +7244,18 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             helped = callback("service:service_help:sound")
             await self.callback_handler("on_service_selected")(helped)
             self.assertIn(
-                "⚙️ Настройки — групповой чат",
+                "⚙️ Настройки — групповые чаты",
                 helped.message.answer.await_args.args[0],
             )
             text = helped.message.answer.await_args.args[0]
             paragraphs = text.split("\n\n")
             self.assertEqual(len(paragraphs), 9)
             for paragraph, prefix in zip(paragraphs, (
-                "<b>❓ Кнопки карточки служения</b>",
-                "👥 Ответственные — список братьев и сестер служения:\nTelegram",
+                "<b>? Справка · Карточка служения</b>",
+                "👥 Команда — участники служения",
                 "«🗓 По датам графика»", "📅 График",
-                "За кнопкой «🗳 Опрос»", "🔔 Напомнить",
-                "📋 Задачи служения", "⚙️ Настройки", "⬅️ К списку служений",
+                "За кнопкой «🗳 Опрос»", "📋 Задачи", "🔔 Напомнить",
+                "⚙️ Настройки", "⬅️ К списку служений",
             )):
                 self.assertTrue(paragraph.startswith(prefix), paragraph)
             self.assertIn("сколько ответственных требуется", text)
@@ -9098,7 +9244,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             screen = await press("rdy:month:sound")
             rows = screen.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
-            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
+            self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Yandex", "📝 Тексты"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
             self.assertEqual(auto, f"rdy:pfree:sound:{month}")
             key = month[:4] + "-" + month[4:]
@@ -10047,7 +10193,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         asyncio.run(run())
 
     def dialog_sender(self):
-        return inspect.getclosurevars(self.message_handler("on_services")).nonlocals[
+        return inspect.getclosurevars(self.callback_handler("on_service_selected")).nonlocals[
             "_send_dialog"
         ]
 
@@ -10860,9 +11006,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertEqual(
                 self.callback_data_list(callback.message),
                 ["service:service_contact:sound",
-                 "rdy:month:sound", "service:service_reminders:sound",
-                 "svc_tasks:open:sound",
-                 "service:service_setup:sound", "service:back_to_services:list",
+                 "rdy:month:sound", "svc_tasks:open:sound",
+                 "service:service_reminders:sound", "service:service_setup:sound",
                  "service:service_help:sound"],
             )
             # В «⚙️ Настройки» — только групповой чат, без админов.
@@ -10879,7 +11024,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             self.assertIn(
                 "👤 Администраторы · 1",
-                callback.message.answer.await_args.args[0],
+                setup.message.answer.await_args.args[0],
             )
 
         asyncio.run(run())
@@ -11464,7 +11609,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             message = await self.open_contact_overview()
             card = await self.press_contact(message, "⬅️ К карточке служения")
             self.assertIn(
-                "⚙️ ЗВУК", card.message.answer.await_args.args[0]
+                "📋 ЗВУК", card.message.answer.await_args.args[0]
             )
 
         asyncio.run(run())
