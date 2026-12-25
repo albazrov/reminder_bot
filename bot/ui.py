@@ -235,13 +235,13 @@ def callback_text(text: str | None) -> str | None:
 
 
 def validate_inline_keyboard(
-    rows: list[list[object]], *, max_buttons: int = 6
+    rows: list[list[object]], *, max_buttons: int = 6, max_columns: int = 3
 ) -> None:
     """Raise when a screen's inline keyboard exceeds Telegram design limits."""
     if max_buttons <= 0:
         raise ValueError("Лимит кнопок на экране должен быть положительным.")
-    if any(len(row) > 3 for row in rows):
-        raise ValueError("В одном ряду допускается не более 3 кнопок.")
+    if any(len(row) > max_columns for row in rows):
+        raise ValueError(f"В одном ряду допускается не более {max_columns} кнопок.")
     if sum(map(len, rows)) > max_buttons:
         raise ValueError(
             f"На одном экране допускается не более {max_buttons} кнопок."

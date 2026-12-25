@@ -33,7 +33,6 @@ from aiogram.types import (
 from .admin_report import fit_one_screen
 from .group_send import send_to_service_group
 from .month_summary import month_end, month_key, month_title, next_month
-from .presentation import task_emoji
 from .schedule_planner import Plan, PlanInput, build_plan
 from .services import sort_tasks_for_display
 from .task_rules import dependency_modes, dependent_tasks
@@ -715,23 +714,6 @@ def progress_text(service_label: str, run: dict, summary: Summary, tz,
     if forecast_text:
         lines += ["", forecast_text]
     return "\n".join(lines)
-
-
-def task_lines(task: str, needed: int, names: list[str],
-               empty: str = "⚠️ никого", *, bare: bool = False) -> list[str]:
-    """Задача даты: заголовок и каждый человек на своей строке. bare —
-    служение без задач: люди сразу под датой, без названия задачи."""
-    if bare:
-        lines = [f"   • {name}" for name in names] or [f"   {empty}"]
-        if names and len(names) < needed:
-            lines.append(f"   ⚠️ {len(names)} из {needed}")
-        return lines
-    head = f"   {task_emoji(task)} {task}"
-    if not names:
-        return [f"{head} — {empty}"]
-    if len(names) < needed:
-        head += f" · ⚠️ {len(names)} из {needed}"
-    return [head] + [f"      • {name}" for name in names]
 
 
 def phrase(settings: dict | None, name: str) -> str:
@@ -1806,7 +1788,7 @@ async def finish_run(
         registry.mark_readiness_run(run["id"], closed_announced=True)
     if run["result_sent"]:
         return
-    from .schedule_plan import ensure_plan, plan_summary, plan_text, visible_schedule, window_of
+    from .schedule_plan import ensure_plan, plan_summary, plan_text, visible_schedule
 
     try:
         # Итог — предложенный график (сохраняется в базе для правки).
@@ -1814,9 +1796,10 @@ async def finish_run(
         summary = await asyncio.to_thread(
             plan_summary, registry, plan, run
         )
+        settings = registry.get_readiness_settings(service["id"])
         text = plan_text(
             service["name"], visible_schedule(registry, plan), summary, tz,
-            window_of(registry, service["id"]),
+            (settings["day_from"], settings["day_to"]), empty=phrase(settings, "empty"),
         )
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось подвести итог опроса готовности")

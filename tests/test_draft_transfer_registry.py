@@ -54,6 +54,48 @@ class DraftTransferRegistryTest(unittest.TestCase):
             EDITOR, SERVICE, MONTH, *preview, {} if choices is None else choices,
         )
 
+    def test_transfer_one_period_preserves_other_replacements_and_rejects_wrong_scope(self):
+        self.approve({FIRST: {TASK: ["A"]}, SECOND: {TASK: ["A"]}}, {FIRST: {"A": -4}})
+        self.replace("2098-12-31")
+        self.replace(SECOND)
+        plan = self.plan()
+        options = schedule_plan.draft_replacement_options(self.registry, plan, source_day=FIRST)
+        self.assertEqual([o["day"] for o in options], [FIRST])
+        args = (EDITOR, SERVICE, MONTH, schedule_plan.revision(plan), options, {})
+        for wrong in (SECOND, "2099-01-18", None):
+            with self.assertRaises(StaleDraftRefresh):
+                self.registry.transfer_draft_replacements(*args, source_day=wrong)
+        result = self.registry.transfer_draft_replacements(*args, source_day=FIRST)
+        self.assertEqual(result["slots"][FIRST][TASK], ["B"])
+        self.assertEqual(result["slots"][SECOND], plan["slots"][SECOND])
+        self.assertEqual(result["approved"], plan["approved"])
+        self.assertEqual([o["day"] for o in self.preview()[1]], [SECOND])
+
+    def test_disabled_task_does_not_block_transfer_or_lose_its_saved_assignments(self):
+        self.approve({FIRST: {TASK: ["A"], OTHER: ["C"]}}, {FIRST: {"C": -1}})
+        self.replace()
+        self.replace("2099-01-03", OTHER, "C", "D")
+        previous = self.preview()
+        self.assertEqual(len(previous[1]), 2)
+        self.registry.set_service_task_enabled(ADMIN, SERVICE, OTHER, False)
+        before = self.plan()
+        with self.assertRaises(StaleDraftRefresh):
+            self.transfer(previous)
+        preview = self.preview()
+        self.assertEqual([o["task"] for o in preview[1]], [TASK])
+        self.assertEqual(schedule_plan.draft_replacement_options(
+            self.registry, before, source_day=FIRST,
+        ), preview[1])
+        saved = self.registry.transfer_draft_replacements(
+            EDITOR, SERVICE, MONTH, *preview, {}, source_day=FIRST,
+        )
+        self.assertEqual(saved["slots"][FIRST], {TASK: ["B"], OTHER: ["C"]})
+        self.assertEqual(saved["days"], before["days"])
+        self.assertEqual(saved["approved"], before["approved"])
+        self.assertEqual(self.preview()[1], [])
+        self.registry.set_service_task_enabled(ADMIN, SERVICE, OTHER, True)
+        self.assertEqual([o["task"] for o in self.preview()[1]], [OTHER])
+
     def test_only_draft_changes_and_actual_dates_survive_including_sunday(self):
         self.registry.set_service_member_day(ADMIN, SERVICE, "B", 2)
         slots = {FIRST: {TASK: ["A"], OTHER: ["C"]}, SECOND: {TASK: ["A"]}}
@@ -236,10 +278,10 @@ class DraftTransferRegistryTest(unittest.TestCase):
         read = self.registry.get_schedule_plan
         transaction = []
 
-        def recheck(registry, plan, *, connection):
+        def recheck(registry, plan, *, connection, source_day=None):
             self.assertTrue(connection.in_transaction)
             transaction.append(connection)
-            return original(registry, plan, connection=connection)
+            return original(registry, plan, connection=connection, source_day=source_day)
 
         def readback(*args, **kwargs):
             plan = read(*args, **kwargs)

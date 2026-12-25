@@ -101,6 +101,171 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(result["slots"], {ONE: {ROLE: ["B"], OTHER: ["D"]}, TWO: {ROLE: ["A"], OTHER: ["D"]}})
         self.assertEqual(self.stored()["days"], {ONE: {"D": -1}})
 
+    @staticmethod
+    def cross_swap(**overrides):
+        return {
+            "op": "swap_tasks", "day": ONE, "task": ROLE, "person": "A",
+            "other_day": ONE, "other_task": OTHER, "other_person": "D",
+            "confirm_cross_task": True, **overrides,
+        }
+
+    def test_cross_swap_same_day_preserves_personal_days_and_published_schedule(self):
+        self.slots[ONE][ROLE].append("C")
+        self.draft(days={ONE: {
+            "A": -1, "D": 1, task_day_key("A", ROLE): -2,
+            task_day_key("D", OTHER): 2, task_day_key("C", ROLE): -3,
+        }})
+        self.r.approve_schedule_plan(
+            ADMIN, "sound", MONTH, self.slots, days=self.stored()["days"],
+            chat_id=-10002, message_id=12, message_ids=[12, 13],
+        )
+        state = self.call("create", self.call())
+        before = self.stored()
+        people = self.r.readiness_people("sound")
+        self.assertEqual(state["person_periods"][ONE], {
+            ROLE: {"A": "01.01", "C": "31.12"}, OTHER: {"D": "05.01"},
+        })
+        preview = self.call("preview", state, operations=[self.cross_swap()])
+        self.assertEqual(preview["slots"], {ONE: {ROLE: ["D", "C"], OTHER: ["A"]}, TWO: self.slots[TWO]})
+        self.assertEqual(preview["days"][ONE][OTHER], "02.01")
+        self.assertIn("D — 04.01", preview["days"][ONE][ROLE])
+        self.assertIn("C — 31.12", preview["days"][ONE][ROLE])
+        self.assertEqual(preview["person_periods"][ONE], {
+            ROLE: {"D": "04.01", "C": "31.12"}, OTHER: {"A": "02.01"},
+        })
+        self.assertTrue(any("нет допуска" in item for item in preview["warnings"]))
+        self.assertEqual(self.stored(), before)
+        saved = self.call("save", state, operations=[self.cross_swap()])
+        self.assertEqual(saved["status"], "draft")
+        self.assertEqual(saved["slots"], preview["slots"])
+        self.assertEqual(self.stored()["days"], {ONE: {"A": -1, "D": 1, task_day_key("C", ROLE): -3}})
+        for field in ("approved", "approved_days", "approved_slot_days", "approved_at", "message_ids"):
+            self.assertEqual(self.stored()[field], before[field])
+        self.assertEqual(self.r.readiness_people("sound"), people)
+        with self.assertRaisesRegex(ValueError, "предупреждения"):
+            self.call("approve", saved)
+        with self.r._connection() as db:
+            row = db.execute("SELECT details_json FROM configuration_audit WHERE action='schedule_editor_save'").fetchone()
+        changes = json.loads(row["details_json"])["changes"]
+        self.assertCountEqual(changes, [
+            {"day": ONE, "task": ROLE, "before": ["A", "C"], "after": ["D", "C"]},
+            {"day": ONE, "task": OTHER, "before": ["D"], "after": ["A"]},
+        ])
+
+    def test_cross_swap_between_dates_preserves_unselected_duties_and_their_days(self):
+        self.slots[ONE][OTHER] = ["A"]
+        self.slots[TWO][ROLE] = ["D"]
+        keep = {ONE: {"A": -1, task_day_key("A", OTHER): 1}, TWO: {"D": 2}}
+        self.draft(days={
+            ONE: {**keep[ONE], task_day_key("A", ROLE): -2},
+            TWO: {**keep[TWO], task_day_key("D", OTHER): 1},
+        })
+        saved = self.call("save", self.call(), operations=[self.cross_swap(other_day=TWO)])
+        self.assertEqual(saved["slots"], {ONE: {ROLE: ["D"], OTHER: ["A"]}, TWO: {ROLE: ["D"], OTHER: ["A"]}})
+        self.assertEqual(self.stored()["days"], keep)
+        self.assertIsNone(self.stored()["approved"])
+
+    def test_cross_swap_requires_exact_confirmation_and_two_real_assignments(self):
+        load, before = self.call(), self.stored()
+        unconfirmed = self.cross_swap()
+        del unconfirmed["confirm_cross_task"]
+        for op in [unconfirmed, *(self.cross_swap(confirm_cross_task=x) for x in (False, None, 1, "true"))]:
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "Подтвердите обмен"):
+                self.call("save", load, operations=[op])
+        for bad in (
+            {"other_day": "2027-02-14"}, {"other_task": None}, {"other_task": []},
+            {"other_task": "Нет задачи"}, {"other_person": "C"}, {"person": "B"},
+            {"other_person": "A"}, {"other_task": ROLE, "other_person": "B"},
+            {"op": "swap", "other_day": TWO, "other_person": "B"},
+            {"other_task": ROLE, "other_day": TWO, "other_person": "B"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.call("save", load, operations=[self.cross_swap(**bad)])
+        with self.assertRaises(ValueError):
+            self.call("save", load, operations=[self.cross_swap(), self.cross_swap()])
+        self.assertEqual(self.stored(), before)
+
+    def test_cross_swap_rejects_duplicate_or_departed_person_on_either_side(self):
+        for first, second in (
+            (["A", "D"], ["D"]), (["A"], ["D", "A"]),
+            (["A", "A"], ["D"]), (["A"], ["D", "D"]),
+            (["Гость"], ["D"]), (["A"], ["Гость"]),
+        ):
+            self.slots[ONE] = {ROLE: first, OTHER: second}
+            self.draft()
+            op = self.cross_swap(person=first[0], other_person=second[0])
+            with self.subTest(first=first, second=second), self.assertRaises(ValueError):
+                self.call("save", self.call(), operations=[op])
+            self.assertEqual(self.stored()["slots"], self.slots)
+
+    def test_cross_swap_rechecks_rights_version_and_both_active_tasks(self):
+        self.r.add_service_admin(ADMIN, "sound", 888)
+        state = self.call(actor=888)
+        self.r.remove_service_admin(ADMIN, "sound", 888)
+        with self.assertRaises(PermissionError):
+            self.call("save", state, actor=888, operations=[self.cross_swap()])
+        for task in (ROLE, OTHER):
+            state = self.call()
+            self.r.set_service_task_enabled(ADMIN, "sound", task, False)
+            with self.assertRaises(EditorConflict):
+                self.call("save", state, operations=[self.cross_swap()])
+            self.assertFalse(next(item["enabled"] for item in self.call()["tasks"] if item["name"] == task))
+            with self.assertRaisesRegex(ValueError, "действующие задачи"):
+                self.call("save", self.call(), operations=[self.cross_swap()])
+            self.r.set_service_task_enabled(ADMIN, "sound", task, True)
+        self.assertEqual(self.stored()["slots"], self.slots)
+
+    def test_swap_legacy_task_alias_follows_catalog_and_preserves_saved_spelling(self):
+        alias = "Сборка оборудования"
+        for slots in self.slots.values():
+            slots[alias] = slots.pop(OTHER)
+        tasks = [{**task, "name": alias} if task["name"] == OTHER else task
+                 for task in schedule_plan.plan_tasks(self.r, "sound")]
+        self.draft(tasks=tasks)
+        self.r.set_service_member_tasks(ADMIN, "sound", "C", [ROLE])
+        roster = self.r.readiness_people("sound")
+        state = self.call()
+        self.assertTrue(next(task["enabled"] for task in state["tasks"] if task["name"] == alias))
+        qualified = {person["key"] for person in state["people"] if alias in person["tasks"]}
+        self.assertEqual(qualified, {"A", "B", "D"})
+        self.assertFalse(any("нет допуска" in text for text in state["warnings"]))
+        op = self.cross_swap(other_task=alias)
+        preview = self.call("preview", state, operations=[op])
+        self.assertEqual(preview["slots"][ONE], {ROLE: ["D"], alias: ["A"]})
+        self.assertEqual([text for text in preview["warnings"] if "нет допуска" in text], [
+            f"{ONE} · {ROLE}: у «D» нет допуска к задаче.",
+        ])
+        saved = self.call("save", state, operations=[op])
+        self.assertEqual(saved["warnings"], preview["warnings"])
+        self.assertEqual(self.stored()["slots"][ONE], {ROLE: ["D"], alias: ["A"]})
+        self.assertEqual(self.r.readiness_people("sound"), roster)
+        self.r.set_service_task_enabled(ADMIN, "sound", OTHER, False)
+        state = self.call()
+        self.assertFalse(next(task["enabled"] for task in state["tasks"] if task["name"] == alias))
+        self.assertFalse(any(alias in person["tasks"] for person in state["people"]))
+        with self.assertRaisesRegex(ValueError, "действующие задачи"):
+            self.call("save", state, operations=[{**op, "person": "D", "other_person": "A"}])
+
+    def test_swap_implicit_task_between_dates_for_service_without_catalog(self):
+        self.r.set_service_enabled(ADMIN, "books", True)
+        for i, key in enumerate("AB", 111):
+            self.r.bind_service_member(ADMIN, "books", key, i)
+        tasks = schedule_plan.plan_tasks(self.r, "books")
+        self.assertTrue(tasks[0]["implicit"])
+        task = tasks[0]["name"]
+        self.r.save_schedule_draft(
+            "books", MONTH, run_id=None, dates=[ONE, TWO], tasks=tasks, last_served={},
+            slots={ONE: {task: ["A"]}, TWO: {task: ["B"]}},
+        )
+        state = execute(self.r, ADMIN, "books", MONTH, {"action": "load"})
+        self.assertTrue(state["tasks"][0]["enabled"])
+        saved = execute(self.r, ADMIN, "books", MONTH, {
+            "action": "save", "version": state["version"], "operations": [{
+                "op": "swap", "day": ONE, "task": task, "person": "A", "other_day": TWO, "other_person": "B",
+            }],
+        })
+        self.assertEqual(saved["slots"], {ONE: {task: ["B"]}, TWO: {task: ["A"]}})
+
     def test_minimum_limit_and_approval_require_exact_confirmation(self):
         load = self.call()
         add = {"op": "add", "day": ONE, "task": ROLE, "new_person": "C"}
@@ -754,10 +919,12 @@ class ScheduleEditorTest(unittest.TestCase):
         approved = self.call("approve", result)
         self.assertEqual(approved["changes"], [])
         self.assertEqual(approved["approved_days"][ONE][ROLE], "02.01")
+        self.assertEqual(approved["person_periods"][ONE][ROLE], {"A": "02.01"})
         self.r.set_service_member_day(ADMIN, "sound", "B", 2)
         changed = self.call()
         self.assertEqual(changed["approved_days"][TWO][ROLE], "10.01")
         self.assertEqual(changed["days"][TWO][ROLE], "12.01")
+        self.assertEqual(changed["person_periods"][TWO][ROLE], {"B": "12.01"})
 
     def test_disabled_and_archived_services_are_closed_before_writes(self):
         load = self.call()

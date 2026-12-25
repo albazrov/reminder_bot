@@ -2246,7 +2246,7 @@ class TogetherApprovalTest(unittest.TestCase):
             first.send_message.side_effect = sent
             second.send_message.return_value = SimpleNamespace(message_id=99)
             task = asyncio.create_task(schedule_plan.publish(first, self.r, self.r.get_service("sound"), plan,
-                                       1001, logging.getLogger("test"), 60, expected_together=check.revisions))
+                                       1001, logging.getLogger("test"), 50, expected_together=check.revisions))
             await asyncio.wait_for(entered.wait(), 2)
             reopened = ServiceRegistry(self.r.path)
             other = asyncio.create_task(schedule_plan.publish(second, reopened, reopened.get_service("sound"), plan,
@@ -2278,7 +2278,7 @@ class TogetherApprovalTest(unittest.TestCase):
         bot.delete_message.side_effect = RuntimeError("delete failed")
         with self.assertRaises(schedule_plan.PublishedNotSaved) as caught:
             asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
-                                               logging.getLogger("test"), 60, expected_together=check.revisions))
+                                               logging.getLogger("test"), 50, expected_together=check.revisions))
         self.assertTrue(caught.exception.cleanup_pending)
         self.assertEqual(journal_at_second_send, [
             {"month": "2027-01", "chat_id": -100555, "message_id": 55}])
@@ -2296,7 +2296,7 @@ class TogetherApprovalTest(unittest.TestCase):
         bot.delete_message.side_effect = deleted
         bot.send_message.side_effect = sent
         asyncio.run(schedule_plan.publish(bot, reopened, reopened.get_service("sound"), plan, 1001,
-                                           logging.getLogger("test"), 60, expected_together=check.revisions))
+                                           logging.getLogger("test"), 50, expected_together=check.revisions))
         self.assertEqual(events[0], ("delete", 55))
         self.assertTrue(any(kind == "send" for kind, _ in events))
         self.assertEqual(reopened.list_schedule_cleanup("sound"), [])
@@ -2338,7 +2338,7 @@ class TogetherApprovalTest(unittest.TestCase):
         bot.delete_message.side_effect = asyncio.CancelledError()
         with self.assertRaises(asyncio.CancelledError):
             asyncio.run(schedule_plan.publish(bot, self.r, self.r.get_service("sound"), plan, 1001,
-                                               logging.getLogger("test"), 60))
+                                               logging.getLogger("test"), 50))
         self.assertEqual(self.r.list_schedule_cleanup("sound")[0]["message_id"], 55)
         self.assertIsNone(self.r.get_schedule_plan("sound", "2027-01")["approved"])
 
@@ -2609,14 +2609,17 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
         async def run():
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
             preview = await self.press(self.button(opened, "rdy:pok:"))
-            async def concurrent_edit(*args, **kwargs):
+            approve = self.r.approve_schedule_without_publication
+
+            def concurrent_edit(*args, **kwargs):
+                approved = approve(*args, **kwargs)
                 self.r.set_schedule_slots(67890, "sound", self.month, {
                     self.days[0]: {self.tasks["sound"]: ["Other"]},
                 })
-                return SimpleNamespace(message_id=98)
+                return approved
 
             with (patch.object(schedule_plan, "plan_summary", side_effect=edit),
-                  patch.object(self.h.context.bot, "send_message", side_effect=concurrent_edit)):
+                  patch.object(self.r, "approve_schedule_without_publication", side_effect=concurrent_edit)):
                 result = await self.press(self.button(preview, "rdy:pokok:"))
             self.assertEqual(drafts, [True, False] if repeated else [True])
             text = "\n".join(call.args[0] for call in result.message.answer.await_args_list)
@@ -2955,15 +2958,6 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             revoke("approve")
             return result
 
-        async def send(chat_id, text, **kwargs):
-            if chat_id == 777:
-                revoke("chunk")
-            return SimpleNamespace(message_id=98)
-
-        def excel_file(*args):
-            revoke("file")
-            return b"xlsx"
-
         def status(*args, **kwargs):
             revoke("summary")
             return publication_status(*args, **kwargs)
@@ -2972,14 +2966,9 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}", actor_id=777)
             preview = await self.press(self.button(opened, "rdy:pok:"), actor_id=777)
             bot.send_message.reset_mock()
-            bot.send_message.side_effect = send
             with (
                 patch.object(together_approval, "check_plan", side_effect=check_plan),
                 patch.object(self.r, "approve_schedule_without_publication", side_effect=approve) as attempt,
-                patch.object(schedule_plan, "excel_text", return_value="Ivan\n" * 1000),
-                patch.object(schedule_plan, "has_sheet_columns", return_value=True),
-                patch.object(schedule_plan, "has_unresolved_range", return_value=False),
-                patch.object(schedule_plan, "excel_file", side_effect=excel_file),
                 patch.object(schedule_editor, "publication_status", side_effect=status),
             ):
                 result = await self.press(self.button(preview, "rdy:pokok:"), actor_id=777)
@@ -2987,12 +2976,8 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
             result.message.answer.assert_awaited_once_with("❌ Недостаточно прав.", parse_mode=None)
             calls = bot.send_message.await_args_list
             sent = [call.args[1] for call in calls if call.args[0] == 777]
-            if stage in {"before", "approve", "failure"}:
-                self.assertEqual(sent, [])
-            elif stage == "chunk":
-                self.assertEqual(len(sent), 1)
-            if stage != "summary":
-                bot.send_document.assert_not_awaited()
+            self.assertEqual(sent, [])
+            bot.send_document.assert_not_awaited()
             notices = [call.args[1] for call in calls if call.args[0] == self.h.context.admin_id]
             if stage == "before":
                 self.assertEqual(notices, [])
@@ -3016,11 +3001,23 @@ class TogetherApprovalHandlerTest(unittest.TestCase):
     def test_revocation_forwards_approval_error(self):
         self._check_revoked_approval("failure")
 
-    def test_revocation_stops_remaining_excel_chunks(self):
-        self._check_revoked_approval("chunk")
+    def test_approval_no_longer_sends_excel_copy(self):
+        self.save("kitchen", self.days[0], True)
+        self.save("sound", self.days[0])
 
-    def test_revocation_during_excel_generation_blocks_document(self):
-        self._check_revoked_approval("file")
+        async def run():
+            opened = await self.press(f"rdy:plan:sound:{self.month.replace('-', '')}")
+            preview = await self.press(self.button(opened, "rdy:pok:"))
+            bot = self.h.context.bot
+            bot.send_document.reset_mock()
+            with patch.object(schedule_plan, "excel_text") as text, patch.object(schedule_plan, "excel_file") as file:
+                await self.press(self.button(preview, "rdy:pokok:"))
+            self.assertTrue(self.r.get_schedule_plan("sound", self.month)["approved"])
+            text.assert_not_called()
+            file.assert_not_called()
+            bot.send_document.assert_not_awaited()
+
+        asyncio.run(run())
 
     def test_revocation_during_summary_redirects_dialog_fallback(self):
         self._check_revoked_approval("summary")
