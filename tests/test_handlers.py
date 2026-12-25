@@ -9100,13 +9100,10 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             row = next(row for row in rows if any(b.text == "🧮 Авто" for b in row))
             self.assertEqual([b.text for b in row], ["🗳 Опрос", "🧮 Авто", "📥 Загрузить"])
             auto = next(b.callback_data for b in row if b.text == "🧮 Авто")
-            self.assertEqual(auto, f"rdy:automonths:sound:{month}")
-            chooser = await press(auto)
+            self.assertEqual(auto, f"rdy:pfree:sound:{month}")
             key = month[:4] + "-" + month[4:]
             self.assertIsNone(self.registry.get_schedule_plan("sound", key))
-            choice = f"rdy:pfree:sound:{month}"
-            self.assertIn(choice, self.callback_data_list(chooser.message))
-            built = await press(choice)
+            built = await press(auto)
             self.assertIn("Без опроса", built.message.answer.await_args.args[0])
             def back_button(callback):
                 return next(
@@ -9117,7 +9114,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 )
 
             back = back_button(built)
-            self.assertEqual((back.text, back.callback_data), ("⬅️ К графику", "rdy:month:sound"))
+            self.assertEqual((back.text, back.callback_data), ("⬅️ К графику", f"rdy:month:sound:{month}.0"))
             returned = await press(back.callback_data)
             self.assertIn("ЗВУК › График", returned.message.answer.await_args.args[0])
             self.assertNotIn("График › Опрос", returned.message.answer.await_args.args[0])
@@ -9126,12 +9123,12 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIsNone(plan["approved"])
             self.assertIsNone(self.registry.get_readiness_run("sound", key))
             self.assertTrue(any(values.get("звук") for values in plan["slots"].values()))
-            reopened = await press(choice)
-            self.assertEqual(back_button(reopened).callback_data, "rdy:month:sound")
+            reopened = await press(auto)
+            self.assertEqual(back_button(reopened).callback_data, f"rdy:month:sound:{month}.0")
             dates = await press(f"rdy:pedit:sound:{month}")
             self.assertEqual(back_button(dates).callback_data, f"rdy:plan:sound:{month}")
             edited_back = await press(back_button(dates).callback_data)
-            self.assertEqual(back_button(edited_back).callback_data, "rdy:month:sound")
+            self.assertEqual(back_button(edited_back).callback_data, f"rdy:month:sound:{month}.0")
             self.assertEqual(self.registry.get_schedule_plan("sound", key)["slots"], plan["slots"])
             self.context.load_upcoming_service_events.assert_not_awaited()
             self.context.bot.send_poll.assert_not_awaited()
@@ -9157,9 +9154,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 )
 
             handler = self.callback_handler("on_readiness")
-            await handler(callback("rdy:automonths:sound:202611", message_id))
+            await handler(callback("rdy:month:sound:202611.0", message_id))
             old = callback("rdy:pfree:sound:202611", message_id + 1)
-            newer = callback("rdy:automonths:sound:202612", message_id + 2)
+            newer = callback("rdy:month:sound:202612.0", message_id + 2)
             with patch("bot.handlers.schedule_plan.build_draft", side_effect=fail_draft):
                 pending = asyncio.create_task(handler(old))
                 try:
@@ -9169,7 +9166,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                     release.set()
                     await pending
 
-            self.assertIn("Выберите месяц", newer.message.answer.await_args.args[0])
+            self.assertIn("декабрь 2026", newer.message.answer.await_args.args[0])
             old.message.answer.assert_not_awaited()
 
         with patch("bot.handlers.datetime", wraps=datetime) as clock:
@@ -10238,6 +10235,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         from bot.excel_parser import RosterMember
 
         self.registry.set_group_chat(67890, "sound", -1005555, enabled=True)
+        self.registry.set_service_task_schedule_label(67890, "sound", "звук", True)
         self.registry.sync_service_rosters({"sound": [
             RosterMember("Алексей", ("звук",)),
             RosterMember("Борис", ("звук",)),
@@ -10314,7 +10312,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("📋 ЗВУК › График › Опрос", text_of(plan_screen))
             self.assertIn("📝 Черновик", text_of(plan_screen))
             self.assertTrue(any(
-                button.text == "⬅️ К опросу" and button.callback_data == "rdy:open:sound"
+                button.text == "⬅️ К опросу" and button.callback_data == f"rdy:open:sound:{month_arg}"
                 for button in buttons(plan_screen)
             ))
             plan = self.registry.get_schedule_plan("sound", key)
@@ -10421,8 +10419,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 for call in self.context.bot.send_message.await_args_list
             ]
             self.assertNotIn(-1005555, chats)
-            self.assertIn(67890, chats)
-            self.context.bot.send_document.assert_awaited_once()
+            self.assertNotIn(67890, chats)
+            self.context.bot.send_document.assert_not_awaited()
             plan = self.registry.get_schedule_plan("sound", key)
             self.assertFalse(plan["dirty"])
             again = await press(data_of(ask, "rdy:pokok:"))
@@ -12043,6 +12041,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         from bot.excel_parser import ServiceAssignment, ServiceEvent
 
         async def run():
+            for task in ("звук", "сборка"):
+                self.registry.set_service_task_schedule_label(67890, "sound", task, True)
             self.registry.add_service_admin(67890, "sound", 24680)
             self.registry.set_responsible_contact(
                 67890, "sound", "звук", "Алексей", 11111, "alex"
@@ -12077,8 +12077,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             await self.callback_handler("on_excel_schedule")(load)
             preview = load.message.answer.await_args.args[0]
             self.assertIn("🗓 01.11", preview)
-            self.assertIn("звук\n• Алексей", preview)
-            self.assertIn("сборка\n• Пётр", preview)
+            self.assertIn("  🎚️ звук\n    • Алексей", preview)
+            self.assertIn("  🧰 сборка\n    • Пётр", preview)
             self.assertNotIn("LINK:", preview)
             self.assertIn("Не привязаны к Telegram (напоминание не получат): Пётр",
                           preview)
@@ -12281,7 +12281,8 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             with self.subTest(stage="preview"):
                 preview = load.message.answer.await_args.args[0]
                 self.assertIn("🗓 08.11", preview)
-                self.assertIn("звук\n• Алексей", preview)
+                self.assertIn("🗓 08.11\n  • Алексей", preview)
+                self.assertNotIn("🎚️ звук", preview)
             confirm = next(
                 button.callback_data
                 for row in load.message.answer.await_args.kwargs[
@@ -12653,6 +12654,9 @@ class ServiceManagementHandlerTest(unittest.TestCase):
         asyncio.run(run())
 
     def test_replacement_week_separates_days_and_tasks(self):
+        self.registry.set_service_task_enabled(67890, "sound", "спевка", True)
+        for task in ("спевка", "звук", "сборка"):
+            self.registry.set_service_task_schedule_label(67890, "sound", task, True)
         today = datetime.now(ZoneInfo("UTC")).date()
         sunday = today + timedelta(days=(6 - today.weekday()) % 7 + 7)
         friday = sunday - timedelta(days=2)
@@ -12701,16 +12705,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             )
             await self.callback_handler("on_replace_action")(week_callback)
             text = week_callback.message.answer.await_args.args[0]
-            self.assertIn(f"пт {friday:%d.%m}:", text)
-            self.assertIn(f"вс {sunday:%d.%m}:", text)
             self.assertIn(
-                f"пт {friday:%d.%m}:\n"
-                "      🎶 спевка — Елисей\n\n"
-                f"   вс {sunday:%d.%m}:\n",
+                f"  пт {friday:%d.%m}\n"
+                "    🎶 спевка\n      • Елисей\n"
+                f"  вс {sunday:%d.%m}\n",
                 text,
             )
-            self.assertIn("звук — Василий\n", text)
-            self.assertIn("сборка — Матвей\n", text)
+            self.assertIn("    🎚️ звук\n      • Василий\n", text)
+            self.assertIn("    🧰 сборка\n      • Матвей\n", text)
+            for name in ("Елисей", "Василий", "Матвей"):
+                self.assertEqual(text.count(name), 1)
 
         asyncio.run(run())
 
