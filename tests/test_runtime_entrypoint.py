@@ -1303,6 +1303,31 @@ class ReminderBotEntrypointTest(unittest.TestCase):
             )
             self.assertEqual(tasks, ["звук", "сборка"])
 
+    def test_excel_candidate_requires_selected_sheet_only(self):
+        from bot import app
+
+        today = datetime.now(ZoneInfo("UTC")).date()
+        selected = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+
+        async def load(available):
+            def parse(path, month, *args, **kwargs):
+                if month != available:
+                    raise app.SheetNotFoundError("missing")
+                return {}
+
+            with tempfile.TemporaryDirectory() as root, patch.object(
+                app, "_download_schedule", new=AsyncMock(),
+            ), patch.object(app, "parse_service_events", side_effect=parse):
+                return await app._load_upcoming_service_events(
+                    SimpleNamespace(yandex_public_url="https://example.invalid"),
+                    Path(root), ZoneInfo("UTC"), MagicMock(), excel_candidate=True,
+                    required_month=selected, until=selected,
+                )
+
+        self.assertEqual(asyncio.run(load(selected)), [])
+        with self.assertRaises(app.SheetNotFoundError):
+            asyncio.run(load(today.replace(day=1)))
+
     def test_excel_candidate_reads_unknown_tasks_without_refreshing_reference_data(self):
         from bot import app
         from bot.excel_parser import _schedule_sheet_name

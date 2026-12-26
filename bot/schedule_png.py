@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import lru_cache, partial
 from io import BytesIO
 from itertools import groupby
@@ -11,11 +12,13 @@ from operator import itemgetter
 from PIL import Image, ImageDraw, ImageFont
 
 from .config import SCHEDULE_PNG_FONTS, schedule_png_font
+from .schedule_style import CellStyle
 
 
 _PADDING = 12
 _MARGIN = 20
 _MAX_COLUMN_WIDTH = 340
+_DEFAULT_ASSIGNMENT_STYLE = CellStyle(size=12, vertical="center")
 
 # Regular, bold, italic, bold italic. Only these filenames reach Pillow.
 _FONT_FILES = {
@@ -115,6 +118,23 @@ def _style_rows(styles, days, spans, blocks, row_days=None, row_tasks=None):
             yield cells
 
 
+def _assignment_styles(values, spans, styles, days, index):
+    """Apply the schedule's typography to each task/name group independently."""
+    start = 0
+    for pos, span in enumerate(spans):
+        note = values[start].lstrip().startswith("*")
+        # A separate caption in a single column has no assignment date.
+        caption = days and index < len(days[pos]) and days[pos][index] is None
+        for offset in range(span):
+            style = styles[start + offset] or _DEFAULT_ASSIGNMENT_STYLE
+            label = offset == 0 and (span == 2 or caption or note)
+            yield replace(
+                style, align="right" if label else "center",
+                bold=not note, italic=note, color="#FF0000" if note else style.color,
+            )
+        start += span
+
+
 def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int) -> list[str]:
     lines: list[str] = []
     for paragraph in text.split("\n"):
@@ -158,13 +178,12 @@ def render_month_png(
     count = sum(spans)
     load_font = partial(_font, family=_font_family(schedule_png_font()))
 
-    def styled_font(style, fallback, size=None):
+    def styled_font(style, size=None):
         if style is None:
-            return fallback
+            return load_font(size or 30, True)
         pixels = size or max(12, min(48, round(style.size * 2.25)))
         return load_font(pixels, style.bold, style.italic)
 
-    normal, bold = load_font(27), load_font(30, True)
     week_width = 0
     if week_numbers:
         week_font = load_font(23, True)
@@ -173,23 +192,24 @@ def render_month_png(
             max(week_font.getlength(f"{week:02d}") for week in week_numbers),
             week_suffix_font.getlength("нед"),
         )) + 2 * _PADDING
-    rows = [([title for title, _ in columns], spans, bold, "#D9EAD3")]
-    for dates, assignments in blocks:
+    sheet = _style_rows(styles, style_days, spans, blocks, row_days, row_tasks) if styles else iter(())
+    empty_heading = [None] * len(spans)
+    rows = [([title for title, _ in columns], spans, "#D9EAD3", next(sheet, empty_heading))]
+    for block, (dates, assignments) in enumerate(blocks):
         if len(dates) != len(spans) or any(len(row) != count for row in assignments):
             raise ValueError("Число ячеек не совпадает с колонками графика.")
-        rows.append((dates, spans, bold, "#FFF2CC"))
-        rows.extend((row, [1] * count, normal, "#FFFFFF") for row in assignments)
+        rows.append((dates, spans, "#FFF2CC", next(sheet, empty_heading)))
+        days = row_days[block] if row_days else None
+        for index, row in enumerate(assignments):
+            cells = list(_assignment_styles(row, spans, next(sheet, [None] * count), days, index))
+            rows.append((row, [1] * count, "#FFFFFF", cells))
 
-    if styles:
-        style_rows = list(_style_rows(styles, style_days, spans, blocks, row_days, row_tasks))
-    else:
-        style_rows = [[None] * len(values) for values, *_ in rows]
     widths = [2 * _PADDING + 1] * count
-    for row_index, (values, row_spans, face, _) in enumerate(rows):
+    for row_index, (values, row_spans, _, cell_styles) in enumerate(rows):
         merged_width = week_width if row_index == 0 else 0
         start = 0
-        for value, span, style in zip(values, row_spans, style_rows[row_index]):
-            font = styled_font(style, face)
+        for value, span, style in zip(values, row_spans, cell_styles):
+            font = styled_font(style)
             required = ceil(max(map(font.getlength, value.split("\n")))) + 2 * _PADDING
             if style and style.width and span == 1:
                 required = max(required, ceil(style.width * 14))
@@ -203,19 +223,18 @@ def render_month_png(
             start += span
 
     layout = []
-    for row_index, (values, row_spans, face, fill) in enumerate(rows):
+    for row_index, (values, row_spans, fill, cell_styles) in enumerate(rows):
         merged_width = week_width if row_index == 0 else 0
         start = height = 0
         cells = []
-        for value, span, style in zip(values, row_spans, style_rows[row_index]):
+        for value, span, style in zip(values, row_spans, cell_styles):
             width = sum(widths[start:start + span]) + merged_width
             available = width - 2 * _PADDING
-            cell_font = styled_font(style, face)
+            cell_font = styled_font(style)
             if fit_dates_on_one_line and fill == "#FFF2CC":
                 value = " ".join(value.splitlines())
                 while cell_font.size > 1 and cell_font.getlength(value) > available:
-                    size = cell_font.size - 1
-                    cell_font = styled_font(style, face, size) if style else load_font(size, bold=True)
+                    cell_font = styled_font(style, cell_font.size - 1)
                 lines = [value]
             else:
                 lines = _wrap(value, cell_font, available)
@@ -248,7 +267,7 @@ def render_month_png(
             vertical = style.vertical if style else "center"
             offset = {"top": _PADDING // 2, "bottom": slack - _PADDING // 2}.get(vertical, slack // 2)
             text_y = y + offset
-            align = style.align if style else ("left" if fill == "#FFFFFF" else "center")
+            align = style.align if style else "center"
             anchor, dx = {"center": ("mt", cell_width // 2),
                           "right": ("rt", cell_width - _PADDING)}.get(align, ("lt", _PADDING))
             for line in lines:

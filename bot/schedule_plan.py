@@ -56,7 +56,7 @@ from .services import (
     sort_tasks_for_display,
 )
 from .ui import (
-    plain_text, render_screen_chunks, screen_text_chunks, send_telegram_screen, user_link,
+    italic, plain_text, render_screen_chunks, screen_text_chunks, send_telegram_screen, user_link,
 )
 
 
@@ -226,11 +226,43 @@ def disabled_schedule_tasks(catalog: list[dict]) -> set[str]:
     }
 
 
-def visible_schedule(registry, plan: dict, *, connection=None) -> dict:
+def _assembly_notes(rows) -> dict[str, list[tuple[str, str]]]:
+    notes = {}
+    for service_id, day, label, value in rows:
+        if service_id == "assembly":
+            notes.setdefault(day, []).append((label, value))
+    return notes
+
+
+def _saved_schedule_notes(registry, service_id, *, source_key=None, connection=None):
+    if source_key is None:
+        source_key = getattr(registry, "schedule_source_key", None)
+    if service_id != "assembly" or not source_key:
+        return {}
+    return _assembly_notes(registry.get_schedule_notes(source_key, connection=connection))
+
+
+def _note_lines(notes_by_day, day: str, *additional: str) -> list[str]:
+    notes = []
+    for key in sorted({day, *additional}):
+        suffix = f" ({date.fromisoformat(key):%d.%m})" if additional else ""
+        for label, value in (notes_by_day or {}).get(key, ()):
+            label = " ".join(label.split()) + suffix
+            value = " ".join((value or "").split())
+            notes.append(f"* {label} — {value}" if value else f"* {label}")
+    return [italic(", ".join(notes))] if notes else []
+
+
+def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None) -> dict:
     """Apply live display settings without changing saved assignments."""
     catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = disabled_schedule_tasks(catalog)
     result = {**plan, "schedule_labels": _schedule_labels(catalog)}
+    if plan["service_id"] == "assembly":
+        result["schedule_notes"] = (
+            _saved_schedule_notes(registry, plan["service_id"], connection=connection)
+            if notes_by_day is None else notes_by_day
+        )
     if not hidden:
         return result
 
@@ -913,6 +945,19 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
                    empty: str = "—", show_shortage: bool = True,
                    numbered_assignments: list[tuple[str, str]] | None = None) -> list[str]:
+    def group_notes(tasks, anchor, reserved=(), *, include_sunday=False):
+        notes = plan.get("schedule_notes")
+        if not notes:
+            return []
+        other_days = {
+            moment.isoformat() for task in tasks
+            for moment, _ in task_moments(plan, by_key, day, task["name"])
+            if moment.isoformat() != anchor and moment.isoformat() not in reserved
+        }
+        if include_sunday:
+            other_days.add(day)
+        return _note_lines(notes, anchor, *other_days)
+
     def assignment_label(key: str, task: str) -> str:
         label = names.get(key, assignment_name(key)) + mark(key, day, task)
         if numbered_assignments is not None:
@@ -955,7 +1000,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         return [f"🗓 {header}", *schedule_task_lines(
             task["name"], names_with_days, show_label=_show_task_label(plan, task["name"]),
             empty=empty, needed=task["needed"] if show_shortage else None,
-        )]
+        ), *group_notes([task], day)]
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
     )
@@ -966,7 +1011,11 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         title, shared_day = date_header(plan, by_key, day, window)
         groups = [("", None, display_tasks(plan))]
     lines = [f"🗓 {title}"]
-    for label, offset, tasks in groups:
+    anchors = {
+        (date.fromisoformat(day) + timedelta(days=offset or 0)).isoformat()
+        for _, offset, _ in groups
+    } if plan.get("schedule_notes") else set()
+    for index, (label, offset, tasks) in enumerate(groups):
         if label:
             lines.append(f"  {label}")
         for task in tasks:
@@ -984,6 +1033,12 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                 name, people, show_label=_show_task_label(plan, name),
                 indent="    " if label else "  ", empty=empty,
                 needed=task.get("needed") if show_shortage else None,
+            )
+        # A weekly window and an explicit Sunday can share the same anchor.
+        if plan.get("schedule_notes") and (offset is not None or not any(item[1] == 0 for item in groups)):
+            note_day = date.fromisoformat(day) + timedelta(days=offset or 0)
+            lines += group_notes(
+                tasks, note_day.isoformat(), anchors, include_sunday=index == 0 and day not in anchors,
             )
     return lines
 
@@ -1450,6 +1505,7 @@ def actual_date_lines(
     service_id: str, start: date, end: date, tasks: dict[str, list[_Assignment]],
     show: Callable[[str, _Assignment], str], *, labels: set[str] | None,
     sunday_only: bool, empty: str, marker: str | None = "🗓", flexible: bool = False,
+    notes_by_day=None,
 ) -> list[str]:
     """Render a date with its tasks. A nested date under a week has no marker."""
     if service_id == "office_cleaning" and (flexible or start != end or start.weekday() != 6):
@@ -1465,6 +1521,7 @@ def actual_date_lines(
             indent="  " if marker else "    ",
             show_label=labels is None or normalized_name(task) in labels,
         )
+    lines += _note_lines(notes_by_day, start.isoformat())
     return lines
 
 
@@ -1473,6 +1530,7 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
     by_key = {person["key"]: person for person in people}
     names = {key: display_name(person) for key, person in by_key.items()}
     groups: dict[tuple[date, date], dict[str, list[str]]] = {}
+    anchors = {}
     tasks = display_tasks(plan)
     for task in tasks:
         name = task["name"]
@@ -1490,12 +1548,14 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
                 else:
                     start, end = window
                 span = anchor + timedelta(days=start), anchor + timedelta(days=end)
+                anchors.setdefault(day, span)
                 keys = groups.setdefault(span, {}).setdefault(name, [])
                 if key is not None:
                     keys.append(key)
     lines = []
     sunday_only = all(start == end and start.weekday() == 6 for start, end in groups)
     labels = {normalized_name(task["name"]) for task in tasks if _show_task_label(plan, task["name"])}
+    actual_days = {start.isoformat() for start, _ in groups}
     for (start, end), roles in sorted(groups.items()):
         lines += ["", *actual_date_lines(
             plan["service_id"], start, end, roles,
@@ -1503,6 +1563,8 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
             labels=labels, sunday_only=sunday_only, empty=empty,
             flexible=len(tasks) == 1 and "window" in tasks[0],
         )]
+        missing = [key for key, span in anchors.items() if key not in actual_days and span == (start, end)]
+        lines += _note_lines(plan.get("schedule_notes"), start.isoformat(), *missing)
     for day in plan["dates"]:
         for task in tasks:
             name = task["name"]
@@ -1897,8 +1959,23 @@ def excel_plan(registry, service_id: str, year: int, month: int,
             days.setdefault(day, {})[
                 task_day_key(key, task)
             ] = (moment - block["date"]).days
+    # Only the selected month is confirmed. An adjacent assignment (for
+    # example Wednesday before the first Sunday) keeps its saved notes.
+    notes_by_day = _assembly_notes(
+        (service_id, event.event_date.isoformat(), item.task, item.name)
+        for event in events if (event.event_date.year, event.event_date.month) == (year, month)
+        for item in event.assignments if item.is_informational
+    )
+    first, last = date(year, month, 1), month_end(year, month)
+    before = (first - timedelta(days=6)).isoformat()
+    after = (last + timedelta(days=6)).isoformat()
+    notes_by_day.update({
+        day: notes for day, notes in _saved_schedule_notes(registry, service_id).items()
+        if before <= day < first.isoformat() or last.isoformat() < day <= after
+    })
     return {
         "dates": dates, "tasks": tasks, "slots": slots, "days": days,
+        "schedule_notes": notes_by_day,
         "roster_assignments": sorted(roster_assignments),
         "new_tasks": list(discovered.values()),
         "missing_dates": [day for day in dates if day not in found_dates],
@@ -2901,6 +2978,7 @@ def month_overview(
             )
     assignments: dict[date, dict[str, list[str]]] = {}
     range_entries: list[tuple[date, list[str]]] = []
+    notes_by_day = _saved_schedule_notes(registry, service_id)
     warnings = {}
     load_people = {person["key"]: person for person in people}
     load: dict[str, set[date]] = {}
@@ -2918,7 +2996,7 @@ def month_overview(
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
                 plan = {**plan, "approved_one_off": _telegram_identities(plan, people)}
-            plan = visible_schedule(registry, plan)
+            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]
             if ranged:
@@ -2966,6 +3044,7 @@ def month_overview(
         )
         if not any(current.values()):
             block.append("Назначений нет.")
+        block += _note_lines(notes_by_day, day.isoformat())
         entries.append((day, block))
     for _, block in sorted(entries + range_entries, key=lambda entry: entry[0]):
         lines += ["", *block]
@@ -3151,8 +3230,18 @@ def plan_png(
     from .schedule_png import render_month_png
     from .schedule_style import load_schedule_style
 
-    plan = visible_schedule(registry, plan)
     service_id = plan["service_id"]
+    notes_by_day = _saved_schedule_notes(registry, service_id, source_key=schedule_source_key)
+
+    def note_rows(moment: date, sunday: date, span: int):
+        # Two Sunday blocks can share an actual assignment date.
+        suffix = f" ({moment:%d.%m})" if moment != sunday else ""
+        for label, value in notes_by_day.pop(moment.isoformat(), ()):
+            note = f"* {label}{suffix}"
+            yield [note, value or ""] if span == 2 else [" ".join(filter(None, (note, value)))]
+
+    # PNG renders the same notes as individual cells, including for a range.
+    plan = visible_schedule(registry, plan, notes_by_day={})
     year, month = map(int, plan["month"].split("-"))
     task_names = {task["name"] for task in registry.plan_tasks(service_id)}
     enabled_names = {normalized_name(name) for name in task_names}
@@ -3176,11 +3265,6 @@ def plan_png(
     task_names.update(task for assignments in slots.values() for task in assignments)
     if len(task_names) == 1 and len(columns) == 1:
         spans[0] = 1
-    notes_by_day: dict[str, list[tuple[str, str]]] = {}
-    if service_id == "assembly" and schedule_source_key:
-        for owner, day, label, value in registry.get_schedule_notes(schedule_source_key):
-            if owner == service_id and day in slots:
-                notes_by_day.setdefault(day, []).append((label, value))
     shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
     office_single_task = service_id == "office_cleaning" and len(shown_tasks) == 1
     double_assignment_rows = len(task_names) == 1 or office_single_task
@@ -3205,11 +3289,20 @@ def plan_png(
             if _show_task_label(plan, task):
                 rows.insert(0, [task])
                 moments.insert(0, None)
+            if service_id == "assembly":
+                moments.extend([moment] * (len(rows) - len(moments)))
+                tasks = [normalized_name(task)] * len(rows)
+                # Insert after the last assignee for each day, keeping the
+                # range heading and any shortage line in their original order.
+                ends = {day: len(rows)}
+                ends.update((value, index + 1) for index, value in enumerate(moments) if value is not None)
+                for actual, index in sorted(ends.items(), key=lambda item: item[1], reverse=True):
+                    notes = list(note_rows(actual, day, 1))
+                    rows[index:index] = notes
+                    moments[index:index] = [actual] * len(notes)
+                    tasks[index:index] = [None] * len(notes)
+                row_tasks.append([tasks])
             row_days.append([moments])
-            rows.extend(
-                [" ".join(filter(None, (f"* {label}", value)))]
-                for label, value in notes_by_day.get(day.isoformat(), ())
-            )
             style_days.append([moment])
             blocks.append(([lines[0].removeprefix("🗓 ")], rows))
             if week_numbers is not None:
@@ -3219,7 +3312,7 @@ def plan_png(
             double_assignment_rows=True, fit_dates_on_one_line=True,
             week_numbers=week_numbers,
             styles=load_schedule_style(sheet_month, [style_columns[primary]]),
-            style_days=style_days, row_days=row_days,
+            style_days=style_days, row_days=row_days, row_tasks=row_tasks or None,
         )
     blocks = []
     person_names = _names(people)
@@ -3264,7 +3357,8 @@ def plan_png(
         row_days.append(dates_by_column)
         tasks_by_column = [[] for _ in columns]
         row_tasks.append(tasks_by_column)
-        for moment, tasks in sorted(assignments.items()):
+        for moment in sorted(assignments.keys() | {source_day}):
+            tasks = assignments.get(moment, {})
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
                 names = [png_name(name) for name in tasks[task]]
@@ -3287,12 +3381,10 @@ def plan_png(
                 dates_by_column[index].extend([moment] * added)
                 count = len(cells[index]) - len(tasks_by_column[index])
                 tasks_by_column[index].extend([normalized_name(task)] * count)
-        for label, value in notes_by_day.get(day, ()):
-            note = f"* {label}"
-            if spans[primary] == 2:
-                cells[primary].append([note, value or ""])
-            else:
-                cells[primary].append([" ".join(filter(None, (note, value)))])
+            for row in note_rows(moment, source_day, spans[primary]):
+                cells[primary].append(row)
+                dates_by_column[primary].append(moment)
+                tasks_by_column[primary].append(None)
         rows = [
             [
                 value
@@ -3684,13 +3776,14 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
     return {day: tasks_in_plan_order(tasks, roles) for day, tasks in result.items()}
 
 
-def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—"):
+def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—", notes_by_day=None):
     days = [(date.fromisoformat(day), tasks) for day, tasks in sorted(assignments.items())]
     sunday_only = all(day.weekday() == 6 for day, _ in days)
     return "\n\n".join(
         "\n".join(actual_date_lines(
             service_id, day, day, tasks, lambda _, name: names.get(name) or name,
             labels=schedule_labels, sunday_only=sunday_only, empty=empty,
+            notes_by_day=notes_by_day,
         ))
         for day, tasks in days
     )
@@ -3704,7 +3797,7 @@ def max_publication_payload(
     registry, service, month, assignments, previous, *,
     settings, text=None, fallback_changes=(), updated=False, extra_text="", preview_title=None,
 ):
-    from .max_api import message_parts
+    from .max_api import schedule_message_parts
 
     service_id = service["id"]
     published = previous is not None
@@ -3726,6 +3819,7 @@ def max_publication_payload(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),
             empty=phrase(settings, "empty"),
+            notes_by_day=_saved_schedule_notes(registry, service_id),
         )
     if service.get("schedule_publication_show_changes", True):
         changes = (
@@ -3735,7 +3829,7 @@ def max_publication_payload(
         )
         if changes:
             text += "\n\n" + phrase(settings, "changes") + "\n" + "\n".join(changes)
-    return message_parts(title + "\n\n" + text.strip())
+    return schedule_message_parts(title + "\n\n" + text.strip())
 
 
 def render_max_replacement(registry, service_id: str, replacement: dict) -> list[str]:
@@ -3851,6 +3945,7 @@ def _max_publication(
             text = max_assignment_body(
                 service_id, assignments, names,
                 schedule_labels=display_plan["schedule_labels"], empty=phrase(settings, "empty"),
+                notes_by_day=display_plan.get("schedule_notes"),
             )
         signature = max_text_signature(signature, text)
         if signature != previous_signature:

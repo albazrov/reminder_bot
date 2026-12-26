@@ -614,6 +614,24 @@ class ExcelParserTest(unittest.TestCase):
             with self.subTest(time_like=time_like):
                 self.assertIsNone(_cell_date(time_like, 2026, 10))
 
+    def test_manual_import_never_substitutes_legacy_sheet_in_mixed_book(self):
+        from bot.excel_parser import SheetNotFoundError
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "График"
+        january = date(2027, 1, 1)
+        for row in (["СОБРАНИЕ"], [date(2027, 1, 3)], ["Ведущий", "Павел"]):
+            sheet.append(row)
+        workbook.save(self.path)
+        self.assertTrue(parse_with_catalog(
+            self.path, january, self.debug_logger, import_month=january,
+        )["assembly"])
+        workbook.create_sheet("ДЕКАБРЬ26")
+        workbook.save(self.path)
+        with self.assertRaises(SheetNotFoundError):
+            parse_with_catalog(self.path, january, self.debug_logger, import_month=january)
+
     def test_informational_value_from_next_cell(self):
         workbook = Workbook()
         schedule = workbook.active

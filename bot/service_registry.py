@@ -5858,6 +5858,7 @@ class ServiceRegistry:
             text = max_assignment_body(
                 service_id, assignments, names,
                 schedule_labels=plan["schedule_labels"], empty=phrase(settings, "empty"),
+                notes_by_day=plan.get("schedule_notes"),
             )
         signature = max_text_signature(signature, text)
         return self._record_max_schedule(
@@ -11095,6 +11096,15 @@ class ServiceRegistry:
             plan, sort_keys=True, ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _write_schedule_notes(connection, source_key: str, digest: str, payload: str) -> None:
+        connection.execute(
+            "INSERT INTO schedule_notes VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(source_key) DO UPDATE SET digest=excluded.digest, "
+            "checked_at=excluded.checked_at, notes_json=excluded.notes_json",
+            (source_key, digest, _utc_now(), payload),
+        )
+
     def save_schedule_notes(self, source_key: str, digest: str, notes: list) -> None:
         payload = json.dumps(notes, ensure_ascii=False)
         with self._connection(notify=False) as connection:
@@ -11105,22 +11115,42 @@ class ServiceRegistry:
             changed = previous is None or (
                 previous["digest"] != digest or previous["notes_json"] != payload
             )
-            connection.execute(
-                "INSERT INTO schedule_notes VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(source_key) DO UPDATE SET digest=excluded.digest, "
-                "checked_at=excluded.checked_at, notes_json=excluded.notes_json",
-                (source_key, digest, _utc_now(), payload),
-            )
+            self._write_schedule_notes(connection, source_key, digest, payload)
         if changed and self.on_change is not None:
             self.on_change()
 
-    def get_schedule_notes(self, source_key: str) -> list:
-        with self._connection() as connection:
+    def get_schedule_notes(self, source_key: str, *, connection=None) -> list:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             row = connection.execute(
                 "SELECT notes_json FROM schedule_notes WHERE source_key=?",
                 (source_key,),
             ).fetchone()
         return json.loads(row["notes_json"]) if row else []
+
+    def _import_assembly_notes(self, connection, month: str, notes_by_day: dict) -> bool:
+        """Replace only the confirmed month. A candidate may span adjacent sheets."""
+        source_key = getattr(self, "schedule_source_key", None)
+        if not source_key:
+            return False
+        previous = self.get_schedule_notes(source_key, connection=connection)
+        current, retained = [], []
+        for row in previous:
+            if row[0] == "assembly" and row[1].startswith(month + "-"):
+                current.append(row)
+            else:
+                retained.append(row)
+        imported = [
+            ["assembly", day, label, value]
+            for day, notes in sorted(notes_by_day.items()) if day.startswith(month + "-")
+            for label, value in notes
+        ]
+        if sorted(current, key=lambda row: row[1]) == imported:
+            return False
+        payload = json.dumps(retained + imported, ensure_ascii=False)
+        # A partial refresh cannot attest to the digest of the complete workbook.
+        digest = "partial:" + hashlib.sha256(payload.encode()).hexdigest()
+        self._write_schedule_notes(connection, source_key, digest, payload)
+        return True
 
     def excel_roster_changes(
         self, service_id: str, new_tasks: Sequence[str],
@@ -11282,6 +11312,7 @@ class ServiceRegistry:
         acknowledged_warnings: list[str] | None = None,
         excel_new_tasks: Sequence[str] = (),
         excel_roster_assignments: Sequence[tuple[str, str]] = (),
+        excel_schedule_notes: dict[str, list[tuple[str, str]]] | None = None,
         expected_roster_changes: list[dict] | None = None,
         expected_catalog: list[dict] | None = None,
         expected_together: dict | None = None,
@@ -11365,8 +11396,13 @@ class ServiceRegistry:
                     for task in snapshot
                 ]
 
+            notes_changed = (
+                service_id == "assembly" and excel_schedule_notes is not None
+                and self._import_assembly_notes(connection, month, excel_schedule_notes)
+            )
             publication_stale = bool(current and current["message_ids"] and (
                 current["republish"] or current["publication_stale"]
+                or notes_changed
                 or assignments_by_slot(current["approved"]) != assignments_by_slot(slots)
                 or rendered_tasks(current["approved_tasks"] or current["tasks"]) != rendered_tasks(tasks)
                 or current["approval_warnings"] != warnings

@@ -22,6 +22,8 @@ class TaskOrderTest(unittest.TestCase):
 
     def test_fixed_order_normalization_stability_and_no_mutation(self):
         cases = [
+            ("assembly", ["новая", "Ответственный ХКЦ", "Ведущий", "Проповедь"],
+             ["Проповедь", "Ведущий", "Ответственный ХКЦ", "новая"]),
             ("kitchen", ["новая Б", "пироги", " СКАТЕРТИ ", "в смене",
                          "старший", "новая А"],
              ["старший", "в смене", " СКАТЕРТИ ", "пироги", "новая Б", "новая А"]),
@@ -44,6 +46,7 @@ class TaskOrderTest(unittest.TestCase):
 
     def test_shared_assignment_report_and_personal_rendering(self):
         for service_id, tasks in (
+            ("assembly", ["Проповедь", "Ведущий", "Ответственный по ХКЦ"]),
             ("kitchen", KITCHEN),
             ("order", ["старший", "в смене"]),
             ("sound", ["звук", "сборка", "спевка"]),
