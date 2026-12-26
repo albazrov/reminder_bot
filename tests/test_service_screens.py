@@ -3092,7 +3092,7 @@ class ServiceScreensTest(unittest.TestCase):
                     [b.callback_data for b in buttons],
                 )
                 self.assertIn("rdy:open:sound", [b.callback_data for b in buttons])
-                self.assertIn("service:service_excel:sound", [b.callback_data for b in buttons])
+                self.assertIn("xls:graph:sound:202611", [b.callback_data for b in buttons])
                 self.assertIn("rdy:summary:sound:202611", [b.callback_data for b in buttons])
                 self.assertIn("spub:months:sound:202611", [b.callback_data for b in buttons])
                 self.assertIn("spub:settings:sound:202611", [b.callback_data for b in buttons])
@@ -3140,6 +3140,38 @@ class ServiceScreensTest(unittest.TestCase):
         return plain_text(month_overview(
             self.registry, 1001, "sound", self.now.date(), include_load=True,
         ))
+
+    def test_yandex_opens_third_month_directly_and_returns_to_it(self):
+        from bot.excel_parser import ServiceAssignment, ServiceEvent
+
+        loader = self.context.load_upcoming_service_events
+        loader.return_value = [
+            ServiceEvent("sound", date(2027, 1, 3), (ServiceAssignment("звук", "Анна"),)),
+        ]
+
+        async def run():
+            screen = await self.press("rdy:month:sound:202701.0", response_id=601)
+            action = next(b.callback_data for b in self.buttons(screen) if b.text == "📥 Yandex")
+            self.assertEqual(action, "xls:graph:sound:202701")
+            await self.press("xls:graph:sound:202612", source_id=601)
+            await self.press("xls:graph:sound:202702", source_id=601)
+            loader.assert_not_awaited()
+            preview = await self.press(action, source_id=601, response_id=602)
+            self.assertIn("январь 2027", self.text(preview))
+            self.assertNotIn("Выберите месяц", self.text(preview))
+            self.assertEqual(loader.await_args.kwargs["since"], date(2026, 12, 26))
+            self.assertEqual(loader.await_args.kwargs["required_month"], date(2027, 1, 1))
+            cancel = next(b.callback_data for b in self.buttons(preview)
+                          if b.callback_data.startswith("xls:no:"))
+            back = await self.press(cancel, source_id=602, response_id=603)
+            self.assertIn("✓ Янв 2027", [b.text for b in self.buttons(back)])
+            loader.return_value = []
+            missing = await self.press(action, source_id=603)
+            self.assertIn("нет назначений", self.text(missing))
+            self.assertIn("✓ Янв 2027", [b.text for b in self.buttons(missing)])
+            self.assertIsNone(self.registry.get_schedule_plan("sound", "2027-01"))
+
+        asyncio.run(run())
 
     def test_excel_import_can_correct_an_ambiguous_previous_replacement(self):
         from bot.assignment_fields import AssignmentFieldResolutionError
@@ -3202,7 +3234,7 @@ class ServiceScreensTest(unittest.TestCase):
                            if button.callback_data.startswith("xls:ok:"))
             imported = await self.press(confirm, response_id=904)
             self.assertEqual(rows(imported), [
-                ["Декабрь", "Январь"], ["📤 Подготовить отправку"], ["Не отправлять"],
+                ["📤 Подготовить отправку"], ["Не отправлять"],
                 ["Текстом", "✅ Картинкой"],
                 ["У кого нет тг"], ["⬅️ Назад", "❓ Справка"],
             ])
@@ -3231,7 +3263,7 @@ class ServiceScreensTest(unittest.TestCase):
             restored = SimpleNamespace(message=cancel)
             self.assertEqual(rows(restored), rows(imported))
             graph = await self.press(back_callback(markup(restored)), source_id=908)
-            self.assertIn("service:service_excel:sound",
+            self.assertIn("xls:graph:sound:202701",
                           [button.callback_data for button in self.buttons(graph)])
             sent_chats = [
                 call.args[0] if call.args else call.kwargs.get("chat_id")

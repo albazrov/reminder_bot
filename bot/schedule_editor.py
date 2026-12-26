@@ -331,7 +331,9 @@ def publication_status(registry, service, month, plan, *, connection=None):
                         db, service["id"], month, previous_signature=old["signature"],
                     )
                     current = signature == old["signature"].partition(":")[0]
-            result["max"] = "Действующая версия" if current else "Предыдущая версия"
+            result["max"] = (
+                "Действующая версия" if current and not row["schedule_notes_stale"] else "Предыдущая версия"
+            )
     return result
 
 

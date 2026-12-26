@@ -143,7 +143,7 @@ class SpreadsheetPngTests(unittest.TestCase):
         with patch.object(ImageDraw.ImageDraw, "text", capture):
             png = render_month_png("ДЕКАБРЬ", [("ЗАЛ", 2)], [(["27.12"], [["Задача", "Замена"]])],
                                    styles=[column], style_days=[[day]])
-        self.assertEqual(calls["Замена"]["anchor"], "rt")
+        self.assertEqual(calls["Замена"]["anchor"], "mt")
         self.assertEqual(calls["Замена"]["fill"], "#008800")
         self.assertGreater(calls["ЗАЛ"]["font"].size, calls["27.12"]["font"].size)
         self.assertGreater(calls["27.12"]["font"].size, calls["Замена"]["font"].size)
