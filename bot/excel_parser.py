@@ -80,16 +80,19 @@ _COMMENTS_MARKER = "комментарии"
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
 
+def _workbook_months(workbook):
+    for name in workbook.sheetnames:
+        for number, prefix in enumerate(_MONTH_SHEETS, 1):
+            match = re.fullmatch(prefix + r"(\d{2})", name.strip().upper())
+            if match:
+                yield date(2000 + int(match[1]), number, 1)
+
+
 def parse_workbook_service_events(path: Path, debug_logger, services=None) -> list:
     """Validate all monthly sheets, including months outside the UI window."""
     workbook = _load_workbook(path, debug_logger)
     try:
-        months = []
-        for name in workbook.sheetnames:
-            for number, prefix in enumerate(_MONTH_SHEETS, 1):
-                match = re.fullmatch(prefix + r"(\d{2})", name.strip().upper())
-                if match:
-                    months.append(date(2000 + int(match[1]), number, 1))
+        months = list(_workbook_months(workbook))
         if not months and any(name.strip().lower() == "график" for name in workbook.sheetnames):
             months = [date.today().replace(day=1)]
     finally:
@@ -647,7 +650,7 @@ def parse_service_events(
     month: date,
     debug_logger: logging.Logger,
     services: tuple[ServiceDefinition, ...] | None = None,
-    *, include_unknown_tasks: bool = False,
+    *, include_unknown_tasks: bool = False, import_month: date | None = None,
 ) -> dict[str, list[ServiceEvent]]:
     """Читает события и назначения служений с месячного листа.
 
@@ -658,8 +661,11 @@ def parse_service_events(
     workbook = _load_workbook(path, debug_logger)
     try:
         expected_sheet = _schedule_sheet_name(month)
+        # A legacy sheet spans months. Read each requested month, but never
+        # substitute this sheet for a missing tab in a monthly workbook.
+        legacy = import_month is None or not any(_workbook_months(workbook))
         worksheet, sheet_name = _find_sheet(
-            workbook, expected_sheet, legacy_names=("График",)
+            workbook, expected_sheet, legacy_names=("График",) if legacy else (),
         )
         if worksheet is None:
             raise SheetNotFoundError(
@@ -717,6 +723,8 @@ def parse_service_events(
                         issues=tuple(issues),
                     )
                 )
+            if import_month == month and not result["assembly"]:
+                raise SheetEmptyError(f"В листе «График» нет дат за {month:%m.%Y}")
             debug_logger.debug(
                 "Прочитан legacy-лист '%s': событий Собрания=%s",
                 sheet_name,

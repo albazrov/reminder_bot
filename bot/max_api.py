@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, TCPConnector, web
 
-from .ui import plain_text, screen_text_chunks
+from .ui import escape_rich_text, has_italic, plain_text, screen_text_chunks, visible_units
 
 API_URL = "https://platform-api2.max.ru"
 WEBHOOK_PATH = "/max/webhook"
@@ -45,6 +45,22 @@ def max_failure_reason(exc: Exception) -> str:
 
 def message_parts(text: str) -> list[str]:
     return screen_text_chunks(plain_text(text), limit=4000)
+
+
+def schedule_message_parts(text: str) -> list[str]:
+    """Keep note italics in the queue, stripping Telegram mentions before delivery."""
+    if not has_italic(text):
+        return message_parts(text)
+
+    def split(value, limit):
+        for part in screen_text_chunks(value, limit=limit):
+            if has_italic(part) and visible_units(escape_rich_text(part)) > 4000:
+                # Escaped workbook cells can exceed MAX's limit even if the visible text fits.
+                yield from split(part, limit // 2)
+            else:
+                yield part
+
+    return list(split(plain_text(text, keep_italic=True), 4000))
 
 
 def reminder_message_parts(text: str) -> list[str]:
@@ -126,6 +142,7 @@ class MaxClient:
 
     async def send_message(
         self, chat_id: int, text: str, *, is_current: Callable[[], bool], image_token: str | None = None,
+        html: bool = False,
     ) -> str | bool:
         loop = asyncio.get_running_loop()
         while (delay := self._next_send.get(chat_id, 0) - loop.time()) > 0:
@@ -135,6 +152,8 @@ class MaxClient:
         # MAX принимает до двух сообщений в секунду в один чат.
         self._next_send[chat_id] = loop.time() + 0.51
         body = {"text": text}
+        if html:
+            body["format"] = "html"
         if image_token:
             body["attachments"] = [{"type": "image", "payload": {"token": image_token}}]
         result = await self.request(
@@ -215,8 +234,12 @@ class MaxClient:
                                 token = await self.upload_image(png)
                                 registry.save_max_image_token(item["id"], token)
                             options["image_token"] = token
+                        text = parts[index]
+                        if item["event_key"].startswith("schedule:") and has_italic(text):
+                            text = escape_rich_text(text)
+                            options["html"] = True
                         receipt = await self.send_message(
-                            chat_id, parts[index], **options,
+                            chat_id, text, **options,
                             is_current=lambda: registry.max_message_pending(item["id"], chat_id),
                         )
                         if not receipt:
