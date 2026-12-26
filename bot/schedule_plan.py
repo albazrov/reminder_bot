@@ -2749,6 +2749,7 @@ def _range_overview_entries(
     draft: bool, bounds: tuple[date, date] | None = None, connection=None,
     empty: str = "⚠️ никого", show_shortage: bool = True,
     overview_warnings: dict[tuple[date, str], set[str]] | None = None,
+    emitted_note_days: set[str] | None = None,
 ) -> Iterator[_RangeEntry]:
     """Yield the source Sunday, displayed start date and lines for text and PNG."""
     task = shown_tasks[0]["name"]
@@ -2756,7 +2757,8 @@ def _range_overview_entries(
     source_plan, fixed = _range_source(plan, people, shown_tasks, draft=draft)
     source_people_by_key = {person["key"]: person for person in people}
     one_off = {} if draft else approved_assignment_people(plan, people)
-    emitted_note_days = set()
+    if emitted_note_days is None:
+        emitted_note_days = set()
     for sunday in plan["dates"]:
         source_day = date.fromisoformat(sunday)
         start, end = (
@@ -3006,6 +3008,7 @@ def month_overview(
     assignments: dict[date, dict[str, list[str]]] = {}
     range_entries: list[tuple[date, list[str]]] = []
     notes_by_day = _saved_schedule_notes(registry, service_id)
+    emitted_note_days = set()
     warnings = {}
     load_people = {person["key"]: person for person in people}
     load: dict[str, set[date]] = {}
@@ -3036,7 +3039,7 @@ def month_overview(
             if ranged:
                 range_entries.extend((entry.sunday, entry.lines) for entry in _range_overview_entries(
                     registry, plan, people, shown_tasks, draft=draft, bounds=(first, last),
-                    overview_warnings=warnings, empty=empty,
+                    overview_warnings=warnings, empty=empty, emitted_note_days=emitted_note_days,
                 ))
                 if not include_load:
                     cursor = (cursor + timedelta(days=32)).replace(day=1)
@@ -3078,7 +3081,7 @@ def month_overview(
         )
         if current and not any(current.values()):
             block.append("Назначений нет.")
-        block += _note_lines(notes_by_day, day.isoformat())
+        block += _note_lines(notes_by_day, day.isoformat(), emitted=emitted_note_days)
         entries.append((day, block))
     for _, block in sorted(entries + range_entries, key=lambda entry: entry[0]):
         lines += ["", *block]
@@ -3843,6 +3846,17 @@ def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False, p
     return sorted(days)
 
 
+def _telegram_note_days(registry, plan, people, modes, *, draft):
+    """Freeze each format's visible dates before the first Telegram send."""
+    shown = visible_schedule(registry, plan, notes_by_day={})
+    snapshot = _draft_as_approved(shown, people) if draft else shown
+    actual = {event.event_date.isoformat() for event in plan_events(snapshot, people)}
+    return {
+        fmt: schedule_note_days(shown, actual, draft=draft, task_headings=fmt == "text", people=people)
+        for fmt in modes
+    }
+
+
 def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—",
                         notes_by_day=None, source_days=()):
     # Keep note-only dates out of the assignment snapshot and its delivery signature.
@@ -4472,6 +4486,10 @@ async def publish(
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
     if rollback_failure is not None and current_service.get("max_chat_id") != max_chat_id:
         raise ValueError("Чат или тема изменились. Откройте предпросмотр заново.")
+    telegram_note_days = (
+        _telegram_note_days(registry, plan, people, modes, draft=not approved_only)
+        if send_telegram and service["id"] == "assembly" else {}
+    )
     try:
         # Upload replacements that are already known to be necessary before editing existing posts.
         for fmt in sorted(modes, key=edit_sources.__contains__) if send_telegram else ():
@@ -4567,6 +4585,12 @@ async def publish(
 
     if approved_only and telegram_sent:
         baseline = {**published_baseline(plan), "last_telegram": telegram_schedule_snapshot(plan, people)}
+    if telegram_sent and telegram_note_days:
+        # Switching formats may retain a post rendered with an older task catalog.
+        baseline = baseline or published_baseline(plan)
+        retained = {fmt: days for fmt, days in baseline.get("telegram_note_days", {}).items()
+                    if fmt in publications}
+        baseline = {**baseline, "telegram_note_days": {**retained, **telegram_note_days}}
 
     def committed_publication():
         # A save may commit and then fail in postcommit code. Never treat its

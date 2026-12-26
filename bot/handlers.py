@@ -17815,23 +17815,32 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 groups.setdefault(span, {})[task] = []
         return groups
 
-    def replace_approved_contacts(registry, service_id, weeks, plan, approvals):
-        """Resolve the actual assignment before falling back to Excel contacts."""
+    def replace_approved_details(registry, service_id, weeks, plan, approvals, notes):
+        """Resolve contacts and source Sundays from the same approved snapshots."""
         dates = {day for week in weeks.values() for day in week["moments"]}
         # A task may belong to a Sunday in the neighboring month.
         months = {(day + timedelta(days=n)).strftime("%Y-%m") for day in dates for n in (-6, 0, 6)}
         people = None
         contacts = {}
+        sources = {}
         for month in months:
             snapshot = plan if plan and plan["month"] == month else registry.get_schedule_plan(service_id, month)
             if month in approvals and approvals[month] != (snapshot or {}).get("approved_at"):
                 # The displayed names are from the previously loaded events.
                 # A newer approval may give the same name to another account.
-                return None
+                return None, {}
             if not snapshot or snapshot.get("approved") is None:
                 continue
             if people is None:
                 people = registry.readiness_people(service_id)
+            if notes:
+                # A personal shift can put the assignment under the next calendar
+                # Sunday in the picker. Its notes belong to the approved Sunday.
+                for source, slots in snapshot["approved"].items():
+                    week = {**snapshot, "approved": {source: slots}}
+                    for event in schedule_plan.plan_events(week, people):
+                        for item in event.assignments:
+                            sources.setdefault((event.event_date, item.task, item.name), set()).add(source)
             # As in the monthly overview, the last published approval can
             # still identify a former one-off after they qualified and left.
             snapshot = {**snapshot, "approved_one_off": schedule_plan._telegram_identities(snapshot, people)}
@@ -17845,7 +17854,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     if contacts.setdefault(identity, contact) != contact:
                         # The action list combines simultaneous namesakes.
                         contacts[identity] = {}
-        return contacts
+        if notes:
+            # A substitute may already be assigned on this date for another
+            # week. The merged row needs both Sundays even if the name is known.
+            for moment in dates:
+                for row in registry.list_replacements(service_id, moment.isoformat(), include_source=True):
+                    if row["source_sunday"]:
+                        old = (moment, row["task"], row["old_name"])
+                        sources.get(old, set()).discard(row["source_sunday"])
+                        key = (moment, row["task"], row["new_name"])
+                        sources.setdefault(key, set()).add(row["source_sunday"])
+        return contacts, sources
 
     def replace_month_text(pending: dict) -> str:
         """Текущий график месяца выбранной недели (решение 17, 5в): все
@@ -17878,7 +17897,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             block["date"]: block for block in pending.get("month_weeks") or pending["weeks"]
             if block["date"].strftime("%Y-%m") == month
         }
-        approved = replace_approved_contacts(registry, service_id, weeks, plan, pending["approvals"])
+        notes = shown.get("schedule_notes")
+        approved, sources = replace_approved_details(registry, service_id, weeks, plan, pending["approvals"], notes)
 
         def label(task, assignment):
             day, name = assignment
@@ -17906,8 +17926,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 weeks.setdefault(anchor, {"date": anchor, "assignments": [], "moments": []})
         roles = shown.get("approved_tasks") or []
         flexible = len(roles) == 1 and "window" in roles[0]
-        for _, block in sorted(weeks.items()):
-            groups = replace_day_groups(block, service_id, shown, options["window"])
+        grouped = [
+            (block, replace_day_groups(block, service_id, shown, options["window"]))
+            for _, block in sorted(weeks.items())
+        ]
+        displayed = {start.isoformat() for _, groups in grouped for start, _ in groups}
+        emitted = set()
+        for block, groups in grouped:
             mark = "▶️" if block["date"] == sunday else "🗓"
             weekly = len(groups) > 1 and service_id != "office_cleaning"
             if weekly:
@@ -17921,8 +17946,21 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     labels=shown["schedule_labels"],
                     sunday_only=not weekly, empty=options["empty"], marker=None if weekly else mark,
                     flexible=flexible,
-                    notes_by_day=shown.get("schedule_notes"),
                 ))
+                if notes:
+                    source = block["date"].isoformat()
+                    origins = set()
+                    for task, assignments in tasks.items():
+                        if not assignments:
+                            origins.add(source)
+                        for moment, name in assignments:
+                            origins.add(moment.isoformat())
+                            origins.update(sources.get((moment, task, name), (source,)))
+                    # Preserve a date's own heading when another group also refers to it.
+                    extra = (origins & notes.keys()) - displayed - emitted
+                    lines.extend(schedule_plan._note_lines(
+                        notes, start.isoformat(), *extra, emitted=emitted,
+                    ))
         return "\n".join(lines)
 
     def replace_bottom(pending: dict, back: str = "week") -> list:
