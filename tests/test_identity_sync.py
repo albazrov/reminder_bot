@@ -256,13 +256,15 @@ class ProjectionTest(unittest.TestCase):
         with closing(self.registry._connect()) as db:
             with identity_rehearsal._control_copy(self.registry, db, "a" * 40):
                 pass
+        bundle, = self.registry.path.parent.glob("before-identity-*/restore")
+        checksum = (bundle / db_preflight.CHECKSUM).read_text().strip()
         self.fixture.publish()
         for _ in range(2):
-            with self.assertRaises(identity_rehearsal.MigrationError):
+            with self.assertRaisesRegex(identity_rehearsal.MigrationError, "не соответствует источнику"):
                 self.prepare()
-        bundle, = self.registry.path.parent.glob("before-identity-*/restore")
-        db_preflight.verify(bundle, environment="test",
-                            expected_sha256=(bundle / db_preflight.CHECKSUM).read_text().strip())
+            self.assertEqual(list(self.registry.path.parent.glob("before-identity-*/restore")), [bundle])
+            self.assertEqual((bundle / db_preflight.CHECKSUM).read_text().strip(), checksum)
+            db_preflight.verify(bundle, environment="test", expected_sha256=checksum)
 
     def test_interrupted_restore_does_not_create_more_working_copies(self):
         with closing(self.registry._connect()) as db:
