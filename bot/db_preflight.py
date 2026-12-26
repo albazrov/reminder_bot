@@ -280,7 +280,8 @@ def _check_wal_tail(raw, wal, page, allocated, header):
         stream.seek(page, os.SEEK_CUR)
         last_age, last_nonce = 0, nonce
         group_size = 0
-        matches_base = False
+        checkpointed_pages = set()
+        singleton_confirmed = False
         for _ in range(frames, allocated):
             frame = stream.read(stride)
             _require(len(frame) == stride, "Обрезан кадр WAL.")
@@ -294,16 +295,23 @@ def _check_wal_tail(raw, wal, page, allocated, header):
                 # The predecessor in the old generation was overwritten. A
                 # continuation of the newer chain with changed salts is damage.
                 _require(not follows, "Повреждена граница поколений WAL.")
-                _require(group_size != 1 or matches_base, "Непроверенный одиночный кадр WAL.")
+                _require(group_size != 1 or singleton_confirmed, "Непроверенный одиночный кадр WAL.")
                 group_size = 0
-                base.seek((number - 1) * page)
-                matches_base = base.read(page) == frame[24:]
             else:
                 _require(follows, "Повреждена цепочка кадров WAL.")
+            # Newer generations come first. A later checkpoint of this
+            # same page can supersede an older singleton. Only a byte match
+            # against the frozen database establishes that evidence.
+            if number not in checkpointed_pages:
+                base.seek((number - 1) * page)
+                if base.read(page) == frame[24:]:
+                    checkpointed_pages.add(number)
+            if not group_size:
+                singleton_confirmed = number in checkpointed_pages
             prior = left, right
             group_size += 1
             last_age, last_nonce = age, old_nonce
-        _require(group_size != 1 or matches_base, "Непроверенный одиночный кадр WAL.")
+        _require(group_size != 1 or singleton_confirmed, "Непроверенный одиночный кадр WAL.")
 
     return frames
 

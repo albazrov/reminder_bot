@@ -196,6 +196,41 @@ class PreflightTest(unittest.TestCase):
         report = self.create()
         self.assertEqual(report["databases"][check.DATABASE]["inventory"]["tables"]["wal_test"]["rows"], 3)
 
+    def test_superseded_singleton_requires_evidence_of_a_later_checkpoint(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            for count in (3, 2, 1):
+                for _ in range(count):
+                    db.execute("INSERT INTO wal_test DEFAULT VALUES")
+                    db.commit()
+                if count > 1:
+                    self.assertEqual(db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0], 0)
+            wal = self.db.with_name(self.db.name + "-wal")
+            stride = db.execute("PRAGMA page_size").fetchone()[0] + 24
+            original = wal.read_bytes()
+            self.assertEqual(len(original), 32 + 3 * stride)
+            frozen = self.source / "three.sqlite3"
+            shutil.copyfile(self.db, frozen)
+            frozen.chmod(0o600)
+            sidecar = frozen.with_name(frozen.name + "-wal")
+            for offset in (32 + stride + 24, 32 + 2 * stride, None):
+                with self.subTest(offset=offset):
+                    data = bytearray(original)
+                    if offset is not None:
+                        data[offset] ^= 1
+                    sidecar.write_bytes(data)
+                    sidecar.chmod(0o600)
+                    if offset is not None:
+                        with self.assertRaises(check.PreflightError):
+                            check.create(frozen, self.output, environment="test", revision="1234567", writers_stopped=True)
+                        self.assertFalse(self.output.exists())
+                    else:
+                        report = check.create(frozen, self.output, environment="test", revision="1234567", writers_stopped=True)
+                        self.assertEqual(report["databases"][check.DATABASE]["inventory"]["tables"]["wal_test"]["rows"], 6)
+
     def test_header_only_wal_requires_valid_header(self):
         wal, _ = self.reused_wal()
         frozen = self.source / "header.sqlite3"
