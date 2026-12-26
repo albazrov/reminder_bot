@@ -1007,10 +1007,11 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             + (f" — {label(key)}" if len(keys) > 1 else "")
             for key in keys
         ]
+        note_anchor = (sunday + timedelta(days=start)).isoformat() if not keys else day
         return [f"🗓 {header}", *schedule_task_lines(
             task["name"], names_with_days, show_label=_show_task_label(plan, task["name"]),
             empty=empty, needed=task["needed"] if show_shortage else None,
-        ), *group_notes([task], day)]
+        ), *group_notes([task], note_anchor, include_sunday=note_anchor != day)]
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
     )
@@ -3801,6 +3802,27 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
     return {day: tasks_in_plan_order(tasks, roles) for day, tasks in result.items()}
 
 
+def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False):
+    """Dates that can supply a note, including dates with no note yet."""
+    if plan["service_id"] != "assembly":
+        return None
+    slots = plan["slots"] if draft else plan["approved"]
+    tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
+    days = set(slots) | set(actual_days)
+    for day, assignments in slots.items():
+        for task in tasks:
+            # A vacant duty still has a row. A moved duty retains the
+            # configured heading only in a weekly text grouped by task.
+            if assignments.get(task["name"]) and (not task_headings or task.get("window")):
+                continue
+            offset = task.get("day") if task.get("day") is not None else task.get("default_day")
+            if task.get("window"):
+                offset = task["window"][0]
+            if offset:
+                days.add((date.fromisoformat(day) + timedelta(days=offset)).isoformat())
+    return sorted(days)
+
+
 def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—",
                         notes_by_day=None, source_days=()):
     # Keep note-only dates out of the assignment snapshot and its delivery signature.
@@ -3955,11 +3977,13 @@ def _max_publication(
         signature += ":" + ",".join(modes) + ":" + hashlib.sha256(png_data).hexdigest()
     signature += title_signature
     parts = None
+    task_headings = False
     if "text" in modes:
         text = None
         if not use_approved or assignments == _max_schedule_assignments(
             registry, display_plan, people, with_replacements=False,
         ):
+            task_headings = True
             preview_service = {**service, "schedule_publication_show_changes": False}
             preview = (
                 approved_publication_preview(registry, preview_service, plan, notes_by_day=notes_by_day)
@@ -4002,6 +4026,9 @@ def _max_publication(
     return MaxSchedulePublication(
         service["max_chat_id"], signature, previous_signature, assignments, parts,
         image=png_data if "png" in modes else None, image_part=image_part,
+        note_days=schedule_note_days(
+            display_plan, assignments, draft=not use_approved, task_headings=task_headings,
+        ),
     )
 
 

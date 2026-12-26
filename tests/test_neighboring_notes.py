@@ -1,9 +1,12 @@
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from bot import schedule_editor, schedule_plan
+from bot.replacement import assign_replacement
 from bot.service_registry import ServiceRegistry
 from tests.test_max_api import mock_max
 from tests.test_schedule_plan import LOG, fake_bot
@@ -42,12 +45,116 @@ class NeighboringNotesTest(unittest.IsolatedAsyncioTestCase):
         plan = self.registry.get_schedule_plan("assembly", day[:7])
         return schedule_editor.publication_status(self.registry, self.service, day[:7], plan)
 
-    async def publish(self, plan):
+    async def publish(self, plan, **kwargs):
         self.registry.max_client._next_send.clear()
         self.session.request.reset_mock()
         return await schedule_plan.publish(
-            self.bot, self.registry, self.service, plan, 1001, LOG, 4096, approved_only=True,
+            self.bot, self.registry, self.service, plan, 1001, LOG, 4096, approved_only=True, **kwargs,
         )
+
+    def moved_task(self):
+        return self.registry.import_excel_plan(
+            1001, "assembly", JAN[:7], dates=[JAN],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1, "day": 1}],
+            slots={JAN: {"Ведущий": ["Иван"]}}, days={},
+            approved_slot_days={JAN: {"Ведущий": {"Иван": 2}}},
+        )
+
+    async def publish_png(self, plan):
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=55))
+        self.registry.max_client.upload_image = AsyncMock(return_value="image-token")
+        png = schedule_plan.plan_png(self.registry, plan)
+        await self.publish(plan, mode="png", png_data=png)
+        self.assertIn("attachments", self.session.request.call_args.kwargs["json"])
+        return png
+
+    async def test_png_only_ignores_task_heading_after_every_assignee_moved(self):
+        registry = self.registry
+        plan = self.moved_task()
+        png = await self.publish_png(plan)
+        registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "А"]])
+        self.assertEqual(schedule_plan.plan_png(registry, plan), png)
+        self.assertEqual(self.status(JAN), CURRENT)
+        registry.save_schedule_notes("source", "2", [["assembly", "2027-01-05", "Вход", "Б"]])
+        self.assertNotEqual(schedule_plan.plan_png(registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def test_only_telegram_retains_text_next_to_new_png(self):
+        self.service["schedule_publication_switch"] = "add"
+        plan = await self.publish(self.moved_task())
+        await self.publish_png(plan)
+        self.registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "А"]])
+        self.assertEqual(self.status(JAN), {"telegram": STALE["telegram"], "max": CURRENT["max"]})
+
+    async def test_text_keeps_task_heading_after_every_assignee_moved(self):
+        await self.publish(self.moved_task())
+        self.registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "А"]])
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def test_max_replacement_and_republication_only_show_actual_and_source_days(self):
+        registry = self.registry
+
+        def change_heading(value):
+            registry.save_schedule_notes("source", value, [["assembly", "2027-01-04", "Вход", value]])
+
+        change_heading("справа")
+        await self.publish(self.moved_task())
+        self.assertIn("справа", self.session.request.call_args.kwargs["json"]["text"])
+        registry.max_client._next_send.clear()
+        await assign_replacement(
+            self.bot, registry, self.service, date(2027, 1, 5), "Ведущий", "Иван", {"name": "Другой"},
+            source="admin", actor_id=1001, admin_actor_id=1001, logger=LOG, report_limit=4096,
+        )
+        sent = self.session.request.call_args.kwargs["json"]["text"]
+        self.assertIn("Другой", sent)
+        self.assertNotIn("справа", sent)
+        self.assertEqual(self.status(JAN), CURRENT)
+        change_heading("слева")
+        self.assertEqual(self.status(JAN), {"telegram": STALE["telegram"], "max": CURRENT["max"]})
+        await self.publish(registry.get_schedule_plan("assembly", JAN[:7]), extra_text="Уточнение")
+        sent = self.session.request.call_args.kwargs["json"]["text"]
+        self.assertIn("Другой", sent)
+        self.assertNotIn("слева", sent)
+        self.assertEqual(self.status(JAN), CURRENT)
+        change_heading("с торца")
+        self.assertEqual(self.status(JAN), {"telegram": STALE["telegram"], "max": CURRENT["max"]})
+        registry.save_schedule_notes("source", "4", [["assembly", "2027-01-05", "Вход", "А"]])
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def check_empty_window(self, **task_fields):
+        registry = self.registry
+        registry.save_schedule_notes("source", "1", [["assembly", SHIFTED, "Вход", "справа"]])
+        plan = registry.import_excel_plan(
+            1001, "assembly", JAN[:7], dates=[JAN],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1, "window": [-4, 0], **task_fields}],
+            slots={JAN: {"Ведущий": []}}, days={},
+        )
+        png = schedule_plan.plan_png(registry, plan)
+        await self.publish(plan)
+        self.assertIn("справа", self.bot.send_message.await_args.args[1])
+        self.assertIn("справа", self.session.request.call_args.kwargs["json"]["text"])
+        self.assertEqual(self.status(JAN), CURRENT)
+        registry.save_schedule_notes("source", "2", [["assembly", SHIFTED, "Вход", "слева"]])
+        self.assertNotEqual(schedule_plan.plan_png(registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def test_empty_window_shows_notes_on_its_start_date(self):
+        await self.check_empty_window(default_day=-4)
+
+    async def test_empty_legacy_window_without_default_day_keeps_start_date(self):
+        await self.check_empty_window()
+
+    async def test_png_keeps_the_configured_date_of_an_empty_task(self):
+        registry = self.registry
+        plan = registry.import_excel_plan(
+            1001, "assembly", JAN[:7], dates=[JAN],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1, "day": 1}],
+            slots={JAN: {"Ведущий": []}}, days={},
+        )
+        png = await self.publish_png(plan)
+        registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "А"]])
+        self.assertNotEqual(schedule_plan.plan_png(registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
 
     async def test_changed_previous_sheet_invalidates_both_channels_until_republication(self):
         self.approve(DEC, notes={SHIFTED: [("Вход", "справа")]})
@@ -164,6 +271,7 @@ class NeighboringNotesTest(unittest.IsolatedAsyncioTestCase):
         await self.publish(self.approve(JAN, -4))
         with registry._connection() as db:
             db.execute("ALTER TABLE max_messages DROP COLUMN schedule_notes_stale")
+            db.execute("ALTER TABLE max_messages DROP COLUMN schedule_note_days_json")
             db.execute("UPDATE max_messages SET schedule_approved_at=NULL")
         registry.initialize(1001, -10001)
         self.assertEqual(self.status(JAN), CURRENT)
