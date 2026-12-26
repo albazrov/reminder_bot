@@ -947,6 +947,12 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, assignment_label,
         yield sunday + timedelta(days=start if offset is None else offset), lines
 
 
+def _range_dates(sunday: date, task: dict, offsets) -> tuple[date, ...]:
+    """A flexible or vacant slot is displayed at the start of its range."""
+    start = sunday + timedelta(days=task["window"][0])
+    return tuple(start if offset is None else sunday + timedelta(days=offset) for offset in offsets) or (start,)
+
+
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
                    empty: str = "—", show_shortage: bool = True,
@@ -990,11 +996,13 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         sunday = date.fromisoformat(day)
 
         interval = _window_date(sunday + timedelta(days=start), sunday + timedelta(days=end))
+        offsets = {
+            key: specified_slot_offset(plan, by_key.get(key) or {"key": key}, day, task["name"])
+            for key in keys
+        }
 
         def label(key: str) -> str:
-            offset = specified_slot_offset(
-                plan, by_key.get(key) or {"key": key}, day, task["name"],
-            )
+            offset = offsets[key]
             return interval if offset is None else _window_date(
                 sunday + timedelta(days=offset)
             )
@@ -1007,11 +1015,11 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             + (f" — {label(key)}" if len(keys) > 1 else "")
             for key in keys
         ]
-        note_anchor = (sunday + timedelta(days=start)).isoformat() if not keys else day
+        note_days = {moment.isoformat() for moment in _range_dates(sunday, task, offsets.values())}
         return [f"🗓 {header}", *schedule_task_lines(
             task["name"], names_with_days, show_label=_show_task_label(plan, task["name"]),
             empty=empty, needed=task["needed"] if show_shortage else None,
-        ), *group_notes([task], note_anchor, include_sunday=note_anchor != day)]
+        ), *_note_lines(plan.get("schedule_notes"), day, *(note_days - {day}), emitted=emitted_note_days)]
     weekly = bool(task_days(plan)) or any(
         task.get("default_day") is not None for task in plan["tasks"]
     )
@@ -2723,6 +2731,19 @@ class _RangeEntry:
     assignment_days: tuple[date, ...] = ()
 
 
+def _range_source(plan, people, shown_tasks, *, draft):
+    source = {
+        **plan,
+        "slots": plan["slots"] if draft else plan["approved"],
+        "tasks": shown_tasks,
+        "days": (plan.get("days") if draft else plan.get("approved_days")) or {},
+    }
+    fixed = approved_fixed_days(source, people) if draft else plan.get("approved_fixed_days") or {}
+    if not draft and not fixed and source["days"]:
+        fixed = approved_fixed_days(source, [])
+    return source, fixed
+
+
 def _range_overview_entries(
     registry, plan: dict, people: list[dict], shown_tasks: list[dict], *,
     draft: bool, bounds: tuple[date, date] | None = None, connection=None,
@@ -2732,19 +2753,7 @@ def _range_overview_entries(
     """Yield the source Sunday, displayed start date and lines for text and PNG."""
     task = shown_tasks[0]["name"]
     window = tuple(shown_tasks[0]["window"])
-    original_slots = plan["slots"] if draft else plan["approved"]
-    fixed = (
-        approved_fixed_days(plan, people) if draft
-        else plan.get("approved_fixed_days") or {}
-    )
-    source_plan = {
-        **plan,
-        "slots": original_slots,
-        "tasks": shown_tasks,
-        "days": (plan.get("days") if draft else plan.get("approved_days")) or {},
-    }
-    if not draft and not fixed and source_plan["days"]:
-        fixed = approved_fixed_days(source_plan, [])
+    source_plan, fixed = _range_source(plan, people, shown_tasks, draft=draft)
     source_people_by_key = {person["key"]: person for person in people}
     one_off = {} if draft else approved_assignment_people(plan, people)
     emitted_note_days = set()
@@ -2909,16 +2918,15 @@ def _range_overview_entries(
             ):
                 yield _RangeEntry(source_day, moment, block)
             continue
-        assignment_days = []
-        for key in keys:
-            offset = specified_slot_offset(view_plan, people_by_key[key], sunday, task)
-            assignment_days.append(start if offset is None else source_day + timedelta(days=offset))
-        displayed = assignment_days[0] if len(keys) == 1 else (source_day if keys else start)
+        assignment_days = _range_dates(source_day, shown_tasks[0], (
+            specified_slot_offset(view_plan, people_by_key[key], sunday, task) for key in keys
+        ))
+        displayed = assignment_days[0] if len(keys) <= 1 else source_day
         lines = plan_day_lines(
             view_plan, sunday, people_by_key, names, window, lambda *_: "",
             empty=empty, show_shortage=show_shortage, emitted_note_days=emitted_note_days,
         )
-        yield _RangeEntry(source_day, displayed, lines, tuple(assignment_days))
+        yield _RangeEntry(source_day, displayed, lines, assignment_days)
 
 
 def _saved_roster_people(people, slots):
@@ -3802,12 +3810,24 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
     return {day: tasks_in_plan_order(tasks, roles) for day, tasks in result.items()}
 
 
-def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False):
+def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False, people=()):
     """Dates that can supply a note, including dates with no note yet."""
     if plan["service_id"] != "assembly":
         return None
     slots = plan["slots"] if draft else plan["approved"]
     tasks = plan["tasks"] if draft else plan.get("approved_tasks") or plan["tasks"]
+    if len(tasks) == 1 and "window" in tasks[0]:
+        # A range can start on a different day than its reminder event.
+        task = tasks[0]
+        _, fixed = _range_source(plan, people, tasks, draft=draft)
+        days = set(slots)
+        for day, assignments in slots.items():
+            explicit = fixed.get(day, {}).get(task["name"], {})
+            dates = _range_dates(date.fromisoformat(day), task, (
+                explicit.get(key, task.get("day")) for key in assignments.get(task["name"], ())
+            ))
+            days.update(moment.isoformat() for moment in dates)
+        return sorted(days)
     days = set(slots) | set(actual_days)
     for day, assignments in slots.items():
         for task in tasks:
@@ -4027,7 +4047,7 @@ def _max_publication(
         service["max_chat_id"], signature, previous_signature, assignments, parts,
         image=png_data if "png" in modes else None, image_part=image_part,
         note_days=schedule_note_days(
-            display_plan, assignments, draft=not use_approved, task_headings=task_headings,
+            display_plan, assignments, draft=not use_approved, task_headings=task_headings, people=people,
         ),
     )
 

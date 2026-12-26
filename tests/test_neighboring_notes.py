@@ -65,7 +65,7 @@ class NeighboringNotesTest(unittest.IsolatedAsyncioTestCase):
         self.registry.max_client.upload_image = AsyncMock(return_value="image-token")
         png = schedule_plan.plan_png(self.registry, plan)
         await self.publish(plan, mode="png", png_data=png)
-        self.assertIn("attachments", self.session.request.call_args.kwargs["json"])
+        self.assertTrue(any("attachments" in call.kwargs["json"] for call in self.session.request.call_args_list))
         return png
 
     async def test_png_only_ignores_task_heading_after_every_assignee_moved(self):
@@ -143,6 +143,51 @@ class NeighboringNotesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_legacy_window_without_default_day_keeps_start_date(self):
         await self.check_empty_window()
+
+    def window_plan(self, *names, days=None):
+        return self.registry.import_excel_plan(
+            1001, "assembly", JAN[:7], dates=[JAN],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 2, "window": [-4, 0]}],
+            slots={JAN: {"Ведущий": list(names)}}, days={JAN: days} if days else {},
+        )
+
+    async def test_flexible_window_png_tracks_start_even_without_default_day(self):
+        plan = self.window_plan("Иван")
+        png = await self.publish_png(plan)
+        self.registry.save_schedule_notes("source", "1", [["assembly", SHIFTED, "Вход", "справа"]])
+        self.assertNotEqual(schedule_plan.plan_png(self.registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def test_mixed_window_text_and_combined_publication_keep_start_and_fixed_date(self):
+        self.service["schedule_publication_switch"] = "add"
+        registry = self.registry
+        registry.save_schedule_notes("source", "1", [
+            ["assembly", SHIFTED, "Вход", "справа"], ["assembly", "2027-01-01", "Зал", "первый"],
+        ])
+        plan = self.window_plan("Иван", "Павел", days={"Павел": -2})
+        await self.publish(plan)
+        for text in (self.bot.send_message.await_args.args[1], self.session.request.call_args.kwargs["json"]["text"]):
+            self.assertIn("справа", text)
+            self.assertIn("первый", text)
+        registry.save_schedule_notes("source", "2", [["assembly", "2027-01-01", "Зал", "первый"]])
+        self.assertEqual(self.status(JAN), STALE)
+        png = await self.publish_png(registry.get_schedule_plan("assembly", JAN[:7]))
+        self.assertTrue(any("первый" in call.kwargs["json"].get("text", "")
+                            for call in self.session.request.call_args_list))
+        self.assertEqual(self.status(JAN), CURRENT)
+        registry.save_schedule_notes("source", "3", [])
+        self.assertNotEqual(schedule_plan.plan_png(registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
+
+    async def test_fixed_window_excludes_start_when_every_assignee_has_moved(self):
+        plan = self.window_plan("Иван", days={"Иван": -2})
+        png = await self.publish_png(plan)
+        self.registry.save_schedule_notes("source", "1", [["assembly", SHIFTED, "Вход", "справа"]])
+        self.assertEqual(schedule_plan.plan_png(self.registry, plan), png)
+        self.assertEqual(self.status(JAN), CURRENT)
+        self.registry.save_schedule_notes("source", "2", [["assembly", "2027-01-01", "Вход", "слева"]])
+        self.assertNotEqual(schedule_plan.plan_png(self.registry, plan), png)
+        self.assertEqual(self.status(JAN), STALE)
 
     async def test_png_keeps_the_configured_date_of_an_empty_task(self):
         registry = self.registry
