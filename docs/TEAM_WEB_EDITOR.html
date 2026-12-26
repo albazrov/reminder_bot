@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Кухня · Команда — интерактивный прототип</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1d302d;--green:#116451;--line:#dce5e1;--sub:#566c66;--mint:#eaf6f0;--bg:#f4f7f6}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Arimo,Arial,sans-serif}
+button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{border:0;background:none;padding:0;font-weight:600}
+button:disabled{opacity:.52;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible,.task:has(:focus-visible){outline:3px solid #65a2ee;outline-offset:2px}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+[hidden]{display:none!important}.row,.between,header>div,.person,.pair{display:flex;align-items:center;gap:12px}.between,header>div{justify-content:space-between}
+header{background:#173932;color:#fff}header>div,main{max-width:1136px;margin:auto;padding:0 28px}
+header>div{height:66px}.crumb{font-size:16px;font-weight:600}.crumb svg:first-child{width:27px;height:27px;color:#b1e6ce}.crumb svg:not(:first-child){color:#9db6af;width:14px}
+.demo{background:#34564c;border-radius:20px;padding:4px 11px;font-size:12px;letter-spacing:.3px}
+.top{margin:28px 0 22px}h1,h2,p{margin:0}h1{font-size:34px;letter-spacing:-1px;line-height:1.2}
+.count{background:#deebe5;border-radius:20px;color:#336856;font-size:15px;padding:3px 10px;font-weight:bold}
+.sub,small{font-size:13px;color:var(--sub);font-weight:400}.reset{font-size:13px;color:var(--green);display:flex;align-items:center;gap:7px;min-height:44px}.reset svg{width:16px}
+.grid{display:grid;grid-template-columns: minmax(0, .92fr) minmax(0,1.08fr);align-items:start;gap:22px}
+.panel,dialog{background:white;border:1px solid var(--line);border-radius:18px;box-shadow:0 3px 9px #132f2410;overflow:hidden}
+.controls{padding:18px;display:grid;gap:10px;grid-template-columns:1fr 148px;border-bottom:1px solid var(--line)}
+input,select,.field,.secondary,.primary{min-width:0;border:1px solid #c9d7d2;border-radius:10px;min-height:45px;padding:10px 12px;width:100%;background:#fff}
+select{appearance:none;padding-right:30px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23536d66' stroke-width='1.8'%3E%3Cpath d='m5 8 5 5 5-5'/%3E%3C/svg%3E") right 10px center / 17px no-repeat}
+.search{display:block;position:relative;min-width:0}.search svg{position:absolute;left:12px;top:13px;color:var(--sub);width:18px}.search input{padding-left:38px}
+#list{max-height:602px;overflow:auto;scrollbar-width:thin;scrollbar-color:#cddad4 transparent}
+.person{padding:16px 18px;width:100%;text-align:left;border-bottom:1px solid #e8eeeb;position:relative;min-height:86px}
+.person:last-child{border:0}.person:hover,.secondary:hover,.pair:hover{background:#f5faf7}
+.person[aria-current=true]{background:var(--mint);box-shadow:inset 4px 0 var(--green)}
+.person>svg,.pair>svg:last-child{margin-left:auto;color:#7a938a;width:17px}
+.person[aria-current=true]>svg{color:var(--green)}
+.avatar{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:50%;font-size:15px;font-weight:bold;background:#cbeada;color:#195841}
+.c1{background:#e8e4fb;color:#5a4895}.c2{background:#ffead6;color:#894e22}.c3{background:#deebfc;color:#345980}.c4{background:#fae3e7;color:#8e415a}
+.copy{display:grid;gap:2px;overflow-wrap:anywhere;min-width:0}.copy b{font-size:16px}.copy small{line-height:1.35}.copy .roles{color:#36594e}
+#empty{text-align:center;padding:44px 12px}.link{color:var(--green);padding:10px}
+#editor{position:sticky;top:12px}.profile{padding:22px 24px;border-bottom:1px solid var(--line)}.profile .avatar{width:52px;height:52px;font-size:19px}
+h2:focus{outline:none}.profile>div{min-width:0}h2{font-size:22px;letter-spacing:-.4px;line-height:1.25;overflow-wrap:anywhere}.tg{display:flex;align-items:center;gap:5px;font-size:13px;color:var(--sub);margin-top:5px}.tg svg{width:16px;height:16px;color:#3286b3}
+.form{display:grid;gap:19px;padding:21px 24px}label,legend,.label{font-weight:bold;font-size:14px;display:block;margin-bottom:7px}
+fieldset{border:none;margin:0;padding:0;min-width:0}legend{padding:0}
+.tasks{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.task{display:flex;align-items:center;gap:9px;padding:11px 13px;border:1px solid var(--line);border-radius:10px;cursor:pointer;margin:0;font-weight:500;min-height:45px}
+.task:has(:checked){background:var(--mint);border-color:#85bba7;color:#125541;font-weight:bold}
+.task input{accent-color:var(--green);width:18px;height:18px;min-height:0;margin:0;padding:0;cursor:pointer}
+.settings{display:grid;grid-template-columns:1fr 1.16fr;gap:16px}.settings>*{min-width:0}.bounds{display:grid;grid-template-columns:1fr 1fr;gap:7px}.bounds:has(:disabled) #low{grid-column:span 2}#high:disabled{display:none}
+.pair{width:100%;border:1px solid #cad8d3;border-radius:10px;padding:12px;text-align:left}.pair>svg:first-child{color:var(--green);width:23px}
+.note{display:flex;align-items:flex-start;gap:9px;color:#4d675f;font-size:13px}.note svg{width:17px;height:17px}
+.actions{display:flex;gap:12px;border-top:1px solid var(--line);padding:16px 24px;background:white}
+.primary{color:#fff;background:var(--green);border-color:var(--green)}.primary:hover:not(:disabled){background:#0b4a3e}.secondary{width:42%;flex:none}
+footer{padding:18px 0 30px;text-align:center}#back{color:var(--green);display:none;align-items:center;gap:6px;min-height:44px}
+dialog{padding:24px;width:min(430px,94vw);color:inherit;max-height:90dvh;overflow:auto}dialog::backdrop{background:#122c2870}dialog h2{margin-bottom:13px}dialog select{margin-bottom:16px}
+dialog .actions{padding:18px 0 0;margin-top:18px}#unlink{color:#a03939;padding:10px 0}.error{color:#a03939;font-size:14px}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#173932;color:white;padding:13px 20px;border-radius:14px;box-shadow:0 4px 16px #132f2420;max-width:94vw;width:max-content;z-index:5}
+@media(max-width:960px){.controls{grid-template-columns:1fr}.settings{grid-template-columns:1fr}.grid{gap:14px}.form{gap:14px;padding:16px}.profile{padding:16px}}
+@media(max-width:760px){
+header>div,main{padding:0 14px}header>div{height:54px}.crumb{gap:7px;font-size:15px}.crumb svg:first-child{width:23px}.top{margin:15px 0 12px}
+h1{font-size:27px}.count{font-size:13px}.reset{font-size:12px}.grid{display:block}.controls{grid-template-columns:minmax(0,1fr) 128px;padding:12px;gap:8px}
+input,select{font-size:16px}#filter{font-size:14px}#list{max-height:none}.person{padding:14px 12px;gap:11px}.person[aria-current=true]{background:white;box-shadow:none}.panel{border-radius:14px}
+body:not(.editing) #editor,.editing #directory,.editing .top,.editing footer{display:none}.editing #back{display:flex}
+#editor{position:static;overflow:visible;margin-bottom:14px}.actions{position:sticky;bottom:0;padding:12px 14px calc(12px + env(safe-area-inset-bottom));border-radius:0 0 14px 14px}
+.task{padding:10px;gap:7px}.form{gap:16px}.profile h2{font-size:20px}.profile .avatar{width:44px;height:44px;font-size:16px}
+dialog .actions{position:static}.demo{font-size:11px}.copy b{font-size:15px}#toast{bottom:82px}
+}
+@media(max-width:365px){.controls,.tasks{grid-template-columns:1fr}.reset svg,.crumb svg:first-child{display:none}.top .row{gap:6px}.crumb{font-size:14px}}
+
+header .crumb{gap:9px}
+header select{color:white;background:#34564c;border-color:#587a6f;appearance:auto;width:auto;font-size:13px;padding:5px 8px;min-height:36px}
+header option{background:white;color:var(--ink)}.modes{display:flex;padding:4px;background:#e1eae6;border-radius:12px;gap:4px}
+.modes button{padding:9px 16px;font-size:14px;color:#49615a;border-radius:9px;min-height:38px}
+.modes button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #163c3022;color:var(--green)}
+.top{margin:20px 0;flex-wrap:wrap}.controls{grid-template-columns:1fr 1fr;padding:15px}.search{grid-column:1/-1}
+#directory{position:sticky;top:10px}#list{max-height:calc(100dvh - 298px);min-height:220px}
+#editor{position:static;overflow:visible}.profile{padding:18px 22px}.form{padding:16px 21px;gap:14px}
+#editor>.actions{position:sticky;bottom:0;z-index:1;border-radius:0 0 18px 18px}
+#editor>.actions .primary{min-width:0}.person{min-height:80px;padding:14px 16px}.person .roles{font-size:13px}
+#memberships{display:grid;gap:10px}details{border:1px solid var(--line);border-radius:12px}
+details[open]{border-color:#9fc8b9}summary{cursor:pointer;list-style:none;display:flex;align-items:center;padding:13px;gap:10px}
+summary::-webkit-details-marker{display:none}summary>svg{margin-left:auto;color:var(--green);width:17px}
+details[open] summary{background:#edf7f2;border-radius:11px 11px 0 0;color:#155947}
+details[open] summary>svg{transform:rotate(90deg)}details[open] summary small{display:none}
+.inner{display:grid;gap:13px;padding:14px}.inner .settings{grid-template-columns:1fr 1.14fr;gap:10px}
+.inner select{padding-left:9px;font-size:14px}.inner .task{padding:8px 10px;min-height:39px}
+.inner .pair{display:flex;flex-wrap:wrap;gap:5px 10px;font-size:14px;color:var(--green);padding:10px}
+.inner .pair span{overflow-wrap:anywhere;min-width:0;flex:1;text-align:left}
+.member-actions{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.member-actions button,.textAction{font-size:14px;padding:8px 0;color:var(--green);min-height:40px}
+.member-actions .remove,.remove{color:#a03939}.warning{background:#fff3d7;color:#714611;padding:12px;font-size:14px;border-radius:10px;margin-top:12px}
+.exclusion{display:flex;align-items:flex-start;gap:12px;padding:12px 0;margin:0;border-bottom:1px solid var(--line);cursor:pointer}
+.exclusion input{width:18px;height:18px;min-height:0;accent-color:var(--green);flex:none;margin:2px 0}
+#question{white-space:pre-line;overflow-wrap:anywhere}#extra:not(:empty){margin-top:12px}
+#dialog .actions{gap:8px}#dialog .actions .secondary{width:auto;flex:1}#dialog .actions .primary{flex:1.6}
+#dialog .destructive{background:#aa3838;border-color:#aa3838}
+#placeholder{padding:35px;text-align:center}.hint{font-size:13px;color:var(--sub)}
+.badge{font-size:12px;color:#276753;background:#d9efe4;border-radius:6px;padding:3px 7px;flex:none}
+.changes{font-size:13px;color:#83521c;line-height:1.4}#partner{max-width:100%}
+@media(min-width:761px) and (max-width:1030px){.inner .settings,.controls{grid-template-columns:1fr}.form{padding:14px}.inner{padding:10px}.inner .tasks{grid-template-columns:1fr}#list{max-height:calc(100dvh - 360px)}}
+@media(max-width:760px){
+.top{margin:12px 0;gap:6px}.top .modes{order:3;width:100%}.modes button{flex:1;padding:7px 4px}
+header>div{gap:6px}.crumb{font-size:14px}header select{max-width:48%;font-size:12px}
+#directory{position:static}#list{max-height:none;min-height:0}#placeholder{display:none}
+.form{padding:14px;gap:12px}.inner{padding:12px}.controls{padding:11px;gap:8px}
+.controls select{font-size:14px;padding-left:9px}.person{padding:12px}.profile{padding:14px}
+.inner .settings{grid-template-columns:1fr}.member-actions button{font-size:13px}
+#editor>.actions{padding-left:12px;padding-right:12px}.inner select{font-size:16px}
+#dialog{padding:18px}.editing #back{display:flex}summary{padding:12px}
+}
+@media(max-width:365px){.controls{grid-template-columns:1fr}.inner{padding:9px}.profile .avatar{display:none}.member-actions{display:grid}}
+#otherServices{background:#f3f6fa;border-radius:14px;padding:13px;font-size:14px;color:#21374a}
+#otherServices .between{flex-wrap:wrap;gap:4px}
+#otherServices .load{border-top:1px solid #d6dfe8;margin-top:9px;padding-top:9px}
+#otherServices .hint{display:block;margin-top:4px;color:#506376}
+</style>
+</head>
+<body>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+<symbol id="next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+<symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20v-1a6 5 0 0 1 6-5h2a6 5 0 0 1 6 5v1M16 5a3.5 3.5 0 0 1 0 6.5M18 14a5 5 0 0 1 4 5v1"/></symbol>
+</svg>
+
+<header><div>
+<div class="row crumb"><svg><use href="#people"/></svg><span id="origin">Главное меню</span><svg><use href="#next"/></svg>Команда</div>
+<select id="access" aria-label="Роль в демонстрации"><option value="super">Демо · Суперадмин</option><option value="admin">Демо · Два служения</option><option value="one">Демо · Кухня</option></select>
+</div></header>
+<main>
+<div class="between top"><div class="row"><h1>Команда</h1><span id="count" class="count"></span></div>
+<nav class="modes" aria-label="Вариант входа"><button id="all">Вся команда</button><button id="kitchen">Из графика Кухни</button></nav>
+<button class="reset" id="reset"><svg viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7"/></svg>Сбросить демо</button></div>
+<button id="back"><svg style="transform:rotate(180deg)"><use href="#next"/></svg>К команде</button>
+<div class="grid">
+<section class="panel" id="directory" aria-label="Список участников">
+<div class="controls"><div class="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg><input id="query" type="search" placeholder="Поиск по имени" aria-label="Поиск по имени"></div>
+
+<select id="scope" aria-label="Фильтр по служению"></select>
+<select id="filter" aria-label="Фильтр по задаче"><option value="">Все задачи</option></select></div>
+<div id="list"></div><div hidden id="empty">Никого не нашли<br><button class="link" id="clear">Сбросить фильтры</button></div>
+</section>
+<form class="panel" id="editor">
+<div class="profile row"><span id="avatar"></span><div><h2 id="heading" tabindex="-1"></h2><div class="tg"><svg viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M21 3 2 11q-2 1 0 2l5 2 11-8-8 9v4l3-3 5 4q1 1 2-2l3-15q0-2-2-1"/></svg><span id="telegram"></span></div></div></div>
+
+<div class="form">
+<section id="otherServices" hidden aria-label="Другие служения">
+<div class="between"><strong>Другие служения</strong><span class="hint">Только просмотр</span></div>
+<span class="hint">Январь 2027 · действующие графики</span>
+<div id="workload"></div>
+</section>
+<div id="globalName"><label for="name">Общее имя</label><input id="name" maxlength="80" autocomplete="off"></div>
+<div class="between"><strong id="membershipCount"></strong><span id="scopeHint" class="hint"></span></div>
+<div id="memberships"></div>
+<div class="member-actions"><button type="button" id="add">＋ Добавить в служение</button><button type="button" class="remove" id="remove">Исключить из служений</button></div>
+<div class="changes" id="changes" hidden></div>
+<p class="note"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></svg>Настройки действуют во всех месяцах. Утверждённые графики и история сохраняются.</p>
+<p id="error" class="error" role="alert" hidden></p>
+</div>
+<div class="actions"><button type="button" class="secondary" id="cancel">Отмена</button><button class="primary" id="save">Сохранить</button></div>
+</form>
+<div id="placeholder" class="panel sub" hidden>Выберите участника в списке.</div>
+</div>
+<footer class="sub">Данные вымышлены. Изменения сохраняются только до перезагрузки страницы.</footer>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle"><h2 id="dialogTitle"></h2><p id="question"></p><div id="extra"></div>
+<div class="actions"><button class="secondary" id="no">Отмена</button><button class="primary" id="yes"></button></div></dialog>
+<div id="toast" role="status" hidden></div>
+<script>
+
+'use strict';
+const $=id=>document.getElementById(id);
+const roles=['Старший','В смене','Скатерти','Пироги'];
+const days=['По задаче','Пн до воскресенья','Вт до воскресенья','Среда','Четверг','Пятница','Суббота','Воскресенье','Пн после воскресенья','Вт после воскресенья'];
+const services=['Кухня','Оргкоманда','Трансляция','Собрание'];
+const duties=[roles,['Встреча гостей','Зал','Навигация','Координатор'],['Слайды','Камера','Пульт','Компьютер'],['Проповедь','Ведущий','Ответственный ХКЦ']];
+const seed=[
+ ['Анна Петрова',[0,2],7,1,2],['Ирина Орлова',[1],0,-1,0],['Вера Мельникова',[1,3],0,1,2],
+ ['Михаил Андреев',[0,1],7,1,3],['Елена Белова',[2],0,1,1],['Мария Волкова',[1,2],0,0,2],
+ ['Алексей Лебедев',[3],6,1,2],['София Морозова',[1],0,0,0],['Олег Иванов',[0],7,1,2],
+ ['Алина Соколова',[1,3],0,1,3],['Дарья Крылова',[1,2],0,0,2],['Никита Павлов',[3],0,0,0],
+ ['Иван Егоров',[]],['Виктор Смирнов',[]],['Светлана Лукина',[]],['Татьяна Котова',[]]
+];
+const mobile=matchMedia('(max-width:760px)');
+let saved,work,current,admin=false,fromGraph=false,scrollBefore=0,timer;
+const el=(tag,text='',cls='')=>{const n=document.createElement(tag);n.className=cls;n.textContent=text;return n};
+const button=(title,fn,cls)=>{const b=el('button',title,cls);b.type='button';b.onclick=fn;return b};
+const icon=id=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),u=document.createElementNS(svg.namespaceURI,'use');u.setAttribute('href','#'+id);svg.append(u);return svg};
+const clone=obj=>JSON.parse(JSON.stringify(obj));
+const norm=s=>s.trim().toLowerCase().replaceAll('ё','е');
+const allowed=()=>admin==="one"?[0]:admin?[0,1]:[0,1,2,3];
+const member=(tasks=[],day=0,low=-1,high=0)=>({tasks,day,low,high,alias:'',pair:null});
+const active=p=>allowed().filter(s=>p.members[s]);
+const person=()=>work[current];
+const dirty=()=>current!==null&&JSON.stringify(saved)!==JSON.stringify(work);
+const labels=(s,m)=>m.tasks.map(i=>duties[s][i]).join(', ')||'Нет задач';
+const limits=m=>m.low===-1?'лимит служения':!m.low&&!m.high?'без ограничений':!m.high?'от '+m.low+' в месяц':!m.low?'до '+m.high+' в месяц':(m.low===m.high?m.low:m.low+'–'+m.high)+' в месяц';
+const caption=(s,m)=>labels(s,m)+' · '+(m.day?days[m.day]:'день задачи')+' · '+limits(m);
+function avatar(p){return el('span',p.name.split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase(),'avatar c'+p.id%5)}
+function selectOptions(node,items,value){
+ node.replaceChildren(...items.map(([v,title])=>new Option(title,v)));node.value=String(value);
+ if(node.selectedIndex<0)node.selectedIndex=0;
+}
+function initialize(){
+ saved=seed.map(([name,tasks,day,low,high],id)=>({name,id,tg:![2,6,9].includes(id),members:id<12?{0:member(tasks,day,low,high)}:{[id-11]:member([0])},plans:{}}));
+ saved[0].members[1]=member([0],7,1,1);saved[0].members[2]=member([0],0,0,2);
+ saved[0].plans={0:['03.01','17.01'],1:['10.01','24.01'],2:['24.01']};saved[1].plans={0:['10.01']};
+ saved[5].plans={2:['03.01','17.01','31.01']};
+ saved[1].members[3]=member([1]);saved[3].members[1]=member([1,3]);saved[5].members[2]=member([3]);
+ saved[7].members[1]=member([2]);saved[8].members[3]=member([0]);saved[15].members={3:member([2])};
+ saved[0].members[0].pair=[12,1];saved[12].members[1].pair=[0,0];
+ saved[4].members[0].pair=[5,0];saved[5].members[0].pair=[4,0];
+ start(false,false)
+}
+function start(graph,restricted){
+ fromGraph=graph;admin=restricted;$('access').value=admin==='one'?'one':admin?'admin':'super';
+ $('origin').textContent=graph?'График':'Главное меню';
+ $('all').setAttribute('aria-pressed',String(!graph));$('kitchen').setAttribute('aria-pressed',String(graph));
+ $('query').value='';selectOptions($('scope'),[['',admin?'Мои служения':'Все служения'],...allowed().map(s=>[s,services[s]])],graph?'0':'');
+ filters();document.body.classList.remove('editing');openCard(matches()[0]?.id??null,false);$('list').scrollTop=0
+}
+function filters(){
+ const scope=$('scope').value;
+ const choices=allowed().filter(s=>scope===''||s===+scope).flatMap(s=>duties[s].map((t,i)=>[s+'-'+i,t]));
+ selectOptions($('filter'),[['','Все задачи'],...choices],'')
+}
+function matches(){
+ const q=norm($('query').value),scope=$('scope').value,f=$('filter').value;
+ return saved.filter(p=>active(p).some(s=>{
+  const m=p.members[s];return (scope===''||s===+scope)&&(!f||m.tasks.some(t=>s+'-'+t===f))&&
+   (norm(p.name).includes(q)||norm(m.alias).includes(q))
+ }))
+}
+function render(){
+ const rows=matches(),total=saved.filter(p=>active(p).length).length;
+ $('count').textContent=rows.length===total?total:rows.length+' из '+total;
+ $('empty').hidden=!!rows.length;
+ const list=$('list'),top=list.scrollTop;list.replaceChildren();
+ for(const p of rows){
+  const btn=button('',()=>{if(current!==p.id||mobile.matches)guard(()=>openCard(p.id))},'person');
+  btn.dataset.key=p.id;btn.setAttribute('aria-current',String(p.id===current&&!mobile.matches));
+  const copy=el('span','','copy'),s=$('scope').value;
+  copy.append(el('b',p.name));
+  if(s===''){
+   copy.append(el('small',active(p).map(k=>services[k]).join(' · '),'roles'));
+  }else{
+   const m=p.members[s];copy.append(el('small',labels(s,m),'roles'),el('small',(m.day?days[m.day]:'День задачи')+' · '+limits(m)))
+  }
+  btn.append(avatar(p),copy,icon('next'));list.append(btn)
+ }
+ list.scrollTop=top
+}
+function changed(){
+ $('save').disabled=!dirty();$('error').hidden=true;
+ const missing=active(saved[current]).filter(s=>!person().members[s]);
+ $('changes').hidden=!missing.length;
+ $('changes').textContent='К исключению после сохранения — '+missing.map(s=>services[s]).join(', ')
+}
+function ask(title,body,ok,action,destructive=false){
+ $('dialogTitle').textContent=title;$('question').textContent=body;$('extra').replaceChildren();
+ $('yes').textContent=ok;$('yes').disabled=false;$('yes').classList.toggle('destructive',destructive);
+ $('yes').onclick=()=>{$('dialog').close();action()};$('dialog').showModal()
+}
+function guard(next){if(!dirty())return next();ask('Выйти без сохранения?','Правки во всех служениях будут потеряны.','Выйти',next,true)}
+function toast(msg){clearTimeout(timer);$('toast').textContent=msg;$('toast').hidden=false;timer=setTimeout(()=>$('toast').hidden=true,3200)}
+function showWorkload(p){
+ const list=$('workload');list.replaceChildren();
+ const others=services.map((_,s)=>s).filter(s=>p.members[s]&&!allowed().includes(s));
+ $('otherServices').hidden=!others.length;
+ for(const s of others){
+  const dates=[...new Set(p.plans[s]||[])].sort();
+  const row=el('div','','load'),head=el('div','','between');
+  const count=dates.length;
+  const unit=count%10===1&&count!==11?'день':count%10>=2&&count%10<=4&&!(count>=12&&count<=14)?'дня':'дней';
+  head.append(el('b',services[s]),el('span',count+' '+unit));
+  row.append(head,el('span',dates.length?dates.join(' · '):'Нет утверждённых назначений','hint'));
+  list.append(row)
+ }
+}
+function openCard(id,enter=true){
+ if(admin&&id!==null&&!active(saved[id]).length)id=null;
+ current=id;work=clone(saved);$('editor').hidden=id===null;$('placeholder').hidden=id!==null;render();
+ if(id===null)return;
+ const p=person();showWorkload(p);$('heading').textContent=p.name;$('avatar').replaceChildren(avatar(p));
+ $('telegram').textContent=(p.tg?'Telegram привязан':'Telegram не привязан')+' · изменить в боте';
+ $('globalName').hidden=admin;$('name').value=p.name;$('scopeHint').textContent=admin==='one'?'Только Кухня':admin?'Только ваши служения':'';
+ const scope=$('scope').value;sections(new Set([scope!==''&&p.members[scope]?+scope:active(p)[0]]));
+ if(enter){if(mobile.matches){scrollBefore=window.scrollY;document.body.classList.add('editing');window.scrollTo(0,0)}$('heading').focus({preventScroll:true})}
+}
+function leave(){
+ const compact=document.body.classList.contains('editing');document.body.classList.remove('editing');
+ const rows=matches();openCard(rows.some(p=>p.id===current)?current:rows[0]?.id??null,false);
+ if(compact){window.scrollTo(0,scrollBefore);$('list').querySelector('[data-key="'+current+'"]')?.focus({preventScroll:true})}
+}
+function field(name,control){
+ const box=el('div'),label=el('label',name);label.htmlFor=control.id;box.append(label,control);return box
+}
+const expanded=()=>new Set(Array.from($('memberships').querySelectorAll('details[open]'),d=>+d.dataset.service));
+function sections(open=expanded()){
+ const p=person(),ids=active(p);$('memberships').replaceChildren();
+ $('membershipCount').textContent=(admin?'Мои служения · ':'Служения · ')+ids.length;
+ $('remove').hidden=!ids.length;$('add').hidden=ids.length===allowed().length;
+ for(const s of ids){
+  const m=p.members[s],block=el('details'),head=el('summary'),copy=el('span','','copy'),summary=el('small');
+  block.dataset.service=s;block.open=open.has(s);
+  function refresh(){summary.textContent=caption(s,m);changed()}
+  copy.append(el('b',services[s]),summary);head.append(copy);if(!saved[current].members[s])head.append(el('span','Новое','badge'));head.append(icon('next'));
+  const inner=el('div','','inner');block.append(head,inner);
+  if(admin||m.alias){
+   const alias=el('input');alias.id='alias'+s;alias.value=m.alias;alias.placeholder=p.name;alias.maxLength=80;
+   alias.oninput=()=>{m.alias=alias.value.trim();changed()};inner.append(field('Имя в служении',alias))
+  }
+  const tasks=el('fieldset'),grid=el('div','','tasks');tasks.append(el('legend','Задачи'),grid);
+  duties[s].forEach((role,i)=>{
+   const label=el('label','','task'),box=el('input');box.type='checkbox';box.checked=m.tasks.includes(i);
+   box.onchange=()=>{m.tasks=Array.from(grid.querySelectorAll('input')).flatMap((x,k)=>x.checked?[k]:[]);refresh()};
+   label.append(box,role);grid.append(label)
+  });
+  const settings=el('div','','settings'),day=el('select');day.id='day'+s;selectOptions(day,days.map((d,i)=>[i,d]),m.day);
+  day.onchange=()=>{m.day=+day.value;refresh()};
+  const limitsBox=el('fieldset'),bounds=el('div','','bounds'),low=el('select'),high=el('select');
+  bounds.append(low,high);limitsBox.append(el('legend','В месяц'),bounds);
+  low.id='low'+s;high.id='high'+s;low.setAttribute('aria-label','Минимум в месяц');high.setAttribute('aria-label','Максимум в месяц');
+  low.add(new Option('Как у служения',-1));
+  for(let i=0;i<=5;i++){low.add(new Option('От '+i,i));high.add(new Option(i?'До '+i:'Без лимита',i))}
+  low.value=m.low;high.value=m.high;high.disabled=m.low<0;
+  low.onchange=high.onchange=()=>{m.low=+low.value;high.disabled=m.low<0;if(high.disabled)high.value=0;m.high=+high.value;refresh()};
+  settings.append(field('Свой день',day),limitsBox);
+  const pair=button('',()=>pickPartner(s),'pair');
+  const locked=m.pair&&!allowed().includes(m.pair[1]);
+  pair.append(icon('people'),el('span','Вместе · '+(locked?'Связь вне ваших служений':m.pair?work[m.pair[0]].name+' · '+services[m.pair[1]]:p.tg?'Выбрать участника':'Нужна привязка Telegram')),icon('next'));
+  pair.disabled=!!locked||!p.tg;
+  inner.append(tasks,settings,pair);$('memberships').append(block);refresh()
+ }
+ changed()
+}
+function unlink(s){
+ const m=person().members[s];if(!m.pair)return;
+ const [id,service]=m.pair;work[id].members[service].pair=null;m.pair=null
+}
+function pickPartner(s){
+ if(!allowed().includes(s)||!person().members[s]||
+    (person().members[s].pair&&!allowed().includes(person().members[s].pair[1])))return;
+ const m=person().members[s],service=el('select'),partner=el('select');
+ service.id='service';partner.id='partner';
+ selectOptions(service,allowed().map(k=>[k,services[k]]),m.pair?.[1]??s);
+ function update(){
+  const k=+service.value;
+  const rows=work.filter(p=>p.id!==current&&p.tg&&p.members[k]&&(!p.members[k].pair||(p.id===m.pair?.[0]&&k===m.pair[1])));
+  selectOptions(partner,rows.map(p=>[p.id,p.name]),m.pair?.[0]);
+  $('yes').disabled=!rows.length;if(!rows.length)partner.add(new Option('Нет свободных участников',''))
+ }
+ ask('С кем служить вместе?',services[s]+' · '+person().name,'Выбрать',()=>{
+  const id=+partner.value,k=+service.value;unlink(s);m.pair=[id,k];work[id].members[k].pair=[current,s];sections()
+ });
+ $('extra').append(field('Служение',service),field('Участник',partner),el('p','В списке участники со свободной связью. Изменения применятся к обоим после сохранения.','hint'));
+ if(m.pair)$('extra').append(button('Убрать связь',()=>{unlink(s);$('dialog').close();sections()},'remove'));
+ service.onchange=update;update()
+}
+$('add').onclick=()=>{
+ const select=el('select');select.id='newService';
+ selectOptions(select,allowed().filter(s=>!person().members[s]).map(s=>[s,services[s]]));
+ ask('Добавить в служение',person().name,'Добавить',()=>{
+  const s=+select.value,old=saved[current].members[s];person().members[s]=old?clone(old):member();
+  if(old?.pair){
+   const [id,k]=old.pair,other=work[id].members[k];
+   if(other.pair)person().members[s].pair=null;else other.pair=[current,s]
+  }
+  sections(expanded().add(s));$('memberships').querySelector('[data-service="'+s+'"]').scrollIntoView({block:'nearest'})
+ });
+ $('extra').append(field('Служение',select))
+};
+function warning(ids){
+ const p=person(),lines=ids.filter(s=>p.plans[s]).map(s=>services[s]+' · '+p.plans[s].join(', '));
+ return (lines.length?'Есть назначения в утверждённом графике на январь 2027.\n'+lines.join('\n')+'\n':'')+'История и текущие назначения сохранятся. При необходимости оформите замены отдельно.'
+}
+$('remove').onclick=()=>{
+ const ids=active(person()),selected=new Set(),note=el('p','','warning');note.style.whiteSpace='pre-line';
+ ask('Исключить из служений',person().name,'Применить к карточке',()=>{
+  for(const s of selected){unlink(s);delete person().members[s]}sections()
+ });
+ $('yes').disabled=true;
+ for(const s of ids){
+  const box=el('input'),label=el('label','','exclusion'),copy=el('span','','copy');
+  box.type='checkbox';const m=person().members[s];box.disabled=!!m.pair&&!allowed().includes(m.pair[1]);
+  copy.append(el('b',services[s]),el('small',box.disabled?'Нужен суперадминистратор для снятия связи':labels(s,m)+(m.pair?' · связь «Вместе» будет снята':'')));
+  box.onchange=()=>{if(box.checked)selected.add(s);else selected.delete(s);$('yes').disabled=!selected.size;note.textContent=warning([...selected])};
+  label.append(box,copy);$('extra').append(label)
+ }
+ note.textContent='Выберите одно или несколько служений. Подтверждение — при сохранении.';$('extra').append(note)
+};
+$('name').oninput=()=>{if(!admin){person().name=$('name').value.trim().replace(/\s+/g,' ');changed()}};
+// Модель проверки для демо. Рабочий API должен сам определить права и проверить обе стороны связи.
+function canSave(){
+ if(!admin)return true;
+ const rights=allowed(),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+ if(!active(saved[current]).length||saved.length!==work.length)return false;
+ return saved.every((old,i)=>{
+  const {members:before,...identity}=old,{members:after,...updated}=work[i];
+  if(!same(identity,updated))return false;
+  return [...new Set([...Object.keys(before),...Object.keys(after)])].every(key=>{
+   const a=before[key],b=after[key];
+   if(same(a,b))return true;
+   if(!rights.some(s=>String(s)===key))return false;
+   if(i!==current&&(!a||!b||!same({...a,pair:b.pair},b)))return false;
+   if(same(a?.pair,b?.pair))return true;
+   return [a?.pair,b?.pair].every(pair=>!pair||
+    (rights.includes(pair[1])&&(i===current||pair[0]===current)));
+  })
+ })
+}
+$('editor').onsubmit=e=>{
+ e.preventDefault();if(!dirty())return;
+ const p=person(),ids=active(p),old=saved[current],removed=active(old).filter(s=>!p.members[s]);
+ function error(text){$('error').hidden=false;$('error').textContent=text;$('error').scrollIntoView({block:'center'})}
+ if(!canSave())return error('Нет прав на одно из изменений. Карточка не сохранена.');
+ if(!p.name)return error('Введите имя участника.');
+ for(const s of ids){
+  const m=p.members[s];
+  if(m.high&&m.low>m.high)return error(services[s]+' · минимум не может быть больше максимума.');
+ }
+ const links=allowed().filter(s=>JSON.stringify(p.members[s]?.pair??null)!==JSON.stringify(old.members[s]?.pair??null));
+ const info=links.map(s=>{const pair=p.members[s]?.pair;return services[s]+' · '+(pair?'вместе с участником «'+work[pair[0]].name+'» ('+services[pair[1]]+')':'снять связь «Вместе»')});
+ function apply(){
+  if(!canSave())return error('Нет прав на одно из изменений. Карточка не сохранена.');
+  saved=work;leave();toast('Изменения сохранены в демо')
+ }
+ if(removed.length){
+  ask('Подтвердите исключение',p.name+'\n'+removed.map(s=>services[s]).join(', ')+'\n\n'+warning(removed)+'\n\n'+[...info,'Сохранятся и остальные правки карточки.'].join('\n'),'Сохранить и исключить',apply,true)
+ }else if(links.length)ask('Изменить связь «Вместе»?',info.join('\n'),'Сохранить',apply);
+ else apply()
+};
+$('no').onclick=()=>$('dialog').close();
+$('back').onclick=$('cancel').onclick=()=>guard(leave);
+$('reset').onclick=()=>ask('Сбросить демо?','Вернутся исходные имена и настройки всех участников.','Сбросить',()=>{initialize();toast('Исходные настройки восстановлены')});
+function search(){
+ render();if(!dirty()&&!matches().some(p=>p.id===current))openCard(matches()[0]?.id??null,false)
+}
+$('query').oninput=$('filter').onchange=search;$('scope').onchange=()=>{filters();search()};
+$('clear').onclick=()=>{$('query').value=$('scope').value='';filters();search();$('query').focus()};
+$('access').onchange=()=>{const role=$('access').value==='one'?'one':$('access').value==='admin';$('access').value=admin==='one'?'one':admin?'admin':'super';guard(()=>start(fromGraph,role))};
+$('all').onclick=()=>guard(()=>start(false,admin));$('kitchen').onclick=()=>guard(()=>start(true,admin));
+mobile.onchange=()=>{document.body.classList.toggle('editing',mobile.matches&&dirty());render()};
+window.addEventListener('beforeunload',event=>{if(dirty()){event.preventDefault();event.returnValue=''}});
+initialize();
+</script>
+</body></html>

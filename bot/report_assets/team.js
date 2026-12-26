@@ -1,0 +1,259 @@
+"use strict";
+
+const tg = window.Telegram?.WebApp;
+const query = new URLSearchParams(location.search);
+const service = query.get("service"), month = query.get("month");
+const $ = id => document.getElementById(id);
+let members = [], selected, busy = false, changes = [], services = {};
+let scope = query.get("scope") === "all" ? "" : service;
+const monthLabel = new Date(month + "-01T12:00:00Z").toLocaleDateString("ru-RU", {month:"long",year:"numeric"});
+const make = (tag, text = "", cls = "") => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = cls;
+  return node;
+};
+
+async function api(action, params = {}) {
+  const response = await fetch("team-api", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({init_data: tg.initData, service: action === "directory" ? service : selected.id, month, payload: {action, ...params}})
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Обновите карточку.");
+  return result;
+}
+
+async function run(fn) {
+  if (busy) return;
+  busy = true;
+  $("card").inert = $("directory").inert = $("refresh").disabled = true;
+  $("status").textContent = "Подождите…";
+  try {
+    await fn();
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").textContent = e instanceof TypeError ? "Нет связи. Обновите данные перед повтором." : e.message;
+  } finally {
+    busy = false;
+    $("card").inert = $("directory").inert = $("refresh").disabled = false;
+    window.scrollTo(0, 0);
+  }
+}
+
+function showList() {
+  const list = $("list");
+  list.replaceChildren();
+  const term = $("search").value.toLowerCase().trim();
+  for (const member of members) {
+    const entries = member.entries.filter(row => !scope || scope === row.id);
+    if (!entries.length || ![member.local_name, ...entries.flatMap(r => [r.local_name, r.short_name])]
+        .some(value => value && value.toLowerCase().includes(term))) continue;
+    const label = scope ? entries[0].short_name || entries[0].local_name : member.local_name;
+    const button = make("button");
+    const text = make("span", label);
+    text.append(make("small", entries.map(r => services[r.id]).join(" · ")));
+    button.append(text);
+    button.onclick = () => run(() => openCard(entries[0]));
+    list.append(button);
+  }
+  if (!list.childElementCount) list.append(make("p", "Участники не найдены"));
+}
+
+async function reload() {
+  const result = await api("directory");
+  services = result.services;
+  $("scope").replaceChildren(new Option("Все мои служения", ""));
+  for (const [id, name] of Object.entries(services)) $("scope").add(new Option(name, id));
+  $("scope").value = scope;
+  members = result.members;
+  changes = [];
+  $("card").hidden = true;
+  $("directory").hidden = false;
+  showList();
+}
+
+function control(parent, title, input) {
+  const label = make("label", title);
+  label.append(input);
+  parent.append(label);
+  return input;
+}
+
+function check(parent, title, checked, cls = "") {
+  const label = make("label", title, "check " + cls);
+  const input = make("input");
+  input.type = "checkbox";
+  input.checked = checked;
+  label.prepend(input);
+  parent.append(label);
+  return input;
+}
+
+function dropdown(parent, title, value, options) {
+  const select = make("select");
+  for (const [v, caption] of options) select.add(new Option(caption, v));
+  select.value = String(value ?? "");
+  return control(parent, title, select);
+}
+
+function dates(row) {
+  if (row.dates === null) return "Даты требуют уточнения";
+  if (!row.days) return "Нет утверждённых назначений";
+  return row.dates.map(day => day.slice(5).split("-").reverse().join(".")).join(" · ") +
+    " (дней за месяц — " + row.days + ")";
+}
+
+function section(row) {
+  const adding = row.membership_id === null;
+  const block = make("details");
+  block.open = adding || row.membership_id === selected.membership_id;
+  block.append(make("summary", row.name));
+  $("sections").append(block);
+  if (!row.revision) {
+    block.append(make("p", "Сначала уточните запись участника в составе."));
+    return () => null;
+  }
+  const fields = make("fieldset");
+  block.append(fields);
+  const alias = control(fields, "Имя в служении", make("input"));
+  alias.value = row.short_name;
+  alias.maxLength = 32;
+  alias.placeholder = row.local_name;
+  const assigned = new Set(row.tasks.map(task => task.issue_id));
+  const tasks = row.choices.map(task => [task.issue_id, check(fields, task.name, assigned.has(task.issue_id))]);
+  const offsets = [["", "По задаче"], [0, "Воскресенье"]];
+  for (let i = -6; i <= 6; i++) {
+    if (i) offsets.push([i, "Вс " + (i > 0 ? "+" : "−") + Math.abs(i)]);
+  }
+  const day = dropdown(fields, "Свой день", row.day_offset, offsets);
+  const limits = make("div", "", "row");
+  fields.append(limits);
+  const range = Array.from({length: 6}, (_, i) => [i, String(i)]);
+  const low = dropdown(limits, "Минимум", row.month_min, [["", "По служению"], ...range]);
+  const high = dropdown(limits, "Максимум", row.month_max, [["", "Без лимита"], ...range]);
+  let peer;
+  if (row.can_pair) {
+    peer = dropdown(fields, "Вместе", row.peer_id, [["", "Без связи"],
+      ...row.peers.map(p => [p.membership_id, p.local_name + " · " + p.service_name])]);
+  } else if (row.paired) fields.append(make("p", "Вместе · Связь вне ваших служений"));
+  const exclude = check(block, adding ? "Отменить добавление" : "Исключить из служения", false, "exclude");
+  exclude.disabled = !adding && !row.can_exclude;
+  if (!adding && !row.can_exclude) block.append(make("p", row.draft_sundays === null
+    ? "В черновике есть назначение тёзки. Уточните его перед исключением."
+    : "Для снятия связи «Вместе» нужны права в обоих служениях."));
+  return () => {
+    fields.disabled = exclude.checked;
+    high.disabled = low.value === "";
+    const patch = {};
+    if (adding && exclude.checked) return null;
+    if (exclude.checked) patch.exclude = true;
+    else {
+      if (peer && peer.value !== String(row.peer_id ?? "")) patch.peer_id = peer.value ? +peer.value : null;
+      if (alias.value.trim() !== row.short_name) patch.short_name = alias.value.trim();
+      if (day.value !== String(row.day_offset ?? "")) patch.day_offset = day.value === "" ? null : +day.value;
+      const min = low.value === "" ? null : +low.value;
+      const max = min === null || high.value === "" ? null : +high.value;
+      if (min !== row.month_min || max !== row.month_max) patch.limit = min === null ? null : [min, max];
+      if (tasks.some(([key, box]) => box.checked !== assigned.has(key))) {
+        patch.issue_ids = tasks.filter(([, box]) => box.checked).map(([key]) => key);
+      }
+    }
+    if (adding) return {add_service_id: row.service_id, revision: row.revision, fields: patch};
+    return Object.keys(patch).length ? {membership_id: row.membership_id, revision: row.revision, fields: patch} : null;
+  };
+}
+
+async function openCard(member) {
+  selected = member;
+  const card = await api("load", {membership_id: member.membership_id});
+  $("name").textContent = member.local_name;
+  $("global").replaceChildren();
+  $("additions").replaceChildren();
+  $("other").replaceChildren();
+  if (card.other_services.length) {
+    $("other").append(make("h2", "Другие служения"), make("small", monthLabel + " · Только просмотр"));
+    for (const row of card.other_services) $("other").append(make("p", row.name + "\n" + dates(row)));
+  }
+  $("sections").replaceChildren();
+  const collect = card.memberships.map(section);
+  if (card.global_revision) {
+    const name = control($("global"), "Общее имя", make("input"));
+    name.value = card.global_name;
+    name.maxLength = 80;
+    collect.push(() => name.value.trim() === card.global_name ? null :
+      {global_name: name.value.trim(), revision: card.global_revision});
+  }
+  for (const row of card.additions) {
+    const add = make("button", "＋ Добавить · " + row.name);
+    add.type = "button";
+    add.onclick = () => {
+      add.remove();
+      collect.push(section(row));
+      update();
+    };
+    $("additions").append(add);
+  }
+  function update() {
+    changes = collect.map(read => read()).filter(Boolean);
+    $("save").disabled = !changes.length;
+  }
+  $("card").oninput = update;
+  $("card").onchange = update;
+  $("card").onsubmit = event => {
+    event.preventDefault();
+    update();
+    if (!changes.length || busy) return;
+    const actions = [];
+    for (const change of changes) {
+      if ("global_name" in change) {
+        actions.push("Общее имя — " + change.global_name);
+        continue;
+      }
+      const row = change.add_service_id ? card.additions.find(r => r.service_id === change.add_service_id)
+        : card.memberships.find(r => r.membership_id === change.membership_id);
+      if (change.add_service_id) actions.push("Добавить · " + row.name);
+      if (change.fields.exclude) {
+        const sundays = row.draft_sundays.map(day => day.split("-").reverse().join("."));
+        actions.push("Исключить · " + row.name + "\n" + monthLabel + " · " +
+          dates({...row, days: row.dates?.length}) +
+          (sundays.length ? "\nИз черновиков удалятся назначения за недели с воскресеньями " +
+            sundays.join(", ") + "." : "") +
+          (row.paired ? "\nСвязь «Вместе» будет снята." : ""));
+      }
+      if ("peer_id" in change.fields) {
+        const partner = row.peers.find(p => p.membership_id === change.fields.peer_id);
+        actions.push(row.name + " · " + (partner ? "Вместе с " + partner.local_name + " · " + partner.service_name :
+          "Снять связь «Вместе»"));
+      }
+    }
+    if (!actions.length) return save();
+    $("summary").textContent = member.local_name + "\n" + actions.join("\n") +
+      "\nУтверждённые графики сохранятся. Остальные правки тоже будут применены.";
+    $("confirm").showModal();
+  };
+  update();
+  $("directory").hidden = true;
+  $("card").hidden = false;
+}
+
+function save() {
+  return run(async () => {
+    await api("save", {membership_id: selected.membership_id, changes});
+    changes = [];
+    $("card").hidden = true;
+    await reload();
+  });
+}
+
+$("stay").onclick = () => $("confirm").close();
+$("accept").onclick = () => { $("confirm").close(); save(); };
+$("scope").onchange = () => { scope = $("scope").value; showList(); };
+$("search").oninput = showList;
+$("back").onclick = $("cancel").onclick = $("refresh").onclick = () => {
+  if (!changes.length || window.confirm("Выйти без сохранения правок?")) run(reload);
+};
+if (tg?.initData) {
+  tg.ready();
+  run(reload);
+} else $("status").textContent = "Откройте страницу из Telegram.";
