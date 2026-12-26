@@ -11120,7 +11120,7 @@ class ServiceRegistry:
 
     def _mark_changed_note_publications(self, connection, old, new, *, only_month=None):
         """A shifted assignment may display a note from a neighboring sheet."""
-        from .schedule_plan import plan_events, schedule_note_days, visible_schedule
+        from .schedule_plan import plan_events, schedule_note_days
 
         changed = {day for day in old.keys() | new.keys() if old.get(day) != new.get(day)}
         # A task may move up to six days either side of its approved Sunday.
@@ -11141,24 +11141,26 @@ class ServiceRegistry:
                 (f"schedule:{month}:%",),
             ).fetchall()
             telegram = schedule_publications(plan)
-            if not telegram and not max_posts:
-                continue
-            if people is None:
-                people = self.readiness_people("assembly", connection=connection)
-            plan = visible_schedule(self, plan, connection=connection, notes_by_day={})
-            actual = {event.event_date.isoformat() for event in plan_events(plan, people)}
-            if telegram and not changed.isdisjoint(schedule_note_days(
-                plan, actual, task_headings="text" in telegram,
-            )):
+            telegram_days = dict((plan.get("baseline") or {}).get("telegram_note_days", {}))
+            missing = telegram.keys() - telegram_days.keys()
+            legacy_max_days = None
+            if missing or any(row["schedule_note_days_json"] is None for row in max_posts):
+                # Legacy posts may still show tasks disabled after publication.
+                if people is None:
+                    people = self.readiness_people("assembly", connection=connection)
+                actual = {event.event_date.isoformat() for event in plan_events(plan, people)}
+                for fmt in missing:
+                    telegram_days[fmt] = schedule_note_days(plan, actual, task_headings=fmt == "text")
+                legacy_max_days = schedule_note_days(plan, actual, task_headings=True)
+            if any(not changed.isdisjoint(telegram_days[fmt]) for fmt in telegram):
                 connection.execute(
                     "UPDATE schedule_plans SET publication_stale=1, updated_at=? "
                     "WHERE service_id='assembly' AND month=?",
                     (_utc_now(), month),
                 )
             for row in max_posts:
-                # Legacy messages did not record their date layout.
                 days = (json.loads(row["schedule_note_days_json"]) if row["schedule_note_days_json"] is not None
-                        else schedule_note_days(plan, actual, task_headings=True))
+                        else legacy_max_days)
                 if not changed.isdisjoint(days):
                     connection.execute("UPDATE max_messages SET schedule_notes_stale=1 WHERE id=?", (row["id"],))
 

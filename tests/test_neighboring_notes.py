@@ -91,6 +91,63 @@ class NeighboringNotesTest(unittest.IsolatedAsyncioTestCase):
         self.registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "А"]])
         self.assertEqual(self.status(JAN), STALE)
 
+    async def test_disabling_task_does_not_remove_dates_from_published_text(self):
+        registry = self.registry
+        registry.save_schedule_notes("source", "1", [["assembly", "2027-01-04", "Вход", "справа"]])
+        await self.publish(self.approve(JAN, 1))
+        self.assertIn("справа", self.bot.send_message.await_args.args[1])
+        registry.set_service_task_enabled(1001, "assembly", "Ведущий", False)
+        self.assertEqual(self.status(JAN), CURRENT)
+        registry.save_schedule_notes("source", "2", [["assembly", "2027-01-04", "Вход", "слева"]])
+        self.assertEqual(self.status(JAN), STALE)
+        await self.publish(registry.get_schedule_plan("assembly", JAN[:7]))
+        registry.set_service_task_enabled(1001, "assembly", "Ведущий", True)
+        registry.save_schedule_notes("source", "3", [])
+        self.assertEqual(self.status(JAN), CURRENT)
+
+    async def test_retained_png_preserves_its_dates_when_new_text_hides_task(self):
+        self.service["schedule_publication_switch"] = "add"
+        registry = self.registry
+        await self.publish_png(self.approve(JAN, -4))
+        registry.set_service_task_enabled(1001, "assembly", "Ведущий", False)
+        await self.publish(registry.get_schedule_plan("assembly", JAN[:7]))
+        registry.save_schedule_notes("source", "1", [["assembly", SHIFTED, "Вход", "справа"]])
+        self.assertEqual(self.status(JAN), {"telegram": STALE["telegram"], "max": CURRENT["max"]})
+        self.service["schedule_publication_switch"] = "replace"
+        await self.publish(registry.get_schedule_plan("assembly", JAN[:7]))
+        registry.save_schedule_notes("source", "2", [])
+        self.assertEqual(self.status(JAN), CURRENT)
+
+    async def test_in_flight_disable_keeps_first_draft_publication_dates(self):
+        registry = self.registry
+        self.service = {**self.service, "max_chat_id": None}
+        plan = registry.save_schedule_draft(
+            "assembly", JAN[:7], run_id=None, dates=[JAN], last_served={},
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1}],
+            slots={JAN: {"Ведущий": ["Иван"]}}, days={JAN: {"Иван": -4}},
+        )
+
+        async def disable_task(*args, **kwargs):
+            registry.set_service_task_enabled(1001, "assembly", "Ведущий", False)
+            return self.bot.send_message.return_value
+
+        self.bot.send_message.side_effect = disable_task
+        await schedule_plan.publish(self.bot, registry, self.service, plan, 1001, LOG, 4096)
+        self.assertEqual(self.status(JAN)["telegram"], CURRENT["telegram"])
+        registry.save_schedule_notes("source", "1", [["assembly", SHIFTED, "Вход", "справа"]])
+        self.assertEqual(self.status(JAN)["telegram"], STALE["telegram"])
+
+    async def test_legacy_posts_use_approved_tasks_even_after_task_was_disabled(self):
+        registry = self.registry
+        await self.publish(self.approve(JAN, -4))
+        with registry._connection() as db:
+            db.execute("UPDATE schedule_plans SET baseline_json=NULL")
+            db.execute("UPDATE max_messages SET schedule_note_days_json=NULL")
+        registry.set_service_task_enabled(1001, "assembly", "Ведущий", False)
+        self.assertEqual(self.status(JAN), CURRENT)
+        self.approve(DEC, notes={SHIFTED: [("Зал", "2")]})
+        self.assertEqual(self.status(JAN), STALE)
+
     async def test_max_replacement_and_republication_only_show_actual_and_source_days(self):
         registry = self.registry
 

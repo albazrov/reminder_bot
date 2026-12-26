@@ -1,7 +1,7 @@
 import html
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -160,6 +160,138 @@ class ScheduleTextNotesTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Посторон", plain)
             self.assertEqual(plain.count("* Обед"), 1)
         self.assertNotIn(DAY, assignments)
+
+    async def replacement_overview(self, *plans):
+        from bot.app import _apply_event_replacements
+        from tests.test_service_screens import ServiceScreensTest
+
+        screens = ServiceScreensTest()
+        self.addCleanup(screens.doCleanups)
+        screens.setUp()
+        screens.now = datetime(2027, 1, 1, 12, tzinfo=TZ)
+        screens.context.service_registry = self.registry
+        people = self.registry.readiness_people("assembly")
+        events = [event for plan in plans for event in schedule_plan.plan_events(plan, people)]
+        screens.context.load_upcoming_service_events.return_value = _apply_event_replacements(events, self.registry)
+        dates = await screens.press("service:service_replace:assembly")
+        button = next(item for item in screens.buttons(dates) if ":week:" in item.callback_data)
+        return screens.text(await screens.press(button.callback_data))
+
+    async def test_replacements_include_the_source_sunday_of_a_shifted_assignment(self):
+        self.registry.save_schedule_notes("current", "shift", [
+            ["assembly", DAY, "Обед", "12:00"],
+            ["assembly", "2027-01-05", "Вход", "слева"],
+            ["assembly", NEXT, "Другая неделя", ""],
+        ])
+        plan = self.registry.import_excel_plan(
+            1001, "assembly", "2027-01", dates=[DAY], tasks=self.plan["tasks"],
+            slots={DAY: {"Ведущий": ["Павел"]}}, days={DAY: {"Павел": 2}},
+        )
+        text = await self.replacement_overview(plan)
+        self.assertIn("* Обед (03.01) — 12:00", text)
+        self.assertIn("* Вход (05.01) — слева", text)
+        self.assertNotIn("Другая неделя", text)
+
+    async def test_replacements_keep_december_source_when_january_uses_a_window(self):
+        previous = "2026-12-27"
+        self.registry.save_schedule_notes("current", "mixed", [
+            ["assembly", previous, "Обед", "12:00"],
+            ["assembly", "2027-01-02", "Вход", "слева"],
+            ["assembly", DAY, "Другая неделя", ""],
+        ])
+        december = self.registry.import_excel_plan(
+            1001, "assembly", previous[:7], dates=[previous], tasks=self.plan["tasks"],
+            slots={previous: {"Ведущий": ["Павел"]}}, days={previous: {"Павел": 6}},
+        )
+        january = self.registry.import_excel_plan(
+            1001, "assembly", NEXT[:7], dates=[NEXT],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1, "window": [-4, 0]}],
+            slots={NEXT: {"Ведущий": ["Иван"]}}, days={},
+        )
+        text = await self.replacement_overview(december, january)
+        self.assertIn("* Обед (27.12) — 12:00", text)
+        self.assertIn("* Вход (02.01) — слева", text)
+        self.assertNotIn("Другая неделя", text)
+
+    async def test_replacements_show_shared_and_unshifted_notes_once(self):
+        self.registry.save_schedule_notes("current", "shared", [
+            ["assembly", DAY, "Обед", "12:00"],
+            ["assembly", "2027-01-05", "Вход", "слева"],
+            ["assembly", NEXT, "Зал", "первый"],
+        ])
+        plan = self.registry.import_excel_plan(
+            1001, "assembly", "2027-01", dates=[DAY, NEXT],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 2, "window": [-5, 2]}],
+            slots={DAY: {"Ведущий": ["Павел"]}, NEXT: {"Ведущий": ["Иван", "Павел"]}},
+            days={DAY: {"Павел": 2}, NEXT: {"Иван": -5, "Павел": 0}},
+        )
+        # A legacy approval only has personal days. Reapproval freezes the
+        # dates, so both weeks now have a separate heading for 05.01.
+        for fixed in (False, True):
+            if fixed:
+                plan = self.registry.approve_schedule_without_publication(
+                    1001, "assembly", "2027-01", expected_version=self.registry.schedule_plan_version(plan),
+                )
+            text = await self.replacement_overview(plan)
+            for label in ("Обед", "Вход", "Зал"):
+                self.assertEqual(text.count("* " + label), 1, text)
+            self.assertLess(text.index("* Обед"), text.index("Иван"))
+            self.assertGreater(text.index("* Зал"), text.index("Иван"))
+
+    async def test_replacement_on_a_shared_date_keeps_each_weeks_own_notes(self):
+        self.registry.save_schedule_notes("current", "substitute", [
+            ["assembly", DAY, "Обед", "12:00"],
+            ["assembly", "2027-01-05", "Вход", "слева"],
+            ["assembly", NEXT, "Зал", "первый"],
+        ])
+        plan = self.registry.import_excel_plan(
+            1001, "assembly", "2027-01", dates=[DAY, NEXT],
+            tasks=[{"name": "Ведущий", "needed": 1, "max": 1, "window": [-5, 2]}],
+            slots={DAY: {"Ведущий": ["Павел"]}, NEXT: {"Ведущий": ["Иван"]}},
+            days={DAY: {"Павел": 2}, NEXT: {"Иван": -5}},
+        )
+        plan = self.registry.approve_schedule_without_publication(
+            1001, "assembly", "2027-01", expected_version=self.registry.schedule_plan_version(plan),
+        )
+        for old, substitute, first, second in (
+            ("Иван", "Новый", "Павел", "Новый"),
+            ("Павел", "Иван", "Иван", "Новый"),
+            ("Новый", "Иван", "Иван", "Иван"),
+        ):
+            self.assertTrue(self.registry.set_replacement(
+                "assembly", "2027-01-05", "Ведущий", old, substitute, None, "", "admin", 1001, expect_current=True,
+            ))
+            text = await self.replacement_overview(plan)
+            for label in ("Обед", "Вход", "Зал"):
+                self.assertEqual(text.count("* " + label), 1, text)
+            self.assertLess(text.index(first), text.index("* Обед"))
+            if first != second:
+                self.assertLess(text.index("* Обед"), text.index(second))
+            self.assertGreater(text.index("* Зал"), text.index(second))
+
+    def test_month_overview_deduplicates_visible_dates_across_adjacent_plans(self):
+        previous = "2026-12-27"
+        for start, finish, shared, ranged, visible in (
+            (5, -2, "2027-01-01", True, True),
+            (5, -2, "2027-01-01", False, True),
+            (3, -4, "2026-12-30", True, False),
+        ):
+            with self.subTest(shared=shared, ranged=ranged):
+                self.registry.save_schedule_notes("current", "adjacent", [["assembly", shared, "Вход", "слева"]])
+                for day, offset, name in ((previous, start, "Павел"), (DAY, finish, "Иван")):
+                    task = {"name": "Ведущий", "needed": 1, "max": 1}
+                    if day == previous or ranged:
+                        task["window"] = [-4, 6 if visible else 3]
+                    self.registry.import_excel_plan(
+                        1001, "assembly", day[:7], dates=[day], tasks=[task],
+                        slots={day: {"Ведущий": [name]}}, days={day: {name: offset}},
+                    )
+                text = ui.plain_text(schedule_plan.month_overview(
+                    self.registry, 1001, "assembly", date.fromisoformat(DAY),
+                ))
+                self.assertEqual("Павел" in text, visible, text)
+                self.assertIn("Иван", text)
+                self.assertEqual(text.count("* Вход"), 1, text)
 
     def test_import_preview_keeps_saved_notes_for_assignments_on_an_adjacent_sheet(self):
         registry = self.registry
