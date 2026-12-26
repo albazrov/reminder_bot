@@ -8613,7 +8613,8 @@ class ServiceRegistry:
     def one_off_recipients(self, service_id: str, day: date) -> dict:
         """Keep all assigned accounts for personal reminders, including regular namesakes."""
         with self._connection(notify=False) as db:
-            db.execute("BEGIN")
+            if not db.in_transaction:
+                db.execute("BEGIN")
             items, people = self._one_off_assignments(db, service_id, day)
             if not items:
                 return {}
