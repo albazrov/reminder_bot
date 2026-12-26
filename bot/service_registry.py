@@ -2099,7 +2099,11 @@ class ServiceRegistry:
             ).fetchone())
             with connection:
                 yield connection
-                if connection.projected and connection.in_transaction and connection.total_changes:
+                if connection.projected and connection.total_changes:
+                    # An accepted MAX receipt commits immediately, even when
+                    # the subsequent cursor update has nothing left to do.
+                    if not connection.in_transaction:
+                        connection.execute("BEGIN IMMEDIATE")
                     from .identity_sync import sync
                     sync(connection, actor=actor or connection.audit_actor,
                          origin=origin or connection.audit_action)

@@ -4,10 +4,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sqlite3
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from . import db_preflight as preflight, identity_catalog
@@ -114,23 +115,35 @@ def _migrate_connection(db):
     return {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in counts}
 
 
-def _seal_once(registry, revision):
-    """Run before starting workers. Preserve a sealed restore outside backup rotation."""
-    with closing(registry._connect()) as db:
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_projection'").fetchone():
-            return
-        db.execute("BEGIN IMMEDIATE")
-        root = Path(tempfile.mkdtemp(prefix="before-identity-", dir=registry.path.parent))
-        preflight.create(registry.path, root / "restore", environment="test",
-                         revision=revision, writers_stopped=True)
-        digest = (root / "restore" / preflight.CHECKSUM).read_text().strip()
-        preflight.verify(root / "restore", environment="test", expected_sha256=digest)
+@contextmanager
+def _control_copy(registry, db, revision):
+    """Retain a verified backup on success or ambiguous commit, not on clean rollback."""
+    if revision is None or db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
+    ).fetchone():
+        yield
+        return
+    root = Path(tempfile.mkdtemp(prefix="before-identity-", dir=registry.path.parent))
+    try:
+        with closing(registry._connect()) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            preflight.create(registry.path, root / "restore", environment="test",
+                             revision=revision, writers_stopped=True)
+            digest = (root / "restore" / preflight.CHECKSUM).read_text().strip()
+            preflight.verify(root / "restore", environment="test", expected_sha256=digest)
+        yield
+    except BaseException:
+        # Only this attempt's new private directory can be removed. Never
+        # prune prior recovery points. Leave it intact on uncertain DB state.
+        if not db.in_transaction and not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
+        ).fetchone():
+            shutil.rmtree(root)
+        raise
 
 
 def prepare_test_catalog(registry: ServiceRegistry, *, revision=None) -> dict:
     """Check a snapshot before changing TEST. The old tables remain authoritative."""
-    if revision is not None:
-        _seal_once(registry, revision)
     with closing(registry._connect()) as db, closing(sqlite3.connect(":memory:")) as copy:
         before_version = db.execute("PRAGMA data_version").fetchone()[0]
         copy.row_factory = sqlite3.Row
@@ -145,7 +158,7 @@ def prepare_test_catalog(registry: ServiceRegistry, *, revision=None) -> dict:
             if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise MigrationError("Не пройдена проверка SQLite.")
             comparison = compare_rosters(registry, copy)
-        with db:
+        with _control_copy(registry, db, revision), db:
             _migrate_connection(db)
             if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
                 raise MigrationError("База изменилась во время проверки.")

@@ -186,3 +186,51 @@ class ProjectionTest(unittest.TestCase):
             )]
             self.assertEqual(spans, ["2027-01-03", "2027-01-01"])
             self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
+
+    def test_failed_install_retries_do_not_accumulate_private_copies(self):
+        migrate = identity_rehearsal._migrate_connection
+
+        def fail_on_disk(db):
+            result = migrate(db)
+            if db.execute("PRAGMA database_list").fetchone()[2]:
+                raise RuntimeError("interrupted")
+            return result
+
+        for _ in range(2):
+            with patch.object(identity_rehearsal, "_migrate_connection", fail_on_disk):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    self.prepare()
+            self.assertFalse(list(self.registry.path.parent.glob("before-identity-*")))
+        self.prepare()
+        self.assertEqual(len(list(self.registry.path.parent.glob("before-identity-*/restore"))), 1)
+
+    def test_recreated_catalog_task_does_not_repoint_existing_plan(self):
+        self.prepare()
+        with self.registry._connection() as db:
+            prior = db.execute("SELECT issue_id FROM assignments WHERE task_name=?", (editor.ROLE,)).fetchone()[0]
+            db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (editor.ROLE,))
+        with self.registry._connection() as db:
+            db.execute("INSERT INTO service_tasks(service_id,name,position,source) VALUES ('sound',?,42,'admin')",
+                       (editor.ROLE,))
+        with self.registry._connection() as db:
+            fresh = db.execute("SELECT issue_id FROM issues WHERE service_id='sound' AND name=? AND state='active'",
+                               (editor.ROLE,)).fetchone()[0]
+            self.assertNotEqual(prior, fresh)
+            self.assertEqual(db.execute("SELECT DISTINCT issue_id FROM assignments WHERE task_name=?",
+                                        (editor.ROLE,)).fetchone()[0], prior)
+            self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
+
+    def test_immediate_max_receipt_syncs_without_a_cursor_write(self):
+        from datetime import datetime, timezone
+        from bot import reminder_journal
+        self.prepare()
+        with self.registry._connection() as db:
+            reminder_journal.enqueue(db, "sound", 42, "2027-01-03", "max", "auto", 12, key="test-max")
+        with self.registry._connection() as db:
+            self.registry._record_max_receipt(db, "test-max", -123, "mid.1", datetime.now(timezone.utc))
+            self.assertFalse(db.in_transaction)
+        with self.registry._connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM identity_pending").fetchone())
+            self.assertTrue(db.execute(
+                "SELECT 1 FROM delivery_markers WHERE source_table='max_pending_receipts'"
+            ).fetchone())
