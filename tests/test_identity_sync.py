@@ -188,6 +188,11 @@ class ProjectionTest(unittest.TestCase):
             self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
 
     def test_failed_install_retries_do_not_accumulate_private_copies(self):
+        earlier = self.registry.path.parent / "before-identity-earlier"
+        earlier.mkdir(mode=0o700)
+        db_preflight.create(self.registry.path, earlier / "restore", environment="test",
+                            revision="b" * 40, writers_stopped=True)
+        checksum = (earlier / "restore" / db_preflight.CHECKSUM).read_text().strip()
         migrate = identity_rehearsal._migrate_connection
 
         def fail_on_disk(db):
@@ -200,9 +205,11 @@ class ProjectionTest(unittest.TestCase):
             with patch.object(identity_rehearsal, "_migrate_connection", fail_on_disk):
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
                     self.prepare()
-            self.assertFalse(list(self.registry.path.parent.glob("before-identity-*")))
+            self.assertEqual(list(self.registry.path.parent.glob("before-identity-*")), [earlier])
+            db_preflight.verify(earlier / "restore", environment="test", expected_sha256=checksum)
         self.prepare()
-        self.assertEqual(len(list(self.registry.path.parent.glob("before-identity-*/restore"))), 1)
+        self.assertEqual(len(list(self.registry.path.parent.glob("before-identity-*/restore"))), 2)
+        db_preflight.verify(earlier / "restore", environment="test", expected_sha256=checksum)
 
     def test_recreated_catalog_task_does_not_repoint_existing_plan(self):
         self.prepare()
@@ -234,3 +241,40 @@ class ProjectionTest(unittest.TestCase):
             self.assertTrue(db.execute(
                 "SELECT 1 FROM delivery_markers WHERE source_table='max_pending_receipts'"
             ).fetchone())
+
+    def test_interrupted_seal_reuse_requires_matching_database_and_revision(self):
+        with closing(self.registry._connect()) as db:
+            with identity_rehearsal._control_copy(self.registry, db, "a" * 40):
+                pass  # Simulate termination after sealing but before schema installation.
+        with patch.object(db_preflight, "create", side_effect=AssertionError):
+            with self.assertRaises(identity_rehearsal.MigrationError):
+                identity_rehearsal.prepare_test_catalog(self.registry, revision="b" * 40)
+            self.prepare()
+        self.assertEqual(len(list(self.registry.path.parent.glob("before-identity-*/restore"))), 1)
+
+    def test_changed_source_refuses_prior_seal_and_preserves_it(self):
+        with closing(self.registry._connect()) as db:
+            with identity_rehearsal._control_copy(self.registry, db, "a" * 40):
+                pass
+        self.fixture.publish()
+        for _ in range(2):
+            with self.assertRaises(identity_rehearsal.MigrationError):
+                self.prepare()
+        bundle, = self.registry.path.parent.glob("before-identity-*/restore")
+        db_preflight.verify(bundle, environment="test",
+                            expected_sha256=(bundle / db_preflight.CHECKSUM).read_text().strip())
+
+    def test_interrupted_restore_does_not_create_more_working_copies(self):
+        with closing(self.registry._connect()) as db:
+            with identity_rehearsal._control_copy(self.registry, db, "a" * 40):
+                pass
+        root, = self.registry.path.parent.glob("before-identity-*")
+        interrupted = root / ".restore-interrupted"
+        interrupted.mkdir(mode=0o700)
+        with patch.object(db_preflight, "verify") as verify, patch.object(db_preflight, "create") as create:
+            for _ in range(2):
+                with self.assertRaises(identity_rehearsal.MigrationError):
+                    self.prepare()
+            verify.assert_not_called()
+            create.assert_not_called()
+        self.assertEqual(set(root.iterdir()), {root / "restore", root / "source.sha256", interrupted})

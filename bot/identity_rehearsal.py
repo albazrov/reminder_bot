@@ -7,7 +7,6 @@ import json
 import shutil
 import sqlite3
 import sys
-import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -115,6 +114,17 @@ def _migrate_connection(db):
     return {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in counts}
 
 
+def _source_digest(path):
+    # Include the receipt spool and committed WAL frames. Shared-memory lock
+    # state is transient and has no place in a recovery point.
+    files = preflight._sources(path)
+    hashes = {name: preflight._sha256(info[0]) for name, info in files.items()
+              if not name.endswith(("-shm", "-journal"))}
+    if files != preflight._sources(path):
+        raise MigrationError("База изменилась во время сверки контрольной копии.")
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
 @contextmanager
 def _control_copy(registry, db, revision):
     """Retain a verified backup on success or ambiguous commit, not on clean rollback."""
@@ -123,19 +133,44 @@ def _control_copy(registry, db, revision):
     ).fetchone():
         yield
         return
-    root = Path(tempfile.mkdtemp(prefix="before-identity-", dir=registry.path.parent))
+    # A stable slot bounds disk use even when SIGKILL prevents cleanup.
+    key = hashlib.sha256(registry.path.name.encode()).hexdigest()[:16]
+    root = registry.path.parent / f"before-identity-{key}"
+    created = False
     try:
         with closing(registry._connect()) as lock:
             lock.execute("BEGIN IMMEDIATE")
-            preflight.create(registry.path, root / "restore", environment="test",
-                             revision=revision, writers_stopped=True)
-            digest = (root / "restore" / preflight.CHECKSUM).read_text().strip()
-            preflight.verify(root / "restore", environment="test", expected_sha256=digest)
+            try:
+                root.mkdir(mode=0o700)
+                created = True
+            except FileExistsError:
+                preflight._directory(root)
+            fingerprint = _source_digest(registry.path)
+            bundle = root / "restore"
+            seal = root / "source.sha256"
+            if created:
+                preflight.create(registry.path, bundle, environment="test",
+                                 revision=revision, writers_stopped=True)
+            elif set(root.iterdir()) != {bundle, seal}:
+                raise MigrationError("Незавершённая контрольная копия. Сохраните её отдельно перед повтором.")
+            preflight._directory(bundle)
+            with preflight._read_private(bundle / preflight.CHECKSUM) as stream:
+                digest = stream.read(128).decode("ascii").strip()
+            report = preflight.verify(bundle, environment="test", expected_sha256=digest)
+            evidence = f"{fingerprint} {digest}\n".encode()
+            if created:
+                preflight._write_private(seal, evidence)
+                preflight._fsync_directory(root)
+                preflight._fsync_directory(root.parent)
+            with preflight._read_private(seal) as stream:
+                if (stream.read(len(evidence) + 1) != evidence or report["revision"] != revision
+                        or _source_digest(registry.path) != fingerprint):
+                    raise MigrationError("Контрольная копия не соответствует источнику или сборке.")
         yield
     except BaseException:
         # Only this attempt's new private directory can be removed. Never
         # prune prior recovery points. Leave it intact on uncertain DB state.
-        if not db.in_transaction and not db.execute(
+        if created and not db.in_transaction and not db.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
         ).fetchone():
             shutil.rmtree(root)
