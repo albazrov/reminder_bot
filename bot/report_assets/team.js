@@ -242,7 +242,11 @@ function save() {
     await api("save", {membership_id: selected.membership_id, changes});
     changes = [];
     $("card").hidden = true;
-    await reload();
+    try {
+      await reload();
+    } catch {
+      throw new Error("Изменения сохранены. Не удалось загрузить список. Нажмите «Обновить».");
+    }
   });
 }
 

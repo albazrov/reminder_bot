@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 from collections import Counter
@@ -237,6 +238,24 @@ def _inspect_copy(path, *, spool=False):
         return _inventory(db, spool=spool)
 
 
+def _check_wal_tail(wal, page, frames, allocated):
+    """Only older generations may follow SQLite's validated, committed prefix."""
+    # SQLite file format §§4.1, 4.4. RESTART increments salt-1, randomizes
+    # salt-2 and can leave several successively older generations at the end.
+    with wal.open("rb") as stream:
+        stream.seek(12)
+        sequence, salt, nonce = struct.unpack(">III", stream.read(12))
+        last_age, last_nonce = 0, nonce
+        for index in range(frames, allocated):
+            stream.seek(32 + index * (page + 24))
+            number, _, old_salt, old_nonce = struct.unpack(">IIII", stream.read(16))
+            age = (salt - old_salt) & 0xFFFFFFFF
+            _require(number and 0 < age <= sequence and old_nonce != nonce
+                     and (age > last_age or (age == last_age and old_nonce == last_nonce)),
+                     "Не удалось подтвердить, что остаток WAL относится к прежним поколениям.")
+            last_age, last_nonce = age, old_nonce
+
+
 def _backup(raw, dest):
     """SQLite reads the private raw copy and replays its WAL, not the source."""
     wal = raw.with_name(raw.name + "-wal")
@@ -246,9 +265,12 @@ def _backup(raw, dest):
             page = db.execute("PRAGMA page_size").fetchone()[0]
             _require(wal_size >= 32 and (wal_size - 32) % (page + 24) == 0,
                      "Повреждён или обрезан WAL.")
+            allocated = (wal_size - 32) // (page + 24)
             busy, frames, applied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            _require(not busy and frames == applied and frames == (wal_size - 32) // (page + 24),
+            _require(not busy and frames == applied and 0 < frames <= allocated,
                      "Не удалось однозначно восстановить все кадры WAL.")
+            if frames < allocated:
+                _check_wal_tail(wal, page, frames, allocated)
         inventory = _inventory(db, spool=dest.name == RECEIPTS)
         _write_private(dest, b"")
         with closing(sqlite3.connect(dest)) as target:

@@ -68,6 +68,25 @@ def pair_options(db, services, members, user):
     return populate
 
 
+def _snapshot_allows_addition(raw, pattern):
+    """Only a readable day → task → list of assignees can rule out a name collision."""
+    try:
+        days = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(days, dict):
+        return False
+    for day, tasks in days.items():
+        if not day.strip() or not isinstance(tasks, dict):
+            return False
+        for task, keys in tasks.items():
+            if not task.strip() or not isinstance(keys, list):
+                return False
+            if any(not isinstance(key, str) or not key.strip() or pattern.fullmatch(key) for key in keys):
+                return False
+    return True
+
+
 def can_add(db, sid, source):
     """Binding is insert-only here. Reusing an unowned label could claim someone else's schedule."""
     name, account = source["local_name"], source["telegram_id"]
@@ -96,8 +115,8 @@ def can_add(db, sid, source):
     for slots, approved in db.execute(
         "SELECT slots_json,approved_json FROM schedule_plans WHERE service_id=?", (sid,),
     ):
-        for raw in (slots, approved):
-            if raw and any(pattern.fullmatch(key) for tasks in json.loads(raw).values()
-                           for keys in tasks.values() for key in keys):
-                return False
+        if not _snapshot_allows_addition(slots, pattern):
+            return False
+        if approved is not None and not _snapshot_allows_addition(approved, pattern):
+            return False
     return True

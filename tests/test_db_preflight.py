@@ -153,6 +153,57 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(report["databases"][name]["inventory"]["tables"]["wal_test"]["rows"], 1)
         check.verify(self.output, environment="test")
 
+    def reused_wal(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+        for count in (6, 4, 2):
+            self.assertEqual(db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0], 0)
+            for _ in range(count):
+                db.execute("INSERT INTO wal_test DEFAULT VALUES")
+                db.commit()
+        wal = self.db.with_name(self.db.name + "-wal")
+        self.assertGreaterEqual(wal.stat().st_size, 32 + 6 * (page + 24))
+        return wal, page + 24
+
+    def test_wal_restart_keeps_stale_allocated_frames_beyond_current_generation(self):
+        self.reused_wal()
+        before = self.seal()
+        report = self.create()
+        self.assertEqual(self.seal(), before)
+        self.assertEqual(report["databases"][check.DATABASE]["inventory"]["tables"]["wal_test"]["rows"], 12)
+        with closing(sqlite3.connect(self.output / check.DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wal_test").fetchone()[0], 12)
+
+    def test_reused_wal_rejects_truncation_and_damage_after_a_valid_commit(self):
+        wal, stride = self.reused_wal()
+        original = wal.read_bytes()
+        second = 32 + stride
+        frozen = self.source / "frozen.sqlite3"
+        shutil.copyfile(self.db, frozen)
+        frozen.chmod(0o600)
+        copy = frozen.with_name(frozen.name + "-wal")
+        for damage in ("truncated", "page", "salt1", "salt2", "first_frame"):
+            with self.subTest(damage=damage):
+                data = bytearray(original)
+                if damage == "truncated":
+                    del data[second + stride - 1:]
+                elif damage == "salt1":
+                    data[second + 8:second + 12] = original[second + stride + 8:second + stride + 12]
+                else:
+                    offset = {"page": second + 24, "salt2": second + 12, "first_frame": 32 + 24}[damage]
+                    data[offset] ^= 1
+                copy.write_bytes(data)
+                copy.chmod(0o600)
+                before = self.seal()
+                with self.assertRaises(check.PreflightError):
+                    check.create(frozen, self.output, environment="test", revision="1234567", writers_stopped=True)
+                self.assertEqual(before, self.seal())
+                self.assertFalse(self.output.exists())
+
     def test_archive_survives_rotation_and_snapshot_must_match_source(self):
         snapshot = self.snapshot()
         before = {p.name: check._sha256(p) for p in snapshot.iterdir()}

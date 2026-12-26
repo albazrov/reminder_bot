@@ -190,7 +190,9 @@ const dirty=()=>current!==null&&JSON.stringify(saved)!==JSON.stringify(work);
 const labels=(s,m)=>m.tasks.map(i=>duties[s][i]).join(', ')||'Нет задач';
 const limits=m=>m.low===-1?'лимит служения':!m.low&&!m.high?'без ограничений':!m.high?'от '+m.low+' в месяц':!m.low?'до '+m.high+' в месяц':(m.low===m.high?m.low:m.low+'–'+m.high)+' в месяц';
 const caption=(s,m)=>labels(s,m)+' · '+(m.day?days[m.day]:'день задачи')+' · '+limits(m);
-function avatar(p){return el('span',p.name.split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase(),'avatar c'+p.id%5)}
+const localName=(p,s)=>p.members[s]?.alias||seed[p.id][0];
+const visibleName=p=>admin?localName(p,active(p)[0]):p.name;
+function avatar(p){return el('span',visibleName(p).split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase(),'avatar c'+p.id%5)}
 function selectOptions(node,items,value){
  node.replaceChildren(...items.map(([v,title])=>new Option(title,v)));node.value=String(value);
  if(node.selectedIndex<0)node.selectedIndex=0;
@@ -222,7 +224,7 @@ function matches(){
  const q=norm($('query').value),scope=$('scope').value,f=$('filter').value;
  return saved.filter(p=>active(p).some(s=>{
   const m=p.members[s];return (scope===''||s===+scope)&&(!f||m.tasks.some(t=>s+'-'+t===f))&&
-   (norm(p.name).includes(q)||norm(m.alias).includes(q))
+   (norm(localName(p,s)).includes(q)||(!admin&&norm(p.name).includes(q)))
  }))
 }
 function render(){
@@ -234,7 +236,7 @@ function render(){
   const btn=button('',()=>{if(current!==p.id||mobile.matches)guard(()=>openCard(p.id))},'person');
   btn.dataset.key=p.id;btn.setAttribute('aria-current',String(p.id===current&&!mobile.matches));
   const copy=el('span','','copy'),s=$('scope').value;
-  copy.append(el('b',p.name));
+  copy.append(el('b',s===''?visibleName(p):localName(p,s)));
   if(s===''){
    copy.append(el('small',active(p).map(k=>services[k]).join(' · '),'roles'));
   }else{
@@ -275,9 +277,9 @@ function openCard(id,enter=true){
  if(admin&&id!==null&&!active(saved[id]).length)id=null;
  current=id;work=clone(saved);$('editor').hidden=id===null;$('placeholder').hidden=id!==null;render();
  if(id===null)return;
- const p=person();showWorkload(p);$('heading').textContent=p.name;$('avatar').replaceChildren(avatar(p));
+ const p=person();showWorkload(p);$('heading').textContent=visibleName(p);$('avatar').replaceChildren(avatar(p));
  $('telegram').textContent=(p.tg?'Telegram привязан':'Telegram не привязан')+' · изменить в боте';
- $('globalName').hidden=admin;$('name').value=p.name;$('scopeHint').textContent=admin==='one'?'Только Кухня':admin?'Только ваши служения':'';
+ $('globalName').hidden=admin;$('name').value=admin?'':p.name;$('scopeHint').textContent=admin==='one'?'Только Кухня':admin?'Только ваши служения':'';
  const scope=$('scope').value;sections(new Set([scope!==''&&p.members[scope]?+scope:active(p)[0]]));
  if(enter){if(mobile.matches){scrollBefore=window.scrollY;document.body.classList.add('editing');window.scrollTo(0,0)}$('heading').focus({preventScroll:true})}
 }
@@ -301,7 +303,7 @@ function sections(open=expanded()){
   copy.append(el('b',services[s]),summary);head.append(copy);if(!saved[current].members[s])head.append(el('span','Новое','badge'));head.append(icon('next'));
   const inner=el('div','','inner');block.append(head,inner);
   if(admin||m.alias){
-   const alias=el('input');alias.id='alias'+s;alias.value=m.alias;alias.placeholder=p.name;alias.maxLength=80;
+   const alias=el('input');alias.id='alias'+s;alias.value=m.alias;alias.placeholder=seed[p.id][0];alias.maxLength=80;
    alias.oninput=()=>{m.alias=alias.value.trim();changed()};inner.append(field('Имя в служении',alias))
   }
   const tasks=el('fieldset'),grid=el('div','','tasks');tasks.append(el('legend','Задачи'),grid);
@@ -322,7 +324,7 @@ function sections(open=expanded()){
   settings.append(field('Свой день',day),limitsBox);
   const pair=button('',()=>pickPartner(s),'pair');
   const locked=m.pair&&!allowed().includes(m.pair[1]);
-  pair.append(icon('people'),el('span','Вместе · '+(locked?'Связь вне ваших служений':m.pair?work[m.pair[0]].name+' · '+services[m.pair[1]]:p.tg?'Выбрать участника':'Нужна привязка Telegram')),icon('next'));
+  pair.append(icon('people'),el('span','Вместе · '+(locked?'Связь вне ваших служений':m.pair?localName(work[m.pair[0]],m.pair[1])+' · '+services[m.pair[1]]:p.tg?'Выбрать участника':'Нужна привязка Telegram')),icon('next'));
   pair.disabled=!!locked||!p.tg;
   inner.append(tasks,settings,pair);$('memberships').append(block);refresh()
  }
@@ -341,10 +343,10 @@ function pickPartner(s){
  function update(){
   const k=+service.value;
   const rows=work.filter(p=>p.id!==current&&p.tg&&p.members[k]&&(!p.members[k].pair||(p.id===m.pair?.[0]&&k===m.pair[1])));
-  selectOptions(partner,rows.map(p=>[p.id,p.name]),m.pair?.[0]);
+  selectOptions(partner,rows.map(p=>[p.id,localName(p,k)]),m.pair?.[0]);
   $('yes').disabled=!rows.length;if(!rows.length)partner.add(new Option('Нет свободных участников',''))
  }
- ask('С кем служить вместе?',services[s]+' · '+person().name,'Выбрать',()=>{
+ ask('С кем служить вместе?',services[s]+' · '+visibleName(person()),'Выбрать',()=>{
   const id=+partner.value,k=+service.value;unlink(s);m.pair=[id,k];work[id].members[k].pair=[current,s];sections()
  });
  $('extra').append(field('Служение',service),field('Участник',partner),el('p','В списке участники со свободной связью. Изменения применятся к обоим после сохранения.','hint'));
@@ -354,7 +356,7 @@ function pickPartner(s){
 $('add').onclick=()=>{
  const select=el('select');select.id='newService';
  selectOptions(select,allowed().filter(s=>!person().members[s]).map(s=>[s,services[s]]));
- ask('Добавить в служение',person().name,'Добавить',()=>{
+ ask('Добавить в служение',visibleName(person()),'Добавить',()=>{
   const s=+select.value,old=saved[current].members[s];person().members[s]=old?clone(old):member();
   if(old?.pair){
    const [id,k]=old.pair,other=work[id].members[k];
@@ -370,7 +372,7 @@ function warning(ids){
 }
 $('remove').onclick=()=>{
  const ids=active(person()),selected=new Set(),note=el('p','','warning');note.style.whiteSpace='pre-line';
- ask('Исключить из служений',person().name,'Применить к карточке',()=>{
+ ask('Исключить из служений',visibleName(person()),'Применить к карточке',()=>{
   for(const s of selected){unlink(s);delete person().members[s]}sections()
  });
  $('yes').disabled=true;
@@ -414,13 +416,13 @@ $('editor').onsubmit=e=>{
   if(m.high&&m.low>m.high)return error(services[s]+' · минимум не может быть больше максимума.');
  }
  const links=allowed().filter(s=>JSON.stringify(p.members[s]?.pair??null)!==JSON.stringify(old.members[s]?.pair??null));
- const info=links.map(s=>{const pair=p.members[s]?.pair;return services[s]+' · '+(pair?'вместе с участником «'+work[pair[0]].name+'» ('+services[pair[1]]+')':'снять связь «Вместе»')});
+ const info=links.map(s=>{const pair=p.members[s]?.pair;return services[s]+' · '+(pair?'вместе с участником «'+localName(work[pair[0]],pair[1])+'» ('+services[pair[1]]+')':'снять связь «Вместе»')});
  function apply(){
   if(!canSave())return error('Нет прав на одно из изменений. Карточка не сохранена.');
   saved=work;leave();toast('Изменения сохранены в демо')
  }
  if(removed.length){
-  ask('Подтвердите исключение',p.name+'\n'+removed.map(s=>services[s]).join(', ')+'\n\n'+warning(removed)+'\n\n'+[...info,'Сохранятся и остальные правки карточки.'].join('\n'),'Сохранить и исключить',apply,true)
+  ask('Подтвердите исключение',visibleName(p)+'\n'+removed.map(s=>services[s]).join(', ')+'\n\n'+warning(removed)+'\n\n'+[...info,'Сохранятся и остальные правки карточки.'].join('\n'),'Сохранить и исключить',apply,true)
  }else if(links.length)ask('Изменить связь «Вместе»?',info.join('\n'),'Сохранить',apply);
  else apply()
 };

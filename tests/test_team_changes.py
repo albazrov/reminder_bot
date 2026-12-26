@@ -259,6 +259,42 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
                 self.db.commit()
         self.assertFalse(self.events)
 
+    def test_bad_archived_plan_blocks_only_its_addition_candidate(self):
+        self.allow("assembly", "broadcast")
+        options = {s["service_id"]: s for s in self.full_card(2001)["additions"]}
+        self.assertEqual(set(options), {"assembly", "broadcast"})
+        with self.db:
+            self.db.execute(
+                "INSERT INTO schedule_plans(service_id,month,dates_json,tasks_json,slots_json,updated_at) "
+                "VALUES ('assembly','2025-01','[]','[]','{}',CURRENT_TIMESTAMP)"
+            )
+        for slots, approved in (
+            ("invalid", None), ("", None), ("{}", "invalid"), ("[]", None), ("{}", "null"),
+            ('{"2025-01-05":[]}', None), ("{}", '{"2025-01-05":{"A":"Другой"}}'),
+            ('{"2025-01-05":{"A":[42]}}', None),
+        ):
+            with self.subTest(slots=slots, approved=approved):
+                with self.db:
+                    self.db.execute(
+                        "UPDATE schedule_plans SET slots_json=?,approved_json=? WHERE service_id='assembly'",
+                        (slots, approved),
+                    )
+                    backfill_catalog(self.db)
+                card = self.full_card(2001)
+                self.assertEqual([s["service_id"] for s in card["additions"]], ["broadcast"])
+                with self.assertRaises(StaleCard):
+                    self.save(self.addition(options["assembly"]), actor=2001)
+        self.assertFalse(self.registry.list_service_members("assembly"))
+        self.save(self.change("kitchen", day_offset=-1), actor=2001)
+        self.assertEqual(self.read(2001)["kitchen"]["day_offset"], -1)
+        with self.db:
+            self.db.execute(
+                "UPDATE schedule_plans SET slots_json=?,approved_json=NULL WHERE service_id='assembly'",
+                (json.dumps({"2025-01-05": {"A": ["Другой"]}}),),
+            )
+            backfill_catalog(self.db)
+        self.assertEqual({s["service_id"] for s in self.full_card(2001)["additions"]}, set(options))
+
     def test_pair_read_permissions_then_remove_and_rollback(self):
         self.allow("sound")
         self.initial = self.read(2001)
