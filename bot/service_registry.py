@@ -1407,6 +1407,7 @@ class ServiceRegistry:
                 ("max_group_reminder_parts", "generation", "TEXT NOT NULL DEFAULT ''"),
                 ("max_messages", "telegram_signature", "TEXT"),
                 ("max_messages", "schedule_approved_at", "TEXT"),
+                ("max_messages", "schedule_notes_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "editor_owners_json", "TEXT"),
                 ("schedule_plans", "approved_one_off_json", "TEXT"),
@@ -3764,7 +3765,7 @@ class ServiceRegistry:
                 delivered = row and not pending and row["next_part"] > 0 and not row["rejected"]
                 if pending or delivered:
                     connection.execute(
-                        "UPDATE max_messages SET rejected=0, schedule_approved_at="
+                        "UPDATE max_messages SET rejected=0, schedule_notes_stale=0, schedule_approved_at="
                         "(SELECT approved_at FROM schedule_plans WHERE service_id=? AND month=?) WHERE id=?",
                         (service_id, month, row["id"]),
                     )
@@ -5858,7 +5859,7 @@ class ServiceRegistry:
             text = max_assignment_body(
                 service_id, assignments, names,
                 schedule_labels=plan["schedule_labels"], empty=phrase(settings, "empty"),
-                notes_by_day=plan.get("schedule_notes"),
+                notes_by_day=plan.get("schedule_notes"), source_days=plan["approved"],
             )
         signature = max_text_signature(signature, text)
         return self._record_max_schedule(
@@ -10569,7 +10570,8 @@ class ServiceRegistry:
     @staticmethod
     def editor_max_delivery(connection, service_id, month, chat_id):
         row = connection.execute(
-            "SELECT next_part, parts_json, replacement_json, rejected, schedule_approved_at FROM max_messages "
+            "SELECT next_part, parts_json, replacement_json, rejected, schedule_approved_at, schedule_notes_stale "
+            "FROM max_messages "
             "WHERE service_id=? AND chat_id=? AND event_key LIKE ? ORDER BY id DESC LIMIT 1",
             (service_id, chat_id, f"schedule:{month}:%"),
         ).fetchone()
@@ -11096,6 +11098,69 @@ class ServiceRegistry:
             plan, sort_keys=True, ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
 
+    def _invalidate_assembly_notes(self, connection, before, after):
+        from .schedule_plan import _assembly_notes
+
+        self._mark_changed_note_publications(connection, _assembly_notes(before), _assembly_notes(after))
+
+    def _check_published_notes(self, connection, service_id, month, published_notes):
+        """A first send may have been in flight when the notes cache changed."""
+        if service_id == "assembly" and published_notes is not None:
+            from .schedule_plan import _saved_schedule_notes
+
+            current = _saved_schedule_notes(self, service_id, connection=connection)
+            if current != published_notes:
+                self._mark_changed_note_publications(connection, published_notes, current, only_month=month)
+
+    def _mark_changed_note_publications(self, connection, old, new, *, only_month=None):
+        """A shifted assignment may display a note from a neighboring sheet."""
+        from .schedule_plan import plan_events, visible_schedule
+
+        changed = {day for day in old.keys() | new.keys() if old.get(day) != new.get(day)}
+        # A task may move up to six days either side of its approved Sunday.
+        months = {only_month} if only_month else {
+            (date.fromisoformat(day) + timedelta(days=offset)).strftime("%Y-%m")
+            for day in changed for offset in (-6, 6)
+        }
+        people = None
+        for month in months:
+            plan = self.get_schedule_plan("assembly", month, connection=connection)
+            if not plan or not plan["approved"]:
+                continue
+            if not plan["message_ids"] and not connection.execute(
+                "SELECT 1 FROM max_messages WHERE service_id='assembly' AND event_key LIKE ? LIMIT 1",
+                (f"schedule:{month}:%",),
+            ).fetchone():
+                continue
+            if people is None:
+                people = self.readiness_people("assembly", connection=connection)
+            plan = visible_schedule(self, plan, connection=connection, notes_by_day={})
+            # plan_events keeps the source Sunday even when every person moved.
+            displayed = {event.event_date.isoformat() for event in plan_events(plan, people)}
+            # The text also labels task days, including unfilled duties.
+            tasks = plan["approved_tasks"] or plan["tasks"]
+            for task in tasks:
+                offset = task.get("day") if task.get("day") is not None else task.get("default_day")
+                if offset:
+                    displayed.update(
+                        (date.fromisoformat(day) + timedelta(days=offset)).isoformat()
+                        for day in plan["approved"]
+                    )
+            if displayed.isdisjoint(changed):
+                continue
+            connection.execute(
+                "UPDATE schedule_plans SET publication_stale=1, updated_at=? "
+                "WHERE service_id='assembly' AND month=? AND message_id IS NOT NULL",
+                (_utc_now(), month),
+            )
+            # Each MAX chat retains its own latest publication across rebindings.
+            connection.execute(
+                "UPDATE max_messages SET schedule_notes_stale=1 WHERE id IN ("
+                "SELECT MAX(id) FROM max_messages WHERE service_id='assembly' "
+                "AND event_key LIKE ? GROUP BY chat_id)",
+                (f"schedule:{month}:%",),
+            )
+
     @staticmethod
     def _write_schedule_notes(connection, source_key: str, digest: str, payload: str) -> None:
         connection.execute(
@@ -11108,6 +11173,7 @@ class ServiceRegistry:
     def save_schedule_notes(self, source_key: str, digest: str, notes: list) -> None:
         payload = json.dumps(notes, ensure_ascii=False)
         with self._connection(notify=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             previous = connection.execute(
                 "SELECT digest, notes_json FROM schedule_notes WHERE source_key=?",
                 (source_key,),
@@ -11115,6 +11181,10 @@ class ServiceRegistry:
             changed = previous is None or (
                 previous["digest"] != digest or previous["notes_json"] != payload
             )
+            if changed and source_key == getattr(self, "schedule_source_key", None):
+                self._invalidate_assembly_notes(
+                    connection, json.loads(previous["notes_json"]) if previous else [], notes,
+                )
             self._write_schedule_notes(connection, source_key, digest, payload)
         if changed and self.on_change is not None:
             self.on_change()
@@ -11146,6 +11216,7 @@ class ServiceRegistry:
         ]
         if sorted(current, key=lambda row: row[1]) == imported:
             return False
+        self._invalidate_assembly_notes(connection, current, imported)
         payload = json.dumps(retained + imported, ensure_ascii=False)
         # A partial refresh cannot attest to the digest of the complete workbook.
         digest = "partial:" + hashlib.sha256(payload.encode()).hexdigest()
@@ -11628,6 +11699,7 @@ class ServiceRegistry:
         max_preparation_failed_chat: int | None = None,
         telegram_pending: bool = False,
         telegram_signature: str | None = None,
+        published_notes: dict | None = None,
         expected_together: dict | None = None,
         expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
@@ -11711,6 +11783,7 @@ class ServiceRegistry:
                 connection, actor_id, "schedule_plan_approved", service_id,
                 {"month": month, "warnings": warnings},
             )
+            self._check_published_notes(connection, service_id, month, published_notes)
             result = self.get_schedule_plan(service_id, month, connection=connection)
             self._retain_superseded_publications(connection, service_id, month, previous, result)
         self._notify_schedule_saved()
@@ -11807,6 +11880,7 @@ class ServiceRegistry:
         max_publication: MaxSchedulePublication | None = None,
         max_preparation_failed_chat: int | None = None,
         telegram_signature: str | None = None,
+        published_notes: dict | None = None,
         expected_draft: ScheduleDraftApproval | None = None,
     ) -> dict:
         """Store Telegram references without changing the approved schedule."""
@@ -11851,6 +11925,7 @@ class ServiceRegistry:
                                                message_ids, additional_publication)
                 self._audit(connection, actor_id, "schedule_plan_published", service_id,
                             {"month": plan["month"]})
+            self._check_published_notes(connection, service_id, plan["month"], published_notes)
             result = self.get_schedule_plan(service_id, plan["month"], connection=connection)
             if chat_id is not None:
                 self._retain_superseded_publications(connection, service_id, plan["month"], current, result)

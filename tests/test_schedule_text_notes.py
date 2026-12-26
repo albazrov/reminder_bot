@@ -100,6 +100,67 @@ class ScheduleTextNotesTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Павел\n* Начало — 10:00\n  пн 04.01", plain)
         self.assertTrue(plain.endswith("Иван\n* Зал — 2"))
 
+    def test_shared_actual_date_note_is_emitted_once_per_render_without_mutating_the_plan(self):
+        registry = self.registry
+        summary = schedule_plan.plan_summary(registry, self.plan, None)
+        notes = {"2027-01-05": [("Вход", "слева")], NEXT: [("Начало", "10:00")]}
+        plan = {
+            **self.plan, "days": {DAY: {"Павел": 2}, NEXT: {"Иван": -5}},
+            "schedule_notes": dict(notes),
+        }
+        for _ in range(2):
+            for text in (
+                schedule_plan.plan_text("Собрание", plan, summary, TZ),
+                schedule_plan.publication_text(registry.get_service("assembly"), plan, summary.people, update=False),
+            ):
+                plain = ui.plain_text(text)
+                self.assertEqual(plain.count("* Вход (05.01) — слева"), 1)
+                self.assertEqual(plain.count("* Начало (10.01) — 10:00"), 1)
+        self.assertEqual(plan["schedule_notes"], notes)
+
+    def test_explicit_sunday_keeps_window_assignments_actual_notes(self):
+        plan = {
+            "service_id": "assembly",
+            "tasks": [{"name": "Ведущий"}, {"name": "Проповедь", "day": 0}],
+            "slots": {DAY: {"Ведущий": ["Павел"], "Проповедь": ["Иван"]}},
+            "days": {DAY: {"Павел": -4}},
+            "schedule_notes": {"2026-12-30": [("Вход", "слева")], DAY: [("Обед", "")]},
+        }
+        lines = schedule_plan.plan_day_lines(plan, DAY, {}, {}, (-4, 0), lambda *_: "")
+        plain = ui.plain_text("\n".join(lines))
+        self.assertIn("Павел (ср 30.12)\n* Вход (30.12) — слева\n  вс 03.01", plain)
+        self.assertTrue(plain.endswith("Иван\n* Обед"))
+        self.assertEqual(plain.count("* Обед"), 1)
+
+    def test_overview_and_max_include_only_source_and_actual_days_when_all_tasks_moved(self):
+        registry = self.registry
+        registry.save_schedule_notes("current", "moved", [
+            ["assembly", DAY, "Обед", "12:00"],
+            ["assembly", "2027-01-05", "Вход", "слева"],
+            ["assembly", "2027-01-06", "Посторонняя дата", ""],
+            ["assembly", NEXT, "Постороннее воскресенье", ""],
+            ["assembly", "2026-12-27", "Посторонний месяц", ""],
+        ])
+        plan = registry.import_excel_plan(
+            1001, "assembly", "2027-01", dates=[DAY], tasks=self.plan["tasks"],
+            slots={DAY: {"Ведущий": ["Павел"]}}, days={DAY: {"Павел": 2}},
+            approved_slot_days={DAY: {"Ведущий": {"Павел": 2}}},
+        )
+        shown = schedule_plan.visible_schedule(registry, plan)
+        assignments = schedule_plan._max_schedule_assignments(registry, shown, registry.readiness_people("assembly"))
+        for text in (
+            schedule_plan.month_overview(registry, 1001, "assembly", date.fromisoformat(DAY)),
+            schedule_plan.max_assignment_body(
+                "assembly", assignments, {}, notes_by_day=shown["schedule_notes"], source_days=shown["approved"],
+            ),
+        ):
+            plain = ui.plain_text(text)
+            self.assertIn("🗓 вс 03.01\n* Обед — 12:00\n\n🗓 вт 05.01", plain)
+            self.assertIn("Павел\n* Вход — слева", plain)
+            self.assertNotIn("Посторон", plain)
+            self.assertEqual(plain.count("* Обед"), 1)
+        self.assertNotIn(DAY, assignments)
+
     def test_import_preview_keeps_saved_notes_for_assignments_on_an_adjacent_sheet(self):
         registry = self.registry
         registry.set_service_task_day(1001, "assembly", "Ведущий", -4)
@@ -252,6 +313,14 @@ class ScheduleTextNotesTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_telegram_and_max_escape_html_and_max_keeps_notes_after_replacement(self):
         registry, bot = self.registry, fake_bot()
+        self.plan = registry.import_excel_plan(
+            1001, "assembly", "2027-01", dates=[DAY, NEXT], tasks=self.plan["tasks"],
+            slots=self.plan["slots"], days={NEXT: {"Иван": 2}},
+            approved_slot_days={NEXT: {"Ведущий": {"Иван": 2}}},
+        )
+        registry.save_schedule_notes("current", "moved", [
+            *registry.get_schedule_notes("current"), ["assembly", NEXT, "Встреча", "10:00"],
+        ])
         client, session, _ = mock_max()
         registry.max_client = client
         registry.redeem_max_link_code(registry.issue_max_link_code(1001, "assembly"), -9001, "Чат")
@@ -273,6 +342,7 @@ class ScheduleTextNotesTest(unittest.IsolatedAsyncioTestCase):
             body = call.kwargs["json"]
             self.assertEqual(body["format"], "html")
             self.assertIn(HTML_NOTE, body["text"])
+            self.assertEqual(body["text"].count("* Встреча"), 1)
             self.assertNotIn("tg://", body["text"])
             self.assertNotIn("\x00", body["text"])
 

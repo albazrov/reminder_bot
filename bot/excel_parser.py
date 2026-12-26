@@ -661,10 +661,9 @@ def parse_service_events(
     workbook = _load_workbook(path, debug_logger)
     try:
         expected_sheet = _schedule_sheet_name(month)
-        # Read a legacy single-sheet workbook once. Never mix it with monthly sheets.
-        legacy = import_month is None or (
-            import_month == month and not any(_workbook_months(workbook))
-        )
+        # A legacy sheet spans months. Read each requested month, but never
+        # substitute this sheet for a missing tab in a monthly workbook.
+        legacy = import_month is None or not any(_workbook_months(workbook))
         worksheet, sheet_name = _find_sheet(
             workbook, expected_sheet, legacy_names=("График",) if legacy else (),
         )
@@ -724,6 +723,8 @@ def parse_service_events(
                         issues=tuple(issues),
                     )
                 )
+            if import_month == month and not result["assembly"]:
+                raise SheetEmptyError(f"В листе «График» нет дат за {month:%m.%Y}")
             debug_logger.debug(
                 "Прочитан legacy-лист '%s': событий Собрания=%s",
                 sheet_name,

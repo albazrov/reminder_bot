@@ -242,9 +242,15 @@ def _saved_schedule_notes(registry, service_id, *, source_key=None, connection=N
     return _assembly_notes(registry.get_schedule_notes(source_key, connection=connection))
 
 
-def _note_lines(notes_by_day, day: str, *additional: str) -> list[str]:
+def _note_lines(notes_by_day, day: str | None, *additional: str, emitted: set[str] | None = None) -> list[str]:
     notes = []
-    for key in sorted({day, *additional}):
+    dates = set(additional)
+    if day is not None:
+        dates.add(day)
+    if emitted is not None:
+        dates -= emitted
+        emitted.update(dates)
+    for key in sorted(dates):
         suffix = f" ({date.fromisoformat(key):%d.%m})" if additional else ""
         for label, value in (notes_by_day or {}).get(key, ()):
             label = " ".join(label.split()) + suffix
@@ -944,7 +950,11 @@ def _cleaning_day_blocks(plan: dict, day: str, by_key: dict, assignment_label,
 def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                    window: tuple[int, int], mark, *,
                    empty: str = "—", show_shortage: bool = True,
+                   emitted_note_days: set[str] | None = None,
                    numbered_assignments: list[tuple[str, str]] | None = None) -> list[str]:
+    if emitted_note_days is None:
+        emitted_note_days = set()
+
     def group_notes(tasks, anchor, reserved=(), *, include_sunday=False):
         notes = plan.get("schedule_notes")
         if not notes:
@@ -956,7 +966,7 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         }
         if include_sunday:
             other_days.add(day)
-        return _note_lines(notes, anchor, *other_days)
+        return _note_lines(notes, anchor, *other_days, emitted=emitted_note_days)
 
     def assignment_label(key: str, task: str) -> str:
         label = names.get(key, assignment_name(key)) + mark(key, day, task)
@@ -1034,11 +1044,12 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
                 indent="    " if label else "  ", empty=empty,
                 needed=task.get("needed") if show_shortage else None,
             )
-        # A weekly window and an explicit Sunday can share the same anchor.
-        if plan.get("schedule_notes") and (offset is not None or not any(item[1] == 0 for item in groups)):
-            note_day = date.fromisoformat(day) + timedelta(days=offset or 0)
+        if plan.get("schedule_notes"):
+            # Reserve the Sunday for its explicit group, keeping all actual dates in the window.
+            shared = offset is None and any(item[1] == 0 for item in groups)
+            anchor = None if shared else (date.fromisoformat(day) + timedelta(days=offset or 0)).isoformat()
             lines += group_notes(
-                tasks, note_day.isoformat(), anchors, include_sunday=index == 0 and day not in anchors,
+                tasks, anchor, anchors, include_sunday=index == 0 and day not in anchors,
             )
     return lines
 
@@ -1138,12 +1149,15 @@ def plan_text(service_label: str, plan: dict, summary: Summary, tz,
     if summary.together_notes:
         lines += ["", *summary.together_notes]
     used_silent = False
+    emitted_note_days = set()
     for day in plan["dates"]:
         used_silent |= any(
             person in silent for people in plan["slots"].get(day, {}).values()
             for person in people
         )
-        lines += ["", *plan_day_lines(plan, day, by_key, names, window, mark, empty=empty)]
+        lines += ["", *plan_day_lines(
+            plan, day, by_key, names, window, mark, empty=empty, emitted_note_days=emitted_note_days,
+        )]
     # Нагрузка — фактические дни служения, а не недели графика.
     load = served_days(plan, summary.people)
     lines += workload_lines(load, summary.people, plan.get("last_served") or {})
@@ -1556,6 +1570,7 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
     sunday_only = all(start == end and start.weekday() == 6 for start, end in groups)
     labels = {normalized_name(task["name"]) for task in tasks if _show_task_label(plan, task["name"])}
     actual_days = {start.isoformat() for start, _ in groups}
+    emitted_note_days = set()
     for (start, end), roles in sorted(groups.items()):
         lines += ["", *actual_date_lines(
             plan["service_id"], start, end, roles,
@@ -1564,7 +1579,7 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
             flexible=len(tasks) == 1 and "window" in tasks[0],
         )]
         missing = [key for key, span in anchors.items() if key not in actual_days and span == (start, end)]
-        lines += _note_lines(plan.get("schedule_notes"), start.isoformat(), *missing)
+        lines += _note_lines(plan.get("schedule_notes"), start.isoformat(), *missing, emitted=emitted_note_days)
     for day in plan["dates"]:
         for task in tasks:
             name = task["name"]
@@ -1601,9 +1616,11 @@ def publication_text(service: dict, plan: dict, people: list[dict],
     lines = [
         publication_title(service, plan["month"], update, settings, extra_text=extra_text),
     ]
+    emitted_note_days = set()
     for day in plan["dates"]:
         lines += ["", *plan_day_lines(
             plan, day, by_key, links, window, lambda *_: "", empty=empty, show_shortage=False,
+            emitted_note_days=emitted_note_days,
         )]
     if plan.get("approval_warnings"):
         lines += ["", "⚠️ Утверждено с предупреждениями:"] + plan["approval_warnings"]
@@ -2729,6 +2746,7 @@ def _range_overview_entries(
         fixed = approved_fixed_days(source_plan, [])
     source_people_by_key = {person["key"]: person for person in people}
     one_off = {} if draft else approved_assignment_people(plan, people)
+    emitted_note_days = set()
     for sunday in plan["dates"]:
         source_day = date.fromisoformat(sunday)
         start, end = (
@@ -2897,7 +2915,7 @@ def _range_overview_entries(
         displayed = assignment_days[0] if len(keys) == 1 else (source_day if keys else start)
         lines = plan_day_lines(
             view_plan, sunday, people_by_key, names, window, lambda *_: "",
-            empty=empty, show_shortage=show_shortage,
+            empty=empty, show_shortage=show_shortage, emitted_note_days=emitted_note_days,
         )
         yield _RangeEntry(source_day, displayed, lines, tuple(assignment_days))
 
@@ -2999,6 +3017,13 @@ def month_overview(
             plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]
+            if not ranged and cursor == first and notes_by_day:
+                # All tasks can move away from the source Sunday. Its note still belongs here.
+                source = plan["slots"] if draft else plan["approved"]
+                for key in source.keys() & notes_by_day.keys():
+                    moment = date.fromisoformat(key)
+                    if first <= moment <= last:
+                        assignments.setdefault(moment, {})
             if ranged:
                 range_entries.extend((entry.sunday, entry.lines) for entry in _range_overview_entries(
                     registry, plan, people, shown_tasks, draft=draft, bounds=(first, last),
@@ -3042,7 +3067,7 @@ def month_overview(
             service_id, day, day, current, shown_name, labels=labels,
             sunday_only=sunday_only, empty=empty,
         )
-        if not any(current.values()):
+        if current and not any(current.values()):
             block.append("Назначений нет.")
         block += _note_lines(notes_by_day, day.isoformat())
         entries.append((day, block))
@@ -3776,8 +3801,11 @@ def _max_schedule_assignments(registry, plan: dict, people: list[dict], *,
     return {day: tasks_in_plan_order(tasks, roles) for day, tasks in result.items()}
 
 
-def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—", notes_by_day=None):
-    days = [(date.fromisoformat(day), tasks) for day, tasks in sorted(assignments.items())]
+def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—",
+                        notes_by_day=None, source_days=()):
+    # Keep note-only dates out of the assignment snapshot and its delivery signature.
+    note_days = set(source_days) & (notes_by_day or {}).keys()
+    days = [(date.fromisoformat(day), assignments.get(day, {})) for day in sorted(assignments.keys() | note_days)]
     sunday_only = all(day.weekday() == 6 for day, _ in days)
     return "\n\n".join(
         "\n".join(actual_date_lines(
@@ -3815,11 +3843,13 @@ def max_publication_payload(
         )
     names = registry.service_display_names(service_id)
     if text is None:
+        notes_by_day = _saved_schedule_notes(registry, service_id)
+        plan = registry.get_schedule_plan(service_id, month) if notes_by_day else None
         text = max_assignment_body(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),
             empty=phrase(settings, "empty"),
-            notes_by_day=_saved_schedule_notes(registry, service_id),
+            notes_by_day=notes_by_day, source_days=(plan or {}).get("approved") or (),
         )
     if service.get("schedule_publication_show_changes", True):
         changes = (
@@ -3906,12 +3936,12 @@ def max_schedule_version(
 
 def _max_publication(
     registry, service, plan, *, approved_only, same_approval, people, settings, modes, png_data, title,
-    extra_text="", title_signature="", previewed=False,
+    extra_text="", title_signature="", previewed=False, notes_by_day=None,
 ):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
     previous_signature = previous["signature"] if previous and previous["queued"] else None
-    display_plan = visible_schedule(registry, plan)
+    display_plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
     use_approved = approved_only or same_approval
     signature, assignments = max_schedule_version(
         registry, display_plan, people, draft=not use_approved,
@@ -3932,7 +3962,7 @@ def _max_publication(
         ):
             preview_service = {**service, "schedule_publication_show_changes": False}
             preview = (
-                approved_publication_preview(registry, preview_service, plan)
+                approved_publication_preview(registry, preview_service, plan, notes_by_day=notes_by_day)
                 if use_approved else
                 publication_text(preview_service, display_plan, people, window_of(registry, service_id), settings)
             )
@@ -3946,6 +3976,7 @@ def _max_publication(
                 service_id, assignments, names,
                 schedule_labels=display_plan["schedule_labels"], empty=phrase(settings, "empty"),
                 notes_by_day=display_plan.get("schedule_notes"),
+                source_days=display_plan["approved"] if use_approved else display_plan["slots"],
             )
         signature = max_text_signature(signature, text)
         if signature != previous_signature:
@@ -3975,7 +4006,7 @@ def _max_publication(
 
 
 def approved_publication_preview(
-    registry, service: dict, plan: dict | None, *, extra_text: str = "", people=None,
+    registry, service: dict, plan: dict | None, *, extra_text: str = "", people=None, notes_by_day=None,
 ) -> str:
     """Render the approved month without applying the working copy."""
     if plan is None or not plan.get("approved"):
@@ -4010,7 +4041,8 @@ def approved_publication_preview(
     people, baseline = _publication_view(plan, people, published_baseline(plan))
     snapshot["baseline"] = baseline
     return publication_text(
-        service, visible_schedule(registry, snapshot), people, window_of(registry, service["id"]),
+        service, visible_schedule(registry, snapshot, notes_by_day=notes_by_day),
+        people, window_of(registry, service["id"]),
         registry.get_readiness_settings(service["id"]),
         update=publication_is_update(registry, service, plan), display_days=display_days, extra_text=extra_text,
     )
@@ -4215,15 +4247,19 @@ async def publish(
         )
     people = registry.readiness_people(service["id"])
     saved_warnings = plan.get("approval_warnings") or []
+    # Render both channels from the same revision and recheck it when saving their references.
+    published_notes = _saved_schedule_notes(registry, service["id"])
     if approved_only:
-        text = approved_publication_preview(registry, service, plan, extra_text=extra_text, people=people)
+        text = approved_publication_preview(
+            registry, service, plan, extra_text=extra_text, people=people, notes_by_day=published_notes,
+        )
     else:
         warnings = registry.validate_task_assignments(
             service["id"], plan["slots"], complete=True, month=plan["month"],
             days=plan.get("days"), acknowledged_warnings=acknowledged_warnings,
         )
         plan = {**plan, "approval_warnings": warnings}
-        display_plan = visible_schedule(registry, plan)
+        display_plan = visible_schedule(registry, plan, notes_by_day=published_notes)
         text = publication_text(
             service, display_plan, people, window_of(registry, service["id"]), settings,
         )
@@ -4267,6 +4303,7 @@ async def publish(
                 people=people,
                 settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
                 extra_text=extra_text, title_signature=title_signature, previewed=expected_text is not None,
+                notes_by_day=published_notes,
             )
         except Exception:
             logger.exception("Не удалось подготовить график для MAX")
@@ -4508,6 +4545,7 @@ async def publish(
                     max_publication=max_publication,
                     max_preparation_failed_chat=max_chat_id if max_failed else None,
                     telegram_signature=telegram_signature,
+                    published_notes=published_notes,
                     expected_draft=expected_draft,
                 )
                 break
@@ -4529,6 +4567,7 @@ async def publish(
                 max_preparation_failed_chat=max_chat_id if max_failed else None,
                 # Explicit publication can still recover an edited post that was removed.
                 telegram_signature=telegram_signature if telegram_sent else None,
+                published_notes=published_notes,
                 expected_together=expected_together,
                 expected_draft=expected_draft,
             )
