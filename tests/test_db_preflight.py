@@ -178,6 +178,45 @@ class PreflightTest(unittest.TestCase):
         with closing(sqlite3.connect(self.output / check.DATABASE)) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM wal_test").fetchone()[0], 12)
 
+    def test_single_checkpointed_tail_frame_matches_database_page(self):
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("CREATE TABLE wal_test (id INTEGER PRIMARY KEY)")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for _ in range(2):
+            db.execute("INSERT INTO wal_test DEFAULT VALUES")
+            db.commit()
+        db.execute("PRAGMA wal_checkpoint(RESTART)")
+        db.execute("INSERT INTO wal_test DEFAULT VALUES")
+        db.commit()
+        stride = db.execute("PRAGMA page_size").fetchone()[0] + 24
+        self.assertEqual(self.db.with_name(self.db.name + "-wal").stat().st_size, 32 + 2 * stride)
+        report = self.create()
+        self.assertEqual(report["databases"][check.DATABASE]["inventory"]["tables"]["wal_test"]["rows"], 3)
+
+    def test_header_only_wal_requires_valid_header(self):
+        wal, _ = self.reused_wal()
+        frozen = self.source / "header.sqlite3"
+        shutil.copyfile(self.db, frozen)
+        frozen.chmod(0o600)
+        sidecar = frozen.with_name(frozen.name + "-wal")
+        header = wal.read_bytes()[:32]
+        for offset in (0, 8, 24, None):
+            with self.subTest(offset=offset):
+                data = bytearray(header)
+                if offset is not None:
+                    data[offset] ^= 1
+                sidecar.write_bytes(data)
+                sidecar.chmod(0o600)
+                if offset is not None:
+                    with self.assertRaises(check.PreflightError):
+                        check.create(frozen, self.output, environment="test", revision="1234567", writers_stopped=True)
+                else:
+                    check.create(frozen, self.output, environment="test", revision="1234567", writers_stopped=True)
+                    check.verify(self.output, environment="test")
+
     def test_reused_wal_rejects_truncation_and_damage_after_a_valid_commit(self):
         wal, stride = self.reused_wal()
         original = wal.read_bytes()
@@ -186,11 +225,15 @@ class PreflightTest(unittest.TestCase):
         shutil.copyfile(self.db, frozen)
         frozen.chmod(0o600)
         copy = frozen.with_name(frozen.name + "-wal")
-        for damage in ("truncated", "page", "salt1", "salt2", "first_frame"):
+        for damage in ("truncated", "page", "salt1", "salt2", "both_salts", "old_page", "first_frame"):
             with self.subTest(damage=damage):
                 data = bytearray(original)
                 if damage == "truncated":
                     del data[second + stride - 1:]
+                elif damage == "both_salts":
+                    data[second + 8:second + 16] = original[second + stride + 8:second + stride + 16]
+                elif damage == "old_page":
+                    data[second + 2 * stride + 24] ^= 1
                 elif damage == "salt1":
                     data[second + 8:second + 12] = original[second + stride + 8:second + stride + 12]
                 else:

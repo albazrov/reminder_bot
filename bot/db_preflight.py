@@ -238,22 +238,74 @@ def _inspect_copy(path, *, spool=False):
         return _inventory(db, spool=spool)
 
 
-def _check_wal_tail(wal, page, frames, allocated):
-    """Only older generations may follow SQLite's validated, committed prefix."""
-    # SQLite file format §§4.1, 4.4. RESTART increments salt-1, randomizes
-    # salt-2 and can leave several successively older generations at the end.
+def _wal_sum(data, order, state=(0, 0)):
+    # SQLite file format §4.2. The checksum excludes frame salts and the
+    # stored checksum itself. Words use the byte order given by the header.
+    left, right = state
+    for first, second in struct.iter_unpack(order + "II", data):
+        left = (left + first + right) & 0xFFFFFFFF
+        right = (right + second + left) & 0xFFFFFFFF
+    return left, right
+
+
+def _check_wal_header(wal, page):
     with wal.open("rb") as stream:
-        stream.seek(12)
-        sequence, salt, nonce = struct.unpack(">III", stream.read(12))
+        header = stream.read(32)
+    _require(len(header) == 32, "Обрезан заголовок WAL.")
+    magic, version, size, sequence, salt, nonce, left, right = struct.unpack(">8I", header)
+    order = ">" if magic & 1 else "<"
+    _require(magic in (0x377F0682, 0x377F0683) and version == 3007000 and size == page
+             and _wal_sum(header[:24], order) == (left, right), "Повреждён заголовок WAL.")
+    return order, sequence, salt, nonce
+
+
+def _check_wal_tail(raw, wal, page, allocated, header):
+    """Check surviving checksum links in each generation after a RESTART."""
+    order, sequence, salt, nonce = header
+    stride = page + 24
+    with wal.open("rb") as stream, raw.open("rb") as base:
+        # PASSIVE writes current pages to the private base file. Inspect its
+        # pre-checkpoint contents first, then compare the boundary with SQLite.
+        frames = 0
+        while frames < allocated:
+            stream.seek(32 + frames * stride + 8)
+            if stream.read(8) != struct.pack(">II", salt, nonce):
+                break
+            frames += 1
+        if frames == allocated:
+            return frames
+        _require(frames, "В WAL нет кадров текущего поколения.")
+        stream.seek(32 + frames * stride - page - 8)
+        prior = struct.unpack(">II", stream.read(8))
+        stream.seek(page, os.SEEK_CUR)
         last_age, last_nonce = 0, nonce
-        for index in range(frames, allocated):
-            stream.seek(32 + index * (page + 24))
-            number, _, old_salt, old_nonce = struct.unpack(">IIII", stream.read(16))
+        group_size = 0
+        matches_base = False
+        for _ in range(frames, allocated):
+            frame = stream.read(stride)
+            _require(len(frame) == stride, "Обрезан кадр WAL.")
+            number, _, old_salt, old_nonce, left, right = struct.unpack(">6I", frame[:24])
             age = (salt - old_salt) & 0xFFFFFFFF
             _require(number and 0 < age <= sequence and old_nonce != nonce
                      and (age > last_age or (age == last_age and old_nonce == last_nonce)),
-                     "Не удалось подтвердить, что остаток WAL относится к прежним поколениям.")
+                     "Не удалось подтвердить поколение WAL.")
+            follows = _wal_sum(frame[:8] + frame[24:], order, prior) == (left, right)
+            if age != last_age:
+                # The predecessor in the old generation was overwritten. A
+                # continuation of the newer chain with changed salts is damage.
+                _require(not follows, "Повреждена граница поколений WAL.")
+                _require(group_size != 1 or matches_base, "Непроверенный одиночный кадр WAL.")
+                group_size = 0
+                base.seek((number - 1) * page)
+                matches_base = base.read(page) == frame[24:]
+            else:
+                _require(follows, "Повреждена цепочка кадров WAL.")
+            prior = left, right
+            group_size += 1
             last_age, last_nonce = age, old_nonce
+        _require(group_size != 1 or matches_base, "Непроверенный одиночный кадр WAL.")
+
+    return frames
 
 
 def _backup(raw, dest):
@@ -266,11 +318,11 @@ def _backup(raw, dest):
             _require(wal_size >= 32 and (wal_size - 32) % (page + 24) == 0,
                      "Повреждён или обрезан WAL.")
             allocated = (wal_size - 32) // (page + 24)
+            header = _check_wal_header(wal, page)
+            expected = _check_wal_tail(raw, wal, page, allocated, header)
             busy, frames, applied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            _require(not busy and frames == applied and 0 < frames <= allocated,
+            _require(not busy and frames == applied == expected,
                      "Не удалось однозначно восстановить все кадры WAL.")
-            if frames < allocated:
-                _check_wal_tail(wal, page, frames, allocated)
         inventory = _inventory(db, spool=dest.name == RECEIPTS)
         _write_private(dest, b"")
         with closing(sqlite3.connect(dest)) as target:
