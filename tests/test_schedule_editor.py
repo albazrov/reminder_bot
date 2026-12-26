@@ -643,6 +643,50 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual({(o["task"], o["key"], o["telegram_id"]) for o in renamed["editor_owners"]},
                          {("Монтаж", "A", 111), ("Монтаж", "B", 112)})
 
+    def test_team_removal_respects_approved_owner_before_and_after_copying_a_legacy_draft(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+        from bot.team_changes import editable_card, save_card, StaleCard
+
+        saved = self.call("save", self.call(), operations=[self.replace("D")])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"])
+        self.assertEqual(self.stored()["approved_one_off"][0]["telegram_id"], 114)
+        self.r.bind_service_member(ADMIN, "sound", "D", 515, tasks=[ROLE, OTHER])
+        prepare_test_catalog(self.r)
+
+        def section():
+            with self.r._connection() as db:
+                db.execute("BEGIN")
+                key, = db.execute(
+                    "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='D' "
+                    "AND state='active'"
+                ).fetchone()
+                card = editable_card(self.r, db, ADMIN, "sound", key, MONTH)
+                return card["memberships"][0]
+
+        for draft in (False, True):
+            with self.subTest(draft=draft):
+                if draft:
+                    with self.r._connection() as db:
+                        db.execute("UPDATE schedule_plans SET editor_draft=1 WHERE service_id='sound'")
+                    self.assertNotEqual(self.call()["slots"][ONE][ROLE], ["D"])
+                before = self.stored()
+                member = section()
+                self.assertIsNotNone(member["revision"])
+                self.assertFalse(member["can_exclude"])
+                self.assertIsNone(member["draft_sundays"])
+                for fields in ({"exclude": True}, {"issue_ids": []}):
+                    change = {"membership_id": member["membership_id"], "revision": member["revision"],
+                              "fields": fields}
+                    with self.assertRaises(StaleCard):
+                        save_card(self.r, ADMIN, "sound", member["membership_id"], MONTH, [change])
+                self.assertEqual(self.stored(), before)
+
+        # A later explicit assignment to the new account supersedes the older approval.
+        with self.r._connection() as db:
+            people = self.r.readiness_people("sound", connection=db)
+            self.r.save_editor_draft(db, self.stored(), people, edited=True)
+        self.assertTrue(section()["can_exclude"])
+
     def test_legacy_draft_rechecks_retained_approved_one_off(self):
         saved = self.call("save", self.call(), operations=[self.replace("D")])
         self.call("approve", saved, acknowledged_warnings=saved["warnings"])

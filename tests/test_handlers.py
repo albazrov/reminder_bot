@@ -5864,6 +5864,30 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             for button in row
         ]
 
+    def test_team_web_entries_in_private_start_and_graph(self):
+        async def run():
+            self.context.report_url = "https://example.org/reports/"
+            self.context.team_enabled = True
+            message = self.start_message(67890)
+            await self.message_handler("on_start")(message)
+            buttons = message.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            team, = [b for row in buttons for b in row if b.text == "👥 Команда"]
+            self.assertIn("/reports/team?", team.web_app.url)
+            self.assertIn("scope=all", team.web_app.url)
+            graph = self.message(67890, "")
+            graph.message_id = 111
+            graph.answer.return_value = SimpleNamespace(message_id=112)
+            await self.callback_handler("on_readiness")(SimpleNamespace(
+                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
+                message=graph, answer=AsyncMock(),
+            ))
+            rows = graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            row, = [row for row in rows if any(b.text == "👥 Команда" for b in row)]
+            self.assertEqual([b.text for b in row], ["🌐 Редактор графика", "👥 Команда"])
+            self.assertEqual(row[1].web_app.url, row[0].web_app.url.replace("/editor?", "/team?"))
+
+        asyncio.run(run())
+
     def test_start_for_super_admin_shows_all_sections(self):
         async def run():
             message = self.start_message(67890)

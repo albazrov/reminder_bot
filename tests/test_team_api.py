@@ -1,0 +1,74 @@
+import unittest
+from datetime import datetime, timezone
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from bot.report_server import create_app
+from bot.team_api import install_team_routes
+from tests.test_reminder_journal import signed
+from tests.test_team_directory import TeamFixture
+
+
+class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db.commit()
+        self.app = create_app(self.registry.path, "fixture", 1001, timezone.utc)
+        install_team_routes(self.app, self.registry, "fixture", timezone.utc)
+        self.client = TestClient(TestServer(self.app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def post(self, action, actor=2001, service="kitchen", age=0, **params):
+        return await self.client.post("/reports/team-api", json={
+            "init_data": signed(actor, age=age), "service": service,
+            "month": datetime.now(timezone.utc).strftime("%Y-%m"),
+            "payload": {"action": action, **params},
+        })
+
+    async def test_list_load_save_and_replay(self):
+        response = await self.post("list")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        member, = (await response.json())["members"]
+        self.assertEqual(member, {"membership_id": self.key, "local_name": "Анна"})
+        card = await (await self.post("load", membership_id=self.key)).json()
+        section, = card["memberships"]
+        other, = card["other_services"]
+        self.assertEqual(set(other), {"name", "dates", "days"})
+        changes = [{"membership_id": self.key, "revision": section["revision"], "fields": {"day_offset": -3}}]
+        for status in (200, 409):
+            result = await self.post("save", membership_id=self.key, changes=changes)
+            self.assertEqual(result.status, status)
+        self.assertEqual(self.registry.list_service_members("kitchen")[0]["day_offset"], -3)
+
+    async def test_rejects_stale_init_data_and_out_of_scope_requests(self):
+        self.assertEqual((await self.post("list", age=901)).status, 403)
+        self.assertEqual((await self.post("list", actor=9999)).status, 403)
+        self.assertEqual((await self.post("list", service="sound")).status, 403)
+        self.assertEqual((await self.post("load", membership_id=True)).status, 403)
+        self.assertEqual((await self.post("list", role="super")).status, 400)
+        self.assertEqual((await self.client.get("/reports/team-api")).status, 405)
+
+    async def test_regular_app_has_no_team_route(self):
+        normal = create_app(self.registry.path, "fixture", 1001, timezone.utc)
+        self.assertNotIn("/reports/team-api", {r.canonical for r in normal.router.resources()})
+
+    async def test_assets_and_read_only_other_service(self):
+        for name in ("team", "team.js", "team.css"):
+            response = await self.client.get("/reports/" + name)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertNotIn("unsafe-inline", response.headers["Content-Security-Policy"])
+        self.assertEqual((await self.client.get("/reports/team.py")).status, 404)
+        foreign = self.db.execute(
+            "SELECT membership_id FROM memberships WHERE service_id='sound' LIMIT 1"
+        ).fetchone()[0]
+        self.assertEqual((await self.post("load", membership_id=foreign)).status, 403)
+
+    async def test_directory_groups_only_authorized_memberships(self):
+        result = await (await self.post("directory")).json()
+        self.assertEqual(list(result["services"]), ["kitchen"])
+        self.assertEqual(len(result["members"]), 1)
+        self.assertEqual([row["id"] for row in result["members"][0]["entries"]], ["kitchen"])
+        result = await (await self.post("directory", actor=1001)).json()
+        self.assertEqual(len(result["members"]), 2)
+        self.assertEqual(sorted(len(p["entries"]) for p in result["members"]), [1, 2])

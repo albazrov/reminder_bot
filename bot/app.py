@@ -4851,7 +4851,17 @@ async def _run_locked(args: CliArgs) -> None:
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
-        async with bot_web(service_registry, bot, credentials, tz) as report_url:
+        context.team_enabled = False
+        if (backup_manager and backup_manager.environment == "test" and service_registry is not None
+                and credentials.report_url and credentials.report_port):
+            try:
+                from .identity_rehearsal import prepare_test_catalog
+                comparison = await asyncio.to_thread(prepare_test_catalog, service_registry)
+                debug_logger.info("Сверка состава TEST: %s", comparison)
+                context.team_enabled = True
+            except Exception as exc:
+                debug_logger.error("Веб-команда TEST отключена: %s", type(exc).__name__)
+        async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)
     finally:

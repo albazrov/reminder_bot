@@ -357,7 +357,7 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None, public_url="")
 
 
 @asynccontextmanager
-async def bot_web(registry, bot, credentials, tz):
+async def bot_web(registry, bot, credentials, tz, *, team_enabled=False):
     """Serve both Mini Apps on the polling loop, or support a standalone frontend."""
     url = getattr(credentials, "report_url", None)
     port = getattr(credentials, "report_port", None)
@@ -380,6 +380,9 @@ async def bot_web(registry, bot, credentials, tz):
     handler = await editor_bridge.editor_handler(registry, bot)
     app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
                      editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
+    if team_enabled:
+        from .team_api import install_team_routes
+        install_team_routes(app, registry, credentials.bot_token, tz)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:
         await runner.setup()

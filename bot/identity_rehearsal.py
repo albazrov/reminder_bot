@@ -1,0 +1,181 @@
+"""Rehearse #198 on a restore or prepare the additive catalog for the TEST bot."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from . import db_preflight as preflight, identity_catalog
+from .service_registry import ServiceRegistry
+from .team_directory import compare_rosters
+
+
+VERSION = 1
+JOURNAL = "identity_migrations"
+CATALOG = {"users", "user_accounts", "memberships", "membership_issues", "issues", "identity_sources", "identity_review"}
+
+
+class MigrationError(Exception):
+    """Inconsistent migration state. Do not expose row values to the console."""
+
+
+def _checksum():
+    return hashlib.sha256(Path(identity_catalog.__file__).read_bytes()).hexdigest()
+
+
+def _catalog_schema(db):
+    return {
+        name: (kind, table, sql) for name, kind, table, sql in db.execute(
+            "SELECT name, type, tbl_name, sql FROM sqlite_schema"
+        ) if table.lower() in CATALOG
+    }
+
+
+def _expected_schema():
+    # SQLite ignores CREATE INDEX IF NOT EXISTS even for a namesake on another table.
+    with closing(sqlite3.connect(":memory:")) as clean:
+        clean.execute("PRAGMA foreign_keys=ON")
+        clean.execute("BEGIN")
+        identity_catalog.create_catalog(clean)
+        return _catalog_schema(clean)
+
+
+def _legacy_sequences(db):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+        return []
+    return [(name, seq) for name, seq in db.execute("SELECT name, seq FROM sqlite_sequence ORDER BY rowid")
+            if name not in CATALOG]
+
+
+def _migrate_copy(registry: ServiceRegistry):
+    """Run one atomic phase. An interrupted attempt leaves no new objects."""
+    with closing(registry._connect()) as db, db:
+        return _migrate_connection(db)
+
+
+def _migrate_connection(db):
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("BEGIN IMMEDIATE")
+    objects = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_schema")}
+    counters = _legacy_sequences(db)
+    digest = _checksum()
+    if JOURNAL in objects:
+        history = [tuple(row) for row in db.execute(
+            "SELECT version, checksum FROM identity_migrations ORDER BY version"
+        )]
+        if history != [(VERSION, digest)] or not CATALOG <= objects:
+            raise MigrationError("Несовместимая версия справочников.")
+    else:
+        if objects & CATALOG:
+            raise MigrationError("Обнаружены справочники без журнала миграции.")
+        db.execute("""
+            CREATE TABLE identity_migrations (
+                version INTEGER PRIMARY KEY,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        identity_catalog.create_catalog(db)
+        db.execute("INSERT INTO identity_migrations(version, checksum) VALUES (?,?)", (VERSION, digest))
+
+    if _catalog_schema(db) != _expected_schema():
+        raise MigrationError("Схема или индексы справочников не соответствуют версии.")
+    counts = identity_catalog.backfill_catalog(db)
+    if _legacy_sequences(db) != counters:
+        raise MigrationError("Изменились счётчики исходных таблиц.")
+    for table, columns in (
+        ("service_tasks", "name"), ("service_members", "name"), ("responsible_contacts", "task, telegram_id"),
+    ):
+        expected = {tuple(row) for row in db.execute(f"SELECT service_id, {columns} FROM {table}")}
+        # service_members also supplies separate task references from its JSON fields.
+        mapped = {
+            (service, *json.loads(key)) for service, key in db.execute(
+                "SELECT service_id, source_key FROM identity_sources "
+                "WHERE source_table=? AND retired_at IS NULL AND "
+                "((?='service_tasks' AND issue_id IS NOT NULL) OR membership_id IS NOT NULL)",
+                (table, table),
+            )
+        }
+        if expected != mapped:
+            raise MigrationError("Утеряна связь с исходной записью.")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise MigrationError("Нарушена целостность связей.")
+    return counts
+
+
+def prepare_test_catalog(registry: ServiceRegistry) -> dict:
+    """Check a snapshot before changing TEST. The old tables remain authoritative."""
+    with closing(registry._connect()) as db, closing(sqlite3.connect(":memory:")) as copy:
+        copy.row_factory = sqlite3.Row
+        copy.execute("PRAGMA foreign_keys=ON")
+        db.backup(copy)
+        with copy:
+            first = _migrate_connection(copy)
+        before = copy.total_changes
+        with copy:
+            if _migrate_connection(copy) != first or copy.total_changes != before:
+                raise MigrationError("Повторная миграция изменила данные.")
+            if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise MigrationError("Не пройдена проверка SQLite.")
+            comparison = compare_rosters(registry, copy)
+        with db:
+            _migrate_connection(db)
+            if compare_rosters(registry, db) != comparison:
+                raise MigrationError("Состав изменился после проверки.")
+        return comparison
+
+
+def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
+    """Compare every legacy table and repeat the migration on the same restore."""
+    with preflight.restored_copy(
+        bundle, environment=environment, expected_sha256=expected_sha256,
+    ) as (directory, report):
+        path = directory / preflight.DATABASE
+        registry = ServiceRegistry(path)
+        original = report["databases"][preflight.DATABASE]["inventory"]
+        counts = _migrate_copy(registry)
+        with closing(registry._connect()) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            comparison = compare_rosters(registry, db)
+        first = preflight._inspect_copy(path)
+        # New AUTOINCREMENT tables add rows to SQLite's internal counters.
+        for table, metadata in original["tables"].items():
+            if table != "sqlite_sequence" and first["tables"].get(table) != metadata:
+                raise MigrationError("Изменилась исходная таблица.")
+        if _migrate_copy(registry) != counts or preflight._inspect_copy(path) != first:
+            raise MigrationError("Повторная миграция изменила данные.")
+        return {
+            "environment": environment, "revision": report["revision"], "sqlite": sqlite3.sqlite_version,
+            "roster_comparison": comparison,
+            "migration": VERSION, "checksum": _checksum(), "catalog": counts,
+            "verified_snapshot": report["snapshot_sha256"] is not None,
+            "verified_receipts": preflight.RECEIPTS in report["databases"],
+            "legacy_unchanged": True, "repeat_unchanged": True,
+        }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--environment", choices=("test", "prod"), required=True)
+    parser.add_argument("--expected-sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = rehearse(**vars(args))
+    except (MigrationError, preflight.PreflightError, sqlite3.Error, OSError, ValueError,
+            TypeError, KeyError, IndexError, AttributeError, RuntimeError, OverflowError):
+        print("Репетиция не пройдена. Проверьте копию, версию схемы и контрольную сумму.", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

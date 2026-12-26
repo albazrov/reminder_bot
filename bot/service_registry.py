@@ -7897,8 +7897,22 @@ class ServiceRegistry:
                 {"name": name, "telegram_id": telegram_id, "tasks": all_tasks},
             )
 
+    @contextmanager
+    def _member_edit(self, connection, *, immediate=False):
+        """Join a card transaction, or own the standalone Telegram edit as before."""
+        if connection is not None:
+            if not connection.in_transaction or not connection.execute("PRAGMA foreign_keys").fetchone()[0]:
+                raise sqlite3.ProgrammingError("Member edits require an active transaction and foreign keys")
+            yield connection
+            return
+        with self._connection() as db:
+            if immediate:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+
     def set_service_member_tasks(
         self, actor_id: int, service_id: str, name: str, tasks,
+        *, connection: sqlite3.Connection | None = None,
     ) -> list[str]:
         """Задачи человека в составе задаёт админ служения: дальше «Списки»
         их не меняют. Привязки Telegram — только к выбранным задачам. Без
@@ -7909,7 +7923,7 @@ class ServiceRegistry:
         if not name or "\x00" in name:
             raise ValueError("Имя участника обязательно.")
         tasks = list(dict.fromkeys(tasks))
-        with self._connection() as connection:
+        with self._member_edit(connection) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             known = {
                 row["name"]
@@ -7997,6 +8011,7 @@ class ServiceRegistry:
 
     def set_service_member_day(
         self, actor_id: int, service_id: str, name: str, offset: int | None,
+        *, connection: sqlite3.Connection | None = None,
     ) -> None:
         """Личный день служения человека: сдвиг от воскресенья (−6…+6,
         None — как у всех)."""
@@ -8006,8 +8021,7 @@ class ServiceRegistry:
             or not -6 <= offset <= 6
         ):
             raise ValueError("Личный день: от вс −6 до вс +6.")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
                 "SELECT telegram_id FROM service_members "
@@ -8107,6 +8121,7 @@ class ServiceRegistry:
     def set_service_member_limit(
         self, actor_id: int, service_id: str, name: str,
         limit: tuple[int, int | None] | None,
+        *, connection: sqlite3.Connection | None = None,
     ) -> None:
         """Личный лимит служений в месяц: (минимум, максимум или None —
         без верхней границы); None — как у служения."""
@@ -8114,7 +8129,7 @@ class ServiceRegistry:
         low, high = limit if limit is not None else (None, None)
         if limit is not None:
             _validate_month_limit(low, high)
-        with self._connection() as connection:
+        with self._member_edit(connection) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
                 "SELECT telegram_id FROM service_members "
@@ -8364,7 +8379,7 @@ class ServiceRegistry:
     def set_member_together(
         self, actor_id: int, service_id: str, name: str,
         peer_service_id: str | None = None, peer_name: str | None = None,
-        *, expected_peer=_UNSET,
+        *, expected_peer=_UNSET, connection: sqlite3.Connection | None = None,
     ) -> None:
         """Атомарно заменить/удалить пару с проверкой прав на оба служения."""
         _validate_positive_id(actor_id, "actor_id")
@@ -8372,8 +8387,7 @@ class ServiceRegistry:
             raise ValueError("Выберите служение и участника.")
         if (service_id, name) == (peer_service_id, peer_name):
             raise ValueError("Выберите другого участника.")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             if not connection.execute(
                 "SELECT 1 FROM service_members WHERE service_id = ? AND name = ?",
@@ -8471,14 +8485,14 @@ class ServiceRegistry:
 
     def remove_service_member(
         self, actor_id: int, service_id: str, name: str,
+        *, connection: sqlite3.Connection | None = None,
     ) -> bool:
         """Убирает человека из состава служения вместе с привязками к
         задачам. Файл его больше не вернёт, пока человека не добавят в боте
         снова (даже если сейчас его нет в «Списках» — он может появиться
         там позже). True — он есть в «Списках»."""
         _validate_positive_id(actor_id, "actor_id")
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._prepare_pair_removal(connection, actor_id, service_id, name)
             member = connection.execute(
@@ -9539,6 +9553,7 @@ class ServiceRegistry:
 
     def set_service_member_short_name(
         self, actor_id: int, service_id: str, name: str, short_name: str,
+        *, connection: sqlite3.Connection | None = None,
     ) -> None:
         _validate_positive_id(actor_id, "actor_id")
         if not isinstance(short_name, str):
@@ -9548,7 +9563,7 @@ class ServiceRegistry:
         short_name = short_name.strip()
         if len(short_name) > SHORT_NAME_LIMIT:
             raise ValueError(f"Короткое имя — не более {SHORT_NAME_LIMIT} символов.")
-        with self._connection() as connection:
+        with self._member_edit(connection) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             exists = connection.execute(
                 "SELECT 1 FROM service_members WHERE service_id = ? AND name = ? "

@@ -36,6 +36,21 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
     def serve(self):
         return report_server.bot_web(self.registry, self.bot, self.credentials, timezone.utc)
 
+    async def test_team_route_is_opt_in_for_embedded_test(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        async with ClientSession() as client:
+            async with self.serve():
+                async with client.get(self.url + "team") as response:
+                    self.assertEqual(response.status, 404)
+            async with report_server.bot_web(self.registry, self.bot, self.credentials, timezone.utc,
+                                             team_enabled=True):
+                async with client.get(self.url + "team") as response:
+                    self.assertEqual(response.status, 200)
+                async with client.post(self.url + "team-api", json={}) as response:
+                    self.assertEqual(response.status, 403)
+
     async def test_one_listener_for_assets_journal_and_direct_editor(self):
         async with ClientSession() as client:
             with patch.object(editor_bridge, "forward", side_effect=AssertionError):

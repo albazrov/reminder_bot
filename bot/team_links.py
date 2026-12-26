@@ -1,0 +1,122 @@
+"""Resolve web team additions and pairs from the current, permission-scoped registry snapshot."""
+from __future__ import annotations
+
+import json
+import re
+
+
+def editable_services(registry, db, actor):
+    result = {}
+    for sid, name, enabled in db.execute(
+        "SELECT id,name,enabled FROM services WHERE archived=0 ORDER BY name,id"
+    ):
+        try:
+            registry._require_service_editor(db, actor, sid)
+        except PermissionError:
+            continue
+        result[sid] = (name, enabled)
+    return result
+
+
+def verified_members(db, services):
+    """Match a unique live roster row to its catalog account. Never expose the account to the client."""
+    members = {}
+    for sid in services:
+        for row in db.execute(
+            "SELECT m.membership_id,m.user_id,m.local_name,r.telegram_id "
+            "FROM memberships m JOIN service_members r ON r.service_id=m.service_id AND r.name=m.local_name "
+            "JOIN identity_sources x ON x.service_id=m.service_id AND x.membership_id=m.membership_id "
+            "JOIN user_accounts a ON a.account_id=x.account_id AND a.user_id=m.user_id "
+            "WHERE m.service_id=? AND m.state='active' AND x.retired_at IS NULL "
+            "AND x.source_table='service_members' AND a.valid_to IS NULL AND a.provider='telegram' "
+            "AND a.external_id=CAST(r.telegram_id AS TEXT) "
+            "AND NOT EXISTS (SELECT 1 FROM identity_sources y LEFT JOIN identity_review v "
+            "ON v.source_id=y.source_id AND v.resolved_at IS NULL "
+            "WHERE y.service_id=m.service_id AND y.membership_id=m.membership_id AND y.retired_at IS NULL "
+            "AND (v.source_id IS NOT NULL OR (y.source_table='service_members' AND y.source_id!=x.source_id))) "
+            "ORDER BY m.local_name,m.membership_id", (sid,),
+        ):
+            members[sid, row["local_name"]] = row
+    return members
+
+
+def pair_options(db, services, members, user):
+    """Free candidates and symmetric current links only. Hidden links still occupy both endpoints."""
+    pairs = {(s, n): (p, other) for s, n, p, other in db.execute(
+        "SELECT service_id,name,peer_service_id,peer_name FROM member_together"
+    )}
+    occupied = pairs.keys() | set(pairs.values())
+    options = {
+        key: {"service_id": key[0], "service_name": services[key[0]][0], "local_name": key[1],
+              "membership_id": member["membership_id"]}
+        for key, member in members.items() if member["user_id"] != user
+    }
+    free = [row for key, row in options.items() if key not in occupied and services[key[0]][1]]
+
+    def populate(section):
+        key = section["service_id"], section["local_name"]
+        partner = pairs.get(key)
+        current = options.get(partner) if pairs.get(partner) == key else None
+        paired = key in occupied
+        eligible = key in members or section["membership_id"] is None
+        can_pair = eligible and (not paired or current is not None)
+        section.update(
+            paired=paired, can_pair=can_pair,
+            peer_id=current["membership_id"] if current else None,
+            peers=([*free, current] if current else free) if can_pair else [],
+        )
+    return populate
+
+
+def _snapshot_allows_addition(raw, pattern):
+    """Only a readable day → task → list of assignees can rule out a name collision."""
+    try:
+        days = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(days, dict):
+        return False
+    for day, tasks in days.items():
+        if not day.strip() or not isinstance(tasks, dict):
+            return False
+        for task, keys in tasks.items():
+            if not task.strip() or not isinstance(keys, list):
+                return False
+            if any(not isinstance(key, str) or not key.strip() or pattern.fullmatch(key) for key in keys):
+                return False
+    return True
+
+
+def can_add(db, sid, source):
+    """Binding is insert-only here. Reusing an unowned label could claim someone else's schedule."""
+    name, account = source["local_name"], source["telegram_id"]
+    params = {"sid": sid, "name": name, "account": account, "user": source["user_id"]}
+    if not name or name != name.strip() or db.execute(
+        "SELECT 1 FROM service_members WHERE service_id=:sid AND (name=:name OR telegram_id=:account) "
+        "UNION ALL SELECT 1 FROM responsible_contacts WHERE service_id=:sid AND (name=:name OR telegram_id=:account) "
+        "UNION ALL SELECT 1 FROM username_bindings WHERE service_id=:sid AND name=:name "
+        "UNION ALL SELECT 1 FROM memberships WHERE service_id=:sid AND user_id=:user "
+        "AND (state!='inactive' OR local_name!=:name) "
+        "UNION ALL SELECT 1 FROM memberships WHERE service_id=:sid AND local_name=:name AND user_id!=:user LIMIT 1",
+        params,
+    ).fetchone():
+        return False
+    # A previous exclusion or short label predating the catalog has no proven owner.
+    if db.execute(
+        "SELECT 1 FROM service_member_exclusions WHERE service_id=? AND name=? "
+        "UNION ALL SELECT 1 FROM service_display_names WHERE service_id=? AND name=?",
+        (sid, name, sid, name),
+    ).fetchone() and not db.execute(
+        "SELECT 1 FROM memberships WHERE service_id=? AND user_id=? AND local_name=?",
+        (sid, source["user_id"], name),
+    ).fetchone():
+        return False
+    pattern = re.compile(re.escape(name) + r"(?: · (?:\d+|без Telegram))?")
+    for slots, approved in db.execute(
+        "SELECT slots_json,approved_json FROM schedule_plans WHERE service_id=?", (sid,),
+    ):
+        if not _snapshot_allows_addition(slots, pattern):
+            return False
+        if approved is not None and not _snapshot_allows_addition(approved, pattern):
+            return False
+    return True

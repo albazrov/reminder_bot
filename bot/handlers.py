@@ -2033,12 +2033,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if value == f"{year:04d}{number:02d}"
         ), None)
 
-    def editor_rows(message, service_id, month):
+    def editor_rows(message, service_id, month, *, team=False):
         url = getattr(context, "report_url", None)
         if not (url and message.chat.type == ChatType.PRIVATE
                 and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)):
             return []
         query = urlencode({"service": service_id, "month": month})
+        if team and getattr(context, "team_enabled", False):
+            return [[
+                InlineKeyboardButton(text="🌐 Редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}")),
+                InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")),
+            ]]
         return [[InlineKeyboardButton(
             text="🌐 Открыть редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}"),
         )]]
@@ -6364,7 +6369,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             publication_button("⚙️ Вид", "settings", service_id, month_key),
         ]]
         if not summary:
-            rows = editor_rows(message, service_id, month.strftime("%Y-%m")) + rows
+            rows = editor_rows(message, service_id, month.strftime("%Y-%m"), team=True) + rows
         paging = []
         action = "summary" if summary else "month"
         month_names = (
@@ -15137,7 +15142,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return operations
 
     def start_menu_keyboard(
-        operations: list[str], *, service_name: str | None = None,
+        operations: list[str], *, service_name: str | None = None, team_url=None,
     ) -> InlineKeyboardMarkup | None:
         if not operations:
             return None
@@ -15149,7 +15154,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             f"📋 {service_name}" if operation == "service_settings" and service_name
                             else start_menu_items[operation]
                         ),
-                        callback_data=f"menu:{operation}",
+                        **({"web_app": WebAppInfo(url=team_url)}
+                           if operation == "service_contact" and team_url else {"callback_data": f"menu:{operation}"}),
                     )
                 ]
                 for operation in operations
@@ -15360,6 +15366,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if linked:
             text += "\n\n" + notifications_hint(actor_id)
         operations = start_menu_operations(actor_id, role, linked)
+        team_url = None
+        if (services and message.chat.type == ChatType.PRIVATE and getattr(context, "team_enabled", False)
+                and context.report_url):
+            query = urlencode({"service": services[0]["id"], "scope": "all",
+                               "month": datetime.now(context.timezone).strftime("%Y-%m")})
+            team_url = f"{context.report_url}team?{query}"
         # После перезапуска бота нижняя клавиатура могла остаться у
         # клиента: /start убирает её, даже если бот о ней не знает.
         nav_state.setdefault(actor_id, {"shown": True, "helpers": []})
@@ -15367,7 +15379,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             text,
             reply_markup=start_menu_keyboard(
-                operations, service_name=services[0]["name"] if len(services) == 1 else None,
+                operations, service_name=services[0]["name"] if len(services) == 1 else None, team_url=team_url,
             ),
             _dialog_keyboard_limit=max(6, len(operations)),
         )

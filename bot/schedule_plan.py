@@ -2505,10 +2505,11 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
             (sunday + timedelta(days=offset)).strftime("%Y-%m")
             for offset in (-14, 0, 14)
         }
+        read_options = {"connection": connection} if connection is not None else {}
         for month in sorted(months):
             candidate = (
                 plan if month == source_sunday[:7]
-                else registry.get_schedule_plan(plan["service_id"], month)
+                else registry.get_schedule_plan(plan["service_id"], month, **read_options)
             )
             if candidate is None or candidate.get("approved") is None:
                 continue
