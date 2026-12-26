@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -105,12 +106,33 @@ def _migrate_connection(db):
             raise MigrationError("Утеряна связь с исходной записью.")
     if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise MigrationError("Нарушена целостность связей.")
-    return counts
+    from . import identity_sync
+    differences = identity_sync.prepare(db)
+    if any(differences.values()):
+        raise MigrationError(f"Расхождения в истории: {differences}")
+    # Historical assignments with no proven owner add distinct review users.
+    return {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in counts}
 
 
-def prepare_test_catalog(registry: ServiceRegistry) -> dict:
+def _seal_once(registry, revision):
+    """Run before starting workers. Preserve a sealed restore outside backup rotation."""
+    with closing(registry._connect()) as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_projection'").fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        root = Path(tempfile.mkdtemp(prefix="before-identity-", dir=registry.path.parent))
+        preflight.create(registry.path, root / "restore", environment="test",
+                         revision=revision, writers_stopped=True)
+        digest = (root / "restore" / preflight.CHECKSUM).read_text().strip()
+        preflight.verify(root / "restore", environment="test", expected_sha256=digest)
+
+
+def prepare_test_catalog(registry: ServiceRegistry, *, revision=None) -> dict:
     """Check a snapshot before changing TEST. The old tables remain authoritative."""
+    if revision is not None:
+        _seal_once(registry, revision)
     with closing(registry._connect()) as db, closing(sqlite3.connect(":memory:")) as copy:
+        before_version = db.execute("PRAGMA data_version").fetchone()[0]
         copy.row_factory = sqlite3.Row
         copy.execute("PRAGMA foreign_keys=ON")
         db.backup(copy)
@@ -125,6 +147,8 @@ def prepare_test_catalog(registry: ServiceRegistry) -> dict:
             comparison = compare_rosters(registry, copy)
         with db:
             _migrate_connection(db)
+            if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
+                raise MigrationError("База изменилась во время проверки.")
             if compare_rosters(registry, db) != comparison:
                 raise MigrationError("Состав изменился после проверки.")
         return comparison
@@ -138,16 +162,30 @@ def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
         path = directory / preflight.DATABASE
         registry = ServiceRegistry(path)
         original = report["databases"][preflight.DATABASE]["inventory"]
+        # A restore from the catalog-only release already contains live identifiers.
+        # Backfill may add review users or retire stale sources, never recycle IDs.
+        keys = {"users": "user_id", "memberships": "membership_id,service_id,user_id",
+                "issues": "issue_id,service_id", "user_accounts": "account_id,user_id",
+                "identity_sources": "source_id", "identity_review": "review_id"}
+
+        def identifiers(db):
+            return {name: {tuple(r) for r in db.execute(f"SELECT {fields} FROM {name}")}
+                    for name, fields in keys.items() if name in original["tables"]}
+
+        with closing(registry._connect()) as db:
+            prior_ids = identifiers(db)
         counts = _migrate_copy(registry)
         with closing(registry._connect()) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
             comparison = compare_rosters(registry, db)
+            if any(not prior_ids[name] <= current for name, current in identifiers(db).items()):
+                raise MigrationError("Изменились идентификаторы справочников.")
         first = preflight._inspect_copy(path)
         # New AUTOINCREMENT tables add rows to SQLite's internal counters.
         for table, metadata in original["tables"].items():
-            if table != "sqlite_sequence" and first["tables"].get(table) != metadata:
+            if table not in CATALOG and table != "sqlite_sequence" and first["tables"].get(table) != metadata:
                 raise MigrationError("Изменилась исходная таблица.")
         if _migrate_copy(registry) != counts or preflight._inspect_copy(path) != first:
             raise MigrationError("Повторная миграция изменила данные.")

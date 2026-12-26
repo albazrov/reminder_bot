@@ -288,6 +288,12 @@ class StaleTogetherConfirmation(ValueError):
     """Связанные назначения изменились после предпросмотра подтверждения."""
 
 
+class _RegistryConnection(sqlite3.Connection):
+    audit_actor = None
+    audit_action = None
+    projected = False
+
+
 class ServiceRegistry:
     def __init__(
         self, path: Path, on_change: Callable[[], None] | None = None
@@ -310,7 +316,7 @@ class ServiceRegistry:
         directory_fd = open_private_directory(self.path.parent, create=True)
         os.close(directory_fd)
         self._ensure_private_database_file()
-        with self._connection() as connection:
+        with self._connection(origin="startup") as connection:
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS schedule_notes (
@@ -2076,20 +2082,27 @@ class ServiceRegistry:
             os.close(fd)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, factory=_RegistryConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
     @contextmanager
-    def _connection(self, *, notify: bool = True):
+    def _connection(self, *, notify: bool = True, actor=None, origin=None):
         """notify=False — запись, от которой не зависят задачи планировщика
         (голоса в опросе): без резервной копии и пересборки задач."""
         connection = self._connect()
         changed = False
         try:
+            connection.projected = bool(connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity_projection'"
+            ).fetchone())
             with connection:
                 yield connection
+                if connection.projected and connection.in_transaction and connection.total_changes:
+                    from .identity_sync import sync
+                    sync(connection, actor=actor or connection.audit_actor,
+                         origin=origin or connection.audit_action)
             changed = connection.total_changes > 0
         finally:
             connection.close()
@@ -5103,7 +5116,7 @@ class ServiceRegistry:
     ) -> bool:
         """Ответ в опросе; can=None — голос отозван. False — опрос закрыт."""
         _validate_positive_id(telegram_id, "telegram_id")
-        with self._connection(notify=False) as connection:
+        with self._connection(notify=False, actor=telegram_id, origin="replacement_vote") as connection:
             poll = connection.execute(
                 "SELECT status FROM replacement_polls WHERE poll_id = ?",
                 (poll_id,),
@@ -5429,7 +5442,7 @@ class ServiceRegistry:
         if telegram_id is not None:
             _validate_positive_id(telegram_id, "telegram_id")
         username = (username or "").strip().lstrip("@")
-        with self._connection() as connection:
+        with self._connection(actor=created_by, origin="replacement") as connection:
             # Проверка и запись — одной транзакцией: два подтверждения
             # подряд не назначат замену дважды.
             connection.execute("BEGIN IMMEDIATE")
@@ -5585,7 +5598,7 @@ class ServiceRegistry:
         notices=(), individual_notices=(), on_max_error=None, on_max_queued=None,
     ) -> list[str] | None:
         """Return polls to stop, or None if only obsolete manual requests were retired."""
-        with self._connection() as connection:
+        with self._connection(actor=actor_id, origin="exchange") as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
             self._require_service_editor(connection, actor_id, service_id)
@@ -10552,6 +10565,35 @@ class ServiceRegistry:
         plan["dirty"] = plan["draft_changed"] or bool(plan.get("publication_stale")) or plan["moved"]
         return plan
 
+    def list_assignment_history(self, actor_id: int, service_id: str, month: str, *,
+                                user_id: int | None = None, limit: int = 100) -> list[dict]:
+        """Only recorded changes, scoped to the service at the time of this read."""
+        if not 1 <= limit <= 500:
+            raise ValueError("Недопустимый размер истории.")
+        with self._connection(notify=False) as db:
+            db.execute("BEGIN")
+            self._require_service_editor(db, actor_id, service_id)
+            if not db.projected:
+                return []
+            rows = db.execute(
+                """SELECT c.change_id,c.operation_id,c.action,c.issue_id,c.previous_version_id,
+                          c.version_id,v.kind,o.created_at,o.actor_user_id,o.origin,
+                          b.user_id AS old_user_id,b.label AS old_label,b.starts_on AS old_start,
+                          b.ends_on AS old_end,a.user_id AS new_user_id,a.label AS new_label,
+                          a.starts_on AS new_start,a.ends_on AS new_end,
+                          coalesce(a.task_name,b.task_name) AS task_name
+                   FROM assignment_changes c JOIN plans p USING(plan_id,service_id)
+                   JOIN plan_versions v ON v.version_id=c.version_id
+                   JOIN identity_operations o ON o.operation_id=c.operation_id
+                   LEFT JOIN assignments b ON b.assignment_id=c.before_id
+                   LEFT JOIN assignments a ON a.assignment_id=c.after_id
+                   WHERE c.service_id=? AND p.month=?
+                     AND (? IS NULL OR b.user_id=? OR a.user_id=?)
+                   ORDER BY c.change_id DESC LIMIT ?""",
+                (service_id, month, user_id, user_id, user_id, limit),
+            )
+            return [dict(row) for row in rows]
+
     def get_schedule_plan(self, service_id: str, month: str, *, connection=None) -> dict | None:
         """График месяца: slots — дата → задача → ключи людей
         (`readiness_people`), approved — опубликованная копия."""
@@ -10565,7 +10607,11 @@ class ServiceRegistry:
             "WHERE p.service_id = ? AND p.month = ?",
             (service_id, month),
         ).fetchone()
-        return self._schedule_plan(row)
+        plan = self._schedule_plan(row)
+        if plan and getattr(connection, "projected", False):
+            from .identity_sync import read_plan
+            return read_plan(connection, plan)
+        return plan
 
     def list_approved_schedule_plans(self, service_id: str, through_month: str) -> list[dict]:
         """Saved history through a month, excluding unpublished drafts."""
@@ -10684,7 +10730,7 @@ class ServiceRegistry:
     ) -> dict:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
-        with self._connection() as connection:
+        with self._connection(actor=actor_id, origin="poll" if run_id is not None else "auto") as connection:
             connection.execute("BEGIN IMMEDIATE")
             if actor_id is not None:
                 self._require_service_editor(connection, actor_id, service_id)
@@ -10811,7 +10857,7 @@ class ServiceRegistry:
             or not -6 <= offset <= 6
         ):
             raise ValueError("День: от вс −6 до вс +6.")
-        with self._connection() as connection:
+        with self._connection(actor=actor_id, origin="manual") as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
@@ -10886,7 +10932,7 @@ class ServiceRegistry:
         from .readiness import week_bundles
 
         _validate_positive_id(actor_id, "actor_id")
-        with self._connection() as connection:
+        with self._connection(actor=actor_id, origin="transfer") as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
@@ -10955,7 +11001,7 @@ class ServiceRegistry:
         дни убранных из даты людей отбрасываются. Привязки новых участников
         из Telegram сохраняются только вместе с их назначениями."""
         _validate_positive_id(actor_id, "actor_id")
-        with nullcontext(connection) if connection is not None else self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection(actor=actor_id, origin="manual") as connection:
             if not connection.in_transaction:
                 connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
@@ -11412,7 +11458,7 @@ class ServiceRegistry:
         публикации в чате). Прежний график месяца (по опросу) заменяется;
         вернуть его — снова «🔄 Пересчитать» в «📅 График»."""
         _validate_positive_id(actor_id, "actor_id")
-        with self._connection() as connection:
+        with self._connection(actor=actor_id, origin="excel") as connection:
             connection.execute("BEGIN IMMEDIATE")
             now = _utc_now()
             self._require_service_editor(connection, actor_id, service_id)
@@ -11625,7 +11671,7 @@ class ServiceRegistry:
         from . import schedule_editor, schedule_plan
 
         _validate_positive_id(actor_id, "actor_id")
-        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+        with nullcontext(connection) if connection is not None else self._connection(actor=actor_id, origin="approve", notify=False) as db:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")
             self._require_service_editor(db, actor_id, service_id)
@@ -11728,7 +11774,7 @@ class ServiceRegistry:
         _validate_positive_id(actor_id, "actor_id")
         if message_ids is None and message_id is not None:
             message_ids = [message_id]
-        with self._connection(notify=False) as connection:
+        with self._connection(actor=actor_id, origin="approve", notify=False) as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
@@ -11997,7 +12043,7 @@ class ServiceRegistry:
         """Ответ в опросе готовности; dates=None — голос отозван, [] —
         «Не смогу». None — это не опрос готовности; False — опрос закрыт."""
         _validate_positive_id(telegram_id, "telegram_id")
-        with self._connection(notify=False) as connection:
+        with self._connection(actor=telegram_id, origin="vote", notify=False) as connection:
             run = connection.execute(
                 "SELECT id, status FROM readiness_runs WHERE poll_id = ?",
                 (poll_id,),
@@ -12125,6 +12171,8 @@ class ServiceRegistry:
         service_id: str | None,
         details: dict,
     ) -> None:
+        if isinstance(connection, _RegistryConnection):
+            connection.audit_actor, connection.audit_action = actor_id, action
         connection.execute(
             "INSERT INTO configuration_audit "
             "(actor_id, action, service_id, details_json, created_at) "
