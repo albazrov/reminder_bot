@@ -98,7 +98,10 @@ class PersonalDeliveryTest(unittest.TestCase):
             team_changes.save_card(self.registry, 1001, "sound", member, "2027-01", [change])
             resolve.assert_not_called()
             self.approve()
-            self.assertFalse(self.section()["can_exclude"])
+            section = self.section()
+            self.assertFalse(section["can_exclude"])
+            self.assertIsNone(section["draft_sundays"])
+            self.assertTrue(section["unverified_draft_owner"])
             with self.registry._connection() as db:
                 self.assertEqual(team_changes._check_draft_owners(db, "sound", "Анна", ["звук"]), [])
                 with self.assertRaisesRegex(team_changes.StaleCard, "привязку"):

@@ -17,6 +17,10 @@ class StaleCard(ValueError):
     """The reviewed card or one of its dependencies changed."""
 
 
+class _UnverifiedDraftOwner(StaleCard):
+    """The account history cannot establish who owns a draft assignment."""
+
+
 def _target(db, section):
     service, key = section["service_id"], section["membership_id"]
     rows = db.execute(
@@ -110,7 +114,8 @@ def editable_card(registry, db, actor, service, membership, month):
         if section["revision"] and section["can_exclude"]:
             try:
                 section["draft_sundays"] = _check_draft_owners(db, sid, section["local_name"])
-            except StaleCard:
+            except StaleCard as exc:
+                section["unverified_draft_owner"] = isinstance(exc, _UnverifiedDraftOwner)
                 section["draft_sundays"] = None
                 section["can_exclude"] = False
 
@@ -189,7 +194,7 @@ def _check_draft_owners(db, service, name, kept=()):
         if accounts is None:
             accounts = draft_owner_accounts(db, account) if account else (None,)
             if not accounts or accounts[0] != account:
-                raise StaleCard("Сначала уточните привязку участника.")
+                raise _UnverifiedDraftOwner("Сначала уточните привязку участника.")
             suffixes = {str(value or "без Telegram") for value in accounts}
         owners = row["editor_owners_json"]
         if owners is not None:
