@@ -208,6 +208,67 @@ class ProjectionTest(unittest.TestCase):
             self.assertEqual(spans, ["2027-01-03", "2027-01-01"])
             self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
 
+    def test_personal_day_follows_verified_account_changes_only_in_the_draft(self):
+        from bot import team_binding
+
+        reg = self.registry
+        with reg._connection() as db:
+            db.execute("DELETE FROM schedule_plans")
+        self.prepare()
+        self.fixture.draft()
+        self.fixture.publish()
+        with reg._connection() as db:
+            user, member = db.execute(
+                "SELECT user_id,membership_id FROM memberships WHERE service_id='sound' AND local_name='A'"
+            ).fetchone()
+        for account in (777, 778):
+            with reg._connection() as db:
+                info = team_binding.binding_info(reg, db, editor.ADMIN, member)
+            args = reg, editor.ADMIN, member, info["revision"], account, "new_user"
+            team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+
+        def versions():
+            with reg._connection() as db:
+                self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
+                return [tuple(row) for row in db.execute(
+                    "SELECT v.kind,a.user_id,a.membership_id,a.telegram_id,a.personal_day,a.starts_on "
+                    "FROM assignments a JOIN plan_versions v USING(version_id) "
+                    "WHERE person_key='A' ORDER BY version_id"
+                )]
+
+        initial = versions()
+        self.assertIn(("draft", user, member, 111, None, editor.ONE), initial)
+        self.assertIn(("approved", user, member, 111, None, editor.ONE), initial)
+        reg.set_service_member_day(editor.ADMIN, "sound", "A", -1)
+        reg.set_service_member_day(editor.ADMIN, "sound", "A", None)
+        expected = versions()
+        self.assertEqual(expected[:len(initial)], initial)
+        self.assertEqual([row for row in expected[len(initial):] if row[0] == "draft"], [
+            ("draft", user, member, 111, -1, "2027-01-02"),
+            ("draft", user, member, 111, None, editor.ONE),
+        ])
+        self.assertTrue(all(row[-1] == editor.ONE for row in expected if row[0] != "draft"))
+        # Older builds did not project a day edit after a change of account.
+        # Reopening that database must neither fail nor invent an edit by a
+        # different actor on the next unrelated write.
+        with patch.object(identity_sync.identity_plans, "_days_changed", return_value=False):
+            reg.set_service_member_day(editor.ADMIN, "sound", "A", -3)
+        self.prepare()
+        reg.set_service_member_limit(editor.ADMIN, "sound", "B", (1, 2))
+        self.assertEqual(versions(), expected)
+        reg.set_service_member_day(editor.ADMIN, "sound", "B", 2)
+        expected.append(("draft", user, member, 111, None, editor.ONE))
+        self.assertEqual(versions(), expected)
+        reg.set_service_member_day(editor.ADMIN, "sound", "A", -2)
+        expected.append(("draft", user, member, 111, -2, "2027-01-01"))
+        self.assertEqual(versions(), expected)
+        with reg._connection() as db:
+            db.execute("DELETE FROM configuration_audit WHERE action='team_telegram_bound'")
+        reg.set_service_member_day(editor.ADMIN, "sound", "A", -1)
+        reg.bind_service_member(editor.ADMIN, "sound", "A", 999, tasks=[editor.ROLE, editor.OTHER])
+        reg.set_service_member_day(editor.ADMIN, "sound", "A", 3)
+        self.assertEqual(versions(), expected)
+
     def test_failed_install_retries_do_not_accumulate_private_copies(self):
         earlier = self.registry.path.parent / "before-identity-earlier"
         earlier.mkdir(mode=0o700)

@@ -258,6 +258,60 @@ class PersonalDeliveryTest(unittest.TestCase):
         )), 0)
         self.assertEqual(self.registry.reminded_readiness_ids(run["id"]), {2002})
 
+    def test_pending_poll_reminders_skip_excluded_member_and_new_voter_during_send(self):
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        reg.bind_service_member(1001, "kitchen", "Борис", 3001, tasks=["старший"])
+        reg.bind_service_member(1001, "sound", "Вера", 4001, tasks=["звук"])
+        run = reg.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+            deadline=self.now.isoformat(),
+        )
+
+        async def first_send(target, *args, **kwargs):
+            if target == 2001:
+                reg.remove_service_member(1001, "sound", "Борис")
+                reg.record_readiness_answer("poll", 4001, "", "", [])
+
+        self.bot.send_message.side_effect = first_send
+        with patch.object(readiness, "summarize", wraps=readiness.summarize) as summarize:
+            sent = asyncio.run(readiness.send_reminders(
+                self.bot, reg, run, reg.get_service("sound"), timezone.utc, self.logger,
+            ))
+            summarize.assert_called_once()
+        self.assertEqual(sent, 1)
+        self.assertEqual(reg.reminded_readiness_ids(run["id"]), {2001})
+        self.assertEqual(personal_accounts(reg, 3001), (3001,))
+        self.assertEqual(readiness.summarize(reg, run).answered, {"Вера": []})
+
+    def test_poll_rechecks_tasks_and_reuses_roster_until_it_changes(self):
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        run = reg.create_readiness_run("sound", "2027-01", status="open", dates=[], poll_id="poll")
+        cache = {}
+        with patch.object(reg, "readiness_people", wraps=reg.readiness_people) as roster:
+            for account in (2001, 3001):
+                self.assertEqual(poll_reminder_recipient(reg, run, account, cache=cache), (account,))
+            self.assertEqual(roster.call_count, 1)
+            reg.set_service_member_tasks(1001, "sound", "Борис", [])
+            self.assertFalse(poll_reminder_recipient(reg, run, 3001, cache=cache))
+        reg.record_readiness_answer("poll", 3001, "", "", [])
+        self.assertEqual([a["telegram_id"] for a in readiness.summarize(reg, run).outside], [3001])
+
+    def test_unmigrated_poll_checks_direct_votes_and_membership(self):
+        reg = ServiceRegistry(self.root / "legacy.sqlite3")
+        reg.initialize(1001, -10001)
+        reg.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"])
+        run = reg.create_readiness_run("sound", "2027-01", status="open", dates=[], poll_id="poll")
+        cache = {}
+        self.assertEqual(poll_reminder_recipient(reg, run, 2001, cache=cache), (2001,))
+        reg.record_readiness_answer("poll", 2001, "", "", [])
+        self.assertFalse(poll_reminder_recipient(reg, run, 2001, cache=cache))
+        reg.record_readiness_answer("poll", 2001, "", "", None)
+        self.assertEqual(poll_reminder_recipient(reg, run, 2001, cache=cache), (2001,))
+        reg.remove_service_member(1001, "sound", "Анна")
+        self.assertFalse(poll_reminder_recipient(reg, run, 2001, cache=cache))
+
     def test_pending_substitute_notice_follows_verified_chain_only(self):
         notice = replacement._notice("sound", 2001, "Замена", "заменяющий", recipient_role="substitute")
         self.registry.set_replacement(
@@ -388,6 +442,73 @@ class PersonalDeliveryTest(unittest.TestCase):
         self.registry.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"], from_assignment=True)
 
     @patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00")
+    def test_return_to_one_service_requires_its_own_fresh_vote_even_on_the_same_account(self, _clock):
+        reg, dates = self.registry, [self.day.isoformat()]
+        reg.bind_service_member(1001, "kitchen", "Аня", 2001, tasks=["старший"], from_assignment=True)
+        sound, kitchen = [
+            reg.create_readiness_run(sid, "2027-01", status="open", dates=dates, poll_id=sid,
+                                     deadline=self.now.isoformat())
+            for sid in ("sound", "kitchen")
+        ]
+        for sid in ("sound", "kitchen"):
+            reg.record_readiness_answer(sid, 2001, "", "", dates)
+        before = reg.list_readiness_answers(sound["id"])
+        self.rejoin()
+        self.assertEqual(reg.list_readiness_answers(sound["id"]), before)
+        self.assertEqual(readiness.summarize(reg, kitchen, with_plan=False).answered, {"Аня": dates})
+        summary = readiness.summarize(reg, sound)
+        self.assertFalse(summary.answered)
+        self.assertFalse(summary.outside)
+        self.assertEqual([p["telegram_id"] for p in summary.not_answered], [2001])
+        self.assertEqual(asyncio.run(readiness.send_reminders(
+            self.bot, reg, sound, reg.get_service("sound"), timezone.utc, self.logger,
+        )), 1)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2001)
+        cache = {}
+        self.assertTrue(poll_reminder_recipient(reg, sound, 2001, cache=cache))
+        reg.record_readiness_answer("sound", 2001, "", "", dates)
+        self.assertFalse(poll_reminder_recipient(reg, sound, 2001, cache=cache))
+        self.assertEqual(readiness.summarize(reg, sound).answered, {"Анна": dates})
+        fresh = reg.list_readiness_answers(sound["id"])
+        reg.record_readiness_answer("sound", 2001, "", "", dates)
+        self.assertEqual(reg.list_readiness_answers(sound["id"]), fresh)
+        self.rejoin()
+        self.assertTrue(poll_reminder_recipient(reg, sound, 2001, cache=cache))
+        self.assertFalse(readiness.summarize(reg, sound).answered)
+        self.assertEqual(reg.reminded_readiness_ids(sound["id"]), {2001})
+
+    def test_other_service_keeps_account_chain_but_only_its_own_votes(self):
+        reg, dates = self.registry, [self.day.isoformat()]
+        reg.bind_service_member(1001, "kitchen", "Аня", 2001, tasks=["старший"], from_assignment=True)
+        sound, kitchen = [
+            reg.create_readiness_run(sid, "2027-01", status="open", dates=dates, poll_id=sid)
+            for sid in ("sound", "kitchen")
+        ]
+        for sid in ("sound", "kitchen"):
+            reg.record_readiness_answer(sid, 2001, "", "", dates)
+        self.switch()
+        cache = {}
+        self.assertFalse(poll_reminder_recipient(reg, sound, 2002, cache=cache))
+        reg.remove_service_member(1001, "sound", "Анна")
+        reg.record_readiness_answer("sound", 2002, "", "", [])
+        self.assertFalse(poll_reminder_recipient(reg, sound, 2002, cache=cache))
+        reg.record_readiness_answer("sound", 9001, "", "", dates)
+        before = reg.list_readiness_answers(sound["id"])
+        reg.bind_service_member(1001, "sound", "Анна", 2002, tasks=["звук"], from_assignment=True)
+        summary = readiness.summarize(reg, sound)
+        self.assertFalse(summary.answered)
+        self.assertEqual([a["telegram_id"] for a in summary.outside], [9001])
+        self.assertEqual([p["telegram_id"] for p in summary.not_answered], [2002])
+        self.assertEqual(reg.list_readiness_answers(sound["id"]), before)
+        self.assertEqual(poll_reminder_recipient(reg, sound, 2002, cache=cache), (2002, 2001))
+        self.assertEqual(readiness.summarize(reg, kitchen, with_plan=False).answered, {"Аня": dates})
+        self.assertFalse(poll_reminder_recipient(reg, kitchen, 2002))
+        reg.record_readiness_answer("sound", 2002, "", "", [])
+        self.switch(2003)
+        self.assertEqual(readiness.summarize(reg, sound).answered, {"Анна": []})
+        self.assertFalse(poll_reminder_recipient(reg, sound, 2003, cache=cache))
+
+    @patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00")
     def test_confirmed_return_requires_fresh_ballot_even_for_identical_answer(self, _clock):
         reg, dates = self.registry, [self.day.isoformat()]
         run = reg.create_readiness_run("sound", "2027-01", status="open", dates=dates, poll_id="poll")
@@ -441,7 +562,10 @@ class PersonalDeliveryTest(unittest.TestCase):
         with patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00"):
             record("poll", 2002, "", "", [])
             self.switch()
-            self.assertFalse(readiness.summarize(self.registry, run).answered)
+            summary = readiness.summarize(self.registry, run)
+            self.assertFalse(summary.answered)
+            self.assertEqual([a["telegram_id"] for a in summary.outside], [2002])
+            self.assertEqual(poll_reminder_recipient(self.registry, run, 2002), (2002, 2001))
             record("poll", 2002, "", "", [])
             self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
         before = self.registry.list_readiness_answers(run["id"])
