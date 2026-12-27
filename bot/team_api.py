@@ -5,6 +5,9 @@ from contextlib import AsyncExitStack
 from pathlib import Path
 
 from aiohttp import web
+from aiogram.exceptions import TelegramAPIError
+
+from . import team_telegram
 
 from .editor_bridge import checked_request, error
 from .identity_catalog import backfill_catalog
@@ -57,11 +60,14 @@ def _execute(registry, actor, service, month, payload):
                 person["entries"].append({key: row[key] for key in ("id", "membership_id", "local_name", "short_name")})
             return {"members": list(people.values()), "services": services}
         if action == "load" and set(payload) == {"action", "membership_id"}:
-            return editable_card(registry, db, actor, service, payload["membership_id"], month)
+            from .team_binding import binding_info
+            card = editable_card(registry, db, actor, service, payload["membership_id"], month)
+            card["telegram"] = binding_info(registry, db, actor, payload["membership_id"])
+            return card
         raise ValueError
 
 
-def install_team_routes(app, registry, token, tz):
+def install_team_routes(app, registry, token, tz, *, bot=None):
     """Use the bot loop for scheduler callbacks, even when SQLite runs in a worker."""
     loop = asyncio.get_running_loop()
     callback = registry.on_change
@@ -69,11 +75,16 @@ def install_team_routes(app, registry, token, tz):
         (lambda: loop.call_soon_threadsafe(callback)) if callback else None
     ))
     lock = asyncio.Lock()
+    profiles = {}
 
     async def handle(raw, args):
+        actor, service, _, payload = args
+        loading = payload["action"] == "load" and set(payload) == {"action", "membership_id"}
         if lock.locked():
             return error(409, "Карточка обновляется. Повторите позже.")
         try:
+            if bot is not None and loading:
+                await team_telegram.refresh_profile(registry, bot, actor, service, payload["membership_id"], profiles)
             async with lock, AsyncExitStack() as stack:
                 if args[3]["action"] == "save":
                     # One batch can touch multiple services, including both ends of a pair.
@@ -89,6 +100,17 @@ def install_team_routes(app, registry, token, tz):
                 except asyncio.CancelledError:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
+            if loading:
+                info = result["telegram"]
+                revision = info.pop("revision", None)
+                if info["can_bind"] and revision and bot is not None:
+                    try:
+                        me = await asyncio.wait_for(bot.me(), timeout=3)
+                        info["link"] = team_telegram.issue_link(
+                            registry, actor, payload["membership_id"], revision, me.username,
+                        )
+                    except (TelegramAPIError, TimeoutError, OSError):
+                        pass
         except PermissionError:
             return error(403, "Нет доступа к участнику или служению.")
         except StaleCard:

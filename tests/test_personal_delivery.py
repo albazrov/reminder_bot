@@ -1,0 +1,224 @@
+"""An approved Telegram account change must survive pending sends and retries."""
+import asyncio
+import json
+import tempfile
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from bot import app, readiness, replacement, team_binding
+from bot.excel_parser import ServiceAssignment, ServiceEvent
+from bot.identity_rehearsal import prepare_test_catalog
+from bot.month_summary import send_due_month_summaries
+from bot.personal_delivery import personal_accounts
+from bot.service_registry import ServiceRegistry
+
+
+class PersonalDeliveryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.registry = ServiceRegistry(self.root / "r.sqlite3")
+        self.registry.initialize(1001, -10001)
+        self.registry.set_group_chat(1001, "sound", -10055, enabled=True)
+        self.registry.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"])
+        self.registry.set_user_notifications_enabled(2001, "sound", True)
+        text_id = self.registry.ensure_user_text(2001, "sound", "звук")
+        self.rule = self.registry.add_schedule(text_id, 1, "18:00")["id"]
+        self.day = date(2027, 1, 3)
+        self.now = datetime(2027, 1, 2, 18, 30, tzinfo=timezone.utc)
+        self.bot = SimpleNamespace(send_message=AsyncMock())
+        self.logger = MagicMock()
+        prepare_test_catalog(self.registry, revision="a" * 40)
+
+    def switch(self, account=2002):
+        with self.registry._connection() as db:
+            db.execute("BEGIN")
+            member = db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Анна'"
+            ).fetchone()[0]
+            info = team_binding.binding_info(self.registry, db, 1001, member)
+        args = (self.registry, 1001, member, info["revision"], account, "new_user")
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+
+    def approve(self):
+        slots = {self.day.isoformat(): {"звук": ["Анна"]}}
+        self.registry.save_schedule_draft(
+            "sound", "2027-01", run_id=None, dates=list(slots),
+            tasks=[{"name": "звук", "needed": 1}], slots=slots, last_served={},
+        )
+        self.registry.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+
+    def remind(self):
+        asyncio.run(app._process_user_reminder_schedule(
+            self.bot, SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused"), self.root,
+            timezone.utc, self.registry, self.rule, self.logger, self.logger, run_date=self.now.date(),
+        ))
+
+    def test_change_during_load_rechecks_rule_and_keeps_delivery(self):
+        self.approve()
+
+        async def load(*args, **kwargs):
+            self.switch()
+            return {"звук": ["Анна"]}, True
+
+        with patch.object(app, "_load_service_task_assignments", side_effect=load):
+            self.remind()
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+        self.switch(2003)
+        self.remind()
+        self.bot.send_message.assert_awaited_once()
+        self.assertTrue(self.registry.is_user_reminder_delivered(self.rule, self.day.isoformat()))
+
+    def test_previous_answer_still_suppresses_reminder(self):
+        self.approve()
+        self.registry.set_confirmation("sound", self.day.isoformat(), "звук", 2001, "confirmed")
+        self.switch()
+        self.remind()
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual(self.registry.get_confirmation("sound", self.day.isoformat(), "звук", 2001), "confirmed")
+
+    def test_one_off_recipient_changes_without_editing_the_approved_snapshot(self):
+        self.approve()
+        day = self.day.isoformat()
+        saved = [{"sunday": day, "date": day, "task": "звук", "key": "Анна",
+                  "name": "Анна", "telegram_id": 2001}]
+        with self.registry._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_one_off_json=?", (json.dumps(saved),))
+
+        async def load(*args, **kwargs):
+            self.switch()
+            return {"звук": ["Анна"]}, True
+
+        with patch.object(app, "_load_service_task_assignments", side_effect=load):
+            self.remind()
+        contacts = self.registry.one_off_recipients("sound", self.day)["звук", "Анна"]
+        self.assertEqual([contact["telegram_id"] for contact in contacts], [2002])
+        from bot.schedule_plan import member_month_assignments
+        _, dates, _ = member_month_assignments(
+            self.registry, "sound", self.day, self.registry.readiness_people("sound"),
+        )
+        self.assertEqual(dates["Анна"], {self.day})
+        self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01")["approved_one_off"], saved)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+
+    def test_month_summary_follows_change_during_load_and_retains_original_receipt(self):
+        self.registry.set_month_summary(2001, enabled=True)
+
+        async def load(**kwargs):
+            self.switch()
+            return [ServiceEvent("sound", self.day, (ServiceAssignment("звук", "Анна"),))]
+
+        def send():
+            return asyncio.run(send_due_month_summaries(self.bot, self.registry, load, self.now, self.logger))
+
+        self.assertEqual(send().sent, 1)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+        self.switch(2003)
+        self.assertEqual(send().sent, 0)
+        self.assertTrue(self.registry.is_month_summary_delivered(2002, "2027-01"))
+        self.assertFalse(self.registry.is_month_summary_delivered(2003, "2027-01"))
+
+    def test_pending_poll_reminder_follows_account_once(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+            deadline=self.now.isoformat(),
+        )
+        service = self.registry.get_service("sound")
+        stale = readiness.summarize(self.registry, run, with_plan=False)
+        self.switch()
+        with patch.object(readiness, "summarize", return_value=stale):
+            self.assertEqual(asyncio.run(readiness.send_reminders(
+                self.bot, self.registry, run, service, timezone.utc, self.logger,
+            )), 1)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+        self.switch(2003)
+        self.assertEqual(asyncio.run(readiness.send_reminders(
+            self.bot, self.registry, run, service, timezone.utc, self.logger,
+        )), 0)
+        self.assertEqual(self.registry.reminded_readiness_ids(run["id"]), {2002})
+
+    def test_pending_substitute_notice_follows_verified_chain_only(self):
+        notice = replacement._notice("sound", 2001, "Замена", "заменяющий", recipient_role="substitute")
+        self.registry.set_replacement(
+            "sound", self.day.isoformat(), "звук", "Борис", "Анна", 2001, "", "admin", 1001,
+            notices=[notice],
+        )
+        self.switch()
+        self.switch(2003)
+        for _ in range(2):
+            asyncio.run(replacement.deliver_replacement_notices(self.bot, self.registry, self.logger))
+        self.bot.send_message.assert_awaited_once_with(2003, "Замена", parse_mode=None)
+        self.assertEqual(self.registry.list_replacements("sound", self.day.isoformat())[0]["telegram_id"], 2001)
+
+    def test_vote_before_change_suppresses_poll_reminder_but_later_old_vote_does_not(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+            deadline=self.now.isoformat(),
+        )
+        service = self.registry.get_service("sound")
+        self.registry.record_readiness_answer("poll", 2001, "", "", [self.day.isoformat()])
+        self.switch()
+        self.assertEqual(asyncio.run(readiness.send_reminders(
+            self.bot, self.registry, run, service, timezone.utc, self.logger,
+        )), 0)
+        self.registry.record_readiness_answer("poll", 2001, "", "", [])
+        summary = readiness.summarize(self.registry, run, with_plan=False)
+        self.assertEqual([a["telegram_id"] for a in summary.outside], [2001])
+        self.assertEqual([p["telegram_id"] for p in summary.not_answered], [2002])
+        self.assertEqual(asyncio.run(readiness.send_reminders(
+            self.bot, self.registry, run, service, timezone.utc, self.logger,
+        )), 1)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+
+    def test_summary_and_auto_plan_keep_verified_ballot_through_account_changes(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        self.registry.record_readiness_answer("poll", 2001, "", "", [])
+        before = self.registry.list_readiness_answers(run["id"])
+        self.switch()
+        self.switch(2003)
+        for with_plan in (False, True):
+            summary = readiness.summarize(self.registry, run, with_plan=with_plan)
+            self.assertEqual(summary.answered, {"Анна": []})
+            self.assertEqual(summary.answer_times, {"Анна": before[0]["answered_at"]})
+            self.assertFalse(summary.outside)
+            self.assertFalse(summary.not_answered)
+            if with_plan:
+                self.assertEqual(summary.plan_input.free["Анна"], frozenset())
+                self.assertFalse(summary.plan.slots[self.day, "звук"])
+        self.assertEqual(self.registry.list_readiness_answers(run["id"]), before)
+
+    def test_most_recent_account_vote_wins_once_and_preserves_answer_order(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        self.registry.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        record = self.registry.record_readiness_answer
+        record("poll", 2001, "", "", [])
+        self.switch()
+        record("poll", 3001, "", "", [])
+        record("poll", 2002, "", "", [self.day.isoformat()])
+        saved = self.registry.list_readiness_answers(run["id"])
+        for current in (2002, 2003):
+            if current == 2003:
+                self.switch(current)
+            summary = readiness.summarize(self.registry, run)
+            self.assertEqual(summary.answered, {"Анна": [self.day.isoformat()], "Борис": []})
+            self.assertFalse(summary.outside)
+            self.assertFalse(summary.not_answered)
+            self.assertEqual(summary.plan_input.answer_order, {"Борис": 0, "Анна": 1})
+            self.assertEqual(summary.plan.slots[self.day, "звук"], ["Анна"])
+            self.assertEqual(summary.free_count[self.day.isoformat()], 1)
+            self.assertEqual(self.registry.list_readiness_answers(run["id"]), saved)
+
+    def test_closed_account_without_explicit_change_is_never_redirected(self):
+        self.switch()
+        with self.registry._connection() as db:
+            db.execute("DELETE FROM configuration_audit WHERE action='team_telegram_bound'")
+        self.assertEqual(personal_accounts(self.registry, 2001), ())
+        self.assertEqual(personal_accounts(self.registry, 2002), (2002,))

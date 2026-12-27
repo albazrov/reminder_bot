@@ -14,6 +14,7 @@ from datetime import date, datetime, time, timedelta
 
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
+from .personal_delivery import personal_accounts
 from .presentation import personal_schedule_lines
 from .service_registry import ReplacementResolutionError
 
@@ -121,8 +122,11 @@ async def send_due_month_summaries(
     due: dict[tuple[int, int], list[dict]] = {}
     for item in registry.list_enabled_month_summaries():
         target = due_month(now, item["reminder_days"], item["reminder_time"])
-        if target is None or registry.is_month_summary_delivered(
-            item["telegram_id"], month_key(*target)
+        if target is None:
+            continue
+        accounts = personal_accounts(registry, item["telegram_id"])
+        if not accounts or accounts[0] != item["telegram_id"] or any(
+            registry.is_month_summary_delivered(account, month_key(*target)) for account in accounts
         ):
             continue
         due.setdefault(target, []).append(item)
@@ -161,6 +165,17 @@ async def send_due_month_summaries(
                     "в связанном служении.", key, exc_info=True,
                 )
                 run.waiting = True
+                continue
+            # The loader can yield to a change of account or preferences.
+            accounts = personal_accounts(registry, telegram_id)
+            if not accounts:
+                continue
+            telegram_id = accounts[0]
+            settings = registry.get_month_summary(telegram_id)
+            if (not settings["enabled"]
+                    or due_month(now, settings["reminder_days"], settings["reminder_time"]) != (year, month)
+                    or set(registry.list_user_summary_services(telegram_id)) != service_ids
+                    or any(registry.is_month_summary_delivered(account, key) for account in accounts[1:])):
                 continue
             linked = linked_assignments(registry, telegram_id)
             linked_services = {service_id for service_id, _, _ in linked}

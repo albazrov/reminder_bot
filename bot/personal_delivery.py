@@ -1,0 +1,138 @@
+"""Resolve personal delivery addresses without changing historical receipts."""
+from __future__ import annotations
+
+from collections import defaultdict
+import json
+
+
+def _verified_chains(db, rows):
+    """Only contiguous account periods joined by explicit, audited changes."""
+    histories = defaultdict(list)
+    for row in rows:
+        histories[row["user_id"]].append(row)
+    changes = set()
+    shared = set()
+    if any(len(history) > 1 for history in histories.values()):
+        for raw, in db.execute(
+            "SELECT details_json FROM configuration_audit WHERE action='team_telegram_bound'"
+        ):
+            change = json.loads(raw)
+            changes.add((change.get("user_id"), change.get("before"), change.get("after")))
+        shared = {row[0] for row in db.execute(
+            "SELECT external_id FROM user_accounts WHERE provider='telegram' "
+            "GROUP BY external_id HAVING COUNT(DISTINCT user_id)>1"
+        )}
+    for user, history in histories.items():
+        current = history[0]
+        if (current["valid_to"] is not None or current["external_id"] in shared
+                or any(old["valid_to"] is None for old in history[1:])):
+            continue
+        accounts = [int(current["external_id"])]
+        for old in history[1:]:
+            if (old["valid_to"] != current["valid_from"] or old["external_id"] in shared
+                    or (user, old["account_id"], current["account_id"]) not in changes):
+                break
+            accounts.append(int(old["external_id"]))
+            current = old
+        yield tuple(accounts)
+
+
+def delivery_chains(db) -> dict[int, tuple[int, ...]]:
+    """Read verified changes in bulk for a roster or report, keyed by current ID."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='user_accounts'").fetchone():
+        return {}
+    rows = db.execute(
+        "SELECT user_id, account_id, external_id, valid_from, valid_to FROM user_accounts "
+        "WHERE provider='telegram' AND user_id IN (SELECT user_id FROM user_accounts "
+        "WHERE provider='telegram' AND valid_to IS NOT NULL) ORDER BY account_id DESC"
+    )
+    return {chain[0]: chain for chain in _verified_chains(db, rows) if len(chain) > 1}
+
+
+def delivery_accounts(db, telegram_id: int) -> tuple[int, ...]:
+    """Current Telegram ID followed by previous IDs of this same participant.
+
+    Follow only explicit changes in the team card. A legacy unbind followed
+    by a new binding can have the same timestamp, even for different people.
+    External substitutes and non-migrated databases have no catalog record.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='user_accounts'").fetchone():
+        return (telegram_id,)
+    rows = db.execute(
+        "SELECT user_id, account_id, external_id, valid_from, valid_to FROM user_accounts "
+        "WHERE provider='telegram' AND user_id IN (SELECT user_id FROM user_accounts "
+        "WHERE provider='telegram' AND external_id=?) ORDER BY account_id DESC",
+        (str(telegram_id),),
+    ).fetchall()
+    if not rows:
+        return (telegram_id,)
+    if len({r["user_id"] for r in rows}) != 1:
+        return ()
+    accounts = next(_verified_chains(db, rows), ())
+    return accounts if telegram_id in accounts else ()
+
+
+def personal_accounts(registry, telegram_id: int) -> tuple[int, ...]:
+    with registry._connection(notify=False) as db:
+        db.execute("BEGIN")
+        return delivery_accounts(db, telegram_id)
+
+
+def _poll_votes(db, run):
+    """Match the unchanged ballot to its verified owner in this service."""
+    if not db.projected:
+        return ()
+    return db.execute(
+        "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json "
+        "FROM identity_votes v JOIN user_accounts a USING(user_id) "
+        "JOIN memberships m USING(user_id,membership_id,service_id) "
+        "JOIN readiness_answers r ON r.run_id=? AND r.telegram_id=v.telegram_id "
+        "AND r.answered_at=v.answered_at AND r.dates_json=v.dates_json "
+        "WHERE v.service_id=? AND v.kind='readiness' AND v.source_id=? AND m.state='active' "
+        "AND a.provider='telegram' AND a.valid_to IS NULL",
+        (run["id"], run["service_id"], str(run["id"])),
+    )
+
+
+def poll_answers(registry, run, by_id):
+    """Keep one ballot per participant, in the chosen ballot's original order."""
+    answers = registry.list_readiness_answers(run["id"])
+    by_voter = {answer["telegram_id"]: answer for answer in answers}
+    owners = {}
+    if by_voter.keys() - by_id.keys():
+        with registry._connection(notify=False) as db:
+            db.execute("BEGIN")
+            chains = delivery_chains(db) if db.projected else {}
+            for old, external, answered_at, dates in _poll_votes(db, run):
+                current = int(external)
+                answer = by_voter.get(old)
+                if (old in by_id or current not in by_id or not answer
+                        or answer["answered_at"] != answered_at or answer["dates"] != json.loads(dates)):
+                    continue
+                accounts = chains.get(current, ())
+                if old in accounts:
+                    owners[old] = (current, accounts.index(old))
+    # Prefer the current account, then its most recently retired predecessor.
+    # Dropping superseded votes before iteration also preserves answer_order.
+    winners = {}
+    for voter in by_voter:
+        owner, priority = owners.get(voter, (voter, 0))
+        if owner not in winners or priority < winners[owner][0]:
+            winners[owner] = (priority, voter)
+    for voter, answer in by_voter.items():
+        owner = owners.get(voter, (voter, 0))[0]
+        if winners[owner][1] == voter:
+            yield answer, by_id.get(owner)
+
+
+def poll_reminder_recipient(registry, run, telegram_id: int) -> tuple[int, ...]:
+    """Only a vote attributed to this participant before the change counts."""
+    with registry._connection(notify=False) as db:
+        db.execute("BEGIN")
+        accounts = delivery_accounts(db, telegram_id)
+        if len(accounts) > 1 and any(
+            old in accounts and int(current) == accounts[0]
+            for old, current, _, _ in _poll_votes(db, run)
+        ):
+            return ()
+        return accounts

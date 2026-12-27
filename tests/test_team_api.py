@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from datetime import datetime, timezone
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -13,7 +15,11 @@ class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db.commit()
         self.app = create_app(self.registry.path, "fixture", 1001, timezone.utc)
-        install_team_routes(self.app, self.registry, "fixture", timezone.utc)
+        self.bot = SimpleNamespace(
+            me=AsyncMock(return_value=SimpleNamespace(username="fixture_bot")),
+            get_chat=AsyncMock(return_value=SimpleNamespace(id=3001, type="private", username="Updated")),
+        )
+        install_team_routes(self.app, self.registry, "fixture", timezone.utc, bot=self.bot)
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
@@ -24,6 +30,16 @@ class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
             "month": datetime.now(timezone.utc).strftime("%Y-%m"),
             "payload": {"action": action, **params},
         })
+
+    async def test_binding_link_only_for_all_service_editor(self):
+        limited = await (await self.post("load", membership_id=self.key)).json()
+        self.assertNotIn("link", limited["telegram"])
+        self.bot.get_chat.assert_not_awaited()
+        card = await (await self.post("load", actor=1001, membership_id=self.key)).json()
+        self.bot.get_chat.assert_awaited_once_with(3001)
+        self.assertEqual(card["telegram"]["username"], "updated")
+        self.assertTrue(card["telegram"]["link"].startswith("https://t.me/fixture_bot?start=bind_"))
+        self.assertNotIn("revision", card["telegram"])
 
     async def test_list_load_save_and_replay(self):
         response = await self.post("list")

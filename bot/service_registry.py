@@ -300,6 +300,7 @@ class ServiceRegistry:
     ) -> None:
         self.path = path
         self.on_change = on_change
+        self.profile_generation = 0
         self.max_client = None
         self.pending_telegram_receipts = {}
         self.pending_telegram_failures = {}
@@ -2740,9 +2741,9 @@ class ServiceRegistry:
         for person in people:
             if not person.get("in_roster") or not person.get("telegram_id"):
                 continue
-            owners[person["telegram_id"]] = person
-            if person["name"] == person["key"]:
-                old = f"{person['name']} · {person['telegram_id']}"
+            for account in (person["telegram_id"], *person.get("previous_telegram_ids", ())):
+                owners[account] = person
+                old = f"{person['name']} · {account}"
                 if old not in current:
                     aliases[old] = person["key"]
         # A plain key can identify the same person in the team and its extra
@@ -2760,7 +2761,7 @@ class ServiceRegistry:
                     if accounts:
                         owner = owners.get(next(iter(accounts))) if len(accounts) == 1 else None
                         if (owner and key != owner["key"]
-                                and key in (owner["name"], f"{owner['name']} · {owner['telegram_id']}")):
+                                and key in (owner["name"], f"{owner['name']} · {next(iter(accounts))}")):
                             result[day, task, key] = owner["key"]
                     elif key in aliases:
                         result[day, task, key] = aliases[key]
@@ -2783,6 +2784,10 @@ class ServiceRegistry:
         )
         accounts = {p["key"]: p["telegram_id"] for p in people if p["in_roster"]}
         by_id = {p["telegram_id"]: p for p in people if p["in_roster"] and p["telegram_id"]}
+        for person in people:
+            if person["in_roster"] and person["telegram_id"]:
+                for prior in person.get("previous_telegram_ids", ()):
+                    by_id.setdefault(prior, person)
         approved = []
         for issue in exceptions:
             account = issue.pop("telegram_id")
@@ -2790,6 +2795,7 @@ class ServiceRegistry:
             if owner and (effective or issue["person"] in (owner["name"], f"{owner['name']} · {account}")):
                 # Effective assignments use today's roster keys, including
                 # disambiguation added after the original approval.
+                account = owner["telegram_id"]
                 issue["person"] = owner["key"]
             if issue["person"] in accounts and accounts[issue["person"]] == account:
                 approved.append(issue)
@@ -4780,7 +4786,20 @@ class ServiceRegistry:
             """,
             (service_id, event_date, task, telegram_id, name, status, _utc_now()),
         )
-        return cursor.rowcount > 0
+        if cursor.rowcount:
+            return True
+        # Back on a previous account, its saved answer can match this click
+        # while a newer answer on an intervening account says the opposite.
+        if connection.projected:
+            latest = ServiceRegistry._confirmation_statuses(connection, service_id, event_date, event_date)
+            if latest.get((event_date, task, telegram_id), status) != status:
+                connection.execute(
+                    "UPDATE service_confirmations SET name=?, updated_at=? "
+                    "WHERE service_id=? AND event_date=? AND task=? AND telegram_id=?",
+                    (name, _utc_now(), service_id, event_date, task, telegram_id),
+                )
+                return True
+        return False
 
     def get_confirmation(
         self, service_id: str, event_date: str, task: str, telegram_id: int
@@ -4794,19 +4813,35 @@ class ServiceRegistry:
             ).fetchone()
         return row["status"] if row else None
 
+    @staticmethod
+    def _confirmation_statuses(connection, service_id, first, last):
+        """Read the latest answer per participant without rewriting its original account."""
+        from .personal_delivery import delivery_chains
+
+        rows = connection.execute(
+            "SELECT event_date, task, telegram_id, status FROM service_confirmations "
+            "WHERE service_id=? AND event_date BETWEEN ? AND ? ORDER BY updated_at, rowid",
+            (service_id, first, last),
+        ).fetchall()
+        if not rows:
+            return {}
+        current = {
+            previous: account for account, chain in delivery_chains(connection).items()
+            for previous in chain[1:]
+        }
+        return {
+            (day, task, current.get(telegram, telegram)): status
+            for day, task, telegram, status in rows
+        }
+
     def list_confirmations(
         self, service_id: str, event_date: str
     ) -> dict[tuple[str, str], str]:
         """{(задача, Telegram ID): status} на дату события."""
         with self._connection() as connection:
-            rows = connection.execute(
-                "SELECT task, telegram_id, status FROM service_confirmations "
-                "WHERE service_id = ? AND event_date = ?",
-                (service_id, event_date),
-            ).fetchall()
-        return {
-            (row["task"], row["telegram_id"]): row["status"] for row in rows
-        }
+            connection.execute("BEGIN")
+            statuses = self._confirmation_statuses(connection, service_id, event_date, event_date)
+        return {(task, telegram): status for (_, task, telegram), status in statuses.items()}
 
     def save_admin_report(
         self,
@@ -5215,24 +5250,91 @@ class ServiceRegistry:
         сохраняется отметка «~ID» (такого username не бывает): старые ответы
         на опрос этого ID с прежним username больше не в счёт."""
         _validate_positive_id(telegram_id, "telegram_id")
-        username = (
-            (username or "").strip().lstrip("@").casefold()
-            or f"~{telegram_id}"
-        )
-        # От наблюдений не зависят задачи планировщика и резервная копия.
         with self._connection(notify=False) as connection:
+            self._observe_username(connection, telegram_id, username)
+
+    @staticmethod
+    def _observe_username(connection, telegram_id: int, username: str) -> None:
+        """A username is mutable metadata, never evidence for changing an account."""
+        value = (username or "").strip().lstrip("@")
+        key = value.casefold() or f"~{telegram_id}"
+        connection.execute(
+            "DELETE FROM seen_usernames WHERE telegram_id=? AND username!=?", (telegram_id, key),
+        )
+        connection.execute(
+            "INSERT INTO seen_usernames (username,telegram_id,seen_at) VALUES (?,?,?) "
+            "ON CONFLICT(username) DO UPDATE SET telegram_id=excluded.telegram_id,seen_at=excluded.seen_at",
+            (key, telegram_id, _utc_now()),
+        )
+        for table in ("service_members", "responsible_contacts"):
             connection.execute(
-                "DELETE FROM seen_usernames WHERE telegram_id = ? "
-                "AND username != ?",
-                (telegram_id, username),
+                f"UPDATE {table} SET username=? WHERE telegram_id=? AND username IS NOT ?",
+                (value, telegram_id, value),
             )
-            connection.execute(
-                "INSERT INTO seen_usernames (username, telegram_id, seen_at) "
-                "VALUES (?, ?, ?) ON CONFLICT(username) DO UPDATE SET "
-                "telegram_id = excluded.telegram_id, "
-                "seen_at = excluded.seen_at",
-                (username, telegram_id, _utc_now()),
-            )
+            if value:
+                connection.execute(
+                    f"UPDATE {table} SET username='' WHERE telegram_id IS NOT ? AND lower(username)=?",
+                    (telegram_id, key),
+                )
+
+    @staticmethod
+    def _check_initial_binding(connection, service, name, account):
+        if connection.execute(
+            "SELECT 1 FROM service_members WHERE service_id=? AND name=? "
+            "AND telegram_id IS NOT NULL AND telegram_id IS NOT ? "
+            "UNION ALL SELECT 1 FROM responsible_contacts WHERE service_id=? AND name=? AND telegram_id IS NOT ?",
+            (service, name, account, service, name, account),
+        ).fetchone():
+            raise ValueError("Аккаунт уже привязан. Смените его в веб-карточке «Команда».")
+
+    @staticmethod
+    def _open_telegram_account(connection, user, telegram, previous=None):
+        # Match the catalog's timestamp format so that an exclusion can close
+        # this account even in the same second. The intervals share one boundary.
+        boundary = connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+        if previous is not None:
+            connection.execute("UPDATE user_accounts SET valid_to=? WHERE account_id=? AND user_id=?",
+                               (boundary, previous, user))
+        else:
+            connection.execute("UPDATE users SET state='active' WHERE user_id=?", (user,))
+        return connection.execute(
+            "INSERT INTO user_accounts(user_id,provider,external_id,valid_from,verification_source) "
+            "VALUES (?,'telegram',?,?,'service_members')", (user, str(telegram), boundary),
+        ).lastrowid
+
+    def _prepare_contact_assignment(self, connection, actor, service, name, account):
+        """A legacy confirmation can establish a binding, never replace a reviewed account."""
+        self._check_initial_binding(connection, service, name, account)
+        if not connection.projected:
+            return
+        if connection.execute(
+            "SELECT 1 FROM service_members WHERE service_id=? AND telegram_id=? AND name!=? "
+            "UNION ALL SELECT 1 FROM responsible_contacts WHERE service_id=? AND telegram_id=? AND name!=?",
+            (service, account, name, service, account, name),
+        ).fetchone():
+            raise ValueError("Этот аккаунт уже связан с другим участником.")
+        member = connection.execute(
+            "SELECT r.telegram_id,x.user_id,x.membership_id FROM service_members r "
+            "LEFT JOIN identity_sources x ON x.service_id=r.service_id AND x.source_table='service_members' "
+            "AND x.source_key=json_array(r.name) AND x.retired_at IS NULL "
+            "WHERE r.service_id=? AND r.name=?", (service, name),
+        ).fetchone()
+        if member and member["telegram_id"] == account:
+            return
+        history = connection.execute(
+            "SELECT valid_to FROM user_accounts WHERE provider='telegram' AND external_id=?", (str(account),),
+        ).fetchall()
+        # A detached ID must not re-enter through an old picker or a waiting
+        # username. An existing account may join a new service, but cannot take
+        # over an unbound card with its own user_id.
+        if history and (member or all(row[0] is not None for row in history)):
+            raise ValueError("Проверьте привязку аккаунта в веб-карточке «Команда».")
+        if member:
+            from .team_binding import binding_info
+            info = binding_info(self, connection, actor, member["membership_id"])
+            if not info["can_bind"] or info["bound"] or len(info["services"]) != 1:
+                raise ValueError("Сначала уточните запись участника в составе.")
+            self._open_telegram_account(connection, member["user_id"], account)
 
     def known_telegram_id(self, username: str) -> int | None:
         """Telegram ID по @username — только по наблюдениям бота: кто
@@ -5274,8 +5376,12 @@ class ServiceRegistry:
         ):
             raise ValueError("Нужны имя и корректный @username.")
         with self._connection() as connection:
+            if connection.projected:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
+            if connection.projected:
+                self._check_initial_binding(connection, service_id, name, None)
             # Новая привязка человека заменяет прежние ожидания (любой
             # задачи): иначе старый username мог бы прийти первым.
             self._drop_username_binding(connection, service_id, name)
@@ -7563,6 +7669,9 @@ class ServiceRegistry:
         name: str,
         telegram_id: int,
         username: str = "",
+        *,
+        from_username: bool = False,
+        from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к имени в задаче и ко всем задачам этого имени.
 
@@ -7578,6 +7687,8 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            if from_username or (from_assignment and connection.projected):
+                self._prepare_contact_assignment(connection, actor_id, service_id, name, telegram_id)
             self._require_service(connection, service_id)
             other_tasks = [
                 row["task"]
@@ -7811,6 +7922,8 @@ class ServiceRegistry:
         *,
         from_readiness: bool = False,
         connection: sqlite3.Connection | None = None,
+        from_username: bool = False,
+        from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к человеку служения во всех его задачах.
 
@@ -7835,6 +7948,10 @@ class ServiceRegistry:
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
+            # A poll answer or a shared user in the schedule editor may predate
+            # an account change, just like a pending contact selection.
+            if from_username or ((from_assignment or from_readiness) and connection.projected):
+                self._prepare_contact_assignment(connection, actor_id, service_id, name, telegram_id)
             self._require_service(connection, service_id)
             member = connection.execute(
                 "SELECT tasks_json, telegram_id, tasks_manual "
@@ -8662,6 +8779,8 @@ class ServiceRegistry:
                 (row["source_sunday"], row["task"], row["old_name"])
                 for row in self.list_replacements(service_id, day.isoformat(), connection=db, include_source=True)
             }
+            current_ids = {prior: p["telegram_id"] for p in people.values()
+                           for prior in p.get("previous_telegram_ids", ())}
         recipients = {}
         for item in items:
             task, name = item["task"], item["name"]
@@ -8681,6 +8800,7 @@ class ServiceRegistry:
                     contacts.append(contact)
             # A missing assignee must remain visible alongside any valid namesake.
             account = item["telegram_id"] or people.get(item["key"], {}).get("telegram_id")
+            account = current_ids.get(account, account)
             if not any(contact.get("telegram_id") == account for contact in contacts):
                 contacts.append({})
         return recipients
@@ -9670,6 +9790,7 @@ class ServiceRegistry:
             raise ValueError("Конец периода не может быть раньше начала.")
         parameters = (service_id, first.isoformat(), last.isoformat())
         with self._connection() as connection:
+            connection.execute("BEGIN")
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             deliveries = connection.execute(
@@ -9680,12 +9801,7 @@ class ServiceRegistry:
                 "WHERE t.service_id = ? AND d.event_date BETWEEN ? AND ?",
                 parameters,
             ).fetchall()
-            confirmations = connection.execute(
-                "SELECT event_date, task, telegram_id, status "
-                "FROM service_confirmations "
-                "WHERE service_id = ? AND event_date BETWEEN ? AND ?",
-                parameters,
-            ).fetchall()
+            confirmations = self._confirmation_statuses(connection, *parameters)
             preferences = connection.execute(
                 "SELECT actor_id FROM user_notification_prefs "
                 "WHERE service_id = ? AND enabled = 1",
@@ -9693,10 +9809,7 @@ class ServiceRegistry:
             ).fetchall()
         return (
             {(row["schedule_id"], row["event_date"]) for row in deliveries},
-            {
-                (row["event_date"], row["task"], row["telegram_id"]): row["status"]
-                for row in confirmations
-            },
+            confirmations,
             {row["actor_id"] for row in preferences},
         )
 
@@ -10204,6 +10317,8 @@ class ServiceRegistry:
                 "ORDER BY task, name",
                 (service_id,),
             ).fetchall()
+            from .personal_delivery import delivery_chains
+            chains = delivery_chains(connection) if getattr(connection, "projected", False) else {}
             display_names = self.service_display_names(service_id, connection=connection)
         # Человек — Telegram ID, а у непривязанного — имя: два аккаунта с
         # одинаковым именем остаются разными людьми.
@@ -10264,6 +10379,9 @@ class ServiceRegistry:
         names = [person["name"] for person in people]
         result = []
         for person in people:
+            chain = chains.get(person["telegram_id"])
+            if chain:
+                person["previous_telegram_ids"] = chain[1:]
             if person["name"] in display_names:
                 person["short_name"] = display_names[person["name"]]
             # Ключ распределения уникален и при совпадении имён.
