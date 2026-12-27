@@ -3000,6 +3000,9 @@ class ServiceRegistry:
         ]
         keys = {p["key"] for p in candidates if p["name"] == old_name}
         if saved_id is not None:
+            from .personal_delivery import current_roster_account
+
+            saved_id = current_roster_account(people, saved_id)
             # A saved Telegram name need not coincide with any roster spelling.
             # Reject conflicting identities instead of silently choosing one.
             linked = {p["key"] for p in people if p["telegram_id"] == saved_id}
@@ -5314,7 +5317,38 @@ class ServiceRegistry:
             "VALUES (?,'telegram',?,?,'service_members')", (user, str(telegram), boundary),
         ).lastrowid
 
-    def _prepare_contact_assignment(self, connection, actor, service, name, account):
+    @staticmethod
+    def _excluded_member_owner(connection, service, name, history):
+        """Only the last verified account of the excluded member can return."""
+        last = history[-1]
+        user = last["user_id"]
+        if any(row["user_id"] != user or row["valid_to"] is None for row in history):
+            return None
+        # Check the latest revision before testing the owner. An earlier match
+        # could belong to a namesake, or precede a change in another service.
+        source = connection.execute(
+            "SELECT x.source_id,x.account_id,x.retired_at,m.state,m.local_name "
+            "FROM identity_sources x JOIN memberships m USING(membership_id,service_id,user_id) "
+            "JOIN service_member_exclusions e ON e.service_id=x.service_id AND e.name=? "
+            "WHERE x.service_id=? AND x.source_table='service_members' AND x.source_key=json_array(?) "
+            "ORDER BY x.source_id DESC LIMIT 1", (name, service, name),
+        ).fetchone()
+        if (not source or source["account_id"] != last["account_id"] or not source["retired_at"]
+                or source["state"] != "inactive" or source["local_name"] != name):
+            return None
+        if connection.execute(
+            "SELECT 1 FROM identity_review WHERE source_id=? AND resolved_at IS NULL "
+            "UNION ALL SELECT 1 FROM user_accounts WHERE user_id=? AND provider='telegram' "
+            "AND (valid_to IS NULL OR account_id>?) "
+            "UNION ALL SELECT 1 FROM identity_sources WHERE user_id=? AND retired_at IS NULL "
+            "UNION ALL SELECT 1 FROM memberships WHERE user_id=? AND state!='inactive' "
+            "UNION ALL SELECT 1 FROM users WHERE user_id=? AND state!='active'",
+            (source["source_id"], user, last["account_id"], user, user, user),
+        ).fetchone():
+            return None
+        return user
+
+    def _prepare_contact_assignment(self, connection, actor, service, name, account, *, allow_return=False):
         """A legacy confirmation can establish a binding, never replace a reviewed account."""
         self._check_initial_binding(connection, service, name, account)
         if not connection.projected:
@@ -5334,12 +5368,17 @@ class ServiceRegistry:
         if member and member["telegram_id"] == account:
             return
         history = connection.execute(
-            "SELECT valid_to FROM user_accounts WHERE provider='telegram' AND external_id=?", (str(account),),
+            "SELECT account_id,user_id,valid_to FROM user_accounts "
+            "WHERE provider='telegram' AND external_id=? ORDER BY account_id", (str(account),),
         ).fetchall()
-        # A detached ID must not re-enter through an old picker or a waiting
-        # username. An existing account may join a new service, but cannot take
-        # over an unbound card with its own user_id.
-        if history and (member or all(row[0] is not None for row in history)):
+        # Only an explicit admin confirmation can reopen a closed account.
+        # Never let a poll, a pending username or an existing unbound card do it.
+        if history and (member or all(row["valid_to"] is not None for row in history)):
+            if allow_return and not member:
+                owner = self._excluded_member_owner(connection, service, name, history)
+                if owner is not None:
+                    self._open_telegram_account(connection, owner, account)
+                    return
             raise ValueError("Проверьте привязку аккаунта в веб-карточке «Команда».")
         if member:
             from .team_binding import binding_info
@@ -7700,7 +7739,10 @@ class ServiceRegistry:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             if from_username or (from_assignment and connection.projected):
-                self._prepare_contact_assignment(connection, actor_id, service_id, name, telegram_id)
+                self._prepare_contact_assignment(
+                    connection, actor_id, service_id, name, telegram_id,
+                    allow_return=from_assignment and not from_username,
+                )
             self._require_service(connection, service_id)
             other_tasks = [
                 row["task"]
@@ -7963,7 +8005,10 @@ class ServiceRegistry:
             # A poll answer or a shared user in the schedule editor may predate
             # an account change, just like a pending contact selection.
             if from_username or ((from_assignment or from_readiness) and connection.projected):
-                self._prepare_contact_assignment(connection, actor_id, service_id, name, telegram_id)
+                self._prepare_contact_assignment(
+                    connection, actor_id, service_id, name, telegram_id,
+                    allow_return=from_assignment and not (from_username or from_readiness),
+                )
             self._require_service(connection, service_id)
             member = connection.execute(
                 "SELECT tasks_json, telegram_id, tasks_manual "

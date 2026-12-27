@@ -7,6 +7,7 @@ import re
 import uuid
 
 from .identity_catalog import backfill_catalog
+from .personal_delivery import delivery_accounts
 from .service_registry import ServiceRegistry
 from .team_directory import _workload, team_card
 from .team_links import can_add, editable_services, pair_members, pair_options
@@ -175,6 +176,10 @@ def _check_draft_owners(db, service, name, kept=()):
     account, = db.execute(
         "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?", (service, name),
     ).fetchone()
+    accounts = delivery_accounts(db, account) if account else (None,)
+    if not accounts or accounts[0] != account:
+        raise StaleCard("Сначала уточните привязку участника.")
+    suffixes = {str(value or "без Telegram") for value in accounts}
     suffix = re.compile(re.escape(name) + r" · (\d+|без Telegram)")
     sundays = set()
     for row in _draft_rows(db, service):
@@ -190,7 +195,7 @@ def _check_draft_owners(db, service, name, kept=()):
                 "approved_exceptions": json.loads(row["approved_exceptions_json"] or "[]"),
             }, ())
         conflicts = {(item["sunday"], item["task"], item["key"]) for item in identities
-                     if item["telegram_id"] != account}
+                     if item["telegram_id"] not in accounts}
         # Like schedule_editor._draft_view, legacy editor drafts translate
         # the same retained key across the entire working copy.
         aliases = {key for _, _, key in conflicts} if owners is None and row["editor_draft"] else set()
@@ -202,7 +207,7 @@ def _check_draft_owners(db, service, name, kept=()):
                     match = suffix.fullmatch(key)
                     if key != name and not match:
                         continue
-                    if ((match and match[1] != str(account or "без Telegram"))
+                    if ((match and match[1] not in suffixes)
                             or (day, task, key) in conflicts or key in aliases):
                         raise StaleCard("В черновике есть назначение другого участника с таким именем.")
                     sundays.add(day)

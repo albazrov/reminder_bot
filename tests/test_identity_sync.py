@@ -20,6 +20,27 @@ class ProjectionTest(unittest.TestCase):
     def prepare(self):
         return identity_rehearsal.prepare_test_catalog(self.registry, revision="a" * 40)
 
+    def test_prod_bootstrap_seals_prod_copy_and_restarts_without_replacing_it(self):
+        before = self.fixture.stored()
+        for revision in ("a" * 40, "b" * 40):
+            identity_rehearsal.prepare_catalog(self.registry, environment="prod", revision=revision)
+            self.assertEqual(self.fixture.stored(), before)
+        sealed, = self.registry.path.parent.glob("before-identity-*/restore")
+        checksum = (sealed / db_preflight.CHECKSUM).read_text().strip()
+        report = db_preflight.verify(sealed, environment="prod", expected_sha256=checksum)
+        self.assertEqual(report["revision"], "a" * 40)
+        with self.assertRaises(db_preflight.PreflightError):
+            db_preflight.verify(sealed, environment="test", expected_sha256=checksum)
+        with closing(sqlite3.connect(sealed / db_preflight.DATABASE)) as copy:
+            self.assertFalse(copy.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_projection'").fetchone())
+
+    def test_prod_never_migrates_without_release_identity(self):
+        for env in ("prod", "unknown"):
+            with self.assertRaises(identity_rehearsal.MigrationError):
+                identity_rehearsal.prepare_catalog(self.registry, environment=env, revision=None)
+        with self.registry._connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_projection'").fetchone())
+
     def test_bootstrap_preserves_original_and_does_not_duplicate_history(self):
         before = self.fixture.stored()
         self.prepare()

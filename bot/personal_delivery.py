@@ -78,6 +78,14 @@ def personal_accounts(registry, telegram_id: int) -> tuple[int, ...]:
         return delivery_accounts(db, telegram_id)
 
 
+def current_roster_account(people, saved_id):
+    """Translate a saved assignment only through a roster's verified account history."""
+    if saved_id is None:
+        return None
+    return next((person["telegram_id"] for person in people
+                 if saved_id in person.get("previous_telegram_ids", ())), saved_id)
+
+
 def record_withdrawal(registry, db, run, telegram_id):
     """Retain the period boundary without deleting a previous account's vote."""
     owner = db.execute(

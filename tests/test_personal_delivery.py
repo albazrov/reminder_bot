@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from bot import app, readiness, replacement, team_binding
+from bot import app, readiness, replacement, schedule_plan, team_binding, team_changes
 from bot.excel_parser import ServiceAssignment, ServiceEvent
 from bot.identity_rehearsal import prepare_test_catalog
 from bot.month_summary import send_due_month_summaries
@@ -34,23 +34,93 @@ class PersonalDeliveryTest(unittest.TestCase):
         self.logger = MagicMock()
         prepare_test_catalog(self.registry, revision="a" * 40)
 
-    def switch(self, account=2002):
+    def switch(self, account=2002, *, name="Анна"):
         with self.registry._connection() as db:
             db.execute("BEGIN")
             member = db.execute(
-                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Анна'"
+                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name=?", (name,),
             ).fetchone()[0]
             info = team_binding.binding_info(self.registry, db, 1001, member)
         args = (self.registry, 1001, member, info["revision"], account, "new_user")
         team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
 
-    def approve(self):
-        slots = {self.day.isoformat(): {"звук": ["Анна"]}}
+    def approve(self, name="Анна"):
+        slots = {self.day.isoformat(): {"звук": [name]}}
         self.registry.save_schedule_draft(
             "sound", "2027-01", run_id=None, dates=list(slots),
             tasks=[{"name": "звук", "needed": 1}], slots=slots, last_served={},
         )
         self.registry.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+
+    def section(self):
+        with self.registry._connection() as db:
+            db.execute("BEGIN")
+            member, = db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Анна'"
+            ).fetchone()
+            return team_changes.editable_card(self.registry, db, 1001, "sound", member, "2027-01")["memberships"][0]
+
+    def test_substitute_stays_in_team_and_next_replacement_checks_current_account(self):
+        from bot.replacement_options import build_options
+
+        reg, day = self.registry, self.day.isoformat()
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        self.approve("Борис")
+        # Telegram's display name for this volunteer differs from the roster.
+        reg.set_replacement("sound", day, "звук", "Борис", "Аня", 2001, "", "admin", 1001)
+        self.assertEqual(self.section()["dates"], [day])
+        self.switch()
+        self.switch(2003)
+        self.assertEqual(self.section()["dates"], [day])
+        self.assertEqual(reg.list_replacements("sound", day)[0]["telegram_id"], 2001)
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        option, = schedule_plan.draft_replacement_options(reg, plan)
+        self.assertEqual(option["proposed"], ["Анна"])
+        self.assertFalse(option["error"])
+        events = [ServiceEvent("sound", self.day, (ServiceAssignment("звук", "Аня"),))]
+        preview, = build_options(reg, "sound", self.day, "звук", "Аня",
+                                 {"name": "Борис", "telegram_id": 3001}, events)
+        self.assertIsNone(preview["error"])
+        change, = preview["changes"]
+        self.assertEqual((change["old_key"], change["old_telegram_id"]), ("Анна", 2003))
+        args = "sound", day, "звук", "Аня"
+        self.assertEqual(reg.replacement_old_keys(*args, expected_id=2003), ["Анна"])
+        self.assertEqual(reg.replacement_old_keys(*args, expected_id=2001), [])
+        with reg._connection() as db:
+            db.execute("DELETE FROM configuration_audit WHERE action='team_telegram_bound'")
+        self.assertEqual(self.section()["dates"], [])
+
+    def test_draft_removal_accepts_verified_former_owner_but_rejects_namesake(self):
+        reg, day = self.registry, self.day.isoformat()
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        self.switch(3002, name="Борис")
+        self.approve()
+        owner = {"sunday": day, "date": day, "task": "звук", "key": "Анна", "name": "Анна", "telegram_id": 2001}
+        with reg._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_one_off_json=?", (json.dumps([owner]),))
+        self.switch()
+        self.assertTrue(self.section()["can_exclude"])
+        for account, allowed in ((3001, False), (2001, True)):
+            key = "Анна · 2001"
+            with reg._connection() as db:
+                db.execute("UPDATE schedule_plans SET editor_owners_json=?,slots_json=?",
+                           (json.dumps([dict(owner, telegram_id=account, key=key)]),
+                            json.dumps({day: {"звук": [key]}})))
+            section = self.section()
+            self.assertEqual(section["can_exclude"], allowed)
+            member = section["membership_id"]
+            change = {"membership_id": member, "revision": section["revision"], "fields": {"issue_ids": []}}
+            args = reg, 1001, "sound", member, "2027-01", [change]
+            if not allowed:
+                with self.assertRaises(team_changes.StaleCard):
+                    team_changes.save_card(*args)
+                continue
+            self.assertEqual(section["draft_sundays"], [day])
+            team_changes.save_card(*args)
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(plan["slots"][day]["звук"], [])
+        self.assertEqual(plan["approved"][day]["звук"], ["Анна"])
+        self.assertEqual(plan["approved_one_off"], [owner])
 
     def remind(self):
         asyncio.run(app._process_user_reminder_schedule(

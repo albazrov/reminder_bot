@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import socket
 import tempfile
@@ -35,6 +36,22 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
 
     def serve(self):
         return report_server.bot_web(self.registry, self.bot, self.credentials, timezone.utc)
+
+    async def test_prod_team_requires_a_verified_build_and_configured_web(self):
+        from bot.app import _prepare_team
+        from bot.identity_rehearsal import MigrationError
+
+        async def prepare(revision):
+            return await _prepare_team(self.registry, "prod", revision, self.credentials, logging.getLogger(__name__))
+
+        for invalid in (None, "invalid"):
+            with self.assertRaises(MigrationError):
+                await prepare(invalid)
+        self.assertTrue(await prepare("a" * 40))
+        self.credentials.report_url = None
+        self.assertFalse(await prepare("a" * 40))
+        with self.registry._connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM identity_projection").fetchone()[0], 1)
 
     async def test_team_route_is_opt_in_for_embedded_test(self):
         from bot.identity_rehearsal import prepare_test_catalog

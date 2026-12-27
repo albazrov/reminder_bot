@@ -1,4 +1,4 @@
-"""Read-only team projections for TEST and the isolated migration rehearsal."""
+"""Read-only team projections for the bot and the isolated migration rehearsal."""
 from __future__ import annotations
 
 import sqlite3

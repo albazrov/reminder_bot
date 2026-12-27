@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
+from .personal_delivery import current_roster_account
 from .task_rules import dependent_tasks
 
 
@@ -95,7 +96,7 @@ def build_options(registry, service_id, event_date, task, old_name, substitute, 
         iso = day.isoformat()
         tasks = registry.manual_replacement_tasks(service_id, iso)
         assigned = registry.effective_assignments(service_id, iso, keyed=True)
-        replacements = {(row["task"], row["new_name"]): row.get("telegram_id")
+        replacements = {(row["task"], row["new_name"]): current_roster_account(people, row.get("telegram_id"))
                         for row in registry.list_replacements(service_id, iso)}
         names = {(role, key_for(name, role, replacements.get((role, name)))): name
                  for role, name in rows.get(day, ())}
