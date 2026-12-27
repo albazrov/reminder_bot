@@ -104,14 +104,108 @@ function dates(row) {
     " (дней за месяц — " + row.days + ")";
 }
 
-function section(row) {
+function telegramControl(info, update) {
+  const box = $("telegram");
+  box.replaceChildren();
+  if (!info) return;
+  const username = info.can_bind && info.username;
+  const status = !info.bound ? "Не привязан" : username ? "@" + username.replace(/^@/, "") : "Привязан";
+  box.append(make("strong", "Telegram · " + status));
+  if (!info.can_bind) {
+    box.append(make("p", info.services?.length ? "Сначала уточните запись участника в составе." :
+      "Для смены Telegram обратитесь к суперадминистратору."));
+    return;
+  }
+  const unavailable = "Не удалось открыть бота. Нажмите «Обновить» и откройте карточку заново.";
+  if (!info.link || !tg?.openTelegramLink) {
+    box.append(make("p", unavailable));
+    return;
+  }
+  const button = make("button", info.bound ? "🔄 Сменить аккаунт Telegram" : "➕ Привязать Telegram");
+  button.type = "button";
+  const hint = make("p");
+  hint.setAttribute("role", "status");
+  box.append(button, hint);
+  button.onclick = () => {
+    update();
+    if (busy || button.disabled) return;
+    try {
+      tg.openTelegramLink(info.link);
+      tg.close();
+    } catch {
+      hint.textContent = unavailable;
+    }
+  };
+  return editing => {
+    button.disabled = editing;
+    hint.textContent = editing ? "Сначала сохраните или отмените правки в карточке." : "";
+  };
+}
+
+function pairEditor(parent, row, update) {
+  const box = make("div", "", "pair");
+  parent.append(box);
+  let partner = row.peers.find(p => p.membership_id === row.peer_id);
+  const title = () => "🤝 Вместе" + (row.pair_hidden ? " · Связь с другим служением" :
+    partner ? " · " + partner.local_name + " — " + partner.service_name : "");
+  function button(label, action, cls = "") {
+    const node = make("button", label, cls);
+    node.type = "button";
+    node.onclick = action;
+    return node;
+  }
+  function show() {
+    box.replaceChildren(make("strong", title()));
+    if (row.pair_hidden) return;
+    if (!row.can_pair || !row.revision) {
+      box.append(make("p", "Сначала уточните запись участника в составе."));
+      return;
+    }
+    const options = row.peers.filter(p => p !== partner);
+    const actions = make("div", "", "row");
+    if (options.length) {
+      actions.append(button(partner ? "Изменить" : "＋ Добавить связь", () => edit(options)));
+    } else box.append(make("p", "Нет свободных участников"));
+    if (partner) actions.append(button("Снять связь", () => choose(null), "remove"));
+    box.append(actions);
+  }
+  function choose(value) {
+    partner = value;
+    show();
+    update();
+  }
+  function edit(options) {
+    box.replaceChildren(make("strong", title()));
+    const groups = new Map(options.map(p => [p.service_id, p.service_name]));
+    const group = dropdown(box, "Служение", options[0].service_id, groups);
+    const member = dropdown(box, "Участник", "", []);
+    function populate() {
+      member.replaceChildren();
+      for (const p of options) {
+        if (p.service_id === group.value) member.add(new Option(p.local_name, p.membership_id));
+      }
+    }
+    group.onchange = populate;
+    populate();
+    const actions = make("div", "", "row");
+    actions.append(button("Отмена", () => choose(partner)),
+      button("Сохранить", () => choose(options.find(p => p.membership_id === +member.value))));
+    box.append(actions);
+    update();
+  }
+  show();
+  return () => partner?.membership_id ?? null;
+}
+
+function section(row, update) {
   const adding = row.membership_id === null;
   const block = make("details");
   block.open = adding || row.membership_id === selected.membership_id;
   block.append(make("summary", row.name));
   $("sections").append(block);
   if (!row.revision) {
-    block.append(make("p", "Сначала уточните запись участника в составе."));
+    pairEditor(block, row, update);
+    if (row.pair_hidden) block.append(make("p", "Сначала уточните запись участника в составе."));
     return () => null;
   }
   const fields = make("fieldset");
@@ -127,16 +221,12 @@ function section(row) {
     if (i) offsets.push([i, "Вс " + (i > 0 ? "+" : "−") + Math.abs(i)]);
   }
   const day = dropdown(fields, "Свой день", row.day_offset, offsets);
+  const peer = pairEditor(fields, row, update);
   const limits = make("div", "", "row");
   fields.append(limits);
   const range = Array.from({length: 6}, (_, i) => [i, String(i)]);
   const low = dropdown(limits, "Минимум", row.month_min, [["", "По служению"], ...range]);
   const high = dropdown(limits, "Максимум", row.month_max, [["", "Без лимита"], ...range]);
-  let peer;
-  if (row.can_pair) {
-    peer = dropdown(fields, "Вместе", row.peer_id, [["", "Без связи"],
-      ...row.peers.map(p => [p.membership_id, p.local_name + " · " + p.service_name])]);
-  } else if (row.paired) fields.append(make("p", "Вместе · Связь вне ваших служений"));
   const exclude = check(block, adding ? "Отменить добавление" : "Исключить из служения", false, "exclude");
   exclude.disabled = !adding && !row.can_exclude;
   if (!adding && !row.can_exclude) block.append(make("p", row.draft_sundays === null
@@ -149,7 +239,7 @@ function section(row) {
     if (adding && exclude.checked) return null;
     if (exclude.checked) patch.exclude = true;
     else {
-      if (peer && peer.value !== String(row.peer_id ?? "")) patch.peer_id = peer.value ? +peer.value : null;
+      if (peer() !== row.peer_id) patch.peer_id = peer();
       if (alias.value.trim() !== row.short_name) patch.short_name = alias.value.trim();
       if (day.value !== String(row.day_offset ?? "")) patch.day_offset = day.value === "" ? null : +day.value;
       const min = low.value === "" ? null : +low.value;
@@ -168,6 +258,7 @@ async function openCard(member) {
   selected = member;
   const card = await api("load", {membership_id: member.membership_id});
   $("name").textContent = member.local_name;
+  const setTelegramEditing = telegramControl(card.telegram, update);
   $("global").replaceChildren();
   $("additions").replaceChildren();
   $("other").replaceChildren();
@@ -176,7 +267,7 @@ async function openCard(member) {
     for (const row of card.other_services) $("other").append(make("p", row.name + "\n" + dates(row)));
   }
   $("sections").replaceChildren();
-  const collect = card.memberships.map(section);
+  const collect = card.memberships.map(row => section(row, update));
   if (card.global_revision) {
     const name = control($("global"), "Общее имя", make("input"));
     name.value = card.global_name;
@@ -189,21 +280,23 @@ async function openCard(member) {
     add.type = "button";
     add.onclick = () => {
       add.remove();
-      collect.push(section(row));
+      collect.push(section(row, update));
       update();
     };
     $("additions").append(add);
   }
   function update() {
     changes = collect.map(read => read()).filter(Boolean);
-    $("save").disabled = !changes.length;
+    const choosingPair = !!$("sections").querySelector(".pair select:enabled");
+    $("save").disabled = !changes.length || choosingPair;
+    setTelegramEditing?.(!!changes.length || choosingPair);
   }
   $("card").oninput = update;
   $("card").onchange = update;
   $("card").onsubmit = event => {
     event.preventDefault();
     update();
-    if (!changes.length || busy) return;
+    if ($("save").disabled || busy) return;
     const actions = [];
     for (const change of changes) {
       if ("global_name" in change) {

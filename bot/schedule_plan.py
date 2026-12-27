@@ -1086,11 +1086,12 @@ def _roster_history(plan, people):
     result = dict(history)
     for person in people:
         if person.get("in_roster") and person.get("telegram_id"):
-            parked = _unlinked_one_off(person)
-            if parked in result:
-                date_value = result.pop(parked)
-                key = person["key"]
-                result[key] = max(result.get(key, ""), date_value)
+            for account in (person["telegram_id"], *person.get("previous_telegram_ids", ())):
+                parked = _unlinked_one_off(dict(person, telegram_id=account))
+                if parked in result:
+                    date_value = result.pop(parked)
+                    key = person["key"]
+                    result[key] = max(result.get(key, ""), date_value)
     return result
 
 
@@ -1742,7 +1743,7 @@ def _telegram_identities(plan, people):
         keys = plan["approved"].get(day, {}).get(task, ())
         key = person["key"] if person["key"] in keys else old
         if (key not in keys or (day, task, key) in saved
-                or owners.get(key, item["telegram_id"]) != item["telegram_id"]):
+                or owners.get(key, person["telegram_id"]) != person["telegram_id"]):
             continue
         offset = (plan.get("approved_slot_days") or {}).get(day, {}).get(task, {}).get(key)
         actual = item["date"] if offset is None else (date.fromisoformat(day) + timedelta(days=offset)).isoformat()
@@ -2032,6 +2033,9 @@ def approved_assignment_people(plan, people):
     if not identities:
         return {}
     by_id = {person["telegram_id"]: person for person in people if person.get("telegram_id")}
+    for person in people:
+        for prior in person.get("previous_telegram_ids", ()):
+            by_id.setdefault(prior, person)
     by_key = {person["key"]: person for person in people}
     resolved = {}
     for item in identities:
@@ -2093,8 +2097,9 @@ def _publication_view(plan, people, previous):
         if not account or key in aliases:
             continue
         historical = old_people[day, task, key]
-        alias = accounts.get(account, historical["key"])
-        if account not in accounts and by_key.get(alias, {}).get("telegram_id") != account:
+        live = historical.get("telegram_id") or account
+        alias = accounts.get(account, accounts.get(live, historical["key"]))
+        if account not in accounts and live not in accounts and by_key.get(alias, {}).get("telegram_id") != live:
             # The removed participant must remain distinct from a new owner
             # of the same plain name, even on the same day and task.
             alias = f"\x00previous:{index}"

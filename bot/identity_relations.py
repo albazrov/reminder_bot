@@ -424,7 +424,8 @@ class _Projection:
         previous = self.actual[table].get(key)
         nulls = (None, None) if sid is None else (None, None, None)
         owner = nulls
-        if previous and previous[:len(row)] == row:
+        live_vote = table == "identity_votes" and key == getattr(self.db, "live_ballot", None)
+        if previous and previous[:len(row)] == row and not (live_vote and self.db.new_ballot_period):
             # Never transfer an unchanged vote or inherited preferences to
             # today's owner. valid_to in v1 is only second-precise, so a
             # later unbind must not erase the identity observed at vote time.
@@ -434,7 +435,7 @@ class _Projection:
             ):
                 owner = nulls
         elif not self.baseline:
-            if at is None:
+            if at is None or live_vote:
                 owner = self.active.get((sid, str(telegram)), nulls)
             elif (when := _instant(at)) is not None:
                 owner = self.owner(sid, telegram, when)

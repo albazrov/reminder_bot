@@ -33,6 +33,7 @@ from aiogram.types import (
 from .admin_report import fit_one_screen
 from .group_send import send_to_service_group
 from .month_summary import month_end, month_key, month_title, next_month
+from .personal_delivery import poll_answers, poll_reminder_recipient
 from .schedule_planner import Plan, PlanInput, build_plan
 from .services import sort_tasks_for_display
 from .task_rules import dependency_modes, dependent_tasks
@@ -441,10 +442,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
             person["key"]: list(option_dates)
             for person in people if person["tasks"]
         }
-    for answer in (
-        [] if assume_free else registry.list_readiness_answers(run["id"])
-    ):
-        person = by_id.get(answer["telegram_id"])
+    for answer, person in (() if assume_free else poll_answers(registry, run, by_id)):
         if person is None or (not person["tasks"] and not (
             include_unqualified and not with_plan and person["in_roster"]
         )):
@@ -1360,10 +1358,15 @@ async def send_reminders(
     )
     sent = 0
     reminded = registry.reminded_readiness_ids(run["id"])
+    withdrawal_cache = {}
     for person in summary.not_answered:
         telegram_id = person["telegram_id"]
         if not telegram_id or telegram_id in reminded:
             continue
+        accounts = poll_reminder_recipient(registry, run, telegram_id, cache=withdrawal_cache)
+        if not accounts or not reminded.isdisjoint(accounts):
+            continue
+        telegram_id = accounts[0]
         try:
             await bot.send_message(
                 telegram_id, text, parse_mode=None, reply_markup=markup,
@@ -1383,6 +1386,7 @@ async def send_reminders(
             )
             continue
         registry.mark_readiness_reminded(run["id"], telegram_id)
+        reminded.add(telegram_id)
     return sent
 
 

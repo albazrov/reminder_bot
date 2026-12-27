@@ -382,7 +382,7 @@ async def bot_web(registry, bot, credentials, tz, *, team_enabled=False):
                      editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
     if team_enabled:
         from .team_api import install_team_routes
-        install_team_routes(app, registry, credentials.bot_token, tz)
+        install_team_routes(app, registry, credentials.bot_token, tz, bot=bot)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:
         await runner.setup()

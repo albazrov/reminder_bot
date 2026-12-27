@@ -331,6 +331,7 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
         self.initial = self.read(2001)
         section = self.initial["kitchen"]
         self.assertTrue(section["paired"])
+        self.assertTrue(section["pair_hidden"])
         self.assertFalse(section["can_pair"])
         self.assertFalse(section["peers"])
         self.assertIsNone(section["peer_id"])
@@ -387,25 +388,83 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
             self.save(self.change("kitchen", peer_id=peers["Анна"]), actor=2001)
         self.assertEqual(before, list(self.db.iterdump()))
 
-    def test_pair_and_add_disabled_for_unverified_roster_and_unavailable_partner(self):
+    def unbound(self, service, name):
+        with self.db:
+            self.db.execute("UPDATE services SET enabled=1 WHERE id=?", (service,))
+            self.db.execute(
+                "INSERT INTO service_members(service_id,name,source,updated_at) "
+                "VALUES (?,?,'manual',CURRENT_TIMESTAMP)", (service, name),
+            )
+            backfill_catalog(self.db)
+            return self.db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id=? AND local_name=? AND state='active'",
+                (service, name),
+            ).fetchone()[0]
+
+    def test_unbound_pair_preserves_addition_rules_and_excludes_occupied_members(self):
         self.allow("sound")
         self.registry.bind_service_member(1001, "sound", "Ольга", 4001)
         self.registry.set_member_together(1001, "sound", "Анна", "sound", "Ольга")
-        with self.db:
-            self.db.execute(
-                "INSERT INTO service_members(service_id,name,source,updated_at) "
-                "VALUES ('kitchen','Мария','manual',CURRENT_TIMESTAMP)"
-            )
-            backfill_catalog(self.db)
-            self.key = self.db.execute(
-                "SELECT membership_id FROM memberships WHERE service_id='kitchen' AND local_name='Мария'"
-            ).fetchone()[0]
+        self.key = self.unbound("kitchen", "Мария")
+        target = self.unbound("sound", "Наташа")
         self.initial = self.read(2001)
-        self.assertFalse(self.initial["kitchen"]["can_pair"])
-        self.assertFalse(self.initial["kitchen"]["peers"])
+        section = self.initial["kitchen"]
+        self.assertTrue(section["can_pair"])
+        self.assertEqual({p["local_name"] for p in section["peers"]}, {"Анна", "Аня", "Наташа"})
+        self.assertNotIn(("sound", "Анна"), {(p["service_id"], p["local_name"]) for p in section["peers"]})
         self.assertFalse(self.full_card()["additions"])
         with self.assertRaises(PermissionError):
-            self.save(self.change("kitchen", peer_id=1), actor=2001)
+            self.save(self.change("kitchen", peer_id=self.key), actor=2001)
+        self.save(self.change("kitchen", peer_id=target), actor=2001)
+        self.initial = self.read(2001)
+        self.assertEqual(self.initial["kitchen"]["peer_id"], target)
+        self.assertEqual(self.registry.member_together("sound", "Наташа"), {"service_id": "kitchen", "name": "Мария"})
+        self.assertTrue(self.read(2001)["kitchen"]["can_pair"])
+        self.save(self.change("kitchen", peer_id=None), actor=2001)
+        self.assertIsNone(self.registry.member_together("sound", "Наташа"))
+        self.assertIsNone(self.registry.member_together("kitchen", "Мария"))
+
+    def test_hidden_unbound_partner_and_contested_candidate_do_not_leak_or_overwrite(self):
+        self.allow("sound")
+        partner = self.unbound("sound", "Наташа")
+        other = self.unbound("kitchen", "Мария")
+        self.initial = self.read(2001)
+        self.assertIn(partner, [p["membership_id"] for p in self.initial["kitchen"]["peers"]])
+        self.registry.set_member_together(1001, "sound", "Наташа", "kitchen", "Мария")
+        with self.assertRaises(PermissionError):
+            self.save(self.change("kitchen", peer_id=partner), actor=2001)
+        with self.db:
+            self.db.execute("DELETE FROM service_admins WHERE service_id='sound'")
+        self.key = other
+        self.initial = self.read(2001)
+        section = self.initial["kitchen"]
+        self.assertTrue(section["pair_hidden"])
+        self.assertFalse(section["can_pair"])
+        self.assertFalse(section["can_exclude"])
+        self.assertFalse(section["peers"])
+        self.assertNotIn("Наташа", json.dumps(self.full_card(2001), ensure_ascii=False))
+        with self.assertRaises(PermissionError):
+            self.save(self.change("kitchen", peer_id=None), actor=2001)
+        self.save(self.change("kitchen", day_offset=1), actor=2001)
+        self.assertEqual(self.registry.member_together("sound", "Наташа")["name"], "Мария")
+
+    def test_ambiguous_unbound_roster_cannot_be_either_endpoint(self):
+        target = self.unbound("kitchen", "Мария")
+        with self.db:
+            self.db.execute(
+                "INSERT INTO responsible_contacts(service_id,task,name,telegram_id,updated_by,updated_at) "
+                "VALUES ('kitchen','A','Мария',9999,1001,CURRENT_TIMESTAMP)"
+            )
+            backfill_catalog(self.db)
+        self.initial = self.read(2001)
+        self.assertFalse(self.initial["kitchen"]["peers"])
+        with self.assertRaises(PermissionError):
+            self.save(self.change("kitchen", peer_id=target), actor=2001)
+        self.key = target
+        self.initial = self.read(2001)
+        self.assertFalse(self.initial["kitchen"]["can_pair"])
+        self.assertFalse(self.initial["kitchen"]["pair_hidden"])
+        self.assertIsNone(self.initial["kitchen"]["revision"])
 
     def test_paired_telegram_edit_joins_only_active_transactions(self):
         with self.assertRaisesRegex(sqlite3.ProgrammingError, "active transaction"):

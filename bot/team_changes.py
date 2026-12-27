@@ -9,7 +9,7 @@ import uuid
 from .identity_catalog import backfill_catalog
 from .service_registry import ServiceRegistry
 from .team_directory import _workload, team_card
-from .team_links import can_add, editable_services, pair_options, verified_members
+from .team_links import can_add, editable_services, pair_members, pair_options
 
 
 class StaleCard(ValueError):
@@ -89,7 +89,7 @@ def editable_card(registry, db, actor, service, membership, month):
     card = team_card(registry, db, actor, service, membership, month)
     user, display_name = _identity(db, membership)
     services = editable_services(registry, db, actor)
-    members = verified_members(db, services)
+    members = pair_members(db, services)
     links = pair_options(db, services, members, user)
     for section in card["memberships"]:
         sid = section["service_id"]

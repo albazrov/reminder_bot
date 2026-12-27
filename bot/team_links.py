@@ -18,20 +18,25 @@ def editable_services(registry, db, actor):
     return result
 
 
-def verified_members(db, services):
-    """Match a unique live roster row to its catalog account. Never expose the account to the client."""
+def pair_members(db, services):
+    """A pair needs one unambiguous roster row. A Telegram account is optional."""
     members = {}
     for sid in services:
         for row in db.execute(
             "SELECT m.membership_id,m.user_id,m.local_name,r.telegram_id "
             "FROM memberships m JOIN service_members r ON r.service_id=m.service_id AND r.name=m.local_name "
             "JOIN identity_sources x ON x.service_id=m.service_id AND x.membership_id=m.membership_id "
-            "JOIN user_accounts a ON a.account_id=x.account_id AND a.user_id=m.user_id "
+            "LEFT JOIN user_accounts a ON a.account_id=x.account_id AND a.user_id=m.user_id "
             "WHERE m.service_id=? AND m.state='active' AND x.retired_at IS NULL "
-            "AND x.source_table='service_members' AND a.valid_to IS NULL AND a.provider='telegram' "
-            "AND a.external_id=CAST(r.telegram_id AS TEXT) "
+            "AND x.source_table='service_members' AND x.source_key=json_array(r.name) "
+            "AND ((r.telegram_id IS NULL AND x.account_id IS NULL) OR "
+            "(a.valid_to IS NULL AND a.provider='telegram' AND a.external_id=CAST(r.telegram_id AS TEXT))) "
+            "AND NOT EXISTS (SELECT 1 FROM responsible_contacts c WHERE c.service_id=r.service_id "
+            "AND (c.name=r.name OR c.telegram_id=r.telegram_id) "
+            "AND (c.name!=r.name OR c.telegram_id IS NOT r.telegram_id)) "
             "AND NOT EXISTS (SELECT 1 FROM identity_sources y LEFT JOIN identity_review v "
             "ON v.source_id=y.source_id AND v.resolved_at IS NULL "
+            "AND (r.telegram_id IS NOT NULL OR v.reason!='no_verified_account') "
             "WHERE y.service_id=m.service_id AND y.membership_id=m.membership_id AND y.retired_at IS NULL "
             "AND (v.source_id IS NOT NULL OR (y.source_table='service_members' AND y.source_id!=x.source_id))) "
             "ORDER BY m.local_name,m.membership_id", (sid,),
@@ -45,7 +50,8 @@ def pair_options(db, services, members, user):
     pairs = {(s, n): (p, other) for s, n, p, other in db.execute(
         "SELECT service_id,name,peer_service_id,peer_name FROM member_together"
     )}
-    occupied = pairs.keys() | set(pairs.values())
+    reverse = {target: source for source, target in pairs.items()}
+    occupied = pairs.keys() | reverse.keys()
     options = {
         key: {"service_id": key[0], "service_name": services[key[0]][0], "local_name": key[1],
               "membership_id": member["membership_id"]}
@@ -58,11 +64,14 @@ def pair_options(db, services, members, user):
         partner = pairs.get(key)
         current = options.get(partner) if pairs.get(partner) == key else None
         paired = key in occupied
-        eligible = key in members or section["membership_id"] is None
+        eligible = section["membership_id"] is None or (
+            key in members and members[key]["membership_id"] == section["membership_id"]
+        )
+        hidden = any(peer and peer[0] not in services for peer in (partner, reverse.get(key)))
         can_pair = eligible and (not paired or current is not None)
         section.update(
-            paired=paired, can_pair=can_pair,
-            peer_id=current["membership_id"] if current else None,
+            paired=paired, can_pair=can_pair, pair_hidden=hidden,
+            peer_id=current["membership_id"] if current and can_pair else None,
             peers=([*free, current] if current else free) if can_pair else [],
         )
     return populate
@@ -90,6 +99,8 @@ def _snapshot_allows_addition(raw, pattern):
 def can_add(db, sid, source):
     """Binding is insert-only here. Reusing an unowned label could claim someone else's schedule."""
     name, account = source["local_name"], source["telegram_id"]
+    if account is None:
+        return False  # A local pair does not establish identity for another service.
     params = {"sid": sid, "name": name, "account": account, "user": source["user_id"]}
     if not name or name != name.strip() or db.execute(
         "SELECT 1 FROM service_members WHERE service_id=:sid AND (name=:name OR telegram_id=:account) "

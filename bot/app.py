@@ -94,6 +94,7 @@ if __package__:
     from .ui import plain_text, send_telegram_screen, visible_units
     from .secure_fs import open_private_directory
     from .month_summary import send_due_month_summaries
+    from .personal_delivery import personal_accounts
     from .personal_reminders import personal_reminder_block_reason
     from .readiness import run_readiness_tick
     from .schedule_plan import (
@@ -178,6 +179,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     from bot.ui import send_telegram_screen, visible_units
     from bot.secure_fs import open_private_directory
     from bot.month_summary import send_due_month_summaries
+    from bot.personal_delivery import personal_accounts
     from bot.personal_reminders import personal_reminder_block_reason
     from bot.readiness import run_readiness_tick
     from bot.schedule_plan import (
@@ -3246,14 +3248,31 @@ async def _process_user_reminder_schedule(
             schedule_id,
         )
         return
+    # Loading the plan can yield to a confirmed account change. Rebuild the
+    # message from the same rule and the new contact, never a cached address.
+    current = registry.get_user_reminder_schedule(schedule_id)
+    if not current or any(current[key] != schedule[key] for key in (
+        "service_id", "task", "name", "reminder_days", "reminder_time",
+    )):
+        return
+    accounts = personal_accounts(registry, schedule["actor_id"])
+    if not accounts or accounts[0] != current["actor_id"]:
+        return
+    _, _, one_off_recipients = approved_state
+    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
+    if current["actor_id"] != schedule["actor_id"]:
+        # Compare the approved snapshot below with only this verified
+        # address updated. Any other change still cancels delivery.
+        for person in recipients or ():
+            if person.get("telegram_id") == schedule["actor_id"]:
+                person.update(telegram_id=current["actor_id"], username=current["username"])
+    schedule = current
     reason = personal_reminder_block_reason(
         schedule, assignments, event_found=event_found, approved=approved_plan,
     )
     if reason is not None:
         debug_logger.debug("Личное расписание %s пропущено: %s", schedule_id, reason)
         return
-    _, _, one_off_recipients = approved_state
-    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
     if recipients is not None and not any(
         person.get("telegram_id") == schedule["actor_id"] for person in recipients
     ):
@@ -3414,9 +3433,9 @@ async def _process_user_reminder_schedule(
         return
 
     # Ответ уже дан («Принял» или «Не смогу») — повторно не напоминаем.
-    if registry.get_confirmation(
-        schedule["service_id"], event_iso, schedule["task"], schedule["actor_id"]
-    ):
+    if any(registry.get_confirmation(
+        schedule["service_id"], event_iso, schedule["task"], account
+    ) for account in accounts):
         return
     send_kwargs = {
         "reply_markup": build_personal_answer_kb(
@@ -3455,6 +3474,9 @@ async def _process_user_reminder_schedule(
             "Утверждённые назначения личного расписания %s изменились "
             "во время подготовки — отправка отменена", schedule_id,
         )
+        return
+    if (registry.get_user_reminder_schedule(schedule_id) != schedule
+            or registry.is_user_reminder_delivered(schedule_id, event_iso)):
         return
     try:
         sent_message = await send_telegram_screen(
@@ -4473,9 +4495,12 @@ async def _run_locked(args: CliArgs) -> None:
                 event_date = run_date + timedelta(
                     days=schedule["reminder_days"]
                 )
-                lock = user_reminder_locks.setdefault(
-                    (schedule["actor_id"], event_date), asyncio.Lock()
-                )
+                accounts = personal_accounts(service_registry, schedule["actor_id"])
+                if not accounts:
+                    return
+                # The same recipient can be re-bound while Telegram is
+                # accepting a message. Keep the existing lock across IDs.
+                lock = user_reminder_locks.setdefault((accounts[-1], event_date), asyncio.Lock())
                 task = asyncio.current_task()
                 if task is not None:
                     active_jobs.add(task)

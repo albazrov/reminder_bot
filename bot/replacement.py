@@ -16,6 +16,7 @@ from aiogram.exceptions import TelegramBadRequest
 
 from .admin_report import refresh_admin_reports, report_recipients
 from .group_send import send_to_service_group
+from .personal_delivery import personal_accounts
 from .presentation import apply_replacements, is_replaced  # noqa: F401
 from .service_registry import (
     NO_REPLACEMENT_PREVIEW, MaxScheduleNeedsRepublish, StaleReplacementRequest, StaleTogetherConfirmation,
@@ -753,6 +754,11 @@ async def deliver_replacement_notices(bot, registry, logger, *, ids=None, stop_p
 
                 async def checked_send(target, text, **kwargs):
                     latest, current = _fresh_notice(registry, notice_id)
+                    if latest.get("recipient_role") == "substitute":
+                        accounts = personal_accounts(registry, latest["chat_id"])
+                        if not accounts:
+                            raise _SkipNotice
+                        target = accounts[0]
                     if latest["group"]:
                         if not current.get("enabled", True) or current.get("group_chat_id") != target:
                             raise _SkipNotice

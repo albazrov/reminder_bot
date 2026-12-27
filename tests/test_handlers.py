@@ -11738,10 +11738,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
     def test_member_summary_switches_months_and_returns_to_members(self):
         async def run():
             members = await self.open_members()
+            self.registry.set_service_enabled(67890, "sound", True)
+            self.registry.set_member_together(67890, "sound", "Алексей", "sound", "Пётр")
             summary = await self.press_inline(
                 members.message, "📊 Свод инф.", "on_contact_navigation",
             )
             text = summary.message.answer.await_args.args[0]
+            self.assertIn("🤝 Вместе · Пётр", text)
+            self.assertIn("🤝 Вместе · Алексей", text)
             self.assertIn("ответственные", text)
             self.assertIn("Предыдущее служение: нет данных", text)
             self.assertNotIn("@alex", text)
@@ -12651,11 +12655,11 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             # Смена Telegram по @username — в карточке и текущий, и ожидаемый.
             self.registry.add_username_binding(67890, "sound", "Пётр", "", "petr_next")
             card = await self.press_inline(
-                (await self.open_members()).message, "✅ Пётр · @petr_new",
+                (await self.open_members()).message, "✅ Пётр · @petr_alt",
                 "on_contact_person_choice",
             )
             self.assertIn(
-                "Telegram: @petr_new\n⏳ ждёт @petr_next",
+                "Telegram: @petr_alt\n⏳ ждёт @petr_next",
                 card.message.answer.await_args.args[0],
             )
             self.assertNotIn(
