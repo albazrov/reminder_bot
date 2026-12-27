@@ -12205,9 +12205,7 @@ class ServiceRegistry:
                 "WHERE v.kind='readiness' AND v.source_id=? AND v.telegram_id=? "
                 "AND v.account_id IS NOT a.account_id "
                 "AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=a.user_id "
-                "AND m.service_id=v.service_id AND m.state='active') "
-                "AND EXISTS (SELECT 1 FROM user_accounts old WHERE old.user_id=a.user_id "
-                "AND old.provider=a.provider AND old.external_id=a.external_id AND old.valid_to IS NOT NULL)",
+                "AND m.service_id=v.service_id AND m.state='active')",
                 (str(telegram_id), str(run["id"]), telegram_id),
             ).fetchone() is not None
             # The projection sees this authenticated live write on this

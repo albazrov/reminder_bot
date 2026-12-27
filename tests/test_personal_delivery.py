@@ -273,6 +273,37 @@ class PersonalDeliveryTest(unittest.TestCase):
             record("poll", 2002, "", "", [])
         self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
 
+    def test_identical_outside_ballot_requires_fresh_answer_after_binding(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        record = self.registry.record_readiness_answer
+        with patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00"):
+            record("poll", 2002, "", "", [])
+            self.switch()
+            self.assertFalse(readiness.summarize(self.registry, run).answered)
+            record("poll", 2002, "", "", [])
+            self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
+        before = self.registry.list_readiness_answers(run["id"])
+        record("poll", 2002, "", "", [])
+        self.assertEqual(self.registry.list_readiness_answers(run["id"]), before)
+
+    def test_cached_withdrawals_refresh_during_delivery(self):
+        from bot import personal_delivery as delivery
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        record = self.registry.record_readiness_answer
+        record("poll", 2001, "", "", [])
+        self.switch()
+        cache = {}
+        with patch.object(delivery, "_withdrawals", wraps=delivery._withdrawals) as reads:
+            for _ in range(2):
+                self.assertFalse(delivery.poll_reminder_recipient(self.registry, run, 2002, cache=cache))
+            self.assertEqual(reads.call_count, 1)
+        record("poll", 2002, "", "", None)
+        self.assertTrue(delivery.poll_reminder_recipient(self.registry, run, 2002, cache=cache))
+
     def test_closed_account_without_explicit_change_is_never_redirected(self):
         self.switch()
         with self.registry._connection() as db:

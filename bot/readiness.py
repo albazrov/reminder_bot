@@ -1358,11 +1358,12 @@ async def send_reminders(
     )
     sent = 0
     reminded = registry.reminded_readiness_ids(run["id"])
+    withdrawal_cache = {}
     for person in summary.not_answered:
         telegram_id = person["telegram_id"]
         if not telegram_id or telegram_id in reminded:
             continue
-        accounts = poll_reminder_recipient(registry, run, telegram_id)
+        accounts = poll_reminder_recipient(registry, run, telegram_id, cache=withdrawal_cache)
         if not accounts or not reminded.isdisjoint(accounts):
             continue
         telegram_id = accounts[0]

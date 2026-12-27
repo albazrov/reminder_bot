@@ -95,20 +95,29 @@ def record_withdrawal(registry, db, run, telegram_id):
 def _withdrawals(db, run):
     floors = {}
     for raw, in db.execute(
-        "SELECT details_json FROM configuration_audit WHERE action='team_vote_withdrawn' AND service_id=?",
-        (run["service_id"],),
+        "SELECT details_json FROM configuration_audit WHERE action='team_vote_withdrawn' AND service_id=? "
+        "AND json_extract(details_json,'$.run')=?",
+        (run["service_id"], run["id"]),
     ):
         event = json.loads(raw)
-        if event["run"] == run["id"]:
-            floors[event["user"]] = max(floors.get(event["user"], 0), event["period"])
+        floors[event["user"]] = max(floors.get(event["user"], 0), event["period"])
     return floors
 
 
-def _poll_votes(db, run):
+def _poll_votes(db, run, cache=None):
     """Match the unchanged ballot to its verified owner in this service."""
     if not db.projected:
         return
-    floors = _withdrawals(db, run)
+    if cache is None:
+        floors = _withdrawals(db, run)
+    else:
+        # A withdrawal can arrive while awaiting a previous Telegram send.
+        revision = db.execute("SELECT MAX(id) FROM configuration_audit").fetchone()[0]
+        key = (run["service_id"], run["id"], revision)
+        if key not in cache:
+            cache.clear()
+            cache[key] = _withdrawals(db, run)
+        floors = cache[key]
     for row in db.execute(
         "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json, v.account_id, v.user_id "
         "FROM identity_votes v JOIN user_accounts a USING(user_id) "
@@ -161,14 +170,14 @@ def poll_answers(registry, run, by_id):
             yield answer, person
 
 
-def poll_reminder_recipient(registry, run, telegram_id: int) -> tuple[int, ...]:
+def poll_reminder_recipient(registry, run, telegram_id: int, *, cache=None) -> tuple[int, ...]:
     """Only a vote attributed to this participant before the change counts."""
     with registry._connection(notify=False) as db:
         db.execute("BEGIN")
         accounts = delivery_accounts(db, telegram_id)
         if len(accounts) > 1 and any(
             not expired and old in accounts and int(current) == accounts[0]
-            for old, current, _, _, _, expired in _poll_votes(db, run)
+            for old, current, _, _, _, expired in _poll_votes(db, run, cache)
         ):
             return ()
         return accounts
