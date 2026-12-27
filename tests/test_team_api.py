@@ -1,6 +1,7 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from datetime import datetime, timezone
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -40,6 +41,19 @@ class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card["telegram"]["username"], "updated")
         self.assertTrue(card["telegram"]["link"].startswith("https://t.me/fixture_bot?start=bind_"))
         self.assertNotIn("revision", card["telegram"])
+
+    async def test_bot_profile_timeout_still_returns_card_without_binding_link(self):
+        class LegacyTimeout(Exception):
+            pass
+
+        self.bot.me.side_effect = LegacyTimeout
+        with patch.object(asyncio, "TimeoutError", LegacyTimeout):
+            response = await self.post("load", actor=1001, membership_id=self.key)
+        self.assertEqual(response.status, 200)
+        self.bot.me.assert_awaited_once()
+        info = (await response.json())["telegram"]
+        self.assertNotIn("link", info)
+        self.assertNotIn("revision", info)
 
     async def test_list_load_save_and_replay(self):
         response = await self.post("list")

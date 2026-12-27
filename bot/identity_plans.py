@@ -373,7 +373,7 @@ def _copied_assignments(db, key, source, snapshot):
     return _prior(db, row["version_id"])
 
 
-def _insert_assignments(db, key, version, previous, source, baseline):
+def _insert_assignments(db, key, version, previous, source, baseline, edited_members):
     service, _, kind = key
     snapshot = _snapshot(kind, source)
     issues = _issues(db, *key, source, snapshot)
@@ -399,7 +399,7 @@ def _insert_assignments(db, key, version, previous, source, baseline):
             db, service, row, owner, at=at, live=live,
         )
         if kind == "draft" and resolution == "verified":
-            personal = _personal_day(db, service, user, member, row["telegram_id"], personal)
+            personal = _personal_day(db, service, user, member, row["telegram_id"], personal, edited_members)
         start, end = _period(snapshot, day, row["task"], person, single=row["single"],
                              personal=personal, one_off=row["one_off"])
         row.update(
@@ -457,24 +457,34 @@ def _heads(db):
 _INVALID_SOURCE = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
 
 
-def _personal_day(db, service, user, member, account, fallback):
-    if member and account_owner(db, service, account) == (user, member):
-        current = db.execute(
-            "SELECT day_offset FROM memberships WHERE membership_id=? AND state='active'", (member,),
-        ).fetchone()
-        if current is not None:
-            return current[0]
-    return fallback
+def _personal_day(db, service, user, member, account, fallback, edited_members):
+    if not member:
+        return fallback
+    current = db.execute(
+        "SELECT day_offset FROM memberships WHERE membership_id=? AND user_id=? AND service_id=? AND state='active'",
+        (member, user, service),
+    ).fetchone()
+    if not current or current[0] == fallback:
+        return fallback
+    if account_owner(db, service, account) != (user, member):
+        if member not in edited_members:
+            return fallback
+        from .personal_delivery import draft_owner_accounts
+
+        chain = draft_owner_accounts(db, account)
+        if len(chain) < 2 or account_owner(db, service, chain[0]) != (user, member):
+            return fallback
+    return current[0]
 
 
-def _days_changed(db, version):
+def _days_changed(db, version, edited_members=()):
     for service, user, member, account, prior in db.execute(
         "SELECT DISTINCT a.service_id,a.user_id,a.membership_id,a.telegram_id,a.personal_day "
         "FROM assignments a JOIN memberships m USING(membership_id) "
         "WHERE a.version_id=? AND a.resolution='verified' AND a.personal_day IS NOT m.day_offset",
         (version,),
     ):
-        if _personal_day(db, service, user, member, account, prior) != prior:
+        if _personal_day(db, service, user, member, account, prior, edited_members) != prior:
             return True
     return False
 
@@ -495,6 +505,15 @@ def _unchanged(kind, raw, previous):
 def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> None:
     """Append changed streams only. A null source records deletion without losing the last version."""
     _check_transaction(db)
+    # A previous release kept the original day after a Telegram change.
+    # Attribute a new version to the actual day edit, never to startup or an
+    # unrelated operation. The relationship projection runs first.
+    edited_members = {row[0] for row in db.execute(
+        "SELECT json_extract(after_json,'$.membership_id') FROM identity_relation_changes "
+        "WHERE operation_id=? AND relation='membership_aliases' AND action='update' "
+        "AND json_extract(before_json,'$.day_offset') IS NOT json_extract(after_json,'$.day_offset')",
+        (operation_id,),
+    )} if getattr(db, "projected", False) else set()
     heads = _heads(db)
     sources = dict(_sources(db))
     for key in dict.fromkeys((*sources, *heads)):
@@ -502,7 +521,7 @@ def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> N
         source = sources.get(key)
         raw = _json(source) if source is not None else None
         plan, previous, old = heads.get(key, (None, None, None))
-        if _unchanged(kind, raw, old) and not (kind == "draft" and _days_changed(db, previous)):
+        if _unchanged(kind, raw, old) and not (kind == "draft" and _days_changed(db, previous, edited_members)):
             continue
         if plan is None:
             current = db.execute(
@@ -525,7 +544,7 @@ def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> N
         else:
             db.execute("SAVEPOINT normalize_plan")
             try:
-                _insert_assignments(db, key, version, previous, source, baseline)
+                _insert_assignments(db, key, version, previous, source, baseline, edited_members)
             except _INVALID_SOURCE:
                 db.execute("ROLLBACK TO normalize_plan")
                 valid = False

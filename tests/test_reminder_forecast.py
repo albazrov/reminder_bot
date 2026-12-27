@@ -1,7 +1,9 @@
 import hashlib
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -9,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from bot.assignment_fields import assignment_field
 from bot.excel_parser import RosterMember
-from bot.reminder_forecast import forecast
+from bot.reminder_forecast import _Snapshot, forecast
 from bot.app import _range_reminder_week
 from bot.service_registry import ServiceRegistry
 
@@ -54,6 +56,40 @@ class ReminderForecastTest(unittest.TestCase):
 
     def read(self, now=NOW, **query):
         return forecast(self.path, query, TZ, now=now, admin_id=1001, public_url="fixture")
+
+    def test_read_only_snapshot_resolves_approved_one_off_after_telegram_change(self):
+        from bot import identity_sync, team_binding
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        reg = self.registry
+        reg.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"])
+        self.plan()
+        owner = {"sunday": SUNDAY, "date": SUNDAY, "task": "звук", "key": "Анна",
+                 "name": "Анна", "telegram_id": 2001}
+        with reg._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_one_off_json=?", (json.dumps([owner]),))
+        prepare_test_catalog(reg, revision="a" * 40)
+        with reg._connection() as db:
+            member, = db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Анна'"
+            ).fetchone()
+            info = team_binding.binding_info(reg, db, 1001, member)
+        args = reg, 1001, member, info["revision"], 2002, "new_user"
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+        day = date.fromisoformat(SUNDAY)
+        expected = reg.one_off_contacts("sound", day)
+        self.assertEqual(expected["звук", "Анна"]["telegram_id"], 2002)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            snapshot = _Snapshot(self.path, db)
+            self.assertEqual(snapshot.one_off_contacts("sound", day), expected)
+            with patch.object(identity_sync, "read_plan", wraps=identity_sync.read_plan) as read_plan:
+                plan = snapshot.get_schedule_plan("sound", SUNDAY[:7])
+                read_plan.assert_called_once_with(db, plan)
+            self.assertEqual(plan["approved_one_off"], [owner])
+            self.assertEqual(db.total_changes, 0)
 
     def test_preview_reads_current_replacements_and_notes_without_writing_or_downloading(self):
         self.plan()

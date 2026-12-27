@@ -63,7 +63,7 @@ async def refresh_profile(registry, bot, actor, service, membership, cache):
     cache[account] = now + 60
     try:
         chat = await asyncio.wait_for(bot.get_chat(account), timeout=3)
-    except (TelegramAPIError, TimeoutError, OSError):
+    except (TelegramAPIError, asyncio.TimeoutError, OSError):
         return  # Unreachable or deleted is not confirmation of a username change.
     if chat.id == account and chat.type == "private":
         changed = await asyncio.to_thread(

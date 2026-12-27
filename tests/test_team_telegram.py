@@ -28,9 +28,15 @@ class TelegramTest(TeamFixture, unittest.TestCase):
             await team_telegram.refresh_profile(*args, cache)
             await team_telegram.refresh_profile(*args, cache)
             bot.get_chat.assert_awaited_once_with(3001)
-            bot.get_chat.side_effect = TimeoutError
-            await team_telegram.refresh_profile(*args, {})
-            self.assertEqual(self.registry.known_telegram_id("updated"), 3001)
+            # On Python 3.10 wait_for raises a separate asyncio exception.
+            class LegacyTimeout(Exception):
+                pass
+
+            with patch.object(asyncio, "TimeoutError", LegacyTimeout):
+                for error in (TimeoutError, LegacyTimeout):
+                    bot.get_chat.side_effect = error
+                    await team_telegram.refresh_profile(*args, {})
+                    self.assertEqual(self.registry.known_telegram_id("updated"), 3001)
             bot.get_chat.side_effect = None
             chat.username = None
             await team_telegram.refresh_profile(*args, {})

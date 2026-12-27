@@ -10356,6 +10356,14 @@ class ServiceRegistry:
             )
         return new
 
+    @staticmethod
+    def _has_identity_projection(connection) -> bool:
+        # Forecasts use a plain read-only SQLite connection. Check its own
+        # snapshot without opening another connection or starting a migration.
+        return getattr(connection, "projected", False) or connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity_projection'"
+        ).fetchone() is not None
+
     def readiness_people(self, service_id: str, *, connection=None) -> list[dict]:
         """Опрашиваемые: состав («Списки» и добавленные в боте) и привязки
         к задачам. Задачи — только включённые; без задач человек в
@@ -10393,7 +10401,7 @@ class ServiceRegistry:
                 (service_id,),
             ).fetchall()
             from .personal_delivery import delivery_chains
-            chains = delivery_chains(connection) if getattr(connection, "projected", False) else {}
+            chains = delivery_chains(connection) if self._has_identity_projection(connection) else {}
             display_names = self.service_display_names(service_id, connection=connection)
         # Человек — Telegram ID, а у непривязанного — имя: два аккаунта с
         # одинаковым именем остаются разными людьми.
@@ -10805,7 +10813,7 @@ class ServiceRegistry:
             (service_id, month),
         ).fetchone()
         plan = self._schedule_plan(row)
-        if plan and getattr(connection, "projected", False):
+        if plan and self._has_identity_projection(connection):
             from .identity_sync import read_plan
             return read_plan(connection, plan)
         return plan
@@ -12271,12 +12279,22 @@ class ServiceRegistry:
                 "AND m.service_id=v.service_id AND m.state='active')",
                 (str(telegram_id), str(run["id"]), telegram_id),
             ).fetchone() is not None
+            now = _utc_now()
+            if connection.projected and not new_period:
+                from .personal_delivery import previous_membership_answer
+
+                previous = previous_membership_answer(connection, run, telegram_id)
+                if previous is not None:
+                    new_period = True
+                    # The account and options can be unchanged. Ensure this
+                    # new observation is recorded even with a frozen clock.
+                    if previous == now:
+                        now = (datetime.fromisoformat(now) + timedelta(microseconds=1)).isoformat()
             # The projection sees this authenticated live write on this
             # connection only. A server clock change cannot move it to an
             # earlier account interval. Rehearsals still use historical time.
             connection.new_ballot_period = new_period
             connection.live_ballot = (run["service_id"], "readiness", str(run["id"]), telegram_id)
-            now = _utc_now()
             connection.execute(
                 """
                 INSERT INTO readiness_answers (

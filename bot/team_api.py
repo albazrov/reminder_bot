@@ -109,7 +109,7 @@ def install_team_routes(app, registry, token, tz, *, bot=None):
                         info["link"] = team_telegram.issue_link(
                             registry, actor, payload["membership_id"], revision, me.username,
                         )
-                    except (TelegramAPIError, TimeoutError, OSError):
+                    except (TelegramAPIError, asyncio.TimeoutError, OSError):
                         pass
         except PermissionError:
             return error(403, "Нет доступа к участнику или служению.")

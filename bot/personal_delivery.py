@@ -150,20 +150,64 @@ def _withdrawals(db, run):
     return floors
 
 
-def _poll_votes(db, run, cache=None):
-    """Match the unchanged ballot to its verified owner in this service."""
+def _returned_votes(db, run):
+    """Account periods that voted since the latest return to this service."""
+    # A second service can keep the same Telegram account open. Order by
+    # immutable change IDs, not wall time or the reused membership ID.
+    returned = {
+        member: (int(external), boundary) for member, external, boundary in db.execute(
+            "SELECT p.membership_id,a.external_id,"
+            "(SELECT MAX(change_id) FROM identity_relation_changes WHERE operation_id=p.opened_by) "
+            "FROM membership_periods p JOIN memberships m USING(service_id,membership_id) "
+            "JOIN user_accounts a USING(user_id) "
+            "WHERE p.service_id=? AND p.valid_to IS NULL AND a.provider='telegram' AND a.valid_to IS NULL "
+            "AND p.membership_id IN (SELECT membership_id FROM membership_periods "
+            "WHERE service_id=? AND valid_to IS NOT NULL)",
+            (run["service_id"], run["service_id"]),
+        )
+    }
+    if not returned:
+        return {}
+    fresh = {external: set() for external, _ in returned.values()}
+    # The service/change index bounds the scan to operations since re-entry.
+    for change, member, account in db.execute(
+        "SELECT change_id,json_extract(after_json,'$.membership_id'),json_extract(after_json,'$.account_id') "
+        "FROM identity_relation_changes WHERE service_id=? AND change_id>? AND relation='identity_votes' "
+        "AND json_extract(after_json,'$.kind')='readiness' AND json_extract(after_json,'$.source_id')=?",
+        (run["service_id"], min(boundary for _, boundary in returned.values()), str(run["id"])),
+    ):
+        if member in returned and change > returned[member][1]:
+            fresh[returned[member][0]].add(account)
+    return fresh
+
+
+def previous_membership_answer(db, run, telegram_id):
+    """An identical answer after rejoining must create a new vote observation."""
+    row = db.execute(
+        "SELECT account_id,answered_at FROM identity_votes WHERE service_id=? AND kind='readiness' "
+        "AND source_id=? AND telegram_id=?", (run["service_id"], str(run["id"]), telegram_id),
+    ).fetchone()
+    if row:
+        fresh = _returned_votes(db, run).get(telegram_id)
+        if fresh is not None and row[0] not in fresh:
+            return row[1]
+
+
+def _poll_state(db, run):
     if not db.projected:
-        return
-    if cache is None:
-        floors = _withdrawals(db, run)
-    else:
-        # A withdrawal can arrive while awaiting a previous Telegram send.
-        revision = db.execute("SELECT MAX(id) FROM configuration_audit").fetchone()[0]
-        key = (run["service_id"], run["id"], revision)
-        if key not in cache:
-            cache.clear()
-            cache[key] = _withdrawals(db, run)
-        floors = cache[key]
+        return {}, {}, ()
+    histories = _delivery_histories(db)
+    returned = _returned_votes(db, run)
+    for current, fresh in returned.items():
+        history = histories.get(current)
+        histories[current] = (_AccountHistory(history.accounts, history.periods.intersection(fresh))
+                              if history else _AccountHistory((current,), frozenset(fresh)))
+    votes = _poll_votes(db, run, _withdrawals(db, run)) if histories else ()
+    return histories, returned, votes
+
+
+def _poll_votes(db, run, floors):
+    """Match the unchanged ballot to its verified owner in this service."""
     for row in db.execute(
         "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json, v.account_id, v.user_id "
         "FROM identity_votes v JOIN user_accounts a USING(user_id) "
@@ -184,11 +228,11 @@ def poll_answers(registry, run, by_id):
     owners = {}
     withdrawn = set()
     histories = {}
+    returned = {}
     if by_voter:
         with registry._connection(notify=False) as db:
             db.execute("BEGIN")
-            histories = _delivery_histories(db) if db.projected else {}
-            votes = _poll_votes(db, run) if histories else ()
+            histories, returned, votes = _poll_state(db, run)
             for voter, external, answered_at, dates, period, expired in votes:
                 current = int(external)
                 history = histories.get(current)
@@ -214,20 +258,56 @@ def poll_answers(registry, run, by_id):
                 yield answer, by_id[owner]
         else:
             person = by_id.get(voter)
+            if person and voter in returned:
+                # An answer during the gap has no membership owner. The
+                # participant is already back, so do not offer to add them.
+                continue
             if person and (voter in histories or person.get("previous_telegram_ids")):
                 person = None  # Unverified votes cannot regain ownership on return.
             yield answer, person
 
 
+def _reminder_state(registry, db, run, cache):
+    # Memberships, ballots and withdrawals can change between Telegram sends.
+    # Only a projected database tracks all three, including Excel roster edits.
+    if db.projected and cache is not None:
+        revision = db.execute(
+            "SELECT (SELECT MAX(id) FROM configuration_audit),(SELECT MAX(change_id) FROM identity_relation_changes)"
+        ).fetchone()
+        key = (run["service_id"], run["id"], *revision)
+        if key in cache:
+            return cache[key]
+    eligible = {
+        person["telegram_id"] for person in registry.readiness_people(run["service_id"], connection=db)
+        if person["in_roster"] and person["tasks"] and person["telegram_id"]
+    }
+    histories, _, votes = _poll_state(db, run)
+    for voter, external, _, _, period, expired in votes:
+        current = int(external)
+        history = histories.get(current)
+        if history and not expired and period in history.periods and voter in history.accounts:
+            eligible.discard(current)
+    state = eligible, set(histories)
+    if db.projected and cache is not None:
+        cache.clear()
+        cache[key] = state
+    return state
+
+
 def poll_reminder_recipient(registry, run, telegram_id: int, *, cache=None) -> tuple[int, ...]:
-    """Only a vote attributed to this participant before the change counts."""
+    """Recheck the service roster and answers in one snapshot before each send."""
     with registry._connection(notify=False) as db:
         db.execute("BEGIN")
-        history = _account_history(db, telegram_id)
-        accounts = history.accounts
-        if history.periods and any(
-            not expired and period in history.periods and old in accounts and int(current) == accounts[0]
-            for old, current, _, _, period, expired in _poll_votes(db, run, cache)
-        ):
+        accounts = delivery_accounts(db, telegram_id)
+        if not accounts:
+            return ()
+        eligible, tracked = _reminder_state(registry, db, run, cache)
+        if accounts[0] not in eligible:
+            return ()
+        # Without a change of account or membership, the original Telegram
+        # ballot counts directly, just as in poll_answers (also before migration).
+        if accounts[0] not in tracked and db.execute(
+            "SELECT 1 FROM readiness_answers WHERE run_id=? AND telegram_id=?", (run["id"], accounts[0]),
+        ).fetchone():
             return ()
         return accounts
