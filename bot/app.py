@@ -3938,11 +3938,25 @@ async def _run_locked(args: CliArgs) -> None:
         if assembly and assembly["group_chat_id"] is not None:
             registry_context_group_chat_id = assembly["group_chat_id"]
     except Exception:
+        if backup_manager and backup_manager.environment == "test":
+            raise
         debug_logger.exception(
             "Не удалось инициализировать реестр служений; "
             "продолжаем запуск существующих напоминаний без него"
         )
         service_registry = None
+    team_enabled = False
+    if backup_manager and backup_manager.environment == "test" and service_registry is not None:
+        from .identity_rehearsal import prepare_test_catalog
+        from .system_info import active_build
+
+        revision, _ = active_build(PROJECT_DIR)
+        if revision is None:
+            debug_logger.warning("TEST без SHA сборки. Новая миграция отключена.")
+        else:
+            comparison = await asyncio.to_thread(prepare_test_catalog, service_registry, revision=revision)
+            debug_logger.info("Сверка состава и истории TEST: %s", comparison)
+            team_enabled = bool(credentials.report_url and credentials.report_port)
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None
@@ -4851,16 +4865,7 @@ async def _run_locked(args: CliArgs) -> None:
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
-        context.team_enabled = False
-        if (backup_manager and backup_manager.environment == "test" and service_registry is not None
-                and credentials.report_url and credentials.report_port):
-            try:
-                from .identity_rehearsal import prepare_test_catalog
-                comparison = await asyncio.to_thread(prepare_test_catalog, service_registry)
-                debug_logger.info("Сверка состава TEST: %s", comparison)
-                context.team_enabled = True
-            except Exception as exc:
-                debug_logger.error("Веб-команда TEST отключена: %s", type(exc).__name__)
+        context.team_enabled = team_enabled
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)

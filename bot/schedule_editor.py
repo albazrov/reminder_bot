@@ -656,7 +656,7 @@ def execute(registry, actor: int, service_id: str, month: str, payload: dict) ->
     if action not in ("load", "create", "preview", "save", "approve", "template"):
         raise ValueError("Неизвестное действие редактора.")
     write = action not in ("load", "preview")
-    with registry._connection(notify=False) as db:
+    with registry._connection(notify=False, actor=actor, origin="web_" + action) as db:
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         result = _execute(registry, db, actor, service_id, month, payload)
     if write:
