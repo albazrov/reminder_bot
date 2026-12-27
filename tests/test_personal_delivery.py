@@ -12,7 +12,7 @@ from bot import app, readiness, replacement, schedule_plan, team_binding, team_c
 from bot.excel_parser import ServiceAssignment, ServiceEvent
 from bot.identity_rehearsal import prepare_test_catalog
 from bot.month_summary import send_due_month_summaries
-from bot.personal_delivery import personal_accounts
+from bot.personal_delivery import personal_accounts, poll_reminder_recipient
 from bot.service_registry import ServiceRegistry
 
 
@@ -59,6 +59,50 @@ class PersonalDeliveryTest(unittest.TestCase):
                 "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Анна'"
             ).fetchone()
             return team_changes.editable_card(self.registry, db, 1001, "sound", member, "2027-01")["memberships"][0]
+
+    def test_confirmed_return_preserves_draft_owner_without_reopening_delivery(self):
+        from bot.personal_delivery import draft_owner_accounts
+
+        reg, day = self.registry, self.day.isoformat()
+        self.approve()
+        owner = {"sunday": day, "date": day, "task": "звук", "key": "Анна", "name": "Анна", "telegram_id": 2001}
+        with reg._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_one_off_json=?", (json.dumps([owner]),))
+        self.switch()
+        reg.remove_service_member(1001, "sound", "Анна")
+        reg.bind_service_member(1001, "sound", "Анна", 2002, tasks=["звук"], from_assignment=True)
+        with reg._connection() as db:
+            db.execute("UPDATE schedule_plans SET slots_json=approved_json")
+            self.assertEqual(draft_owner_accounts(db, 2002), (2002, 2001))
+        self.assertEqual(personal_accounts(reg, 2002), (2002,))
+        self.assertEqual(personal_accounts(reg, 2001), ())
+        section = self.section()
+        self.assertTrue(section["can_exclude"])
+        self.assertEqual(section["draft_sundays"], [day])
+        member = section["membership_id"]
+        change = {"membership_id": member, "revision": section["revision"], "fields": {"issue_ids": []}}
+        team_changes.save_card(reg, 1001, "sound", member, "2027-01", [change])
+        plan = reg.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(plan["slots"][day]["звук"], [])
+        self.assertEqual(plan["approved"][day]["звук"], ["Анна"])
+        with reg._connection() as db:
+            db.execute("DELETE FROM configuration_audit WHERE action='team_telegram_returned'")
+            self.assertEqual(draft_owner_accounts(db, 2002), (2002,))
+
+    def test_unresolved_account_blocks_only_affected_draft_slots(self):
+        with patch.object(team_changes, "draft_owner_accounts", return_value=()) as resolve:
+            section = self.section()
+            self.assertTrue(section["can_exclude"])
+            member = section["membership_id"]
+            change = {"membership_id": member, "revision": section["revision"], "fields": {"issue_ids": []}}
+            team_changes.save_card(self.registry, 1001, "sound", member, "2027-01", [change])
+            resolve.assert_not_called()
+            self.approve()
+            self.assertFalse(self.section()["can_exclude"])
+            with self.registry._connection() as db:
+                self.assertEqual(team_changes._check_draft_owners(db, "sound", "Анна", ["звук"]), [])
+                with self.assertRaisesRegex(team_changes.StaleCard, "привязку"):
+                    team_changes._check_draft_owners(db, "sound", "Анна")
 
     def test_substitute_stays_in_team_and_next_replacement_checks_current_account(self):
         from bot.replacement_options import build_options
@@ -327,10 +371,53 @@ class PersonalDeliveryTest(unittest.TestCase):
             self.assertFalse(summary.answered)
             self.assertFalse(summary.outside)
             self.assertEqual([p["telegram_id"] for p in summary.not_answered], [current])
-            from bot.personal_delivery import poll_reminder_recipient
             self.assertTrue(poll_reminder_recipient(self.registry, run, current))
+        self.rejoin()
+        summary = readiness.summarize(self.registry, run)
+        self.assertFalse(summary.answered)
+        self.assertFalse(summary.outside)
+        self.assertEqual([p["telegram_id"] for p in summary.not_answered], [2001])
         record("poll", 2001, "", "", [self.day.isoformat()])
         self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": [self.day.isoformat()]})
+
+    def rejoin(self):
+        self.registry.remove_service_member(1001, "sound", "Анна")
+        self.registry.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"], from_assignment=True)
+
+    @patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00")
+    def test_confirmed_return_requires_fresh_ballot_even_for_identical_answer(self, _clock):
+        reg, dates = self.registry, [self.day.isoformat()]
+        run = reg.create_readiness_run("sound", "2027-01", status="open", dates=dates, poll_id="poll")
+        reg.record_readiness_answer("poll", 2001, "", "", dates)
+        saved = reg.list_readiness_answers(run["id"])
+        self.rejoin()
+        self.assertFalse(readiness.summarize(reg, run).answered)
+        self.assertEqual(poll_reminder_recipient(reg, run, 2001), (2001,))
+        self.assertEqual(reg.list_readiness_answers(run["id"]), saved)
+        reg.record_readiness_answer("poll", 2001, "", "", dates)
+        self.assertEqual(reg.list_readiness_answers(run["id"]), saved)
+        self.assertEqual(readiness.summarize(reg, run).answered, {"Анна": dates})
+        self.assertFalse(poll_reminder_recipient(reg, run, 2001))
+        self.switch()
+        self.assertEqual(readiness.summarize(reg, run).answered, {"Анна": dates})
+        self.assertFalse(poll_reminder_recipient(reg, run, 2002))
+
+    def test_pre_exclusion_vote_does_not_follow_account_change_or_suppress_reminder(self):
+        reg, dates = self.registry, [self.day.isoformat()]
+        run = reg.create_readiness_run(
+            "sound", "2027-01", status="open", dates=dates, poll_id="poll", deadline=self.now.isoformat(),
+        )
+        reg.record_readiness_answer("poll", 2001, "", "", dates)
+        self.rejoin()
+        self.switch()
+        summary = readiness.summarize(reg, run)
+        self.assertFalse(summary.answered)
+        self.assertFalse(summary.outside)
+        self.assertEqual([p["telegram_id"] for p in summary.not_answered], [2002])
+        self.assertEqual(asyncio.run(readiness.send_reminders(
+            self.bot, reg, run, reg.get_service("sound"), timezone.utc, self.logger,
+        )), 1)
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
 
     def test_clock_rollback_does_not_move_a_vote_to_an_old_period(self):
         run = self.registry.create_readiness_run(

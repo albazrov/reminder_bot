@@ -5052,6 +5052,20 @@ class ServiceRegistry:
              for notice in notices],
         )
 
+    @staticmethod
+    def _expire_substitute_notices(connection, owner):
+        # A returning account can later switch back to another former ID.
+        # Retire pending personal sends at the transaction boundary, even if
+        # exclusion and return occurred in the same second. Keep shared IDs out.
+        connection.execute(
+            "DELETE FROM pending_replacement_notices "
+            "WHERE json_extract(payload_json,'$.recipient_role')='substitute' "
+            "AND CAST(json_extract(payload_json,'$.chat_id') AS TEXT) IN ("
+            "SELECT external_id FROM user_accounts WHERE provider='telegram' "
+            "GROUP BY external_id HAVING MIN(user_id)=? AND MAX(user_id)=?)",
+            (owner, owner),
+        )
+
     def replacement_notice_current(self, notice: dict) -> bool:
         expected = notice.get("replacement")
         if expected is None:
@@ -5377,7 +5391,11 @@ class ServiceRegistry:
             if allow_return and not member:
                 owner = self._excluded_member_owner(connection, service, name, history)
                 if owner is not None:
-                    self._open_telegram_account(connection, owner, account)
+                    self._expire_substitute_notices(connection, owner)
+                    reopened = self._open_telegram_account(connection, owner, account)
+                    self._audit(connection, actor, "team_telegram_returned", service, {
+                        "user_id": owner, "before": history[-1]["account_id"], "after": reopened,
+                    })
                     return
             raise ValueError("Проверьте привязку аккаунта в веб-карточке «Команда».")
         if member:

@@ -3,14 +3,23 @@ from __future__ import annotations
 
 from collections import defaultdict
 import json
+from typing import NamedTuple
 
 
-def _verified_chains(db, rows):
-    """Only contiguous account periods joined by explicit, audited changes."""
+class _AccountHistory(NamedTuple):
+    accounts: tuple[int, ...] = ()
+    # For accounts with a history, a recurring Telegram ID is not enough.
+    # Track the periods in the current uninterrupted chain of changes.
+    periods: frozenset[int] = frozenset()
+
+
+def _verified_chains(db, rows, *, draft_ownership=False):
+    """Follow audited changes. Only draft checks may bridge a confirmed return."""
     histories = defaultdict(list)
     for row in rows:
         histories[row["user_id"]].append(row)
     changes = set()
+    returns = set()
     shared = set()
     if any(len(history) > 1 for history in histories.values()):
         for raw, in db.execute(
@@ -18,6 +27,14 @@ def _verified_chains(db, rows):
         ):
             change = json.loads(raw)
             changes.add((change.get("user_id"), change.get("before"), change.get("after")))
+        if draft_ownership:
+            # Exclusion breaks delivery and ballot history. Only draft ownership
+            # can bridge the gap after an explicitly confirmed same-ID return.
+            for raw, in db.execute(
+                "SELECT details_json FROM configuration_audit WHERE action='team_telegram_returned'"
+            ):
+                change = json.loads(raw)
+                returns.add((change.get("user_id"), change.get("before"), change.get("after")))
         shared = {row[0] for row in db.execute(
             "SELECT external_id FROM user_accounts WHERE provider='telegram' "
             "GROUP BY external_id HAVING COUNT(DISTINCT user_id)>1"
@@ -28,17 +45,24 @@ def _verified_chains(db, rows):
                 or any(old["valid_to"] is None for old in history[1:])):
             continue
         accounts = [int(current["external_id"])]
+        periods = {current["account_id"]} if len(history) > 1 else set()
         for old in history[1:]:
-            if (old["valid_to"] != current["valid_from"] or old["external_id"] in shared
-                    or (user, old["account_id"], current["account_id"]) not in changes):
+            transition = (user, old["account_id"], current["account_id"])
+            if old["external_id"] in shared:
+                break
+            if transition in returns and old["external_id"] == current["external_id"]:
+                current = old
+                continue
+            if old["valid_to"] != current["valid_from"] or transition not in changes:
                 break
             accounts.append(int(old["external_id"]))
+            periods.add(old["account_id"])
             current = old
-        yield tuple(accounts)
+        yield _AccountHistory(tuple(accounts), frozenset(periods))
 
 
-def delivery_chains(db) -> dict[int, tuple[int, ...]]:
-    """Read verified changes in bulk for a roster or report, keyed by current ID."""
+def _delivery_histories(db) -> dict[int, _AccountHistory]:
+    """Include returns even when only the current account period is valid."""
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='user_accounts'").fetchone():
         return {}
     rows = db.execute(
@@ -46,10 +70,16 @@ def delivery_chains(db) -> dict[int, tuple[int, ...]]:
         "WHERE provider='telegram' AND user_id IN (SELECT user_id FROM user_accounts "
         "WHERE provider='telegram' AND valid_to IS NOT NULL) ORDER BY account_id DESC"
     )
-    return {chain[0]: chain for chain in _verified_chains(db, rows) if len(chain) > 1}
+    return {history.accounts[0]: history for history in _verified_chains(db, rows)}
 
 
-def delivery_accounts(db, telegram_id: int) -> tuple[int, ...]:
+def delivery_chains(db) -> dict[int, tuple[int, ...]]:
+    """Read verified changes in bulk for a roster or report, keyed by current ID."""
+    return {key: history.accounts for key, history in _delivery_histories(db).items()
+            if len(history.accounts) > 1}
+
+
+def _account_history(db, telegram_id: int, *, draft_ownership=False) -> _AccountHistory:
     """Current Telegram ID followed by previous IDs of this same participant.
 
     Follow only explicit changes in the team card. A legacy unbind followed
@@ -57,7 +87,7 @@ def delivery_accounts(db, telegram_id: int) -> tuple[int, ...]:
     External substitutes and non-migrated databases have no catalog record.
     """
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='user_accounts'").fetchone():
-        return (telegram_id,)
+        return _AccountHistory((telegram_id,))
     rows = db.execute(
         "SELECT user_id, account_id, external_id, valid_from, valid_to FROM user_accounts "
         "WHERE provider='telegram' AND user_id IN (SELECT user_id FROM user_accounts "
@@ -65,11 +95,19 @@ def delivery_accounts(db, telegram_id: int) -> tuple[int, ...]:
         (str(telegram_id),),
     ).fetchall()
     if not rows:
-        return (telegram_id,)
+        return _AccountHistory((telegram_id,))
     if len({r["user_id"] for r in rows}) != 1:
-        return ()
-    accounts = next(_verified_chains(db, rows), ())
-    return accounts if telegram_id in accounts else ()
+        return _AccountHistory()
+    history = next(_verified_chains(db, rows, draft_ownership=draft_ownership), _AccountHistory())
+    return history if telegram_id in history.accounts else _AccountHistory()
+
+
+def delivery_accounts(db, telegram_id: int) -> tuple[int, ...]:
+    return _account_history(db, telegram_id).accounts
+
+
+def draft_owner_accounts(db, telegram_id: int) -> tuple[int, ...]:
+    return _account_history(db, telegram_id, draft_ownership=True).accounts
 
 
 def personal_accounts(registry, telegram_id: int) -> tuple[int, ...]:
@@ -145,18 +183,21 @@ def poll_answers(registry, run, by_id):
     by_voter = {answer["telegram_id"]: answer for answer in answers}
     owners = {}
     withdrawn = set()
-    if by_voter.keys() - by_id.keys() or any(p.get("previous_telegram_ids") for p in by_id.values()):
+    histories = {}
+    if by_voter:
         with registry._connection(notify=False) as db:
             db.execute("BEGIN")
-            chains = delivery_chains(db) if db.projected else {}
-            for voter, external, answered_at, dates, period, expired in _poll_votes(db, run):
+            histories = _delivery_histories(db) if db.projected else {}
+            votes = _poll_votes(db, run) if histories else ()
+            for voter, external, answered_at, dates, period, expired in votes:
                 current = int(external)
+                history = histories.get(current)
                 answer = by_voter.get(voter)
-                if (current in by_id and voter in chains.get(current, ()) and answer
+                if (current in by_id and history and answer
                         and answer["answered_at"] == answered_at and answer["dates"] == json.loads(dates)):
-                    if expired:
+                    if expired or period not in history.periods:
                         withdrawn.add(voter)
-                    else:
+                    elif voter in history.accounts:
                         owners[voter] = (current, period)
     # Account periods are ordered even if the same Telegram ID returns.
     # Within each period the registry retains only the latest ballot.
@@ -173,7 +214,7 @@ def poll_answers(registry, run, by_id):
                 yield answer, by_id[owner]
         else:
             person = by_id.get(voter)
-            if person and person.get("previous_telegram_ids"):
+            if person and (voter in histories or person.get("previous_telegram_ids")):
                 person = None  # Unverified votes cannot regain ownership on return.
             yield answer, person
 
@@ -182,10 +223,11 @@ def poll_reminder_recipient(registry, run, telegram_id: int, *, cache=None) -> t
     """Only a vote attributed to this participant before the change counts."""
     with registry._connection(notify=False) as db:
         db.execute("BEGIN")
-        accounts = delivery_accounts(db, telegram_id)
-        if len(accounts) > 1 and any(
-            not expired and old in accounts and int(current) == accounts[0]
-            for old, current, _, _, _, expired in _poll_votes(db, run, cache)
+        history = _account_history(db, telegram_id)
+        accounts = history.accounts
+        if history.periods and any(
+            not expired and period in history.periods and old in accounts and int(current) == accounts[0]
+            for old, current, _, _, period, expired in _poll_votes(db, run, cache)
         ):
             return ()
         return accounts
