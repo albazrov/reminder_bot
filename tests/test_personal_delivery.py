@@ -227,7 +227,8 @@ class PersonalDeliveryTest(unittest.TestCase):
         record("outside", 2001, "", "", [])
         self.assertEqual(self.registry.list_readiness_answers(run["id"]), before)
 
-    def test_return_does_not_restore_an_older_vote(self):
+    @patch("bot.service_registry._utc_now", return_value="2027-01-01T10:00:00+00:00")
+    def test_return_does_not_restore_an_older_vote(self, _clock):
         run = self.registry.create_readiness_run(
             "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
         )
@@ -239,6 +240,38 @@ class PersonalDeliveryTest(unittest.TestCase):
         self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
         record("poll", 2001, "", "", [self.day.isoformat()])
         self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": [self.day.isoformat()]})
+
+    def test_withdrawal_suppresses_old_votes_even_after_return(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        record = self.registry.record_readiness_answer
+        record("poll", 2001, "", "", [self.day.isoformat()])
+        self.switch()
+        record("poll", 2002, "", "", [])
+        record("poll", 2002, "", "", None)
+        for current in (2002, 2001):
+            if current == 2001:
+                self.switch(current)
+            summary = readiness.summarize(self.registry, run)
+            self.assertFalse(summary.answered)
+            self.assertFalse(summary.outside)
+            self.assertEqual([p["telegram_id"] for p in summary.not_answered], [current])
+            from bot.personal_delivery import poll_reminder_recipient
+            self.assertTrue(poll_reminder_recipient(self.registry, run, current))
+        record("poll", 2001, "", "", [self.day.isoformat()])
+        self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": [self.day.isoformat()]})
+
+    def test_clock_rollback_does_not_move_a_vote_to_an_old_period(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        record = self.registry.record_readiness_answer
+        record("poll", 2001, "", "", [self.day.isoformat()])
+        self.switch()
+        with patch("bot.service_registry._utc_now", return_value="2020-01-01T10:00:00+00:00"):
+            record("poll", 2002, "", "", [])
+        self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
 
     def test_closed_account_without_explicit_change_is_never_redirected(self):
         self.switch()

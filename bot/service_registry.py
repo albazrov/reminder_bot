@@ -12178,8 +12178,9 @@ class ServiceRegistry:
         «Не смогу». None — это не опрос готовности; False — опрос закрыт."""
         _validate_positive_id(telegram_id, "telegram_id")
         with self._connection(actor=telegram_id, origin="vote", notify=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             run = connection.execute(
-                "SELECT id, status FROM readiness_runs WHERE poll_id = ?",
+                "SELECT id, status, service_id FROM readiness_runs WHERE poll_id = ?",
                 (poll_id,),
             ).fetchone()
             if run is None:
@@ -12187,6 +12188,9 @@ class ServiceRegistry:
             if run["status"] != "open":
                 return False
             if dates is None:
+                if connection.projected:
+                    from .personal_delivery import record_withdrawal
+                    record_withdrawal(self, connection, run, telegram_id)
                 connection.execute(
                     "DELETE FROM readiness_answers "
                     "WHERE run_id = ? AND telegram_id = ?",
@@ -12206,6 +12210,11 @@ class ServiceRegistry:
                 "AND old.provider=a.provider AND old.external_id=a.external_id AND old.valid_to IS NOT NULL)",
                 (str(telegram_id), str(run["id"]), telegram_id),
             ).fetchone() is not None
+            # The projection sees this authenticated live write on this
+            # connection only. A server clock change cannot move it to an
+            # earlier account interval. Rehearsals still use historical time.
+            connection.new_ballot_period = new_period
+            connection.live_ballot = (run["service_id"], "readiness", str(run["id"]), telegram_id)
             now = _utc_now()
             connection.execute(
                 """

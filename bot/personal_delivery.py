@@ -78,12 +78,39 @@ def personal_accounts(registry, telegram_id: int) -> tuple[int, ...]:
         return delivery_accounts(db, telegram_id)
 
 
+def record_withdrawal(registry, db, run, telegram_id):
+    """Retain the period boundary without deleting a previous account's vote."""
+    owner = db.execute(
+        "SELECT a.user_id,a.account_id FROM user_accounts a JOIN memberships m USING(user_id) "
+        "WHERE m.service_id=? AND m.state='active' AND a.provider='telegram' "
+        "AND a.external_id=? AND a.valid_to IS NULL", (run["service_id"], str(telegram_id)),
+    ).fetchone()
+    if not owner or len(delivery_accounts(db, telegram_id)) < 2:
+        return
+    if _withdrawals(db, run).get(owner[0]) != owner[1]:
+        registry._audit(db, telegram_id, "team_vote_withdrawn", run["service_id"],
+                        {"run": run["id"], "user": owner[0], "period": owner[1]})
+
+
+def _withdrawals(db, run):
+    floors = {}
+    for raw, in db.execute(
+        "SELECT details_json FROM configuration_audit WHERE action='team_vote_withdrawn' AND service_id=?",
+        (run["service_id"],),
+    ):
+        event = json.loads(raw)
+        if event["run"] == run["id"]:
+            floors[event["user"]] = max(floors.get(event["user"], 0), event["period"])
+    return floors
+
+
 def _poll_votes(db, run):
     """Match the unchanged ballot to its verified owner in this service."""
     if not db.projected:
-        return ()
-    return db.execute(
-        "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json, v.account_id "
+        return
+    floors = _withdrawals(db, run)
+    for row in db.execute(
+        "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json, v.account_id, v.user_id "
         "FROM identity_votes v JOIN user_accounts a USING(user_id) "
         "JOIN memberships m USING(user_id,membership_id,service_id) "
         "JOIN readiness_answers r ON r.run_id=? AND r.telegram_id=v.telegram_id "
@@ -91,7 +118,8 @@ def _poll_votes(db, run):
         "WHERE v.service_id=? AND v.kind='readiness' AND v.source_id=? AND m.state='active' "
         "AND a.provider='telegram' AND a.valid_to IS NULL",
         (run["id"], run["service_id"], str(run["id"])),
-    )
+    ):
+        yield (*row[:5], row[4] < floors.get(row[5], 0))
 
 
 def poll_answers(registry, run, by_id):
@@ -99,16 +127,20 @@ def poll_answers(registry, run, by_id):
     answers = registry.list_readiness_answers(run["id"])
     by_voter = {answer["telegram_id"]: answer for answer in answers}
     owners = {}
+    withdrawn = set()
     if by_voter.keys() - by_id.keys() or any(p.get("previous_telegram_ids") for p in by_id.values()):
         with registry._connection(notify=False) as db:
             db.execute("BEGIN")
             chains = delivery_chains(db) if db.projected else {}
-            for voter, external, answered_at, dates, period in _poll_votes(db, run):
+            for voter, external, answered_at, dates, period, expired in _poll_votes(db, run):
                 current = int(external)
                 answer = by_voter.get(voter)
                 if (current in by_id and voter in chains.get(current, ()) and answer
                         and answer["answered_at"] == answered_at and answer["dates"] == json.loads(dates)):
-                    owners[voter] = (current, period)
+                    if expired:
+                        withdrawn.add(voter)
+                    else:
+                        owners[voter] = (current, period)
     # Account periods are ordered even if the same Telegram ID returns.
     # Within each period the registry retains only the latest ballot.
     winners = {}
@@ -116,6 +148,8 @@ def poll_answers(registry, run, by_id):
         if owner not in winners or period > winners[owner][0]:
             winners[owner] = (period, voter)
     for voter, answer in by_voter.items():
+        if voter in withdrawn:
+            continue
         if voter in owners:
             owner = owners[voter][0]
             if winners[owner][1] == voter:
@@ -133,8 +167,8 @@ def poll_reminder_recipient(registry, run, telegram_id: int) -> tuple[int, ...]:
         db.execute("BEGIN")
         accounts = delivery_accounts(db, telegram_id)
         if len(accounts) > 1 and any(
-            old in accounts and int(current) == accounts[0]
-            for old, current, _, _, _ in _poll_votes(db, run)
+            not expired and old in accounts and int(current) == accounts[0]
+            for old, current, _, _, _, expired in _poll_votes(db, run)
         ):
             return ()
         return accounts
