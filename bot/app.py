@@ -3916,6 +3916,20 @@ async def _recover_reminder_journal(registry, logger) -> None:
             await asyncio.sleep(0.5 * (2 ** attempt))
 
 
+async def _prepare_team(registry, environment, revision, credentials, logger) -> bool:
+    """Finish the registry migration before enabling the embedded team editor."""
+    from .identity_rehearsal import prepare_catalog
+
+    if revision is None and environment == "test":
+        logger.warning("TEST без SHA сборки. Новая миграция отключена.")
+        return False
+    comparison = await asyncio.to_thread(
+        prepare_catalog, registry, environment=environment, revision=revision,
+    )
+    logger.info("Сверка состава и истории %s: %s", environment.upper(), comparison)
+    return bool(credentials.report_url and credentials.report_port)
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -3942,6 +3956,8 @@ async def _run_locked(args: CliArgs) -> None:
             registry_path=service_registry_path(),
         )
     except RuntimeError as exc:
+        if system_info.environment == "prod":
+            raise
         debug_logger.warning("Резервирование отключено: %s", exc)
         backup_manager = None
     change_callback = backup_manager.mark_dirty if backup_manager else None
@@ -3960,7 +3976,7 @@ async def _run_locked(args: CliArgs) -> None:
         if assembly and assembly["group_chat_id"] is not None:
             registry_context_group_chat_id = assembly["group_chat_id"]
     except Exception:
-        if backup_manager and backup_manager.environment == "test":
+        if backup_manager and backup_manager.environment in {"test", "prod"}:
             raise
         debug_logger.exception(
             "Не удалось инициализировать реестр служений; "
@@ -3968,17 +3984,10 @@ async def _run_locked(args: CliArgs) -> None:
         )
         service_registry = None
     team_enabled = False
-    if backup_manager and backup_manager.environment == "test" and service_registry is not None:
-        from .identity_rehearsal import prepare_test_catalog
-        from .system_info import active_build
-
-        revision, _ = active_build(PROJECT_DIR)
-        if revision is None:
-            debug_logger.warning("TEST без SHA сборки. Новая миграция отключена.")
-        else:
-            comparison = await asyncio.to_thread(prepare_test_catalog, service_registry, revision=revision)
-            debug_logger.info("Сверка состава и истории TEST: %s", comparison)
-            team_enabled = bool(credentials.report_url and credentials.report_port)
+    if backup_manager and service_registry is not None:
+        team_enabled = await _prepare_team(
+            service_registry, backup_manager.environment, system_info.build_sha, credentials, debug_logger,
+        )
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None

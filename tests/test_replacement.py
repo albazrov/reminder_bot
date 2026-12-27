@@ -81,6 +81,77 @@ class Base(unittest.TestCase):
         ]
 
 
+class SubstituteNoticeTest(Base):
+    def switch(self, account):
+        from bot import team_binding
+
+        with self.registry._connection() as db:
+            member, = db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Борис'"
+            ).fetchone()
+            info = team_binding.binding_info(self.registry, db, SUPER, member)
+        args = (self.registry, SUPER, member, info["revision"], account, "new_user")
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+
+    def queue(self, account, day, *, name="Борис", extra=()):
+        from bot.replacement import _notice
+
+        notice = _notice("sound", account, day, "заменяющий", recipient_role="substitute")
+        self.registry.set_replacement(
+            "sound", day, "звук", "Алексей", name, account, "", "admin", SUPER, notices=[notice, *extra],
+        )
+        return notice["id"]
+
+    def deliver(self):
+        from bot.replacement import deliver_replacement_notices
+
+        self.assertEqual(asyncio.run(deliver_replacement_notices(self.bot, self.registry, MagicMock())), [])
+
+    def test_return_expires_only_previous_substitute_notices_before_another_switch(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+        from bot.replacement import _notice
+
+        reg = self.registry
+        prepare_test_catalog(reg, revision="a" * 40)
+        self.queue(MEMBER, "2099-01-04")
+        self.switch(7007)
+        admin = _notice("sound", 7007, "Админ", "админы")
+        pending = self.queue(7007, "2099-01-11", extra=[admin])
+        reg.defer_replacement_notice(pending)
+        other = self.queue(OUTSIDER, "2099-01-18", name="Вера")
+        reg.claim_month_summary(7007, "2099-01")
+        saved = reg.list_replacements("sound", "2099-01-11")
+        reg.remove_service_member(SUPER, "sound", "Борис")
+        reg.bind_service_member(SUPER, "sound", "Борис", 7007, tasks=["звук"], from_assignment=True)
+        self.assertEqual({row["id"] for row in reg.pending_replacement_notices()}, {admin["id"], other})
+        self.assertEqual(reg.list_replacements("sound", "2099-01-11"), saved)
+        self.assertTrue(reg.is_month_summary_delivered(7007, "2099-01"))
+        self.queue(7007, "2099-01-25")
+        self.switch(8008)
+        self.deliver()
+        self.assertEqual(self.sent_to(8008), ["2099-01-25"])
+        self.assertEqual(self.sent_to(OUTSIDER), ["2099-01-18"])
+        self.assertFalse(self.sent_to(7007))
+
+    def test_legacy_delivery_needs_no_catalog(self):
+        self.queue(OUTSIDER, "2099-01-04", name="Вера")
+        self.deliver()
+        self.assertEqual(self.sent_to(OUTSIDER), ["2099-01-04"])
+
+    def test_failed_return_keeps_queue(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        reg = self.registry
+        prepare_test_catalog(reg, revision="a" * 40)
+        self.queue(MEMBER, "2099-01-11")
+        reg.remove_service_member(SUPER, "sound", "Борис")
+        before = reg.pending_replacement_notices()
+        with patch.object(reg, "_open_telegram_account", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                reg.bind_service_member(SUPER, "sound", "Борис", MEMBER, from_assignment=True)
+        self.assertEqual(reg.pending_replacement_notices(), before)
+
+
 class PureRulesTest(unittest.TestCase):
     def test_deadline_rules(self):
         event = date(2026, 10, 18)

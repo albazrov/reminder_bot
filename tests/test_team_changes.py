@@ -118,6 +118,7 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
         self.initial = self.read()
         self.assertFalse(self.initial["kitchen"]["can_exclude"])
         self.assertIsNone(self.initial["kitchen"]["draft_sundays"])
+        self.assertFalse(self.initial["kitchen"]["unverified_draft_owner"])
         for fields in ({"exclude": True}, {"issue_ids": []}):
             with self.assertRaises(StaleCard):
                 self.save(self.change("kitchen", **fields))

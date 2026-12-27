@@ -1,4 +1,4 @@
-"""Authenticated team editor for the embedded TEST server."""
+"""Authenticated team editor for the embedded server."""
 import asyncio
 import sqlite3
 from contextlib import AsyncExitStack

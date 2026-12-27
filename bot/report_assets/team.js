@@ -230,7 +230,9 @@ function section(row, update) {
   const exclude = check(block, adding ? "Отменить добавление" : "Исключить из служения", false, "exclude");
   exclude.disabled = !adding && !row.can_exclude;
   if (!adding && !row.can_exclude) block.append(make("p", row.draft_sundays === null
-    ? "В черновике есть назначение тёзки. Уточните его перед исключением."
+    ? (row.unverified_draft_owner
+      ? "Не удалось проверить владельца назначения. Уточните привязку Telegram перед исключением."
+      : "В черновике есть назначение тёзки. Уточните его перед исключением.")
     : "Для снятия связи «Вместе» нужны права в обоих служениях."));
   return () => {
     fields.disabled = exclude.checked;

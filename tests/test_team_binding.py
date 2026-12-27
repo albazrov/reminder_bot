@@ -256,6 +256,73 @@ class TeamBindingTest(TeamFixture, unittest.TestCase):
         self.assertEqual(self.rows("SELECT membership_id,user_id FROM memberships ORDER BY membership_id"), prior)
         self.check_consistency()
 
+    def test_confirmed_return_after_last_exclusion_reuses_owner_and_opens_new_periods(self):
+        self.registry.bind_service_member(2001, "kitchen", "Мария", 62222, from_assignment=True)
+        prior = self.rows("SELECT membership_id,user_id FROM memberships ORDER BY membership_id")
+        for by_task in (False, True):
+            self.registry.remove_service_member(2001, "kitchen", "Мария")
+            before = list(self.db.iterdump())
+            for options in (dict(from_readiness=True), dict(from_username=True)):
+                with self.assertRaises(ValueError):
+                    self.registry.bind_service_member(2001, "kitchen", "Мария", 62222, **options)
+            with self.assertRaises(ValueError):
+                self.registry.bind_service_member(2001, "kitchen", "Другое имя", 62222, from_assignment=True)
+            with self.assertRaises(PermissionError):
+                self.registry.bind_service_member(9999, "kitchen", "Мария", 62222, from_assignment=True)
+            self.assertEqual(before, list(self.db.iterdump()))
+            if by_task:
+                self.registry.set_responsible_contact(2001, "kitchen", "A", "Мария", 62222, from_assignment=True)
+            else:
+                self.registry.bind_service_member(2001, "kitchen", "Мария", 62222, tasks=["A"], from_assignment=True)
+            self.assertEqual(binding_account(self.db, self.free), 62222)
+            self.assertEqual(self.registry.list_user_tasks(62222, "kitchen"), ["A"])
+            self.assertEqual(self.rows("SELECT membership_id,user_id FROM memberships ORDER BY membership_id"), prior)
+            self.assertFalse(self.rows("SELECT 1 FROM service_member_exclusions"))
+            self.check_consistency()
+        for table, condition in (("user_accounts", "external_id='62222'"),
+                                 ("membership_periods", f"membership_id={self.free}")):
+            self.assertEqual(self.rows(
+                f"SELECT valid_to IS NULL FROM {table} WHERE {condition} ORDER BY rowid"
+            ), [(0,), (0,), (1,)])
+
+    def test_exclusion_cannot_restore_an_account_replaced_in_another_service(self):
+        self.registry.remove_service_member(2001, "kitchen", "Анна")
+        key, = self.rows("SELECT membership_id FROM memberships WHERE local_name='Аня'")[0]
+        args = self.args(key=key)
+        confirm_binding(*args, preview_binding(*args)["token"])
+        self.registry.remove_service_member(1001, "sound", "Аня")
+        before = list(self.db.iterdump())
+        with self.assertRaises(ValueError):
+            self.registry.bind_service_member(2001, "kitchen", "Анна", 3001, from_assignment=True)
+        self.assertEqual(before, list(self.db.iterdump()))
+        self.check_consistency()
+
+    def test_confirmed_return_rejects_an_ambiguous_owner(self):
+        self.registry.remove_service_member(1001, "sound", "Анна")
+        # A previous owner must also block the return when the most recent
+        # account and the excluded source match exactly.
+        with self.db:
+            self.db.execute(
+                "INSERT INTO user_accounts(account_id,user_id,provider,external_id,valid_to,verification_source) "
+                "SELECT 0,user_id,'telegram','3002',CURRENT_TIMESTAMP,'service_members' "
+                "FROM memberships WHERE local_name='Мария'"
+            )
+        before = list(self.db.iterdump())
+        with self.assertRaises(ValueError):
+            self.registry.bind_service_member(1001, "sound", "Анна", 3002, from_assignment=True)
+        self.assertEqual(before, list(self.db.iterdump()))
+        self.check_consistency()
+
+    def test_confirmed_return_rejects_an_unresolved_source(self):
+        self.registry.bind_service_member(1001, "sound", "Другое имя", 3002)
+        self.registry.remove_service_member(1001, "sound", "Анна")
+        self.registry.remove_service_member(1001, "sound", "Другое имя")
+        before = list(self.db.iterdump())
+        with self.assertRaises(ValueError):
+            self.registry.bind_service_member(1001, "sound", "Другое имя", 3002, from_assignment=True)
+        self.assertEqual(before, list(self.db.iterdump()))
+        self.check_consistency()
+
     def test_detached_account_cannot_rejoin_from_poll_or_schedule_picker(self):
         args = self.args()
         confirm_binding(*args, preview_binding(*args)["token"])
@@ -307,15 +374,43 @@ class TeamBindingTest(TeamFixture, unittest.TestCase):
 
 
 class LegacyConfirmationTest(unittest.TestCase):
-    def test_known_username_cannot_replace_existing_account_through_old_menu(self):
-        from bot.identity_rehearsal import prepare_test_catalog
+    def setUp(self):
         from tests.test_handlers import ServiceManagementHandlerTest
 
-        fixture = ServiceManagementHandlerTest()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        self.fixture = ServiceManagementHandlerTest()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+
+    def test_add_member_confirmation_returns_excluded_account(self):
+        from bot.identity_rehearsal import prepare_test_catalog
 
         async def run():
+            fixture = self.fixture
+            await fixture.open_members()
+            prepare_test_catalog(fixture.registry, revision="a" * 40)
+            with fixture.registry._connection() as db:
+                key, = db.execute(
+                    "SELECT membership_id FROM memberships WHERE service_id='sound' AND local_name='Алексей'"
+                ).fetchone()
+            fixture.registry.remove_service_member(67890, "sound", "Алексей")
+            message = fixture.message(67890, "/service_contact sound")
+            await fixture.message_handler("on_service_contact")(message)
+            await fixture.press_contact(message, "➕ Добавить участника")
+            await fixture.type_text("Алексей")
+            prompt = await fixture.type_text("11111")
+            with fixture.registry._connection() as db:
+                self.assertIsNone(binding_account(db, key))
+            await fixture.press_inline(prompt, "✅ Подтвердить", "on_shared_admin_confirmation")
+            with fixture.registry._connection() as db:
+                self.assertEqual(binding_account(db, key), 11111)
+
+        asyncio.run(run())
+
+    def test_known_username_cannot_replace_existing_account_through_old_menu(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        async def run():
+            fixture = self.fixture
             members = await fixture.open_members()
             prepare_test_catalog(fixture.registry, revision="a" * 40)
             fixture.registry.note_seen_username(77777, "another_user")

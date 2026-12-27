@@ -29,6 +29,7 @@ from .excel_parser import ServiceAssignment, ServiceEvent, _schedule_sheet_name
 from .group_send import send_to_service_group
 from . import task_rules
 from .month_summary import month_end, month_key, month_title
+from .personal_delivery import current_roster_account
 from .presentation import (
     apply_replacements, display_name, person_label,
     replacements_for_assignments, task_assignment_names, task_emoji,
@@ -2188,7 +2189,7 @@ def _draft_replacement_keys(moments, rows, task, people, source_names, saved_peo
             raise ValueError("Не удалось однозначно определить исходное назначение замены.")
     result = [key for _, key in moments]
     for index, row in changed.items():
-        account = row.get("telegram_id")
+        account = current_roster_account(people, row.get("telegram_id"))
         matches = [
             person for person in people
             if (person["telegram_id"] == account if account else person["name"] == row["new_name"])
@@ -2371,6 +2372,7 @@ def _apply_assignment_replacements(
         username: str = "", alias_key: str | None = None,
     ) -> str:
         if telegram_id:
+            telegram_id = current_roster_account(people, telegram_id)
             matches = [person["key"] for person in people
                        if person["telegram_id"] == telegram_id]
         else:
@@ -2835,6 +2837,7 @@ def _range_overview_entries(
                 ),
                 None,
             )
+            replacement_id = current_roster_account(people, replacement_id)
             matches = [
                 person for person in people
                 if replacement_id

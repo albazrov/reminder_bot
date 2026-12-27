@@ -1,4 +1,4 @@
-"""Transactional TEST projection. The legacy sender remains the sole owner of receipts."""
+"""Transactional identity projection. The legacy sender remains the sole owner of receipts."""
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib

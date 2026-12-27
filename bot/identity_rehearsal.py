@@ -1,9 +1,10 @@
-"""Rehearse #198 on a restore or prepare the additive catalog for the TEST bot."""
+"""Rehearse #198 on a restore or prepare the additive catalog for a deployed bot."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import sys
@@ -126,7 +127,7 @@ def _source_digest(path):
 
 
 @contextmanager
-def _control_copy(registry, db, revision):
+def _control_copy(registry, db, revision, *, environment="test"):
     """Retain a verified backup on success or ambiguous commit, not on clean rollback."""
     if revision is None or db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
@@ -149,14 +150,14 @@ def _control_copy(registry, db, revision):
             bundle = root / "restore"
             seal = root / "source.sha256"
             if created:
-                preflight.create(registry.path, bundle, environment="test",
+                preflight.create(registry.path, bundle, environment=environment,
                                  revision=revision, writers_stopped=True)
             elif set(root.iterdir()) != {bundle, seal}:
                 raise MigrationError("Незавершённая контрольная копия. Сохраните её отдельно перед повтором.")
             preflight._directory(bundle)
             with preflight._read_private(bundle / preflight.CHECKSUM) as stream:
                 digest = stream.read(128).decode("ascii").strip()
-            report = preflight.verify(bundle, environment="test", expected_sha256=digest)
+            report = preflight.verify(bundle, environment=environment, expected_sha256=digest)
             evidence = f"{fingerprint} {digest}\n".encode()
             if created:
                 preflight._write_private(seal, evidence)
@@ -178,7 +179,14 @@ def _control_copy(registry, db, revision):
 
 
 def prepare_test_catalog(registry: ServiceRegistry, *, revision=None) -> dict:
-    """Check a snapshot before changing TEST. The old tables remain authoritative."""
+    """Compatibility entry point for isolated test fixtures and rehearsal scripts."""
+    return prepare_catalog(registry, environment="test", revision=revision)
+
+
+def prepare_catalog(registry: ServiceRegistry, *, environment: str, revision: str | None) -> dict:
+    """Check a snapshot before changing a deployed registry. Legacy tables stay authoritative."""
+    if environment not in {"test", "prod"} or (environment == "prod" and not re.fullmatch(r"[a-f0-9]{40}", revision or "")):
+        raise MigrationError("Для переноса требуется известное окружение и версия PROD.")
     with closing(registry._connect()) as db, closing(sqlite3.connect(":memory:")) as copy:
         before_version = db.execute("PRAGMA data_version").fetchone()[0]
         copy.row_factory = sqlite3.Row
@@ -193,7 +201,7 @@ def prepare_test_catalog(registry: ServiceRegistry, *, revision=None) -> dict:
             if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise MigrationError("Не пройдена проверка SQLite.")
             comparison = compare_rosters(registry, copy)
-        with _control_copy(registry, db, revision), db:
+        with _control_copy(registry, db, revision, environment=environment), db:
             _migrate_connection(db)
             if db.execute("PRAGMA data_version").fetchone()[0] != before_version:
                 raise MigrationError("База изменилась во время проверки.")
