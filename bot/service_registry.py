@@ -4773,6 +4773,18 @@ class ServiceRegistry:
         connection, service_id: str, event_date: str, task: str,
         telegram_id: int, name: str, status: str,
     ) -> bool:
+        stamp = _utc_now()
+        if connection.projected:
+            from .personal_delivery import delivery_accounts
+            chain = delivery_accounts(connection, telegram_id)
+            if len(chain) > 1:
+                latest = next((row for row in connection.execute(
+                    "SELECT telegram_id, updated_at FROM service_confirmations "
+                    "WHERE service_id=? AND event_date=? AND task=? ORDER BY updated_at DESC, rowid DESC",
+                    (service_id, event_date, task),
+                ) if row[0] in chain), None)
+                if latest and stamp <= latest[1]:
+                    stamp = (datetime.fromisoformat(latest[1]) + timedelta(microseconds=1)).isoformat()
         cursor = connection.execute(
             """
             INSERT INTO service_confirmations (
@@ -4784,7 +4796,7 @@ class ServiceRegistry:
                           updated_at = excluded.updated_at
             WHERE service_confirmations.status != excluded.status
             """,
-            (service_id, event_date, task, telegram_id, name, status, _utc_now()),
+            (service_id, event_date, task, telegram_id, name, status, stamp),
         )
         if cursor.rowcount:
             return True
@@ -4796,7 +4808,7 @@ class ServiceRegistry:
                 connection.execute(
                     "UPDATE service_confirmations SET name=?, updated_at=? "
                     "WHERE service_id=? AND event_date=? AND task=? AND telegram_id=?",
-                    (name, _utc_now(), service_id, event_date, task, telegram_id),
+                    (name, stamp, service_id, event_date, task, telegram_id),
                 )
                 return True
         return False
@@ -12181,6 +12193,19 @@ class ServiceRegistry:
                     (run["id"], telegram_id),
                 )
                 return True
+            # Repeating the same options after a return is a fresh vote in
+            # this account period. Retries within one period stay idempotent.
+            new_period = connection.projected and connection.execute(
+                "SELECT 1 FROM identity_votes v JOIN user_accounts a ON a.provider='telegram' "
+                "AND a.external_id=? AND a.valid_to IS NULL "
+                "WHERE v.kind='readiness' AND v.source_id=? AND v.telegram_id=? "
+                "AND v.account_id IS NOT a.account_id "
+                "AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=a.user_id "
+                "AND m.service_id=v.service_id AND m.state='active') "
+                "AND EXISTS (SELECT 1 FROM user_accounts old WHERE old.user_id=a.user_id "
+                "AND old.provider=a.provider AND old.external_id=a.external_id AND old.valid_to IS NOT NULL)",
+                (str(telegram_id), str(run["id"]), telegram_id),
+            ).fetchone() is not None
             now = _utc_now()
             connection.execute(
                 """
@@ -12192,13 +12217,13 @@ class ServiceRegistry:
                     username = excluded.username,
                     full_name = excluded.full_name,
                     dates_json = excluded.dates_json,
-                    answered_at = CASE WHEN readiness_answers.dates_json != excluded.dates_json
+                    answered_at = CASE WHEN ? OR readiness_answers.dates_json != excluded.dates_json
                         THEN excluded.answered_at ELSE readiness_answers.answered_at END,
                     username_seen_at = excluded.username_seen_at
                 """,
                 (
                     run["id"], telegram_id, (username or "").lstrip("@"),
-                    full_name or "", json.dumps(sorted(dates)), now, now,
+                    full_name or "", json.dumps(sorted(dates)), now, now, new_period,
                 ),
             )
         return True

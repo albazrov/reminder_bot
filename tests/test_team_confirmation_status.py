@@ -1,5 +1,6 @@
 """A reviewed Telegram change keeps answers visible without moving historical rows."""
 import unittest
+from unittest.mock import patch
 
 from bot.admin_report import report_text
 from bot.personal_delivery import delivery_accounts, delivery_chains
@@ -48,6 +49,17 @@ class TeamConfirmationStatusTest(unittest.TestCase):
             _, actual = self.registry.set_confirmation("sound", self.event, "звук", 2001, "confirmed")
             self.assertEqual(actual, changed)
             self.assert_status("✅ подтвердил(а)", "— принял.")
+
+    def test_clock_rollback_keeps_click_order_on_return_and_change(self):
+        with patch("bot.service_registry._utc_now", return_value="2020-01-01T10:00:00+00:00"):
+            self.case.switch()
+            self.registry.set_confirmation("sound", self.event, "звук", 2002, "declined")
+            self.assert_status("🚫 не сможет", "— отказался.")
+            self.case.switch(2001)
+            self.registry.set_confirmation("sound", self.event, "звук", 2001, "confirmed")
+            self.assert_status("✅ подтвердил(а)", "— принял.")
+            self.registry.set_confirmation("sound", self.event, "звук", 2001, "declined")
+            self.assert_status("🚫 не сможет", "— отказался.")
 
     def test_missing_audit_does_not_transfer_an_answer_by_name_or_timestamp(self):
         self.case.switch()

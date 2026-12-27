@@ -83,7 +83,7 @@ def _poll_votes(db, run):
     if not db.projected:
         return ()
     return db.execute(
-        "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json "
+        "SELECT v.telegram_id, a.external_id, v.answered_at, v.dates_json, v.account_id "
         "FROM identity_votes v JOIN user_accounts a USING(user_id) "
         "JOIN memberships m USING(user_id,membership_id,service_id) "
         "JOIN readiness_answers r ON r.run_id=? AND r.telegram_id=v.telegram_id "
@@ -99,30 +99,32 @@ def poll_answers(registry, run, by_id):
     answers = registry.list_readiness_answers(run["id"])
     by_voter = {answer["telegram_id"]: answer for answer in answers}
     owners = {}
-    if by_voter.keys() - by_id.keys():
+    if by_voter.keys() - by_id.keys() or any(p.get("previous_telegram_ids") for p in by_id.values()):
         with registry._connection(notify=False) as db:
             db.execute("BEGIN")
             chains = delivery_chains(db) if db.projected else {}
-            for old, external, answered_at, dates in _poll_votes(db, run):
+            for voter, external, answered_at, dates, period in _poll_votes(db, run):
                 current = int(external)
-                answer = by_voter.get(old)
-                if (old in by_id or current not in by_id or not answer
-                        or answer["answered_at"] != answered_at or answer["dates"] != json.loads(dates)):
-                    continue
-                accounts = chains.get(current, ())
-                if old in accounts:
-                    owners[old] = (current, accounts.index(old))
-    # Prefer the current account, then its most recently retired predecessor.
-    # Dropping superseded votes before iteration also preserves answer_order.
+                answer = by_voter.get(voter)
+                if (current in by_id and voter in chains.get(current, ()) and answer
+                        and answer["answered_at"] == answered_at and answer["dates"] == json.loads(dates)):
+                    owners[voter] = (current, period)
+    # Account periods are ordered even if the same Telegram ID returns.
+    # Within each period the registry retains only the latest ballot.
     winners = {}
-    for voter in by_voter:
-        owner, priority = owners.get(voter, (voter, 0))
-        if owner not in winners or priority < winners[owner][0]:
-            winners[owner] = (priority, voter)
+    for voter, (owner, period) in owners.items():
+        if owner not in winners or period > winners[owner][0]:
+            winners[owner] = (period, voter)
     for voter, answer in by_voter.items():
-        owner = owners.get(voter, (voter, 0))[0]
-        if winners[owner][1] == voter:
-            yield answer, by_id.get(owner)
+        if voter in owners:
+            owner = owners[voter][0]
+            if winners[owner][1] == voter:
+                yield answer, by_id[owner]
+        else:
+            person = by_id.get(voter)
+            if person and person.get("previous_telegram_ids"):
+                person = None  # Unverified votes cannot regain ownership on return.
+            yield answer, person
 
 
 def poll_reminder_recipient(registry, run, telegram_id: int) -> tuple[int, ...]:
@@ -132,7 +134,7 @@ def poll_reminder_recipient(registry, run, telegram_id: int) -> tuple[int, ...]:
         accounts = delivery_accounts(db, telegram_id)
         if len(accounts) > 1 and any(
             old in accounts and int(current) == accounts[0]
-            for old, current, _, _ in _poll_votes(db, run)
+            for old, current, _, _, _ in _poll_votes(db, run)
         ):
             return ()
         return accounts

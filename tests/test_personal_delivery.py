@@ -216,6 +216,30 @@ class PersonalDeliveryTest(unittest.TestCase):
             self.assertEqual(summary.free_count[self.day.isoformat()], 1)
             self.assertEqual(self.registry.list_readiness_answers(run["id"]), saved)
 
+    def test_outside_vote_retry_keeps_original_time(self):
+        run = self.registry.create_readiness_run(
+            "kitchen", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="outside",
+        )
+        record = self.registry.record_readiness_answer
+        record("outside", 2001, "", "", [])
+        before = self.registry.list_readiness_answers(run["id"])
+        self.assertEqual(len(before), 1)
+        record("outside", 2001, "", "", [])
+        self.assertEqual(self.registry.list_readiness_answers(run["id"]), before)
+
+    def test_return_does_not_restore_an_older_vote(self):
+        run = self.registry.create_readiness_run(
+            "sound", "2027-01", status="open", dates=[self.day.isoformat()], poll_id="poll",
+        )
+        record = self.registry.record_readiness_answer
+        record("poll", 2001, "", "", [self.day.isoformat()])
+        self.switch()
+        record("poll", 2002, "", "", [])
+        self.switch(2001)
+        self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": []})
+        record("poll", 2001, "", "", [self.day.isoformat()])
+        self.assertEqual(readiness.summarize(self.registry, run).answered, {"Анна": [self.day.isoformat()]})
+
     def test_closed_account_without_explicit_change_is_never_redirected(self):
         self.switch()
         with self.registry._connection() as db:
