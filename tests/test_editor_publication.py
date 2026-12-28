@@ -42,6 +42,8 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
         locks = []
         async def cleanup(*args):
             locks.append(service_lock("sound").locked())
+            with self.case.r._connection() as db:
+                db.execute("UPDATE services SET enabled=0 WHERE id='sound'")
             return False
         failure = {"pinned": False, "unsent_notice": "Новая смена", "former_fragments": ["private"]}
         with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value=failure), patch(
@@ -54,6 +56,23 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["attention"])
         self.assertTrue(reply["pin_failed"])
         self.assertEqual(reply["unsent_notice"], "Новая смена")
+        with self.assertRaises(PermissionError):
+            await self.call(action="publication_preview", version=version)
+
+    async def test_revoked_editor_cannot_read_the_recovery_message(self):
+        self.case.publish()
+        version = self.case.call()["version"]
+        result = await self.call(action="publication_preview", version=version)
+        async def cleanup(*args):
+            with self.case.r._connection() as db:
+                db.execute("DELETE FROM super_admins WHERE telegram_id=?", (fixture.ADMIN,))
+                db.execute("DELETE FROM service_admins WHERE telegram_id=?", (fixture.ADMIN,))
+            return True
+        failure = {"unsent_notice": "Новая смена", "former_fragments": ["private"]}
+        with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value=failure), patch(
+            "bot.schedule_plan.cleanup_former_fragments", side_effect=cleanup,
+        ), self.assertRaises(PermissionError):
+            await self.call(action="publication_send", version=version, confirmation=result["confirmation"])
 
     async def test_preview_includes_both_channels_without_sending_or_leaking_ids(self):
         r = self.case.r

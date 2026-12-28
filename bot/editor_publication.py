@@ -76,7 +76,16 @@ class Publications:
                 cleaned = False
             if not cleaned:
                 result["attention"] = True
-        registry.require_active_service_editor(actor, sid)
+        if payload["action"] == "publication_send":
+            # The send has completed. A concurrent pause must not hide the
+            # unposted notice, but a former editor must no longer receive it.
+            with registry._connection(notify=False) as db:
+                db.execute("BEGIN")
+                registry._require_service_editor(db, actor, sid)
+                if not db.execute("SELECT 1 FROM services WHERE id=? AND archived=0", (sid,)).fetchone():
+                    raise PermissionError
+        else:
+            registry.require_active_service_editor(actor, sid)
         return result
 
     async def _locked(self, registry, bot, actor, sid, month, payload):
