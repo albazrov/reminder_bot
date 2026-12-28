@@ -4,7 +4,7 @@ const tg = window.Telegram?.WebApp;
 const query = new URLSearchParams(location.search);
 const service = query.get("service"), month = query.get("month");
 const $ = id => document.getElementById(id);
-let members = [], selected, busy = false, changes = [], services = {};
+let members = [], selected, busy = false, changes = [], services = {}, enabled = [];
 let scope = query.get("scope") === "all" ? "" : service;
 const monthLabel = new Date(month + "-01T12:00:00Z").toLocaleDateString("ru-RU", {month:"long",year:"numeric"});
 const make = (tag, text = "", cls = "") => {
@@ -14,10 +14,10 @@ const make = (tag, text = "", cls = "") => {
   return node;
 };
 
-async function api(action, params = {}) {
+async function api(action, params = {}, sid = action === "directory" ? service : selected.id) {
   const response = await fetch("team-api", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({init_data: tg.initData, service: action === "directory" ? service : selected.id, month, payload: {action, ...params}})
+    body: JSON.stringify({init_data: tg.initData, service: sid, month, payload: {action, ...params}})
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "Обновите карточку.");
@@ -27,21 +27,21 @@ async function api(action, params = {}) {
 async function run(fn) {
   if (busy) return;
   busy = true;
-  $("card").inert = $("directory").inert = $("refresh").disabled = true;
+  $("create").inert = $("card").inert = $("directory").inert = $("refresh").disabled = true;
   $("status").textContent = "Подождите…";
   try {
-    await fn();
-    $("status").textContent = "";
+    $("status").textContent = await fn() || "";
   } catch (e) {
     $("status").textContent = e instanceof TypeError ? "Нет связи. Обновите данные перед повтором." : e.message;
   } finally {
     busy = false;
-    $("card").inert = $("directory").inert = $("refresh").disabled = false;
+    $("create").inert = $("card").inert = $("directory").inert = $("refresh").disabled = false;
     window.scrollTo(0, 0);
   }
 }
 
 function showList() {
+  $("add").hidden = scope ? !enabled.includes(scope) : !enabled.length;
   const list = $("list");
   list.replaceChildren();
   const term = $("search").value.toLowerCase().trim();
@@ -63,6 +63,8 @@ function showList() {
 async function reload() {
   const result = await api("directory");
   services = result.services;
+  enabled = result.enabled;
+  $("create").hidden = true;
   $("scope").replaceChildren(new Option("Все мои служения", ""));
   for (const [id, name] of Object.entries(services)) $("scope").add(new Option(name, id));
   $("scope").value = scope;
@@ -325,7 +327,7 @@ async function openCard(member) {
     if (!actions.length) return save();
     $("summary").textContent = member.local_name + "\n" + actions.join("\n") +
       "\nУтверждённые графики сохранятся. Остальные правки тоже будут применены.";
-    $("confirm").showModal();
+    reviewAction(save, "Подтвердить", false, true);
   };
   update();
   $("directory").hidden = true;
@@ -345,12 +347,163 @@ function save() {
   });
 }
 
+function reviewAction(commit, caption, namesake = false, editing = false) {
+  $("namesake").hidden = !namesake;
+  $("separate").checked = false;
+  $("accept").textContent = caption;
+  $("accept").className = editing ? "danger" : "";
+  $("accept").disabled = namesake;
+  $("separate").onchange = () => { $("accept").disabled = !$("separate").checked; };
+  $("accept").onclick = () => {
+    if (busy || (namesake && !$("separate").checked)) return;
+    $("confirm").close();
+    return commit();
+  };
+  $("confirm").showModal();
+}
+
+function choices(parent, labels, onSelect) {
+  const box = make("div", "", "row choice");
+  parent.append(box);
+  const buttons = labels.map((text, index) => {
+    const button = make("button", text);
+    button.type = "button";
+    button.onclick = () => {
+      buttons.forEach((item, i) => item.setAttribute("aria-pressed", String(i === index)));
+      onSelect(index);
+    };
+    box.append(button);
+    return button;
+  });
+  buttons[0].onclick();
+}
+
+const normalized = value => value.trim().toLowerCase().replaceAll("ё", "е")
+  .replace(/\s+/g, " ").replaceAll("( ", "(").replaceAll(" )", ")");
+
+async function createFields() {
+  const sid = $("target").value;
+  const fields = $("create-fields");
+  fields.replaceChildren();
+  $("review").disabled = true;
+  const options = await api("create_options", {}, sid);
+  if (!options.tasks.length) {
+    fields.append(make("p", "В служении нет активных задач."));
+    return;
+  }
+  const tabs = make("div"), fresh = make("div"), fromTeam = make("div");
+  fields.append(tabs, fresh, fromTeam);
+  const name = control(fresh, "Имя и фамилия", make("input"));
+  name.maxLength = 80;
+  name.autocomplete = "off";
+  name.placeholder = "Например, Ирина Тихонова";
+  const hint = make("p");
+  let bind, existing;
+  choices(fresh, ["Привязать Telegram", "Позже"], index => {
+    bind = index === 0;
+    hint.textContent = bind
+      ? "После записи в личном чате бота нажмите «Выбрать пользователя» и подтвердите аккаунт. Ссылка действует 10 минут только для вас."
+      : "Участник будет записан без Telegram. Привязка доступна в его карточке.";
+  });
+  fresh.append(hint);
+  const search = control(fromTeam, "Имя или служение", make("input"));
+  search.type = "search";
+  const member = dropdown(fromTeam, "Участник", "", []);
+  search.oninput = () => {
+    member.replaceChildren(new Option("Выберите участника", ""));
+    for (const row of options.existing) {
+      const label = [row.local_name, row.service_name, ...row.tasks].join(" · ");
+      if (normalized(label).includes(normalized(search.value))) member.add(new Option(label, row.membership_id));
+    }
+  };
+  search.oninput();
+  if (!options.existing.length) fromTeam.replaceChildren(make("p", "Нет доступных карточек с подтверждённым Telegram."));
+  choices(tabs, ["Записать нового", "Из служения"], index => {
+    existing = index === 1;
+    fresh.hidden = existing;
+    fromTeam.hidden = !existing;
+    $("review").disabled = existing && !options.existing.length;
+  });
+  const alias = control(fields, "Имя в служении", make("input"));
+  alias.maxLength = 32;
+  alias.placeholder = "Если отличается от полного имени";
+  fields.append(make("h2", "Задачи в служении"));
+  const tasks = options.tasks.map(task => {
+    const input = check(fields, task, options.implicit);
+    input.disabled = options.implicit;
+    return [task, input];
+  });
+  const limit = dropdown(fields, "Лимит дней в месяц", "", [["", "По служению"],
+    ...Array.from({length: 5}, (_, i) => [i + 1, String(i + 1)])]);
+  const warning = make("p");
+  warning.setAttribute("role", "alert");
+  fields.append(warning);
+  $("create").onsubmit = event => {
+    event.preventDefault();
+    if (busy || $("review").disabled || $("target").value !== sid) return;
+    const source = existing && options.existing.find(row => row.membership_id === +member.value);
+    const full = existing ? source?.local_name : name.value.trim();
+    const local = alias.value.trim() || full;
+    const selectedTasks = tasks.filter(([, box]) => box.checked).map(([task]) => task);
+    warning.textContent = !full ? (existing ? "Выберите участника." : "Укажите имя участника.") :
+      local.length > 32 ? "Укажите имя в служении длиной до 32 символов." :
+      !selectedTasks.length ? "Выберите хотя бы одну задачу." : "";
+    if (warning.textContent) return;
+    const namesake = !existing && options.names.some(value => normalized(value) === normalized(full));
+    const payload = existing ? {source_membership_id: source.membership_id, revision: source.revision} : {name: full, bind};
+    if (namesake) payload.separate = true;
+    if (alias.value.trim()) payload.short_name = alias.value.trim();
+    if (limit.value) payload.month_max = +limit.value;
+    payload.tasks = selectedTasks;
+    $("summary").textContent = [full + (existing ? " · " + source.service_name : ""),
+      services[sid] + " · " + local, selectedTasks.join(" · "),
+      limit.value ? "Лимит дней в месяц — " + limit.value : "Лимит по служению",
+      existing ? "Настройки в исходном служении сохранятся." : hint.textContent,
+      namesake ? "В другом служении есть тёзка. Проверьте раздел «Из служения»." : ""].join("\n");
+    reviewAction(() => run(() => createMember(sid, payload)), existing ? "Добавить" : "Создать", namesake);
+  };
+}
+
+async function createMember(sid, payload) {
+  const result = await api("create", payload, sid);
+  $("create").hidden = true;
+  if (payload.bind && result.telegram?.link && tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(result.telegram.link);
+      tg.close();
+      return "Участник записан. Подтвердите аккаунт в личном чате бота.";
+    } catch { /* The new entry is already saved. Offer the card for a retry. */ }
+  }
+  scope = sid;
+  $("search").value = "";
+  try {
+    await reload();
+  } catch {
+    return "Участник записан. Нажмите «Обновить», чтобы открыть список.";
+  }
+  return payload.bind ? "Участник записан без Telegram. Повторите привязку в его карточке."
+    : result.local_name + " теперь в команде.";
+}
+
 $("stay").onclick = () => $("confirm").close();
-$("accept").onclick = () => { $("confirm").close(); save(); };
+$("add").onclick = () => run(async () => {
+  const target = $("target");
+  target.replaceChildren();
+  for (const [id, name] of Object.entries(services)) if (enabled.includes(id)) target.add(new Option(name, id));
+  if (enabled.includes(scope || service)) target.value = scope || service;
+  await createFields();
+  $("directory").hidden = true;
+  $("create").hidden = false;
+});
+$("target").onchange = () => run(createFields);
+$("create-back").onclick = $("create-cancel").onclick = () => {
+  $("create").hidden = true;
+  $("directory").hidden = false;
+};
 $("scope").onchange = () => { scope = $("scope").value; showList(); };
 $("search").oninput = showList;
 $("back").onclick = $("cancel").onclick = $("refresh").onclick = () => {
-  if (!changes.length || window.confirm("Выйти без сохранения правок?")) run(reload);
+  if (($("create").hidden && !changes.length) || window.confirm("Выйти без сохранения правок?")) run(reload);
 };
 if (tg?.initData) {
   tg.ready();

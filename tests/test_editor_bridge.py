@@ -117,7 +117,12 @@ class EditorHttpTest(unittest.IsolatedAsyncioTestCase):
         with patch("bot.schedule_editor.execute", return_value={"has_approved": True}) as execute:
             async with editor_bridge.editor_bridge(self.registry, self.bot, "fixture", timezone.utc, True):
                 result = await self.post(payload={"action": "approve", "version": "v1"})
-                self.assertEqual((await result.json())["publish_url"],
+                data = await result.json()
+                self.assertEqual(data["links"], {
+                    key: f"https://t.me/test_bot?start={key}_{self.month.replace('-', '')}_sound"
+                    for key in ("repl", "texts", "view", "send")
+                })
+                self.assertEqual(data["publish_url"],
                                  "https://t.me/test_bot?start=send_" + self.month.replace("-", "") + "_sound")
                 execute.assert_called_once_with(ANY, 1001, "sound", self.month,
                                                 {"action": "approve", "version": "v1"})

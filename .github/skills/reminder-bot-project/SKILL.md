@@ -20,20 +20,22 @@ This file is the single source for Claude Code and Codex/Copilot:
 `.agents/skills` are symlinks to it. Edit only `.github/skills/...`.
 Reply to the user in Russian; identifiers, paths and commands stay as is.
 
-## Environments: Mac, Raspberry Pi and Debian
+## Environments: Mac, Beelink, Raspberry Pi and Debian
 
 Detect where you are first: `uname -s` → `Darwin` = Mac dev checkout,
-`Linux` + `/home/pi` = Raspberry Pi. The Debian host runs the bot with systemd. Below, `$PY` is the interpreter of the
-current environment.
+On Linux, check `hostname -s` and `uname -m`. Both Beelink (x86_64) and
+the Raspberry Pi gateway have a pi login. Use `ssh reminder-beelink` via
+ProxyJump and sudo for administrative work. Below, `$PY` is the interpreter
+of the current environment.
 
-| | Mac (development) | Raspberry Pi (standby and USB backup) | Debian (test, prod) |
+| | Mac (development) | Beelink (TEST, prod standby) | Debian (prod, HTTPS) |
 |---|---|---|---|
-| Checkout | Local checkout of `albazrov/reminder_bot`, branch `dev` | `/mnt/external_data/reminder_bot/test` | `/srv/reminder_bot/test`; `/srv/reminderbot-production/prod` |
-| `$PY` | Existing project interpreter (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/home/pi/.venv/bin/python` | Release-specific venv |
-| Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | `/dev/shm/app/reminder_bot/src/.tmp` (RAM, not the SD card) | Private state directories per service |
-| Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | `/dev/shm/reminder_bot/debug/` (dir 700, files 600) | Private diagnostic files only |
-| Role | write code, run tests, open PRs | manual standby for test and prod, independent USB backups | Test timer and main release controller |
-| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | keep standby stopped until explicit failover and token rotation | `reminderbot-test.service` and `reminderbot-prod.service` |
+| Checkout | Local checkout of `albazrov/reminder_bot`, branch `dev` | `/srv/reminderbot-mirrors/test/current` | `/srv/reminderbot-production/prod` |
+| `$PY` | Existing project interpreter (shared venv; never create a new one; install with `$PY -m pip install -r requirements.txt`) | `/srv/reminderbot-mirrors/test/current/venv/bin/python` | Release-specific venv |
+| Temp files, test `TMPDIR`, scratch worktrees | Inside the project (`.tmp/tests/` for tests), or at most one directory above its root; never system temp directories | Private per-user directory in /run/user/$UID | Private state directories per service |
+| Diagnostic workbooks/logs | Inside project `.tmp/debug/` (dir 700, files 600); never commit or print private participant data | Private scratch directory (dir 700, files 600) | Private diagnostic files only |
+| Role | write code, run tests, open PRs | active TEST and manual prod standby. Beelink saves prod backups to USB or /srv. Raspberry Pi provides SSH jump access | HTTPS and main release controller |
+| Bot process | never run with the test/prod `BOT_TOKEN` (two pollers on one token conflict); a local run needs a separate dev bot token | `reminderbot-mirror@test.service`, prod standby stopped | `reminderbot-prod.service` |
 | Tests | `TMPDIR=… $PY -m unittest discover -s tests -q > <tmp>/full.log 2>&1` in the background; some tests are skipped on macOS (POSIX-only) | run in the background too: a heavy foreground run can be killed (exit 137) | GitHub Actions runs release tests before deployment |
 
 Mac specifics:
@@ -49,9 +51,9 @@ Deployed environments:
 
 - Test and prod have separate directories, configs, databases and tokens.
 - On push to `main`, the GitHub-hosted prod job requests deployment on Debian
-  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Debian TEST2 pulls
+  over restricted SSH and waits for service verification. See `docs/PROD_DEPLOY_DEBIAN.md`. Beelink pulls
   the protected `test` SHA after an authorized merge and successful push CI.
-  See `docs/HOST_MIGRATION.md` for the Debian timer. Pi standby is outside release acceptance.
+  See `docs/HOST_MIGRATION.md` for the active TEST timer.
   The controller writes to the Debian systemd journal. Confirm the installed
   main SHA from the marker or a fresh verified USB export and check the
   running service. A missing controller log line in Actions alone does not
@@ -70,9 +72,16 @@ Deployed environments:
   production deployment. A successful CodeRabbit check alone does not mean there
   are no findings. Do not rely on watcher scripts that may target a different
   repository.
-- Before opening a `dev → test` PR, review the complete proposed diff locally.
-  Fix every confirmed finding, run the affected tests, then review the resulting
-  diff again. Repeat until a full local review has no outstanding findings.
+- Before opening a PR, complete two separate local reviews of the entire proposed
+  diff against its target branch, including new files and project-wide effects.
+  1. Trace changed data and behavior through all consumers. Check permissions,
+     identity, migrations, data preservation and compatibility with existing flows.
+  2. Re-read the complete diff independently for regressions in Telegram, MAX,
+     web, scheduling, imports, backups, deployment and rollback. Check test gaps,
+     run the full local test suite and verify documentation against behavior.
+  Record the reviewed revision, findings and verification for each pass. Fix
+  confirmed findings, run affected tests and repeat both passes on the revised
+  candidate. Publish only after both passes are clean on the same revision.
 - Apply the same gate before every push of fixes to `dev`, including fixes
   prompted by CodeRabbit. Push the locally reviewed revision, then obtain
   CodeRabbit's result for that exact head SHA. If it raises new findings,
@@ -92,7 +101,7 @@ Deployed environments:
   commit and push it to `dev`, and check CI and review findings on the PR for
   the pushed commit. Use the existing `dev → test` PR or open one if needed.
   Opening or updating this PR runs CI. After an authorized merge and successful
-  push CI on `test`, verify the approved SHA and service only on Debian TEST2.
+  push CI on `test`, verify the approved SHA and service on Beelink TEST.
   Keep unrelated local changes outside the commit.
 - For changes outside the bug-fix workflow, commit and push only on explicit
   request.
@@ -1089,7 +1098,7 @@ Deployed environments:
   Credentials, tokens, logs, and temporary files do not belong in a snapshot.
 - Default retention is 14 validated snapshots per environment, minimum 7.
   For prod with REMINDER_BOT_BACKUP_DIR, REMINDER_BOT_PROD_BACKUP_KEEP
-  (2–14) caps both limits. Debian prod with independent Pi USB archives uses 2. Prune only older validated snapshots
+  (2–14) caps both limits. Debian prod with independent Beelink archives uses 2. Prune only older validated snapshots
   after a new snapshot has been committed; do not delete invalid/unvalidated
   recovery data as if it were safely disposable.
 - Restore validates all components and environment before replacing targets,

@@ -521,7 +521,10 @@ def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> N
         source = sources.get(key)
         raw = _json(source) if source is not None else None
         plan, previous, old = heads.get(key, (None, None, None))
-        if _unchanged(kind, raw, old) and not (kind == "draft" and _days_changed(db, previous, edited_members)):
+        recalculated = key == getattr(db, "recalculated_draft", None)
+        if not recalculated and _unchanged(kind, raw, old) and not (
+            kind == "draft" and _days_changed(db, previous, edited_members)
+        ):
             continue
         if plan is None:
             current = db.execute(
