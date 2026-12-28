@@ -1535,6 +1535,7 @@ class ServiceRegistry:
             self._migrate_to_service_catalog(connection)
             self._migrate_members(connection)
             self._drop_file_telegram_ids(connection)
+            self._retain_manual_members(connection)
             self._migrate_service_reminders(connection)
             self._split_plan_title(connection)
             from . import reminder_journal
@@ -7793,6 +7794,7 @@ class ServiceRegistry:
                     telegram_id, username.strip().lstrip("@"),
                 )
             self._clear_member_exclusion(connection, service_id, name)
+            self._retain_manual_members(connection, service_id, name)
             self._drop_username_binding(connection, service_id, name)
             self._cleanup_unbound_user_data(connection, service_id)
             self._audit(
@@ -7893,6 +7895,31 @@ class ServiceRegistry:
             for row in rows
         ]
 
+    @staticmethod
+    def _retain_manual_members(
+        connection: sqlite3.Connection, service_id: str | None = None, name: str | None = None,
+    ) -> None:
+        """Сохраняем вне «Списков» привязанных участников с ручными задачами.
+
+        Без Telegram нельзя отличить возврат тёзки. Смена источника проходит
+        через обычную синхронизацию участия и не меняет отметку Excel.
+        """
+        connection.execute(
+            """
+            UPDATE service_members AS m SET source = 'manual'
+            WHERE m.source = 'excel' AND m.in_list = 0 AND m.tasks_manual = 1
+              AND typeof(m.telegram_id) = 'integer' AND m.telegram_id > 0
+              AND (:service IS NULL OR m.service_id = :service)
+              AND (:name IS NULL OR m.name = :name)
+              AND json_array_length(CASE WHEN json_valid(m.tasks_json) THEN m.tasks_json END) > 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM service_member_exclusions e
+                  WHERE e.service_id = m.service_id AND e.name = m.name
+              )
+            """,
+            {"service": service_id, "name": name},
+        )
+
     def sync_service_rosters(self, rosters) -> None:
         """Переносит состав служений с листа «Списки» (системная операция).
 
@@ -7968,6 +7995,7 @@ class ServiceRegistry:
                     f"AND name NOT IN ({placeholders})",
                     (service_id, *names),
                 )
+                self._retain_manual_members(connection, service_id)
                 manual = {
                     row["name"]
                     for row in connection.execute(
@@ -8072,6 +8100,7 @@ class ServiceRegistry:
                         service_id, name,
                     ),
                 )
+                self._retain_manual_members(connection, service_id, name)
                 roster_tasks = json.loads(member["tasks_json"])
             self._check_binding_pairs(connection, service_id, telegram_id)
             bound_tasks = [
@@ -8179,6 +8208,7 @@ class ServiceRegistry:
                     "WHERE service_id = ? AND name = ?",
                     (json.dumps(tasks, ensure_ascii=False), now, service_id, name),
                 )
+                self._retain_manual_members(connection, service_id, name)
             # json_each: список задач может быть и пустым.
             chosen = json.dumps(tasks, ensure_ascii=False)
             connection.execute(

@@ -79,6 +79,47 @@ class ProjectionTest(unittest.TestCase):
         self.assertNotEqual(self.fixture.stored()["slots"], self.fixture.stored()["approved"])
         self.prepare()
 
+    def test_startup_restores_manual_roster_membership_without_replacing_identity(self):
+        from bot.excel_parser import RosterMember
+        from bot.team_api import _execute
+
+        registry = self.registry
+        registry.sync_service_rosters({"sound": [RosterMember("Ирина", (editor.OTHER,))]})
+        registry.bind_service_member(editor.ADMIN, "sound", "Ирина", 801)
+        registry.set_service_member_tasks(editor.ADMIN, "sound", "Ирина", [editor.ROLE])
+        registry.add_service_admin(editor.ADMIN, "sound", 802)
+        registry.add_service_admin(editor.ADMIN, "kitchen", 803)
+        self.prepare()
+        # A previous release retained the binding and manual tasks, but
+        # closed the membership period as soon as the Excel row disappeared.
+        with registry._connection() as db:
+            db.execute("UPDATE service_members SET in_list=0 WHERE service_id='sound' AND name='Ирина'")
+        with registry._connection() as db:
+            member, user = db.execute(
+                "SELECT membership_id,user_id FROM memberships WHERE local_name='Ирина' AND state='inactive'"
+            ).fetchone()
+            journal = db.execute("SELECT * FROM identity_migrations").fetchall()
+        for _ in range(2):
+            registry.initialize(editor.ADMIN, -10001)
+            self.assertEqual(self.prepare()["different"], 0)
+            with registry._connection() as db:
+                self.assertEqual(db.execute("SELECT * FROM identity_migrations").fetchall(), journal)
+                self.assertEqual([tuple(r) for r in db.execute(
+                    "SELECT membership_id,user_id,state FROM memberships WHERE local_name='Ирина'"
+                )], [(member, user, "active")])
+                self.assertEqual([r[0] for r in db.execute(
+                    "SELECT valid_to IS NULL FROM membership_periods WHERE membership_id=? ORDER BY period_id",
+                    (member,),
+                )], [0, 1])
+                self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        payload = {"action": "load", "membership_id": member}
+        section, = _execute(registry, 802, "sound", editor.MONTH, payload)["memberships"]
+        self.assertEqual([t["name"] for t in section["tasks"]], [editor.ROLE])
+        self.assertIsNotNone(section["revision"])
+        for actor in (801, 803):
+            with self.assertRaises(PermissionError):
+                _execute(registry, actor, "sound", editor.MONTH, payload)
+
     def test_projection_failure_rolls_back_old_and_new_writes(self):
         self.prepare()
         before = self.fixture.stored()
