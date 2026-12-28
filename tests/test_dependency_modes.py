@@ -61,6 +61,18 @@ class DependencyModePlannerTest(unittest.TestCase):
         reserve = build_plan(replace(data, reluctant=frozenset({"B"})))
         self.assertNotIn("B", reserve.load())
 
+    def test_preferred_weighs_interval_against_minimum_across_months(self):
+        data = self.data({"A": [DUTY], "B": [TEAM, DUTY]})
+        for previous, expected in ((27, "B"), (20, "A")):
+            with self.subTest(previous=previous):
+                plan = build_plan(replace(
+                    data, last_served={"A": date(2026, 12, previous)},
+                    limits={"A": (1, 2)},
+                ))
+                self.assertEqual(plan.covered_required(), 2)
+                self.assertEqual(plan.slots[DAY, TEAM], ["B"])
+                self.assertEqual(plan.slots[DAY, DUTY], [expected])
+
     def test_preferred_keeps_pair_when_separating_would_leave_a_gap(self):
         data = self.data({"A": [TEAM, DUTY], "B": [DUTY, "Other"]})
         data = replace(data, needed={**data.needed, "Other": 1},

@@ -150,6 +150,14 @@ def _gap_penalty(earlier: date | None, later: date) -> int:
     return GAP_PENALTY.get(max(1, _weeks(earlier, later)), 0)
 
 
+def _interval_cost(previous: date | None, weeks: Iterable[date]) -> int:
+    total = 0
+    for week in sorted(set(weeks)):
+        total += _gap_penalty(previous, week)
+        previous = week
+    return total
+
+
 def _limit(data: PlanInput, person: str) -> tuple[int, int | None]:
     return data.limits.get(person, (0, None))
 
@@ -576,8 +584,16 @@ def _combined_duty(plan: Plan, data: PlanInput, week: date, task: str, person: s
 
 
 def _balance_score(plan: Plan, data: PlanInput) -> tuple:
-    """Сравнение двух вариантов при желательной связи. При равенстве сохраняем пару."""
+    """Сравнение вариантов при желательной связи. При равенстве сохраняем пару."""
     loads = plan.load()
+    weeks = {}
+    for (week, _), people in plan.slots.items():
+        for person in people:
+            weeks.setdefault(person, set()).add(week)
+    intervals = sum(
+        _interval_cost(data.last_served.get(person), days)
+        for person, days in weeks.items()
+    )
     duty = next(iter(data.dependencies))
     duty_counts = {}
     combined = 0
@@ -599,7 +615,7 @@ def _balance_score(plan: Plan, data: PlanInput) -> tuple:
     return (
         -plan.covered_required(),
         sum(loads.get(person, 0) for person in data.reluctant),
-        excess, deficit, repeats,
+        excess, BELOW_MIN_WEIGHT * deficit + intervals, repeats,
         sum(n * (n - 1) // 2 for n in duty_counts.values()), rotation, -combined,
     )
 
@@ -1425,7 +1441,7 @@ def _person_cost(
 ) -> int:
     """Вклад человека: нагрузка², интервалы и повторы сложных задач."""
     ordered = sorted(set(dates))
-    weeks = sorted(set(event_dates if event_dates is not None else dates))
+    weeks = set(event_dates if event_dates is not None else ordered)
     total = LOAD_WEIGHT * len(ordered) ** 2
     total += BELOW_MIN_WEIGHT * max(0, _limit(data, person)[0] - len(ordered))
     high = _limit(data, person)[1]
@@ -1436,11 +1452,7 @@ def _person_cost(
         total += _rotation_penalty(data, person)
     if person in data.reluctant:
         total += RELUCTANT_WEIGHT * len(ordered)
-    previous = data.last_served.get(person)
-    for event_date in weeks:
-        total += _gap_penalty(previous, event_date)
-        previous = event_date
-    return total
+    return total + _interval_cost(data.last_served.get(person), weeks)
 
 
 def repair_gaps(
