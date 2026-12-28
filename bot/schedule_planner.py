@@ -559,6 +559,15 @@ def build_plan(data: PlanInput) -> Plan:
     return plan
 
 
+def _combined_duty(plan: Plan, data: PlanInput, week: date, task: str, person: str) -> bool:
+    day = plan.slot_dates.get((week, task, person), week)
+    return any(
+        person in plan.slots[week, anchor]
+        and plan.slot_dates.get((week, anchor, person), week) == day
+        for anchor in data.dependencies.get(task, ())
+    )
+
+
 def _balance_score(plan: Plan, data: PlanInput) -> tuple:
     """Сравнение двух вариантов при желательной связи. При равенстве сохраняем пару."""
     loads = plan.load()
@@ -568,9 +577,7 @@ def _balance_score(plan: Plan, data: PlanInput) -> tuple:
     for week in data.dates:
         for person in plan.slots[week, duty]:
             duty_counts[person] = duty_counts.get(person, 0) + 1
-            if any(person in plan.slots[week, anchor]
-                   and plan.slot_dates.get((week, anchor, person), week) == week
-                   for anchor in data.dependencies[duty]):
+            if _combined_duty(plan, data, week, duty, person):
                 combined += 1
     excess = deficit = repeats = rotation = 0
     for person in data.free:
@@ -1377,10 +1384,10 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
         task_counts.clear()
         last = dict(data.last_served)
         for (event_date, task), people in sorted(plan.slots.items()):
-            if task in data.dependencies and event_date in duty_choices:
-                # Внутри смены нагрузку уже учитывает основная задача.
-                continue
             for person in people:
+                # Проверяем итоговые места, в том числе после перестановок.
+                if task in data.dependencies and _combined_duty(plan, data, event_date, task, person):
+                    continue
                 used_days.setdefault(person, set()).add(
                     plan.slot_dates.get((event_date, task, person), event_date)
                 )

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from bot import readiness, schedule_plan
 from bot.excel_parser import RosterMember
 from bot.member_together import coordinate
-from bot.schedule_planner import PlanInput, build_plan
+from bot.schedule_planner import PlanInput, _build_plan, build_plan
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
 from bot.services import task_day_key
 from bot.task_rules import AssignmentWarnings, dependency_modes, dependent_tasks
@@ -97,6 +97,21 @@ class DependencyModePlannerTest(unittest.TestCase):
             plan = build_plan(restricted)
             self.assertEqual(plan.covered(), 5)
             self.assertEqual(plan.load()["P"], 1)
+
+    def test_prefilled_combined_duty_uses_anchor_cost_once_for_extra_seats(self):
+        later = date(2027, 1, 17)
+        both = frozenset({DAY, later})
+        data = self.data({"A": [TEAM, DUTY], "B": [TEAM, "Other"],
+                          "C": [TEAM, DUTY], "D": ["Other"]})
+        data = replace(
+            data, dates=(DAY, later), needed={**data.needed, "Other": 1},
+            extra={TEAM: 1}, task_difficulty={DUTY: 2},
+            free={"A": both, "B": both, "C": frozenset({later}), "D": frozenset({later})},
+        )
+        expected = _build_plan(data)
+        required = _build_plan(replace(data, extra={}))
+        self.assertEqual(expected.slots[later, TEAM], ["A", "C"])
+        self.assertEqual(_build_plan(data, prefilled=required).slots, expected.slots)
 
     def test_preferred_breaks_equal_month_scores_by_combined_assignments(self):
         later = date(2027, 1, 10)
