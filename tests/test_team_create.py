@@ -35,6 +35,15 @@ class TeamCreateTest(CreateFixture, unittest.TestCase):
     def request(self, actor=2001, service="kitchen", action="create", **fields):
         return _execute(self.registry, actor, service, "2027-01", dict(action=action, **fields))
 
+    def test_create_revalidates_task_ids_within_service(self):
+        options = self.request(action="create_options")
+        ids = dict(zip(options["tasks"], options["issue_ids"]))
+        for wrong in ([ids["D"]], [True], [], None):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.request(name="Тест", bind=False, tasks=["A"], issue_ids=wrong)
+        result = self.request(name="Тест", bind=False, tasks=["A"], issue_ids=[ids["A"]])
+        self.assertTrue(result["saved"])
+
     def test_create_once_without_telegram_and_bind_later(self):
         events = []
         self.registry.on_change = lambda: events.append(True)

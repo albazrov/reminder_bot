@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 
+from .team_links import alias_join
 from .identity_catalog import _digest, _json, backfill_catalog
 from .service_registry import _utc_now
 
@@ -56,8 +57,11 @@ def _members(db, user):
         "SELECT m.membership_id,m.service_id,m.local_name,m.state,s.name,s.archived,"
         "r.telegram_id,r.username,r.tasks_json,r.week_tasks_json,r.tasks_manual,d.short_name "
         "FROM memberships m JOIN services s ON s.id=m.service_id "
-        "LEFT JOIN service_members r ON r.service_id=m.service_id AND r.name=m.local_name "
-        "LEFT JOIN service_display_names d ON d.service_id=m.service_id AND d.name=m.local_name "
+        "LEFT JOIN identity_sources src ON src.service_id=m.service_id AND src.membership_id=m.membership_id "
+        "AND src.user_id=m.user_id AND src.source_table='service_members' AND src.retired_at IS NULL "
+        "AND src.source_key=json_array(m.local_name) "
+        "LEFT JOIN service_members r ON r.service_id=src.service_id AND r.name=json_extract(src.source_key,'$[0]') "
+        + alias_join(db) +
         "WHERE m.user_id=? AND (m.state!='inactive' OR EXISTS (SELECT 1 FROM identity_sources x "
         "WHERE x.membership_id=m.membership_id AND x.retired_at IS NULL)) ORDER BY s.name,s.id,m.membership_id",
         (user,),
@@ -216,17 +220,27 @@ def _apply(registry, db, actor, snapshot, new_id, username):
     now = _utc_now()
     for member in snapshot.members:
         service, name = member["service_id"], member["local_name"]
-        db.execute(
+        updated = db.execute(
             "UPDATE service_members SET telegram_id=?,username=?,updated_at=? "
-            "WHERE service_id=? AND name=? AND telegram_id IS ?", (new_id, username, now, service, name, old_id),
+            "WHERE service_id=? AND telegram_id IS ? AND EXISTS ("
+            "SELECT 1 FROM identity_sources x WHERE x.service_id=service_members.service_id "
+            "AND x.membership_id=? AND x.user_id=? AND x.retired_at IS NULL "
+            "AND x.source_table='service_members' AND x.source_key=json_array(service_members.name))",
+            (new_id, username, now, service, old_id, member["membership_id"], snapshot.user),
         )
+        if updated.rowcount != int(member["tasks_json"] is not None):
+            raise ValueError(_STALE)
         if old_id:
             # bind_service_member cleans up unbound rules. Move existing rows in
             # place instead, keeping the rule IDs and every original receipt.
             db.execute(
                 "UPDATE responsible_contacts SET telegram_id=?,username=?,updated_by=?,updated_at=? "
-                "WHERE service_id=? AND name=? AND telegram_id=?",
-                (new_id, username, actor, now, service, name, old_id),
+                "WHERE service_id=? AND telegram_id=? AND EXISTS ("
+                "SELECT 1 FROM identity_sources x WHERE x.service_id=responsible_contacts.service_id "
+                "AND x.membership_id=? AND x.user_id=? AND x.retired_at IS NULL "
+                "AND x.source_table='responsible_contacts' "
+                "AND x.source_key=json_array(responsible_contacts.task,responsible_contacts.telegram_id))",
+                (new_id, username, actor, now, service, old_id, member["membership_id"], snapshot.user),
             )
             for table in ("user_notification_prefs", "user_reminder_texts"):
                 db.execute(f"UPDATE {table} SET actor_id=? WHERE service_id=? AND actor_id=?",

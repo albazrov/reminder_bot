@@ -31,6 +31,7 @@ from . import task_rules
 from .month_summary import month_end, month_key, month_title
 from .personal_delivery import current_roster_account
 from .presentation import (
+    unambiguous_contacts,
     apply_replacements, display_name, person_label,
     replacements_for_assignments, task_assignment_names, task_emoji,
 )
@@ -2989,10 +2990,9 @@ def month_overview(
     """Saved assignments by actual date; never load Excel or modify a plan."""
     first = month.replace(day=1)
     last = month_end(first.year, first.month)
-    contacts = {
-        (item["task"], item["name"]): item
-        for item in registry.list_responsible_contacts(actor_id, service_id)
-    }
+    contacts = unambiguous_contacts(
+        registry.list_responsible_contacts(actor_id, service_id)
+    )
     people = registry.readiness_people(service_id)
     empty = phrase(registry.get_readiness_settings(service_id), "empty")
     display_names = registry.service_display_names(service_id)

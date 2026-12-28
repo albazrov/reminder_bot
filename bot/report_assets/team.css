@@ -45,3 +45,13 @@ dialog::backdrop{background:#172a2966}
 .choice button[aria-pressed=true]{background:#d9efe7;color:#074838;border-color:#106a55}
 .choice button{padding:8px;line-height:1.2}
 #accept:not(.danger){background:#106a55;color:white}
+#to-editor {margin-bottom:12px}
+#summary {overflow-wrap:anywhere}
+dialog[open] {max-height:88dvh;overflow-y:auto;overscroll-behavior:contain}
+#sections summary {min-height:44px;padding:10px 0}
+#sections fieldset {min-inline-size:0}
+#sections .row {flex-wrap:wrap}
+#sections .row label {flex:1 1 124px}
+#sections select {text-overflow:ellipsis}
+#sections .pair select {max-width:100%}
+#telegram, #sections, #list {overflow-wrap:anywhere}

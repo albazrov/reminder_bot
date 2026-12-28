@@ -137,6 +137,42 @@ class PersonalDeliveryTest(unittest.TestCase):
             db.execute("DELETE FROM configuration_audit WHERE action='team_telegram_bound'")
         self.assertEqual(self.section()["dates"], [])
 
+    def test_exclusion_removes_the_verified_former_account_from_drafts_only(self):
+        day = self.day.isoformat()
+        self.approve()
+        self.switch()
+        old_key = "Анна · 2001"
+        with self.registry._connection() as db:
+            owner = {"sunday": day, "task": "звук", "key": old_key, "name": "Анна", "telegram_id": 2001}
+            db.execute(
+                "UPDATE schedule_plans SET slots_json=?,days_json=?,editor_owners_json=?",
+                (json.dumps({day: {"звук": [old_key]}}), json.dumps({day: {old_key: -1}}), json.dumps([owner])),
+            )
+        section = self.section()
+        self.assertTrue(section["can_exclude"])
+        self.assertEqual(section["draft_sundays"], [day])
+        member = section["membership_id"]
+        change = {"membership_id": member, "revision": section["revision"], "fields": {"exclude": True}}
+        team_changes.save_card(self.registry, 1001, "sound", member, "2027-01", [change])
+        plan = self.registry.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(plan["slots"][day]["звук"], [])
+        self.assertEqual(plan["days"], {})
+        self.assertEqual(plan["approved"][day]["звук"], ["Анна"])
+
+    def test_task_removal_preserves_another_accounts_draft_key_and_day(self):
+        day, other = self.day.isoformat(), "Анна · 3001"
+        self.approve()
+        with self.registry._connection() as db:
+            db.execute(
+                "UPDATE schedule_plans SET slots_json=?,days_json=?",
+                (json.dumps({day: {"звук": ["Анна · 2001", other]}}),
+                 json.dumps({day: {"Анна · 2001": -1, other: -2}})),
+            )
+        self.registry.set_service_member_tasks(1001, "sound", "Анна", [])
+        plan = self.registry.get_schedule_plan("sound", "2027-01")
+        self.assertEqual(plan["slots"][day]["звук"], [other])
+        self.assertEqual(plan["days"], {day: {other: -2}})
+
     def test_draft_removal_accepts_verified_former_owner_but_rejects_namesake(self):
         reg, day = self.registry, self.day.isoformat()
         reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])

@@ -10,7 +10,7 @@ from .identity_catalog import backfill_catalog
 from .personal_delivery import draft_owner_accounts
 from .service_registry import ServiceRegistry
 from .team_directory import _workload, team_card
-from .team_links import can_add, editable_services, pair_members, pair_options
+from .team_links import can_add, editable_services, membership_alias, pair_members, pair_options, roster_entry
 
 
 class StaleCard(ValueError):
@@ -98,7 +98,7 @@ def editable_card(registry, db, actor, service, membership, month):
     links = pair_options(db, services, members, user)
     for section in card["memberships"]:
         sid = section["service_id"]
-        section["short_name"] = registry.service_display_names(sid, connection=db).get(section["local_name"], "")
+        section["short_name"] = membership_alias(db, sid, section["membership_id"])
         section["choices"] = _choices(db, sid)
         section["dates"] = _workload(registry, db, sid, section["membership_id"], month)
         links(section)
@@ -129,7 +129,7 @@ def editable_card(registry, db, actor, service, membership, month):
         card["global_revision"] = _digest([user, display_name, membership, anchor["revision"]])
 
     card["additions"] = []
-    source = members.get((service, anchor["local_name"]))
+    source = members.get((service, membership))
     if source and source["membership_id"] == membership and anchor["revision"]:
         for sid, (title, enabled) in services.items():
             if not enabled or not can_add(db, sid, source):
@@ -222,6 +222,10 @@ def _check_draft_owners(db, service, name, kept=()):
 
 def _apply(registry, db, actor, section, fields):
     service, name = section["service_id"], section["local_name"]
+    if section["membership_id"] is not None:
+        linked = roster_entry(db, service, section["membership_id"])
+        if not linked or linked["name"] != name:
+            raise StaleCard("Состав изменился. Откройте карточку заново.")
     args = actor, service, name
     if "exclude" in fields:
         if fields != {"exclude": True} or fields["exclude"] is not True:
@@ -244,7 +248,11 @@ def _apply(registry, db, actor, section, fields):
             peer = next((p for p in section["peers"] if p["membership_id"] == target), None)
             if not peer:
                 raise PermissionError
-            peer_service, peer_name = peer["service_id"], peer["local_name"]
+            peer_service = peer["service_id"]
+            linked = roster_entry(db, peer_service, target)
+            if not linked or linked["name"] != peer["local_name"]:
+                raise StaleCard("Связанный участник изменился. Откройте карточку заново.")
+            peer_name = linked["name"]
         if target == section["peer_id"]:
             raise ValueError("Связь не изменилась.")
         registry.set_member_together(*args, peer_service, peer_name, connection=db)
@@ -316,15 +324,15 @@ def _parse_changes(registry, db, actor, card, changes):
     return pending, new_name
 
 
-def _add_memberships(registry, db, actor, membership, pending):
+def _add_memberships(registry, db, actor, service, membership, pending):
     additions = [s for s, _ in pending if s["membership_id"] is None]
     if not additions:
         return
     # Bind before an exclusion in the same batch can remove the original account.
-    account, username = db.execute(
-        "SELECT r.telegram_id,r.username FROM memberships m JOIN service_members r "
-        "ON m.service_id=r.service_id AND m.local_name=r.name WHERE m.membership_id=?", (membership,),
-    ).fetchone()
+    linked = roster_entry(db, service, membership)
+    if not linked or linked["telegram_id"] is None:
+        raise StaleCard("Не удалось подтвердить привязку участника.")
+    account, username = linked["telegram_id"], linked["username"]
     for section in additions:
         registry.bind_service_member(
             actor, section["service_id"], section["local_name"], account, username,
@@ -379,7 +387,7 @@ def save_card(registry: ServiceRegistry, actor: int, service: str, membership: i
                 "revision": card["global_revision"], "before": {"global_name": old_name},
                 "after": {"global_name": new_name},
             })
-        _add_memberships(registry, db, actor, membership, pending)
+        _add_memberships(registry, db, actor, service, membership, pending)
         for section, fields in pending:
             _apply(registry, db, actor, section, fields)
         backfill_catalog(db)

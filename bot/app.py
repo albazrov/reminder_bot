@@ -78,6 +78,7 @@ if __package__:
         send_assignments,
     )
     from .presentation import (
+        unambiguous_contacts,
         apply_replacements,
         display_name,
         format_informational_notes,
@@ -163,6 +164,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         send_assignments,
     )
     from bot.presentation import (
+        unambiguous_contacts,
         apply_replacements,
         display_name,
         format_informational_notes,
@@ -1648,9 +1650,7 @@ async def get_group_reminder_preview(
     contacts = registry.list_responsible_contacts(
         credentials.admin_tg_id, service["id"]
     )
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     if range_snapshot is None:
         contacts_by_name.update(registry.one_off_contacts(service["id"], event_date))
     result["event_date"] = event_date.isoformat()
@@ -1812,7 +1812,7 @@ async def get_template_preview(
                 {"task": None},
                 service,
                 assignments,
-                {(item["task"], item["name"]): item for item in contacts}
+                unambiguous_contacts(contacts)
                 | registry.one_off_contacts(service_id, event_date),
                 date_text,
                 registry.service_display_names(service_id),
@@ -2308,9 +2308,7 @@ async def _process_service_reminder(
             f"{type(exc).__name__}: {exc}",
         )
         return
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     contacts_by_name.update(temporary_contacts)
     for task, task_info in assignments.items():
         if not task_is_informational(task_info):
@@ -3353,17 +3351,17 @@ async def _process_user_reminder_schedule(
                 effective_fixed_names = apply_replacements(
                     {schedule["task"]: fixed_names}, replacements,
                 ).get(schedule["task"], [])
-                replacement_ids = {
-                    item["new_name"]: item.get("telegram_id")
+                substitutes = unambiguous_contacts(
+                    {**item, "name": item["new_name"]}
                     for item in replacements
                     if item["task"] == schedule["task"]
-                }
+                )
                 is_fixed_assignment = any(
                     person["name"] in effective_fixed_names
                     and person.get("telegram_id") == schedule["actor_id"]
                     for person in people
                 ) or any(
-                    replacement_ids.get(name) == schedule["actor_id"]
+                    substitutes.get((schedule["task"], name), {}).get("telegram_id") == schedule["actor_id"]
                     for name in effective_fixed_names
                 )
             if not is_fixed_assignment:
@@ -3478,6 +3476,14 @@ async def _process_user_reminder_schedule(
     if (registry.get_user_reminder_schedule(schedule_id) != schedule
             or registry.is_user_reminder_delivered(schedule_id, event_iso)):
         return
+    if recipients is None:
+        # A rule identifies its subscriber, but a name-only assignment may
+        # match multiple subscribers. Only a scoped, unique contact is safe.
+        if not registry.contact_name_among(
+            schedule["service_id"], schedule["task"], [schedule["name"]],
+            schedule["actor_id"], event_date=event_iso,
+        ):
+            return
     try:
         sent_message = await send_telegram_screen(
             bot.send_message,
@@ -3540,9 +3546,7 @@ async def _prepare_service_test_previews(
     contacts = registry.list_responsible_contacts(
         credentials.admin_tg_id, service_id
     )
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     contacts_by_name.update(registry.one_off_contacts(service_id, sunday_date))
     rendered_assignment_names: dict[str, list[str]] = {}
     personal_messages = []
@@ -4900,6 +4904,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
         context.team_enabled = team_enabled
+        if service_registry is not None:
+            service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)
