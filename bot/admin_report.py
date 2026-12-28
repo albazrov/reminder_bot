@@ -17,6 +17,7 @@ from weakref import WeakValueDictionary
 from aiogram.types import LinkPreviewOptions
 
 from .presentation import (
+    unambiguous_contacts,
     display_name,
     apply_replacements,
     format_task_assignments,
@@ -308,9 +309,7 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
     """template — шаблон отчёта (черновик для предпросмотра); None —
     встроенный."""
     contacts = registry.list_responsible_contacts(admin_actor_id, service["id"])
-    contacts_by_name = {
-        (item["task"], item["name"]): item for item in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
 
     def contacts_for_day(day):
         recipients = registry.one_off_recipients(service["id"], day)
@@ -348,16 +347,12 @@ def report_text(registry, service: dict, event_date: date, assignments: dict,
             replacements = registry.list_replacements(
                 service["id"], day_text, source_sunday=source_day.isoformat(),
             )
-            for replacement in replacements:
-                if replacement.get("telegram_id"):
-                    day_contacts.setdefault(
-                        (replacement["task"], replacement["new_name"]),
-                        {
-                            "name": replacement["new_name"],
-                            "telegram_id": replacement["telegram_id"],
-                            "username": replacement.get("username") or "",
-                        },
-                    )
+            substitutes = unambiguous_contacts(
+                {**row, "name": row["new_name"]} for row in replacements
+            )
+            for key, contact in substitutes.items():
+                if contact.get("telegram_id"):
+                    day_contacts.setdefault(key, contact)
             for task_name, task_info in day_assignments.items():
                 for name in task_assignment_names(task_info):
                     person_roles = (

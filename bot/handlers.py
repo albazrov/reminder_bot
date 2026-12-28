@@ -88,6 +88,7 @@ from .month_summary import (
     service_labels,
 )
 from .presentation import (
+    unambiguous_contacts,
     display_name,
     format_task_assignments,
     informational_label,
@@ -2502,9 +2503,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if choice[:2] == (actor_id, service_id):
                 pending_contact_navigation.pop(token, None)
         registered = pending.get("registered_contacts", {}).get(task, [])
-        contacts_by_name = {
-            contact["name"]: contact for contact in registered
-        }
+        contacts_by_name = unambiguous_contacts(registered, by_task=False)
         rows = []
         bound_count = 0
         names = task_assignment_names(
@@ -2567,11 +2566,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             for name in task_assignment_names(task_info):
                 if name not in removed:
                     schedule_tasks.setdefault(name, []).append(task)
-        bound = {
-            contact["name"]: contact
-            for contacts in pending.get("registered_contacts", {}).values()
-            for contact in contacts
-        }
+        bound = unambiguous_contacts(
+            (contact for contacts in pending.get("registered_contacts", {}).values() for contact in contacts),
+            by_task=False,
+        )
         people: dict[str, dict] = {}
         for member in registry.list_service_members(service_id):
             people[member["name"]] = {
@@ -3811,9 +3809,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "этого служения в графике нет."
             )
         event = events[index]
-        by_person = {
-            (contact["task"], contact["name"]): contact for contact in contacts
-        }
+        by_person = unambiguous_contacts(contacts)
         lines = [
             title,
             f"🗓 {event.event_date:%d.%m.%Y}, "
@@ -18076,10 +18072,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             # The buttons still describe the previously loaded events.
             shown = {"schedule_labels": shown["schedule_labels"]}
         options = schedule_display_options(registry, service_id)
-        contacts = {
-            (item["task"], item["name"]): item
-            for item in registry.list_responsible_contacts(pending["actor_id"], service_id)
-        }
+        contacts = unambiguous_contacts(
+            registry.list_responsible_contacts(pending["actor_id"], service_id)
+        )
         short_names = registry.service_display_names(service_id)
         by_date = {}
         weeks = {
@@ -18354,10 +18349,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             item.name for item in pending["event"].assignments
             if item.task == task
         }
-        candidates: dict[str, dict] = {}
+        candidates = []
         for member in registry.list_service_members(service_id):
             if task in member["tasks"] and member["name"] not in busy:
-                candidates.setdefault(member["name"], {
+                candidates.append({
                     "name": member["name"],
                     "telegram_id": member["telegram_id"],
                     "username": member["username"] or "",
@@ -18366,12 +18361,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             context.admin_id, service_id
         ):
             if contact["task"] == task and contact["name"] not in busy:
-                candidates.setdefault(contact["name"], {
+                candidates.append({
                     "name": contact["name"],
                     "telegram_id": contact["telegram_id"],
                     "username": contact["username"] or "",
                 })
-        return list(candidates.values())
+        return list(unambiguous_contacts(candidates, by_task=False).values())
 
     async def show_replace_candidates(
         message: Message, actor_id: int, pending: dict
@@ -20807,7 +20802,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if not names:
                 return True, None
             name = registry.contact_name_among(
-                service_id, task, names, telegram_id
+                service_id, task, names, telegram_id, event_date=event_date.isoformat(),
             )
             if name:
                 return True, name

@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, web
@@ -74,7 +74,7 @@ async def forward(request, path, token, tz, slots):
     return await checked_request(request, token, tz, proxy)
 
 
-async def editor_handler(registry, bot):
+async def editor_handler(registry, bot, tz=None):
     from .schedule_editor import EditorConflict, execute
     from .service_registry import ServiceRegistry
     from .readiness import service_lock
@@ -86,13 +86,20 @@ async def editor_handler(registry, bot):
         (lambda: loop.call_soon_threadsafe(callback)) if callback else None
     ))
     worker.schedule_source_key = getattr(registry, "schedule_source_key", None)
+    if tz is not None:
+        worker.timezone = tz
+    from .editor_publication import Publications
+    from .editor_replacement import Replacements
+    replacements = Replacements()
+    publications = Publications()
     username = (await bot.me()).username
 
     async def run(raw, args):
         actor, service, month, payload = args
 
         try:
-            if payload["action"] in ("load", "preview", "picture", "history"):
+            if payload["action"] in ("load", "preview", "picture", "history",
+                                      "settings", "text_preview", "view_preview"):
                 result = await asyncio.to_thread(execute, worker, actor, service, month, payload)
                 if payload["action"] == "load" and result.get("tasks"):
                     from .schedule_style import editor_accents
@@ -106,8 +113,16 @@ async def editor_handler(registry, bot):
                 lock = service_lock(service)
                 if lock.locked():
                     return error(409, "График обновляется. Повторите после завершения отправки.")
-                async with lock:
-                    task = asyncio.create_task(asyncio.to_thread(execute, worker, actor, service, month, payload))
+                # Publication releases the service lock before cleaning former chats.
+                publishing = payload["action"] in ("publication_preview", "publication_send")
+                async with nullcontext() if publishing else lock:
+                    if publishing:
+                        job = publications.handle(registry, bot, actor, service, month, payload)
+                    elif payload["action"] in ("replacement_options", "replacement_preview", "replacement_commit"):
+                        job = replacements.handle(registry, bot, actor, service, month, payload)
+                    else:
+                        job = asyncio.to_thread(execute, worker, actor, service, month, payload)
+                    task = asyncio.create_task(job)
                     try:
                         result = await asyncio.shield(task)
                     except asyncio.CancelledError:
@@ -146,7 +161,7 @@ async def editor_bridge(registry, bot, token, tz, enabled):
     if not enabled:
         yield
         return
-    run = await editor_handler(registry, bot)
+    run = await editor_handler(registry, bot, tz)
 
     async def endpoint(request):
         return await checked_request(request, token, tz, run)

@@ -148,6 +148,17 @@ DEFAULT_READINESS_CHAT_REMINDER = (
 PLAN_TITLE_FIELDS = frozenset({"service_name", "month"})
 DEFAULT_PLAN_TITLE = "📅 График {service_name} на {month} утверждён"
 DEFAULT_PLAN_UPDATE_TITLE = "📅 График {service_name} на {month} обновлён"
+# Ключ экрана → поле настройки, встроенный текст, подстановки, лимит, название.
+READINESS_TEMPLATES = {
+    "intro": ("intro_template", DEFAULT_READINESS_INTRO, READINESS_INTRO_FIELDS, 1500, "Текст опроса"),
+    "q": ("question_template", DEFAULT_READINESS_QUESTION, READINESS_QUESTION_FIELDS, 300, "Вопрос опроса"),
+    "rem": ("reminder_template", DEFAULT_READINESS_REMINDER, READINESS_REMINDER_FIELDS, 1500, "Текст напоминания"),
+    "chat": ("chat_reminder_template", DEFAULT_READINESS_CHAT_REMINDER, READINESS_REMINDER_FIELDS,
+             1500, "Напоминание в чат"),
+    "done": ("closed_template", DEFAULT_READINESS_CLOSED, READINESS_CLOSED_FIELDS, 1500, "Текст завершения"),
+    "pub": ("plan_title_template", DEFAULT_PLAN_TITLE, PLAN_TITLE_FIELDS, 1500, "Заголовок графика"),
+    "pubupd": ("plan_update_template", DEFAULT_PLAN_UPDATE_TITLE, PLAN_TITLE_FIELDS, 1500, "Заголовок обновления"),
+}
 # Короткие фразы, которые видят участники (раздел «📝 Тексты» → «🔤 Фразы»):
 # имя → (встроенный текст, поля, лимит длины, название).
 READINESS_PHRASES = {
@@ -1204,11 +1215,6 @@ class ServiceRegistry:
                         SELECT MAX(rowid)
                         FROM responsible_contacts
                         GROUP BY service_id, task, telegram_id
-                    )
-                    AND rowid IN (
-                        SELECT MAX(rowid)
-                        FROM responsible_contacts
-                        GROUP BY service_id, task, name
                     );
                     DROP TABLE responsible_contacts;
                     ALTER TABLE responsible_contacts_v2
@@ -1216,19 +1222,29 @@ class ServiceRegistry:
                     COMMIT;
                     """
                 )
+            # The account identifies a contact within a task. A second
+            # account with the same spelling must survive every restart.
             connection.execute(
                 """
-                DELETE FROM responsible_contacts
-                WHERE rowid NOT IN (
-                    SELECT MAX(rowid)
-                    FROM responsible_contacts
-                    GROUP BY service_id, task, name
+                CREATE TRIGGER IF NOT EXISTS protect_namesake_contacts
+                BEFORE DELETE ON responsible_contacts
+                WHEN EXISTS (
+                    SELECT 1 FROM responsible_contacts c
+                    WHERE c.service_id=OLD.service_id AND c.task=OLD.task
+                      AND c.name=OLD.name AND c.telegram_id<>OLD.telegram_id
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM pragma_function_list WHERE name='reminder_contact_ids_v1'
                 )
+                BEGIN
+                    SELECT RAISE(ABORT, 'Incompatible contact migration: restore matching backup');
+                END
                 """
             )
+            if any(row["name"] == "idx_responsible_contacts_name" and row["unique"]
+                   for row in connection.execute("PRAGMA index_list(responsible_contacts)")):
+                connection.execute("DROP INDEX idx_responsible_contacts_name")
             connection.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "idx_responsible_contacts_name "
+                "CREATE INDEX IF NOT EXISTS idx_responsible_contacts_name "
                 "ON responsible_contacts(service_id, task, name)"
             )
             connection.execute(
@@ -1614,8 +1630,8 @@ class ServiceRegistry:
     def _migrate_members(connection: sqlite3.Connection) -> None:
         """Однократно создаёт участников служений из привязок к задачам.
 
-        При нескольких Telegram ID у одного имени берётся последняя привязка;
-        сами привязки к задачам не меняются.
+        При разных аккаунтах с одной подписью сохраняем все контакты.
+        Без подтверждения нельзя выбирать владельца по времени записи.
         """
         if connection.execute(
             "SELECT 1 FROM catalog_migrations WHERE name = 'members-v1'"
@@ -1628,8 +1644,13 @@ class ServiceRegistry:
             )
             SELECT service_id, name, telegram_id, username, 'legacy',
                    updated_at
-            FROM responsible_contacts
+            FROM responsible_contacts AS c
             WHERE service_id IN (SELECT id FROM services WHERE archived = 0)
+              AND NOT EXISTS (
+                  SELECT 1 FROM responsible_contacts AS other
+                  WHERE other.service_id=c.service_id AND other.name=c.name
+                    AND other.telegram_id != c.telegram_id
+              )
             ORDER BY updated_at DESC
             """
         )
@@ -2087,6 +2108,9 @@ class ServiceRegistry:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, factory=_RegistryConnection)
         connection.row_factory = sqlite3.Row
+        # Capability marker for the compatibility trigger. Older binaries
+        # execute a destructive name-based DELETE unconditionally at startup.
+        connection.create_function("reminder_contact_ids_v1", 0, lambda: 1)
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 
@@ -2180,11 +2204,13 @@ class ServiceRegistry:
             None,
         )
 
-    def set_schedule_publication_format(self, actor_id: int, service_id: str, mode: str) -> None:
+    def set_schedule_publication_format(
+        self, actor_id: int, service_id: str, mode: str, *, connection=None,
+    ) -> None:
         _validate_positive_id(actor_id, "actor_id")
         if mode not in {"text", "png"}:
             raise ValueError("Неизвестный вид отправки графика.")
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             connection.execute(
@@ -2195,30 +2221,30 @@ class ServiceRegistry:
                         {"format": mode})
 
     def set_schedule_publication_show_changes(
-        self, actor_id: int, service_id: str, enabled: bool,
+        self, actor_id: int, service_id: str, enabled: bool, *, connection=None,
     ) -> None:
         _validate_positive_id(actor_id, "actor_id")
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
-            connection.execute(
+            cursor = connection.execute(
                 "UPDATE services SET schedule_publication_show_changes = ? "
                 "WHERE id = ? AND schedule_publication_show_changes != ?",
                 (enabled, service_id, enabled),
             )
-            if connection.total_changes:
+            if cursor.rowcount:
                 self._audit(connection, actor_id, "schedule_publication_show_changes", service_id,
                             {"enabled": enabled})
 
     def set_schedule_publication_policy(
-        self, actor_id: int, service_id: str, setting: str, value: str,
+        self, actor_id: int, service_id: str, setting: str, value: str, *, connection=None,
     ) -> None:
         _validate_positive_id(actor_id, "actor_id")
         allowed = {"update": {"edit", "new"}, "switch": {"replace", "add"}}
         if value not in allowed.get(setting, ()):
             raise ValueError("Неизвестный способ обновления графика.")
         column = f"schedule_publication_{setting}"
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
             cursor = connection.execute(
@@ -2921,12 +2947,16 @@ class ServiceRegistry:
             }
 
     def effective_assignments(self, service_id: str, event_date: str, *,
-                              connection=None, keyed: bool = False,
+                              connection=None, keyed: bool = False, resolve_aliases: bool = True,
                               replacement_people: dict[str, dict] | None = None) -> dict[str, list[str]]:
-        from .schedule_plan import _apply_assignment_replacements, plan_events
+        from .personal_delivery import current_roster_account
+        from .schedule_plan import _apply_assignment_replacements, _approved_identities, plan_events
 
         target = date.fromisoformat(event_date)
         people = self.readiness_people(service_id, connection=connection)
+        strict = keyed and not resolve_aliases
+        by_key = {person["key"]: person for person in people} if strict else {}
+        verified = set()
         result: dict[str, list[str]] = {}
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             rows = connection.execute(
@@ -2938,9 +2968,15 @@ class ServiceRegistry:
             replacements = self.list_replacements(
                 service_id, event_date, connection=connection,
             )
-            aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed else {}
+            aliases = self.replacement_aliases(service_id, people, connection=connection) if keyed and resolve_aliases else {}
         for row in rows:
             plan = self._schedule_plan(row)
+            if strict:
+                verified.update(
+                    (item["task"], current_roster_account(people, item["telegram_id"]))
+                    for item in _approved_identities(plan, people)
+                    if item["date"] == event_date and item["telegram_id"]
+                )
             # Compute actual dates with the frozen keys, then normalize approved
             # slots before replay. A guest's display name must never be rekeyed.
             former = {
@@ -2956,12 +2992,26 @@ class ServiceRegistry:
                     for assignment in event.assignments:
                         names = result.setdefault(assignment.task, [])
                         name = former.get((assignment.task, assignment.name), assignment.name)
+                        if strict and (person := by_key.get(name)) and person["telegram_id"]:
+                            if assignment.name != person["name"]:
+                                verified.add((assignment.task, person["telegram_id"]))
                         if name not in names:
                             names.append(name)
         effective = _apply_assignment_replacements(
             result, replacements, people, keyed=keyed,
             replacement_people=replacement_people, replacement_day=target,
         )
+        if strict:
+            # A contact may use a different roster name. Even a bare key
+            # unique in the roster can describe two contacts on this task.
+            verified.update(
+                (r["task"], current_roster_account(people, r["telegram_id"]))
+                for r in replacements if r["telegram_id"]
+            )
+            return {
+                task: [key for key in keys if key in by_key and (task, by_key[key]["telegram_id"]) in verified]
+                for task, keys in effective.items()
+            }
         # Replay against the spelling saved in the approved plan. Only then
         # merge legacy keys, so a replacement of an alias still finds its slot.
         if aliases:
@@ -4759,6 +4809,8 @@ class ServiceRegistry:
             raise ValueError("Некорректный ответ")
         date.fromisoformat(event_date)
         with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
             contact = connection.execute(
                 "SELECT name FROM responsible_contacts "
@@ -4767,6 +4819,10 @@ class ServiceRegistry:
             ).fetchone()
             if contact is None:
                 raise PermissionError("Вы не привязаны к этой задаче.")
+            if not self._confirmed_contact_owner(
+                connection, service_id, task, contact["name"], telegram_id, event_date,
+            ):
+                raise PermissionError("Не удалось подтвердить владельца назначения.")
             answer_name = name or contact["name"]
             changed = self._save_confirmation(
                 connection, service_id, event_date, task, telegram_id, answer_name, status,
@@ -5777,12 +5833,16 @@ class ServiceRegistry:
     def set_replacement_batch(
         self, service_id, changes, *, actor_id, expected_together=None,
         notices=(), individual_notices=(), on_max_error=None, on_max_queued=None,
+        require_active=False,
     ) -> list[str] | None:
         """Return polls to stop, or None if only obsolete manual requests were retired."""
         with self._connection(actor=actor_id, origin="exchange") as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._require_service(connection, service_id)
-            self._require_service_editor(connection, actor_id, service_id)
+            if require_active:
+                self.require_active_service_editor(actor_id, service_id, connection=connection)
+            else:
+                self._require_service(connection, service_id)
+                self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
             final = self.validate_replacement_batch(service_id, changes, connection=connection)
             previous, sources, polls, obsolete = {}, [], [], []
@@ -7732,6 +7792,28 @@ class ServiceRegistry:
                 "Сначала проверьте привязки Telegram этих записей в составе."
             )
 
+    @staticmethod
+    def _require_unambiguous_contact(connection, service, name, *, legacy_roster=False):
+        """Guard legacy writes until their callers provide a membership ID."""
+        owners = connection.execute(
+            "SELECT telegram_id FROM responsible_contacts WHERE service_id=? AND name=? "
+            "UNION SELECT telegram_id FROM service_members WHERE service_id=? AND name=? "
+            "AND (telegram_id IS NOT NULL OR ?) LIMIT 2",
+            (service, name, service, name, ServiceRegistry._has_identity_projection(connection)),
+        ).fetchall()
+        if len(owners) > 1 and legacy_roster and not ServiceRegistry._has_identity_projection(connection):
+            # Before catalog activation a roster edit refers to the single
+            # roster row. Never extend the edit to a contact-only namesake.
+            roster = connection.execute(
+                "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?",
+                (service, name),
+            ).fetchone()
+            if roster and roster[0]:
+                return roster[0]
+        if len(owners) > 1:
+            raise ValueError("Уточните участника. У нескольких аккаунтов совпадает имя.")
+        return owners[0][0] if owners else None
+
     def set_responsible_contact(
         self,
         actor_id: int,
@@ -7758,6 +7840,9 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            previous_account = self._require_unambiguous_contact(
+                connection, service_id, name, legacy_roster=True,
+            )
             if from_username or (from_assignment and connection.projected):
                 self._prepare_contact_assignment(
                     connection, actor_id, service_id, name, telegram_id,
@@ -7768,8 +7853,8 @@ class ServiceRegistry:
                 row["task"]
                 for row in connection.execute(
                     "SELECT DISTINCT task FROM responsible_contacts "
-                    "WHERE service_id = ? AND name = ? AND task != ?",
-                    (service_id, name, task),
+                    "WHERE service_id = ? AND name = ? AND task != ? AND telegram_id=?",
+                    (service_id, name, task, previous_account),
                 )
             ]
             connection.execute(
@@ -7792,7 +7877,7 @@ class ServiceRegistry:
             for contact_task in (task, *other_tasks):
                 self._write_contact(
                     connection, actor_id, service_id, contact_task, name,
-                    telegram_id, username.strip().lstrip("@"),
+                    telegram_id, username.strip().lstrip("@"), previous_account=previous_account,
                 )
             self._clear_member_exclusion(connection, service_id, name)
             self._retain_manual_members(connection, service_id, name)
@@ -7812,19 +7897,23 @@ class ServiceRegistry:
         name: str,
         telegram_id: int,
         username: str,
+        *,
+        previous_account: int | None = None,
     ) -> None:
-        connection.execute(
-            "DELETE FROM responsible_contacts "
-            "WHERE service_id = ? AND task = ? "
-            "AND (name = ? OR telegram_id = ?)",
-            (service_id, task, name, telegram_id),
-        )
+        if previous_account is not None and previous_account != telegram_id:
+            connection.execute(
+                "DELETE FROM responsible_contacts WHERE service_id=? AND task=? AND telegram_id=? AND name=?",
+                (service_id, task, previous_account, name),
+            )
         connection.execute(
             """
             INSERT INTO responsible_contacts (
                 service_id, task, name, telegram_id, username,
                 updated_by, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(service_id, task, telegram_id) DO UPDATE SET
+                name=excluded.name, username=excluded.username,
+                updated_by=excluded.updated_by, updated_at=excluded.updated_at
             """,
             (
                 service_id, task, name, telegram_id, username, actor_id,
@@ -7961,6 +8050,10 @@ class ServiceRegistry:
                     member for member in members if member.name not in excluded
                 ]
                 names = [member.name for member in members]
+                # The parser combines one person's tasks before this call.
+                # A second row with the same key would overwrite the first.
+                if len(names) != len(set(names)):
+                    raise ValueError("Повтор участника в составе. Уточните записи перед импортом.")
                 for member in members:
                     connection.execute(
                         """
@@ -8049,6 +8142,9 @@ class ServiceRegistry:
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
+            previous_account = self._require_unambiguous_contact(
+                connection, service_id, name, legacy_roster=True,
+            )
             # A poll answer or a shared user in the schedule editor may predate
             # an account change, just like a pending contact selection.
             if from_username or ((from_assignment or from_readiness) and connection.projected):
@@ -8108,8 +8204,8 @@ class ServiceRegistry:
                 row["task"]
                 for row in connection.execute(
                     "SELECT DISTINCT task FROM responsible_contacts "
-                    "WHERE service_id = ? AND name = ?",
-                    (service_id, name),
+                    "WHERE service_id = ? AND name = ? AND telegram_id=?",
+                    (service_id, name, previous_account),
                 )
             ]
             all_tasks = list(dict.fromkeys([*roster_tasks, *bound_tasks, *tasks]))
@@ -8127,7 +8223,7 @@ class ServiceRegistry:
             for task in all_tasks:
                 self._write_contact(
                     connection, actor_id, service_id, task, name,
-                    telegram_id, username,
+                    telegram_id, username, previous_account=previous_account,
                 )
             self._drop_username_binding(connection, service_id, name)
             self._cleanup_unbound_user_data(connection, service_id)
@@ -8162,8 +8258,9 @@ class ServiceRegistry:
         if not name or "\x00" in name:
             raise ValueError("Имя участника обязательно.")
         tasks = list(dict.fromkeys(tasks))
-        with self._member_edit(connection) as connection:
+        with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
+            self._require_unambiguous_contact(connection, service_id, name)
             known = {
                 row["name"]
                 for row in connection.execute(
@@ -8214,8 +8311,8 @@ class ServiceRegistry:
             chosen = json.dumps(tasks, ensure_ascii=False)
             connection.execute(
                 "DELETE FROM responsible_contacts WHERE service_id = ? "
-                "AND name = ? AND task NOT IN (SELECT value FROM json_each(?))",
-                (service_id, name, chosen),
+                "AND telegram_id = ? AND name = ? AND task NOT IN (SELECT value FROM json_each(?))",
+                (service_id, telegram_id, name, chosen),
             )
             # Ожидание по @username для снятой задачи вернуло бы её.
             connection.execute(
@@ -8224,7 +8321,7 @@ class ServiceRegistry:
                 "AND task NOT IN (SELECT value FROM json_each(?))",
                 (service_id, name, chosen),
             )
-            self._drop_from_plans(connection, service_id, name, set(tasks))
+            self._drop_from_plans(connection, service_id, name, set(tasks), owner=telegram_id)
             if telegram_id:
                 for task in tasks:
                     self._write_contact(
@@ -8734,6 +8831,9 @@ class ServiceRegistry:
         _validate_positive_id(actor_id, "actor_id")
         with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
+            previous_account = self._require_unambiguous_contact(
+                connection, service_id, name, legacy_roster=True,
+            )
             self._prepare_pair_removal(connection, actor_id, service_id, name)
             member = connection.execute(
                 "SELECT in_list FROM service_members "
@@ -8745,8 +8845,8 @@ class ServiceRegistry:
                 (service_id, name),
             ).rowcount + connection.execute(
                 "DELETE FROM responsible_contacts "
-                "WHERE service_id = ? AND name = ?",
-                (service_id, name),
+                "WHERE service_id = ? AND telegram_id = ? AND name = ?",
+                (service_id, previous_account, name),
             ).rowcount
             if not removed:
                 raise ValueError(f"«{name}» нет в составе.")
@@ -8756,7 +8856,7 @@ class ServiceRegistry:
                 "(service_id, name, created_at) VALUES (?, ?, ?)",
                 (service_id, name, _utc_now()),
             )
-            self._drop_from_plans(connection, service_id, name)
+            self._drop_from_plans(connection, service_id, name, owner=previous_account)
             self._cleanup_unbound_user_data(connection, service_id)
             self._audit(
                 connection, actor_id, "service_member_removed", service_id,
@@ -8767,18 +8867,20 @@ class ServiceRegistry:
     @staticmethod
     def _drop_from_plans(
         connection: sqlite3.Connection, service_id: str, name: str,
-        kept_tasks=None,
+        kept_tasks=None, *, owner,
     ) -> None:
         """Убирает человека из рабочих копий графиков служения: из всех
         задач или (kept_tasks) из задач, которых у него больше нет.
         Опубликованная копия остаётся — правка станет видна как
         неопубликованная."""
-        def is_person(key: str) -> bool:
-            # Ключ — имя, при совпадении имён «имя · ID» (как в
-            # readiness_people).
-            return key == name or bool(re.fullmatch(
-                re.escape(name) + r" · (?:\d+|без Telegram)", key,
-            ))
+        from .personal_delivery import draft_owner_accounts
+
+        # A confirmed account change may leave the former key in a draft.
+        # A namesake's numeric suffix alone is never evidence of ownership.
+        accounts = draft_owner_accounts(connection, owner) if owner else ()
+        owner_keys = {name, f"{name} · {owner or 'без Telegram'}"}
+        if accounts and accounts[0] == owner:
+            owner_keys.update(f"{name} · {account}" for account in accounts)
 
         for row in connection.execute(
             "SELECT month, slots_json, days_json, editor_owners_json FROM schedule_plans "
@@ -8791,7 +8893,7 @@ class ServiceRegistry:
             for day, tasks in slots.items():
                 for task, people in tasks.items():
                     if kept_tasks is None or task not in kept_tasks:
-                        kept = [key for key in people if not is_person(key)]
+                        kept = [key for key in people if key not in owner_keys]
                         if kept != people:
                             tasks[task] = kept
                             changed = True
@@ -8805,7 +8907,7 @@ class ServiceRegistry:
             ).items():
                 def stays(key: str) -> bool:
                     person, task = split_day_key(key)
-                    if not is_person(person):
+                    if person not in owner_keys:
                         return True
                     # Разовый день задачи — пока человек в этой задаче.
                     if task is not None:
@@ -8878,9 +8980,30 @@ class ServiceRegistry:
             if not db.in_transaction:
                 db.execute("BEGIN")
             items, people = self._one_off_assignments(db, service_id, day)
-            if not items:
+            # Match the ownership check for confirmations. A task may have
+            # just one contact, yet a different roster member has this name.
+            duplicates = {
+                (row[0], row[1]) for row in db.execute(
+                    "SELECT task,name FROM responsible_contacts WHERE service_id=:sid AND name IN ("
+                    "SELECT name FROM ("
+                    "SELECT name,telegram_id FROM responsible_contacts WHERE service_id=:sid "
+                    "UNION SELECT name,telegram_id FROM service_members WHERE service_id=:sid "
+                    "AND (telegram_id IS NOT NULL OR :projected)"
+                    ") GROUP BY name HAVING COUNT(*)>1)",
+                    {"sid": service_id, "projected": self._has_identity_projection(db)},
+                )
+            }
+            if not items and not duplicates:
                 return {}
-            assigned = self.effective_assignments(service_id, day.isoformat(), keyed=True, connection=db)
+            if not people:
+                people = {p["key"]: p for p in self.readiness_people(service_id, connection=db)}
+            strict = self.effective_assignments(
+                service_id, day.isoformat(), keyed=True, connection=db, resolve_aliases=False,
+            ) if duplicates else {}
+            shown = self.effective_assignments(service_id, day.isoformat(), connection=db) if duplicates else {}
+            assigned = self.effective_assignments(
+                service_id, day.isoformat(), keyed=True, connection=db,
+            ) if items else {}
             replaced = {
                 (row["source_sunday"], row["task"], row["old_name"])
                 for row in self.list_replacements(service_id, day.isoformat(), connection=db, include_source=True)
@@ -8894,7 +9017,8 @@ class ServiceRegistry:
                 continue
             # Keyed events already resolve each exception by its approved Telegram ID.
             contacts = recipients.setdefault((task, name), [])
-            for key in assigned.get(task, ()):
+            source = strict if (task, name) in duplicates else assigned
+            for key in source.get(task, ()):
                 person = people.get(key)
                 if not person or person["name"] != name or not person["in_roster"] or not person["telegram_id"]:
                     continue
@@ -8909,6 +9033,23 @@ class ServiceRegistry:
             account = current_ids.get(account, account)
             if not any(contact.get("telegram_id") == account for contact in contacts):
                 contacts.append({})
+        # A regular slot may carry a frozen account key even without a
+        # one-off exception. Do not infer this account from a bare alias.
+        for task, name in sorted(duplicates):
+            if (task, name) in recipients:
+                # The one-off pass already kept all owners in approved order.
+                continue
+            for key in strict.get(task, ()):
+                person = people.get(key)
+                if (person and person["name"] == name and person["telegram_id"]
+                        and person["in_roster"] and task in person["tasks"]):
+                    contact = {"task": task, "name": name, "telegram_id": person["telegram_id"],
+                               "username": person["username"], "short_name": person.get("short_name")}
+                    recipients.setdefault((task, name), []).append(contact)
+            if name in shown.get(task, ()):
+                # Mask a misleading contact even in consumers that fall back
+                # to a task-specific lookup when no override is present.
+                recipients.setdefault((task, name), [{}])
         return recipients
 
     @staticmethod
@@ -8985,6 +9126,13 @@ class ServiceRegistry:
             "SELECT telegram_id FROM super_admins ORDER BY created_at LIMIT 1"
         ).fetchone()
         for task in tasks:
+            # A bare name from a workbook cannot resolve a different
+            # account already assigned to this task.
+            if connection.execute(
+                "SELECT 1 FROM responsible_contacts WHERE service_id=? AND task=? AND name=? AND telegram_id!=?",
+                (service_id, task, name, member["telegram_id"]),
+            ).fetchone():
+                continue
             if scheduled_names is not None:
                 # Переименование подтверждают «Списки»: новое имя в списке,
                 # старого там нет. Иначе (варианты написания, разные даты)
@@ -10005,16 +10153,32 @@ class ServiceRegistry:
         self, service_id: str, task: str, name: str
     ) -> dict | None:
         with self._connection() as connection:
-            row = connection.execute(
+            rows = connection.execute(
                 "SELECT telegram_id, username FROM responsible_contacts "
-                "WHERE service_id = ? AND task = ? AND name = ? "
-                "ORDER BY updated_at DESC LIMIT 1",
+                "WHERE service_id = ? AND task = ? AND name = ? LIMIT 2",
                 (service_id, task.strip(), name.strip()),
-            ).fetchone()
-        return dict(row) if row else None
+            ).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
+
+    def _confirmed_contact_owner(self, db, service, task, name, account, event_date):
+        try:
+            self._require_unambiguous_contact(db, service, name)
+        except ValueError:
+            if not event_date:
+                return False
+            # A bare historic label can currently be an alias of one
+            # namesake. Only a frozen key or explicit replacement proves ownership.
+            assigned = self.effective_assignments(
+                service, event_date, connection=db, keyed=True, resolve_aliases=False,
+            )
+            return any(
+                p["telegram_id"] == account and p["key"] in assigned.get(task, ())
+                for p in self.readiness_people(service, connection=db)
+            )
+        return True
 
     def contact_name_among(
-        self, service_id: str, task: str, names, telegram_id: int
+        self, service_id: str, task: str, names, telegram_id: int, *, event_date=None
     ) -> str | None:
         """Под каким из этих имён telegram_id привязан к задаче (или None)."""
         names = [name.strip() for name in names if name and name.strip()]
@@ -10028,7 +10192,11 @@ class ServiceRegistry:
                 "ORDER BY updated_at DESC LIMIT 1",
                 (service_id, task.strip(), telegram_id, *names),
             ).fetchone()
-        return row["name"] if row else None
+            if row and self._confirmed_contact_owner(
+                connection, service_id, task.strip(), row["name"], telegram_id, event_date,
+            ):
+                return row["name"]
+        return None
 
     def list_responsible_contacts(
         self, actor_id: int, service_id: str
@@ -10166,6 +10334,33 @@ class ServiceRegistry:
         settings["phrases"] = json.loads(settings.pop("phrases_json") or "{}")
         return settings
 
+    @staticmethod
+    def validate_readiness_texts(new: dict) -> None:
+        """Apply the same rules to a preview and a saved template."""
+        for name, text in new["phrases"].items():
+            if name not in READINESS_PHRASES:
+                raise ValueError(f"Неизвестная фраза: {name}.")
+            _, fields, limit, label = READINESS_PHRASES[name]
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"{label}: не может быть пустым.")
+            if len(text) > limit or "\n" in text:
+                raise ValueError(
+                    f"{label}: одной строкой, не больше {limit} символов."
+                )
+            if fields:
+                validate_notification_template(text, fields, label)
+            elif "\x00" in text:
+                raise ValueError(f"{label}: текст содержит недопустимые символы.")
+        for key, _, fields, limit, label in READINESS_TEMPLATES.values():
+            value = new[key]
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} не может быть пустым.")
+            if len(value) > limit:
+                raise ValueError(f"{label}: не больше {limit} символов.")
+            validate_notification_template(value, fields, label)
+
     def set_readiness_phrase(
         self, actor_id: int, service_id: str, name: str, text: str | None,
     ) -> dict:
@@ -10243,42 +10438,7 @@ class ServiceRegistry:
             name: text for name, text in new["phrases"].items()
             if text is not None
         }
-        for name, text in new["phrases"].items():
-            if name not in READINESS_PHRASES:
-                raise ValueError(f"Неизвестная фраза: {name}.")
-            _, fields, limit, label = READINESS_PHRASES[name]
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError(f"{label}: не может быть пустым.")
-            if len(text) > limit or "\n" in text:
-                raise ValueError(
-                    f"{label}: одной строкой, не больше {limit} символов."
-                )
-            if fields:
-                validate_notification_template(text, fields, label)
-            elif "\x00" in text:
-                raise ValueError(f"{label}: текст содержит недопустимые символы.")
-        for key, fields, label in (
-            ("intro_template", READINESS_INTRO_FIELDS, "Текст опроса"),
-            ("reminder_template", READINESS_REMINDER_FIELDS,
-             "Текст напоминания"),
-            ("closed_template", READINESS_CLOSED_FIELDS, "Текст завершения"),
-            ("chat_reminder_template", READINESS_REMINDER_FIELDS,
-             "Напоминание в чат"),
-            ("question_template", READINESS_QUESTION_FIELDS,
-             "Вопрос опроса"),
-            ("plan_title_template", PLAN_TITLE_FIELDS, "Заголовок графика"),
-            ("plan_update_template", PLAN_TITLE_FIELDS,
-             "Заголовок обновления"),
-        ):
-            value = new[key]
-            if value is None:
-                continue
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{label} не может быть пустым.")
-            limit = 300 if key == "question_template" else 1500
-            if len(value) > limit:
-                raise ValueError(f"{label}: не больше {limit} символов.")
-            validate_notification_template(value, fields, label)
+        self.validate_readiness_texts(new)
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service_editor(connection, actor_id, service_id)
             self._require_service(connection, service_id)
@@ -10432,7 +10592,8 @@ class ServiceRegistry:
                 (service_id,),
             ).fetchall()
             from .personal_delivery import delivery_chains
-            chains = delivery_chains(connection) if self._has_identity_projection(connection) else {}
+            projected = self._has_identity_projection(connection)
+            chains = delivery_chains(connection) if projected else {}
             display_names = self.service_display_names(service_id, connection=connection)
         # Человек — Telegram ID, а у непривязанного — имя: два аккаунта с
         # одинаковым именем остаются разными людьми.
@@ -10471,7 +10632,10 @@ class ServiceRegistry:
         for row in contacts:
             person = by_id.get(row["telegram_id"])
             if person is None:
-                person = by_name.pop(row["name"], None)
+                # Once the catalog exists, an unbound roster entry and a
+                # Telegram contact have distinct owners. A matching spelling
+                # cannot grant the contact that person's tasks or limits.
+                person = None if projected else by_name.pop(row["name"], None)
                 if person is not None:
                     person["telegram_id"] = row["telegram_id"]
                 else:
@@ -10866,6 +11030,8 @@ class ServiceRegistry:
     def editor_service(connection, service_id):
         return dict(connection.execute(
             "SELECT id, name, enabled, group_chat_id, group_thread_id, "
+            "schedule_publication_format, schedule_publication_show_changes, "
+            "schedule_publication_update, schedule_publication_switch, "
             "(SELECT chat_id FROM max_group_chats WHERE service_id=services.id) AS max_chat_id "
             "FROM services WHERE id=?", (service_id,),
         ).fetchone())
@@ -11589,6 +11755,9 @@ class ServiceRegistry:
                 )
                 continue
             name = change["name"]
+            owner = self._require_unambiguous_contact(connection, service_id, name)
+            if owner is not None and owner != change["telegram_id"]:
+                raise ValueError("Уточните участника перед загрузкой графика.")
             member = connection.execute(
                 "SELECT tasks_json, tasks_manual FROM service_members "
                 "WHERE service_id = ? AND name = ?", (service_id, name),
@@ -12405,9 +12574,10 @@ class ServiceRegistry:
         ).fetchone() is None:
             raise ValueError(f"Неизвестное служение: {service_id}")
 
-    def require_active_service_editor(self, actor_id: int, service_id: str) -> None:
-        with self._connection(notify=False) as db:
-            db.execute("BEGIN")
+    def require_active_service_editor(self, actor_id: int, service_id: str, *, connection=None) -> None:
+        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+            if connection is None:
+                db.execute("BEGIN")
             self._require_service_editor(db, actor_id, service_id)
             if not db.execute(
                 "SELECT 1 FROM services WHERE id=? AND enabled=1 AND archived=0", (service_id,),

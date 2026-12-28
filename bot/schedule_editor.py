@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import base64
-from collections import Counter
+import json
 from copy import deepcopy
 from datetime import date, timedelta
 
-from . import readiness, schedule_plan, together_approval
+from . import editor_settings, readiness, schedule_plan, together_approval
 from .assignment_fields import AssignmentFieldResolutionError
 from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
@@ -567,15 +567,28 @@ def _calendar_load(registry, db, service_id, month, people, plan, *, draft):
 def _attach_memberships(db, service_id, cards, by_key):
     if not db.projected:
         return
-    counts = Counter(person["name"] for person in by_key.values())
-    members = dict(db.execute(
-        "SELECT local_name, membership_id FROM memberships WHERE service_id=? AND state='active'",
+    # Resolve verified accounts independently of the visible spelling. For
+    # unbound rows only the current source in this service can identify a card.
+    owners = {}
+    for mid, account, source_key in db.execute(
+        "SELECT m.membership_id,a.external_id,x.source_key FROM memberships m "
+        "JOIN identity_sources x USING(service_id,membership_id,user_id) "
+        "LEFT JOIN user_accounts a ON x.account_id=a.account_id AND m.user_id=a.user_id "
+        "WHERE m.service_id=? AND m.state='active' AND x.retired_at IS NULL "
+        "AND ((a.provider='telegram' AND a.valid_to IS NULL) OR "
+        "(x.account_id IS NULL AND x.source_table='service_members')) "
+        "AND NOT EXISTS (SELECT 1 FROM identity_review r WHERE r.source_id=x.source_id "
+        "AND r.resolved_at IS NULL AND r.reason!='no_verified_account')",
         (service_id,),
-    ))
+    ):
+        key = int(account) if account else json.loads(source_key)[0]
+        owners.setdefault(key, set()).add(mid)
     for card in cards:
         person = by_key.get(card["key"])
-        if person and person["in_roster"] and counts[person["name"]] == 1:
-            card["membership_id"] = members.get(person["name"])
+        if person and person["in_roster"]:
+            candidates = owners.get(person["telegram_id"] or person["name"], set())
+            if len(candidates) == 1:
+                card["membership_id"] = next(iter(candidates))
 
 
 def _execute(registry, db, actor, service_id, month, payload):
@@ -604,7 +617,18 @@ def _execute(registry, db, actor, service_id, month, payload):
     catalog = registry.list_service_tasks(service_id, connection=db)
 
     def version():
+        # A re-created roster entry or task can have the same visible fields.
+        # Bind the open editor to the actual catalog owners, including unlinked people.
+        owners = []
+        if db.projected:
+            owners = [tuple(row) for row in db.execute(
+                "SELECT source_table,source_key,user_id,membership_id,issue_id,account_id "
+                "FROM identity_sources WHERE service_id=? AND retired_at IS NULL "
+                "AND source_table IN ('service_members','responsible_contacts','service_tasks','services') "
+                "ORDER BY source_table,source_key", (service_id,),
+            )]
         return registry.schedule_plan_version({
+            "owners": owners,
             "service": service, "month": month, "settings": settings, "plan": stored,
             "people": people, "catalog": catalog, "poll": run, "answers": summary.answered if summary else {},
             "replacements": registry.schedule_replacement_version(service_id, connection=db),
@@ -615,6 +639,14 @@ def _execute(registry, db, actor, service_id, month, payload):
     token = version()
     if action != "load" and payload.get("version") != token:
         raise EditorConflict("График изменился. Обновите данные и сравните правки.")
+    if action in editor_settings.READS + editor_settings.WRITES:
+        result = editor_settings.handle(registry, db, actor, service, month, stored, settings, people, payload)
+        if action == "poll_save":
+            # Service windows update draft tasks, and personal days can mark
+            # current approvals for republication in this same transaction.
+            stored = registry.get_schedule_plan(service_id, month, connection=db)
+            people = registry.readiness_people(service_id, connection=db)
+        return {**result, "version": version() if action in editor_settings.WRITES else token}
     if action == "template":
         settings = registry.set_readiness_settings(
             actor, service_id, plan_common_template=payload.get("template"), connection=db,
@@ -756,9 +788,10 @@ def execute(registry, actor: int, service_id: str, month: str, payload: dict) ->
         raise ValueError("Проверьте параметры графика.")
     date.fromisoformat(month + "-01")
     action = payload.get("action")
-    if action not in ("load", "create", "preview", "save", "approve", "template", "picture", "history"):
+    reads = ("load", "preview", "picture", "history", *editor_settings.READS)
+    if action not in (*reads, "create", "save", "approve", "template", *editor_settings.WRITES):
         raise ValueError("Неизвестное действие редактора.")
-    write = action not in ("load", "preview", "picture", "history")
+    write = action not in reads
     with registry._connection(notify=False, actor=actor, origin="web_" + action) as db:
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         result = _execute(registry, db, actor, service_id, month, payload)

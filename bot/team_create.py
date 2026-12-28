@@ -12,7 +12,7 @@ from .services import normalized_name, split_day_key
 from .team_binding import binding_info
 from .team_changes import StaleCard, _digest, _target
 from .team_directory import _tasks
-from .team_links import can_add, editable_services, pair_members, snapshot_keys
+from .team_links import can_add, editable_services, pair_members, roster_entry, snapshot_keys
 
 
 class NameConflict(StaleCard):
@@ -70,7 +70,7 @@ def _options(registry, db, actor, service):
     if service not in services or not services[service][1]:
         raise PermissionError
     choices = db.execute(
-        "SELECT name,implicit FROM issues WHERE service_id=? AND state='active' ORDER BY position,issue_id",
+        "SELECT name,implicit,issue_id FROM issues WHERE service_id=? AND state='active' ORDER BY position,issue_id",
         (service,),
     ).fetchall()
     reserved = _reserved(db, service)
@@ -83,11 +83,11 @@ def _options(registry, db, actor, service):
             names.add(name)
     existing = []
     sources = {}
-    for (sid, name), row in pair_members(db, services).items():
+    for (sid, mid), row in pair_members(db, services).items():
+        name = row["local_name"]
         if (sid == service or not row["telegram_id"] or row["user_id"] in present
                 or normalized_name(name) in reserved or name.strip() != name or _SUFFIX.search(name)):
             continue
-        mid = row["membership_id"]
         tasks = [task["name"] for task in _tasks(db, sid, mid)]
         source = {"service_id": sid, "membership_id": mid, "local_name": name}
         revision = _digest([actor, service, source, _target(db, source), tasks])
@@ -95,6 +95,7 @@ def _options(registry, db, actor, service):
                          "tasks": tasks, "revision": revision})
         sources[mid] = (row, revision)
     return {
+        "issue_ids": [choice[2] for choice in choices],
         "tasks": [choice[0] for choice in choices], "implicit": bool(choices and choices[0][1]),
         "existing": existing, "names": sorted(names),
     }, reserved, sources
@@ -124,12 +125,20 @@ def create_member(registry, actor, service, payload):
         if (type(requested) is not list or not requested or any(type(t) is not str for t in requested)
                 or len(requested) != len(set(requested)) or not set(requested) <= set(options["tasks"])):
             raise ValueError
+        # Cached clients still send labels alone. Current clients also pin each
+        # selected issue to its ID so a renamed/recreated task cannot take its place.
+        if "issue_ids" in payload:
+            ids = payload["issue_ids"]
+            catalog = dict(zip(options["issue_ids"], options["tasks"]))
+            if (type(ids) is not list or any(type(i) is not int for i in ids)
+                    or [catalog.get(i) for i in ids] != requested):
+                raise ValueError("Список задач изменился. Обновите команду.")
         tasks = [] if options["implicit"] else [t for t in options["tasks"] if t in requested]
         alias = _label(payload.get("short_name", ""), SHORT_NAME_LIMIT, required=False)
         limit = payload.get("month_max")
         if "month_max" in payload and (type(limit) is not int or not 1 <= limit <= 5):
             raise ValueError
-        extra = payload.keys() - {"action", "tasks", "short_name", "month_max"}
+        extra = payload.keys() - {"action", "tasks", "issue_ids", "short_name", "month_max"}
         source = None
         if "source_membership_id" in payload:
             mid = payload["source_membership_id"]
@@ -154,10 +163,10 @@ def create_member(registry, actor, service, payload):
             raise NameConflict("Имя уже встречается в составе или графике. Проверьте карточку или уточните имя.")
         args = actor, service, name
         if source:
-            username, = db.execute(
-                "SELECT r.username FROM memberships m JOIN service_members r "
-                "ON r.service_id=m.service_id AND r.name=m.local_name WHERE m.membership_id=?", (mid,),
-            ).fetchone()
+            linked = roster_entry(db, source["service_id"], mid)
+            if not linked or linked["telegram_id"] != source["telegram_id"]:
+                raise StaleCard
+            username = linked["username"]
             registry.bind_service_member(*args, source["telegram_id"], username, from_readiness=True, connection=db)
         registry.set_service_member_tasks(*args, tasks, connection=db)
         if alias:
@@ -165,7 +174,12 @@ def create_member(registry, actor, service, payload):
         if limit is not None:
             registry.set_service_member_limit(*args, (0, limit), connection=db)
         backfill_catalog(db)
-        entry = pair_members(db, [service]).get((service, name))
+        # Follow the row written in this transaction to its own catalog entry.
+        link = db.execute(
+            "SELECT membership_id FROM identity_sources WHERE service_id=? AND source_table='service_members' "
+            "AND source_key=json_array(?) AND retired_at IS NULL", (service, name),
+        ).fetchone()
+        entry = link and pair_members(db, [service]).get((service, link[0]))
         if not entry or (source and entry["user_id"] != source["user_id"]) or (not source and entry["telegram_id"]):
             raise StaleCard
         membership = entry["membership_id"]

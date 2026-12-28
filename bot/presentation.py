@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .ui import user_link
@@ -48,6 +48,21 @@ def task_emoji(task: str) -> str:
 def display_name(person: Mapping | None, fallback: str = "") -> str:
     """Only a label: matching and stored assignment keys keep the full name."""
     return (person or {}).get("short_name") or (person or {}).get("name") or fallback
+
+
+def unambiguous_contacts(contacts: Iterable[dict], *, by_task: bool = True) -> dict:
+    """Index one service's contacts without choosing an account by row order."""
+    result = {}
+    ambiguous = set()
+    for contact in contacts:
+        key = (contact["task"], contact["name"]) if by_task else contact["name"]
+        if key in ambiguous:
+            continue
+        previous = result.setdefault(key, contact)
+        if previous.get("telegram_id") != contact.get("telegram_id"):
+            ambiguous.add(key)
+            del result[key]
+    return result
 
 
 def personal_reminder_header(

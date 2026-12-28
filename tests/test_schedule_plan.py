@@ -4705,7 +4705,11 @@ class SchedulePlanTest(unittest.TestCase):
         schedule_editor.execute(registry, 1001, "sound", "2027-01", {
             "action": "approve", "version": current["version"], "acknowledged_warnings": current["warnings"],
         })
-        registry.set_confirmation("sound", first, "звук", 5007, "confirmed")
+        with self.assertRaises(PermissionError):
+            registry.set_confirmation("sound", first, "звук", 5007, "confirmed")
+        # A reply saved before the reassignment can still exist in a legacy DB.
+        with registry._connection() as db:
+            registry._save_confirmation(db, "sound", first, "звук", 5007, "Анна", "confirmed")
         overview = schedule_plan.month_overview(registry, 1001, "sound", month, include_load=True)
         for text in (draft, overview):
             self.assertEqual(text.count("1 — Анна · интервалы"), 2)

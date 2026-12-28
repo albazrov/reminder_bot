@@ -199,6 +199,13 @@ function pairEditor(parent, row, update) {
   return () => partner?.membership_id ?? null;
 }
 
+function dayLabel(offset) {
+  if (offset === null) return "По задаче";
+  if (offset === 0) return "Воскресенье";
+  const weekday = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"][(offset + 7) % 7];
+  return weekday + " (Вс " + (offset > 0 ? "+" : "−") + Math.abs(offset) + ")";
+}
+
 function section(row, update) {
   const adding = row.membership_id === null;
   const block = make("details");
@@ -216,16 +223,17 @@ function section(row, update) {
   alias.value = row.short_name;
   alias.maxLength = 32;
   alias.placeholder = row.local_name;
+  fields.append(make("h2", "Задачи"));
   const assigned = new Set(row.tasks.map(task => task.issue_id));
   const tasks = row.choices.map(task => [task.issue_id, check(fields, task.name, assigned.has(task.issue_id))]);
   const offsets = [["", "По задаче"], [0, "Воскресенье"]];
   for (let i = -6; i <= 6; i++) {
-    if (i) offsets.push([i, "Вс " + (i > 0 ? "+" : "−") + Math.abs(i)]);
+    if (i) offsets.push([i, dayLabel(i)]);
   }
   const day = dropdown(fields, "Свой день", row.day_offset, offsets);
   const peer = pairEditor(fields, row, update);
   const limits = make("div", "", "row");
-  fields.append(limits);
+  fields.append(make("h2", "Дней в месяц"), limits);
   const range = Array.from({length: 6}, (_, i) => [i, String(i)]);
   const low = dropdown(limits, "Минимум", row.month_min, [["", "По служению"], ...range]);
   const high = dropdown(limits, "Максимум", row.month_max, [["", "Без лимита"], ...range]);
@@ -318,6 +326,13 @@ async function openCard(member) {
             sundays.join(", ") + "." : "") +
           (row.paired ? "\nСвязь «Вместе» будет снята." : ""));
       }
+      const f = change.fields;
+      if ("short_name" in f) actions.push(row.name + " · Имя в служении — " + (f.short_name || row.local_name));
+      if ("day_offset" in f) actions.push(row.name + " · Свой день — " + dayLabel(f.day_offset));
+      if ("limit" in f) actions.push(row.name + " · Дней в месяц — " + (f.limit
+        ? "от " + f.limit[0] + (f.limit[1] === null ? ", без максимума" : " до " + f.limit[1]) : "по служению"));
+      if ("issue_ids" in f) actions.push(row.name + " · Задачи — " +
+        (row.choices.filter(t => f.issue_ids.includes(t.issue_id)).map(t => t.name).join(", ") || "не выбраны"));
       if ("peer_id" in change.fields) {
         const partner = row.peers.find(p => p.membership_id === change.fields.peer_id);
         actions.push(row.name + " · " + (partner ? "Вместе с " + partner.local_name + " · " + partner.service_name :
@@ -326,7 +341,7 @@ async function openCard(member) {
     }
     if (!actions.length) return save();
     $("summary").textContent = member.local_name + "\n" + actions.join("\n") +
-      "\nУтверждённые графики сохранятся. Остальные правки тоже будут применены.";
+      "\nУтверждённые графики сохранятся. Изменятся только указанные параметры.";
     reviewAction(save, "Подтвердить", false, true);
   };
   update();
@@ -455,6 +470,7 @@ async function createFields() {
     if (alias.value.trim()) payload.short_name = alias.value.trim();
     if (limit.value) payload.month_max = +limit.value;
     payload.tasks = selectedTasks;
+    if (options.issue_ids) payload.issue_ids = options.issue_ids.filter((id, i) => tasks[i][1].checked);
     $("summary").textContent = [full + (existing ? " · " + source.service_name : ""),
       services[sid] + " · " + local, selectedTasks.join(" · "),
       limit.value ? "Лимит дней в месяц — " + limit.value : "Лимит по служению",
@@ -505,6 +521,12 @@ $("search").oninput = showList;
 $("back").onclick = $("cancel").onclick = $("refresh").onclick = () => {
   if (($("create").hidden && !changes.length) || window.confirm("Выйти без сохранения правок?")) run(reload);
 };
+if (query.get("from") === "editor") {
+  $("to-editor").hidden = false;
+  $("to-editor").onclick = () => {
+    location.href = "editor?" + new URLSearchParams({service, month, team: "1"});
+  };
+}
 if (tg?.initData) {
   tg.ready();
   run(reload);
