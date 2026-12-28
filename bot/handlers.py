@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 from collections import defaultdict, deque
+from contextlib import AsyncExitStack
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from types import SimpleNamespace
@@ -417,6 +418,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     debug: logging.Logger = context.debug_logger
     admin_router = Router()
     pending_inputs: dict[int, dict[str, Any]] = {}
+    team_requests = {}
+    team_confirmations = {}
     pending_shares: dict[
         int, tuple[int, str, str, str | None, str | None]
     ] = {}
@@ -498,6 +501,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     # (чтобы не писать в базу на каждое сообщение).
     username_seen: dict[int, str] = {}
     username_owner: dict[str, int] = {}
+    profile_generation = 0
 
     async def complete_username_bindings(user) -> None:
         """Человек с ожидаемым @username написал боту — привязываем его
@@ -512,6 +516,11 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         try:
             # Наблюдение «ID ↔ username» — только при изменении (в том
             # числе когда username вернулся к прежнему владельцу).
+            nonlocal profile_generation
+            if profile_generation != registry.profile_generation:
+                username_owner.clear()
+                username_seen.clear()
+                profile_generation = registry.profile_generation
             seen = username.casefold()
             if username_seen.get(user_id) != seen or (
                 seen and username_owner.get(seen) != user_id
@@ -548,12 +557,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if binding["task"]:
                     registry.set_responsible_contact(
                         binding["actor_id"], service_id, binding["task"],
-                        name, user.id, username,
+                        name, user.id, username, from_username=True,
                     )
                 else:
                     registry.bind_service_member(
                         binding["actor_id"], service_id, name, user.id,
-                        username, tasks=binding["tasks"],
+                        username, tasks=binding["tasks"], from_username=True,
                     )
             except (PermissionError, ValueError, sqlite3.Error) as exc:
                 debug.warning(
@@ -1190,6 +1199,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return registry.next_share_request_id()
 
     def clear_pending_actor(actor_id: int) -> None:
+        team_requests.pop(actor_id, None)
+        team_confirmations.pop(actor_id, None)
         system_info_requests.pop(actor_id, None)
         pending_inputs.pop(actor_id, None)
         for token, action in list(pending_personal_actions.items()):
@@ -2033,12 +2044,17 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if value == f"{year:04d}{number:02d}"
         ), None)
 
-    def editor_rows(message, service_id, month):
+    def editor_rows(message, service_id, month, *, team=False):
         url = getattr(context, "report_url", None)
         if not (url and message.chat.type == ChatType.PRIVATE
                 and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)):
             return []
         query = urlencode({"service": service_id, "month": month})
+        if team and getattr(context, "team_enabled", False):
+            return [[
+                InlineKeyboardButton(text="🌐 Редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}")),
+                InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")),
+            ]]
         return [[InlineKeyboardButton(
             text="🌐 Открыть редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}"),
         )]]
@@ -2776,8 +2792,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             own_day = person.get("day_offset")
             chosen = ", ".join(f"{day:%d.%m}" for day in sorted(dates.get(key, ())))
             last = previous.get(key)
+            try:
+                partner = registry.member_together(service_id, name)
+            except ValueError:
+                together = ["🤝 Вместе · Проверьте привязки участников"]
+            else:
+                together = []
+                if partner:
+                    peer_service = partner["service_id"]
+                    if is_service_admin(actor_id, peer_service):
+                        other_service = registry.get_service(peer_service)
+                        if other_service and not other_service.get("archived"):
+                            together = [f"🤝 Вместе · {partner['name']} — {other_service['name']}"]
+                    if not together:
+                        together = ["🤝 Вместе · Связь с другим служением"]
             lines += [
-                "", label, f"Задачи: {task_text}",
+                "", label, f"Задачи: {task_text}", *together,
                 f"В месяц: {month_limit_label(limit)} ({source}) · "
                 + (member_day_label(own_day) if own_day is not None else "день служения"),
                 f"Назначения: {chosen or 'нет'}",
@@ -6364,7 +6394,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             publication_button("⚙️ Вид", "settings", service_id, month_key),
         ]]
         if not summary:
-            rows = editor_rows(message, service_id, month.strftime("%Y-%m")) + rows
+            rows = editor_rows(message, service_id, month.strftime("%Y-%m"), team=True) + rows
         paging = []
         action = "summary" if summary else "month"
         month_names = (
@@ -15065,8 +15095,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 message, message.from_user.id, "↩️ Шаг отменён."
             )
             return
-        had_request = previous is not None
-        if previous is not None:
+        actor = message.from_user.id
+        had_request = previous is not None or actor in team_requests or actor in team_confirmations
+        if had_request:
             await clean_and_clear_pending_actor(message.from_user.id)
         for request_id, pending in list(pending_shares.items()):
             if pending[0] == message.from_user.id:
@@ -15137,7 +15168,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         return operations
 
     def start_menu_keyboard(
-        operations: list[str], *, service_name: str | None = None,
+        operations: list[str], *, service_name: str | None = None, team_url=None,
     ) -> InlineKeyboardMarkup | None:
         if not operations:
             return None
@@ -15149,7 +15180,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             f"📋 {service_name}" if operation == "service_settings" and service_name
                             else start_menu_items[operation]
                         ),
-                        callback_data=f"menu:{operation}",
+                        **({"web_app": WebAppInfo(url=team_url)}
+                           if operation == "service_contact" and team_url else {"callback_data": f"menu:{operation}"}),
                     )
                 ]
                 for operation in operations
@@ -15296,10 +15328,103 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if not message.from_user or message.chat.type != ChatType.PRIVATE:
             return
         payload = (message.text or "").split(maxsplit=1)
+        if len(payload) == 2 and payload[1].startswith("bind_"):
+            await start_team_binding(message, payload[1][5:])
+            return
         if len(payload) == 2 and payload[1].startswith("send_"):
             await open_editor_publication(message, payload[1])
             return
         await show_start(message, message.from_user)
+
+    binding_expired = "Выбор устарел. Откройте карточку участника в «Команде» заново."
+
+    async def start_team_binding(message, token):
+        from . import team_telegram
+
+        actor = message.from_user.id
+        registry = service_registry()
+        entry = (team_telegram.take_link(registry, actor, token)
+                 if registry and getattr(context, "team_enabled", False) else None)
+        if not entry:
+            await _send_dialog(message, binding_expired)
+            return
+        membership, revision, deadline = entry
+        prior = pending_inputs.get(actor)
+        if not await clean_and_clear_pending_actor(actor, owns_screen=lambda: pending_inputs.get(actor) is prior):
+            return
+        try:
+            name = team_telegram.check_link(registry, actor, membership, revision)
+            request_id = new_share_request_id()
+        except (ValueError, PermissionError, sqlite3.Error):
+            await _send_dialog(message, binding_expired)
+            return
+        team_requests[actor] = (request_id, membership, revision, deadline)
+        keyboard = ReplyKeyboardMarkup(keyboard=[
+            [KeyboardButton(text="Выбрать пользователя", request_users=KeyboardButtonRequestUsers(
+                request_id=request_id, user_is_bot=False, max_quantity=1,
+                request_name=True, request_username=True,
+            ))],
+            [KeyboardButton(text="/cancel")],
+        ], resize_keyboard=True, one_time_keyboard=True)
+        await _send_dialog(message, f"Выберите аккаунт Telegram для «{name}». "
+                           "Сначала проверьте личность участника по другому каналу.",
+                           reply_markup=keyboard, parse_mode=None)
+
+    async def preview_team_binding(message, request):
+        from .team_binding import preview_binding
+
+        actor = message.from_user.id
+        _, membership, revision, deadline = request
+        users = message.users_shared.users
+        try:
+            if len(users) != 1 or monotonic() >= deadline or not getattr(context, "team_enabled", False):
+                raise ValueError(binding_expired)
+            args = (membership, revision, users[0].user_id, users[0].username or "")
+            preview = preview_binding(service_registry(), actor, *args)
+        except (ValueError, PermissionError, sqlite3.Error) as exc:
+            await _send_dialog(message, str(exc) if isinstance(exc, ValueError) else binding_expired,
+                               reply_markup=ReplyKeyboardRemove(), parse_mode=None)
+            return
+        nonce = secrets.token_urlsafe(12)
+        team_confirmations[actor] = (nonce, deadline, args, preview["token"])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Подтвердить смену", callback_data=f"tgbind:y:{nonce}"),
+            InlineKeyboardButton(text="Отмена", callback_data=f"tgbind:n:{nonce}"),
+        ]])
+        await _send_dialog(message, preview["text"], reply_markup=keyboard, parse_mode=None)
+
+    @admin_router.callback_query(F.data.startswith("tgbind:"))
+    async def on_team_binding(callback):
+        from .team_binding import confirm_binding
+
+        actor = callback.from_user.id
+        entry = team_confirmations.get(actor)
+        match = re.fullmatch(r"tgbind:([yn]):([a-zA-Z0-9_-]+)", callback.data or "")
+        if (not entry or not match or entry[0] != match[2] or not callback.message
+                or callback.message.chat.type != ChatType.PRIVATE or callback.message.chat.id != actor
+                or not getattr(context, "team_enabled", False)):
+            await _answer_callback(callback, binding_expired)
+            return
+        _, deadline, args, token = team_confirmations.pop(actor)
+        result = "Привязка не изменена."
+        if match[1] == "y":
+            registry = service_registry()
+            try:
+                async with AsyncExitStack() as stack:
+                    for sid in sorted(s["id"] for s in registry.list_services()):
+                        guard = readiness.service_lock(sid)
+                        if guard.locked():
+                            raise ValueError("График обновляется. Повторите смену позже.")
+                        await stack.enter_async_context(guard)
+                    if monotonic() >= deadline:
+                        raise ValueError(binding_expired)
+                    confirm_binding(registry, actor, *args, token)
+                    registry.profile_generation += 1
+                result = "✅ Аккаунт Telegram привязан. История участника сохранена."
+            except (ValueError, PermissionError, sqlite3.Error) as exc:
+                result = str(exc) if isinstance(exc, ValueError) else binding_expired
+        await _answer_callback(callback)
+        await _send_dialog(callback.message, result, reply_markup=ReplyKeyboardRemove(), parse_mode=None)
 
     async def open_editor_publication(message, payload):
         actor_id = message.from_user.id
@@ -15360,6 +15485,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if linked:
             text += "\n\n" + notifications_hint(actor_id)
         operations = start_menu_operations(actor_id, role, linked)
+        team_url = None
+        if (services and message.chat.type == ChatType.PRIVATE and getattr(context, "team_enabled", False)
+                and context.report_url):
+            query = urlencode({"service": services[0]["id"], "scope": "all",
+                               "month": datetime.now(context.timezone).strftime("%Y-%m")})
+            team_url = f"{context.report_url}team?{query}"
         # После перезапуска бота нижняя клавиатура могла остаться у
         # клиента: /start убирает её, даже если бот о ней не знает.
         nav_state.setdefault(actor_id, {"shown": True, "helpers": []})
@@ -15367,7 +15498,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             message,
             text,
             reply_markup=start_menu_keyboard(
-                operations, service_name=services[0]["name"] if len(services) == 1 else None,
+                operations, service_name=services[0]["name"] if len(services) == 1 else None, team_url=team_url,
             ),
             _dialog_keyboard_limit=max(6, len(operations)),
         )
@@ -16350,6 +16481,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     user_id,
                     username or "",
                     tasks=member_tasks,
+                    from_assignment=True,
                 )
             else:
                 registry.set_responsible_contact(
@@ -16359,6 +16491,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     contact_name or f"Пользователь {user_id}",
                     user_id,
                     username,
+                    from_assignment=True,
                 )
         except (PermissionError, ValueError) as exc:
             response = str(exc)
@@ -16684,7 +16817,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         ):
             return
         request_id = message.users_shared.request_id
-        pending = pending_shares.pop(request_id, None)
+        request = team_requests.get(message.from_user.id)
+        if request and request[0] == request_id:
+            team_requests.pop(message.from_user.id)
+            await preview_team_binding(message, request)
+            return
+        pending = pending_shares.get(request_id)
+        if pending and pending[0] == message.from_user.id:
+            pending_shares.pop(request_id)
         if (
             pending is not None
             and pending[0] == message.from_user.id

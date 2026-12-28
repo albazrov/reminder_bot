@@ -1,0 +1,41 @@
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f3f7f5;color:#20312f;font:16px/1.45 system-ui,sans-serif;overflow-wrap:anywhere}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{background:#173e35;color:white;padding:10px max(16px,calc(50% - 340px));font-size:20px}
+header button{background:transparent;color:inherit;border-color:#82a99e}
+main{max-width:712px;margin:auto;padding:12px 16px}
+h1{font-size:24px;margin:12px 0}
+h2{font-size:17px;margin:16px 0 8px}
+p,small{color:#516662;font-size:14px;white-space:pre-line}
+#status:empty,#other:empty,#telegram:empty{display:none}
+#telegram{display:grid;justify-items:start;gap:8px;margin-bottom:16px}
+#telegram p{margin:0}
+#telegram p:empty{display:none}
+button,input,select{min-height:44px;font:inherit;color:inherit;background:white;border:1px solid #c1d3cd;border-radius:10px;padding:8px 12px}
+button{color:#0e604e;font-weight:650;cursor:pointer}
+button:disabled,fieldset:disabled{opacity:.55;cursor:default}
+input:not([type=checkbox]),select{display:block;width:100%;margin-top:5px}
+input[type=checkbox]{width:19px;height:19px;min-height:0;accent-color:#08624e;flex:none}
+label{display:block;font-weight:600;margin:10px 0}
+.row>*{flex:1;min-width:0}
+#other,details,dialog{padding:14px;border:1px solid #d5e0dc;border-radius:14px;background:white;margin:10px 0}
+#other{background:#e8eff6;color:#253b53}
+#other h2{margin-top:0}
+#list button{display:flex;justify-content:space-between;width:100%;margin:6px 0;text-align:left}
+#list button:after{content:"›"}
+summary{font-weight:bold;cursor:pointer;color:#16604d;padding:5px 0}
+fieldset{border:0;min-width:0;margin:0;padding:0}
+.check{display:flex;align-items:center;gap:8px;font-weight:500;min-height:40px;margin:4px 0}
+.pair{margin:14px 0 6px;padding:12px;border-radius:10px;background:#edf5f2}
+.pair .row:not(:empty){margin-top:10px;flex-wrap:wrap}
+.pair .row button{flex-basis:120px}
+.pair p{margin:6px 0 0}
+.exclude,.remove,#accept{color:#a12929}
+footer{position:sticky;bottom:0;background:#f3f7f5;padding:12px 0 max(12px,env(safe-area-inset-bottom))}
+footer button{flex:1}
+#save{background:#106a55;color:white}
+dialog{max-width:min(420px,94vw);margin:auto;color:inherit}
+dialog::backdrop{background:#172a2966}
+#list small{display:block;font-weight:400;margin-top:3px}
+#additions{display:flex;flex-wrap:wrap;gap:6px}

@@ -29,6 +29,7 @@ from .excel_parser import ServiceAssignment, ServiceEvent, _schedule_sheet_name
 from .group_send import send_to_service_group
 from . import task_rules
 from .month_summary import month_end, month_key, month_title
+from .personal_delivery import current_roster_account
 from .presentation import (
     apply_replacements, display_name, person_label,
     replacements_for_assignments, task_assignment_names, task_emoji,
@@ -1086,11 +1087,12 @@ def _roster_history(plan, people):
     result = dict(history)
     for person in people:
         if person.get("in_roster") and person.get("telegram_id"):
-            parked = _unlinked_one_off(person)
-            if parked in result:
-                date_value = result.pop(parked)
-                key = person["key"]
-                result[key] = max(result.get(key, ""), date_value)
+            for account in (person["telegram_id"], *person.get("previous_telegram_ids", ())):
+                parked = _unlinked_one_off(dict(person, telegram_id=account))
+                if parked in result:
+                    date_value = result.pop(parked)
+                    key = person["key"]
+                    result[key] = max(result.get(key, ""), date_value)
     return result
 
 
@@ -1742,7 +1744,7 @@ def _telegram_identities(plan, people):
         keys = plan["approved"].get(day, {}).get(task, ())
         key = person["key"] if person["key"] in keys else old
         if (key not in keys or (day, task, key) in saved
-                or owners.get(key, item["telegram_id"]) != item["telegram_id"]):
+                or owners.get(key, person["telegram_id"]) != person["telegram_id"]):
             continue
         offset = (plan.get("approved_slot_days") or {}).get(day, {}).get(task, {}).get(key)
         actual = item["date"] if offset is None else (date.fromisoformat(day) + timedelta(days=offset)).isoformat()
@@ -2032,6 +2034,9 @@ def approved_assignment_people(plan, people):
     if not identities:
         return {}
     by_id = {person["telegram_id"]: person for person in people if person.get("telegram_id")}
+    for person in people:
+        for prior in person.get("previous_telegram_ids", ()):
+            by_id.setdefault(prior, person)
     by_key = {person["key"]: person for person in people}
     resolved = {}
     for item in identities:
@@ -2093,8 +2098,9 @@ def _publication_view(plan, people, previous):
         if not account or key in aliases:
             continue
         historical = old_people[day, task, key]
-        alias = accounts.get(account, historical["key"])
-        if account not in accounts and by_key.get(alias, {}).get("telegram_id") != account:
+        live = historical.get("telegram_id") or account
+        alias = accounts.get(account, accounts.get(live, historical["key"]))
+        if account not in accounts and live not in accounts and by_key.get(alias, {}).get("telegram_id") != live:
             # The removed participant must remain distinct from a new owner
             # of the same plain name, even on the same day and task.
             alias = f"\x00previous:{index}"
@@ -2183,7 +2189,7 @@ def _draft_replacement_keys(moments, rows, task, people, source_names, saved_peo
             raise ValueError("Не удалось однозначно определить исходное назначение замены.")
     result = [key for _, key in moments]
     for index, row in changed.items():
-        account = row.get("telegram_id")
+        account = current_roster_account(people, row.get("telegram_id"))
         matches = [
             person for person in people
             if (person["telegram_id"] == account if account else person["name"] == row["new_name"])
@@ -2366,6 +2372,7 @@ def _apply_assignment_replacements(
         username: str = "", alias_key: str | None = None,
     ) -> str:
         if telegram_id:
+            telegram_id = current_roster_account(people, telegram_id)
             matches = [person["key"] for person in people
                        if person["telegram_id"] == telegram_id]
         else:
@@ -2505,10 +2512,11 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
             (sunday + timedelta(days=offset)).strftime("%Y-%m")
             for offset in (-14, 0, 14)
         }
+        read_options = {"connection": connection} if connection is not None else {}
         for month in sorted(months):
             candidate = (
                 plan if month == source_sunday[:7]
-                else registry.get_schedule_plan(plan["service_id"], month)
+                else registry.get_schedule_plan(plan["service_id"], month, **read_options)
             )
             if candidate is None or candidate.get("approved") is None:
                 continue
@@ -2829,6 +2837,7 @@ def _range_overview_entries(
                 ),
                 None,
             )
+            replacement_id = current_roster_account(people, replacement_id)
             matches = [
                 person for person in people
                 if replacement_id

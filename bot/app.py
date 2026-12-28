@@ -94,6 +94,7 @@ if __package__:
     from .ui import plain_text, send_telegram_screen, visible_units
     from .secure_fs import open_private_directory
     from .month_summary import send_due_month_summaries
+    from .personal_delivery import personal_accounts
     from .personal_reminders import personal_reminder_block_reason
     from .readiness import run_readiness_tick
     from .schedule_plan import (
@@ -178,6 +179,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     from bot.ui import send_telegram_screen, visible_units
     from bot.secure_fs import open_private_directory
     from bot.month_summary import send_due_month_summaries
+    from bot.personal_delivery import personal_accounts
     from bot.personal_reminders import personal_reminder_block_reason
     from bot.readiness import run_readiness_tick
     from bot.schedule_plan import (
@@ -3246,14 +3248,31 @@ async def _process_user_reminder_schedule(
             schedule_id,
         )
         return
+    # Loading the plan can yield to a confirmed account change. Rebuild the
+    # message from the same rule and the new contact, never a cached address.
+    current = registry.get_user_reminder_schedule(schedule_id)
+    if not current or any(current[key] != schedule[key] for key in (
+        "service_id", "task", "name", "reminder_days", "reminder_time",
+    )):
+        return
+    accounts = personal_accounts(registry, schedule["actor_id"])
+    if not accounts or accounts[0] != current["actor_id"]:
+        return
+    _, _, one_off_recipients = approved_state
+    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
+    if current["actor_id"] != schedule["actor_id"]:
+        # Compare the approved snapshot below with only this verified
+        # address updated. Any other change still cancels delivery.
+        for person in recipients or ():
+            if person.get("telegram_id") == schedule["actor_id"]:
+                person.update(telegram_id=current["actor_id"], username=current["username"])
+    schedule = current
     reason = personal_reminder_block_reason(
         schedule, assignments, event_found=event_found, approved=approved_plan,
     )
     if reason is not None:
         debug_logger.debug("Личное расписание %s пропущено: %s", schedule_id, reason)
         return
-    _, _, one_off_recipients = approved_state
-    recipients = one_off_recipients.get((schedule["task"], schedule["name"]))
     if recipients is not None and not any(
         person.get("telegram_id") == schedule["actor_id"] for person in recipients
     ):
@@ -3414,9 +3433,9 @@ async def _process_user_reminder_schedule(
         return
 
     # Ответ уже дан («Принял» или «Не смогу») — повторно не напоминаем.
-    if registry.get_confirmation(
-        schedule["service_id"], event_iso, schedule["task"], schedule["actor_id"]
-    ):
+    if any(registry.get_confirmation(
+        schedule["service_id"], event_iso, schedule["task"], account
+    ) for account in accounts):
         return
     send_kwargs = {
         "reply_markup": build_personal_answer_kb(
@@ -3455,6 +3474,9 @@ async def _process_user_reminder_schedule(
             "Утверждённые назначения личного расписания %s изменились "
             "во время подготовки — отправка отменена", schedule_id,
         )
+        return
+    if (registry.get_user_reminder_schedule(schedule_id) != schedule
+            or registry.is_user_reminder_delivered(schedule_id, event_iso)):
         return
     try:
         sent_message = await send_telegram_screen(
@@ -3894,6 +3916,20 @@ async def _recover_reminder_journal(registry, logger) -> None:
             await asyncio.sleep(0.5 * (2 ** attempt))
 
 
+async def _prepare_team(registry, environment, revision, credentials, logger) -> bool:
+    """Finish the registry migration before enabling the embedded team editor."""
+    from .identity_rehearsal import prepare_catalog
+
+    if revision is None and environment == "test":
+        logger.warning("TEST без SHA сборки. Новая миграция отключена.")
+        return False
+    comparison = await asyncio.to_thread(
+        prepare_catalog, registry, environment=environment, revision=revision,
+    )
+    logger.info("Сверка состава и истории %s: %s", environment.upper(), comparison)
+    return bool(credentials.report_url and credentials.report_port)
+
+
 async def _run_locked(args: CliArgs) -> None:
     shm_dir = Path(args.shm_dir)
     log_dir = Path(args.log_dir)
@@ -3920,6 +3956,8 @@ async def _run_locked(args: CliArgs) -> None:
             registry_path=service_registry_path(),
         )
     except RuntimeError as exc:
+        if system_info.environment == "prod":
+            raise
         debug_logger.warning("Резервирование отключено: %s", exc)
         backup_manager = None
     change_callback = backup_manager.mark_dirty if backup_manager else None
@@ -3938,11 +3976,18 @@ async def _run_locked(args: CliArgs) -> None:
         if assembly and assembly["group_chat_id"] is not None:
             registry_context_group_chat_id = assembly["group_chat_id"]
     except Exception:
+        if backup_manager and backup_manager.environment in {"test", "prod"}:
+            raise
         debug_logger.exception(
             "Не удалось инициализировать реестр служений; "
             "продолжаем запуск существующих напоминаний без него"
         )
         service_registry = None
+    team_enabled = False
+    if backup_manager and service_registry is not None:
+        team_enabled = await _prepare_team(
+            service_registry, backup_manager.environment, system_info.build_sha, credentials, debug_logger,
+        )
     jobs = load_schedule() if service_registry is None else []
     pid_file = _pid_path(shm_dir)
     bot = None
@@ -4459,9 +4504,12 @@ async def _run_locked(args: CliArgs) -> None:
                 event_date = run_date + timedelta(
                     days=schedule["reminder_days"]
                 )
-                lock = user_reminder_locks.setdefault(
-                    (schedule["actor_id"], event_date), asyncio.Lock()
-                )
+                accounts = personal_accounts(service_registry, schedule["actor_id"])
+                if not accounts:
+                    return
+                # The same recipient can be re-bound while Telegram is
+                # accepting a message. Keep the existing lock across IDs.
+                lock = user_reminder_locks.setdefault((accounts[-1], event_date), asyncio.Lock())
                 task = asyncio.current_task()
                 if task is not None:
                     active_jobs.add(task)
@@ -4851,7 +4899,8 @@ async def _run_locked(args: CliArgs) -> None:
             return
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
-        async with bot_web(service_registry, bot, credentials, tz) as report_url:
+        context.team_enabled = team_enabled
+        async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)
     finally:

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Команда</title>
+  <link rel="stylesheet" href="team.css">
+  <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="team.js"></script>
+</head>
+<body>
+  <header><b>Команда</b><button id="refresh">Обновить</button></header>
+  <main>
+    <p id="status" role="status">Загружаем состав…</p>
+    <section id="directory" hidden>
+      <label>Служение<select id="scope"></select></label>
+      <label>Поиск по имени<input id="search" type="search" autocomplete="off"></label>
+      <div id="list"></div>
+    </section>
+    <form id="card" hidden>
+      <button type="button" id="back">‹ К команде</button>
+      <h1 id="name"></h1>
+      <div id="telegram"></div>
+      <div id="global"></div>
+      <div id="other"></div>
+      <h2>Мои служения</h2>
+      <div id="sections"></div>
+      <div id="additions"></div>
+      <p>Настройки действуют во всех месяцах. Снятие задач меняет черновики. Утверждённые графики сохраняются.</p>
+      <footer><button id="cancel" type="button">Отмена</button><button id="save" disabled>Сохранить</button></footer>
+    </form>
+  </main>
+  <dialog id="confirm">
+    <h2>Подтвердите изменения</h2><p id="summary"></p>
+    <button id="stay">Назад</button><button id="accept">Подтвердить</button>
+  </dialog>
+</body>
+</html>

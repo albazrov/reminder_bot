@@ -122,6 +122,27 @@ class DependencyModeRegistryTest(unittest.TestCase):
         })
         return reg.get_schedule_plan("kitchen", "2099-01")
 
+    def test_reviewed_change_keeps_approved_exception_for_unrelated_replacement(self):
+        from bot import team_binding
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        reg = self.registry
+        plan = self.approve_editor_exceptions(first_team="B")
+        prepare_test_catalog(reg, revision="a" * 40)
+        with reg._connection() as db:
+            key = db.execute(
+                "SELECT membership_id FROM memberships WHERE service_id='kitchen' AND local_name='B'"
+            ).fetchone()[0]
+            info = team_binding.binding_info(reg, db, 1001, key)
+        args = reg, 1001, key, info["revision"], 909, "new_user"
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+        first = next(iter(self.slots))
+        change = {"event_date": date.fromisoformat(first), "task": HEAD, "old_name": "A",
+                  "substitute": {"name": "D", "telegram_id": 504}}
+        self.assertEqual(reg.validate_replacement_batch("kitchen", [change])[first][DUTY], ["B"])
+        self.assertEqual(reg.get_schedule_plan("kitchen", "2099-01")["approved_exceptions"],
+                         plan["approved_exceptions"])
+
     def test_batch_and_poll_keep_untouched_qualification_exception(self):
         from bot import replacement
         from bot.replacement_options import build_options
