@@ -84,6 +84,30 @@ class DependencyModePlannerTest(unittest.TestCase):
         self.assertEqual(plan.slots[DAY, "Y"], ["P"])
         self.assertEqual(plan.slots[DAY, DUTY], [])
 
+    def test_preferred_extras_use_actual_days_and_respect_monthly_capacity(self):
+        data = self.data({"A": [TEAM, DUTY], "B": ["X"], "C": ["Y"], "P": ["X", "Y"]})
+        data = replace(
+            data, needed={**data.needed, "X": 1, "Y": 1}, extra={"X": 1, "Y": 1},
+            slot_dates={(DAY, "Y", p): date(2027, 1, 4) for p in ("C", "P")},
+        )
+        plan = build_plan(data)
+        self.assertEqual(plan.covered(), 6)
+        self.assertEqual(plan.load()["P"], 2)
+        for restricted in (replace(data, slot_dates={}), replace(data, limits={"P": (0, 1)})):
+            plan = build_plan(restricted)
+            self.assertEqual(plan.covered(), 5)
+            self.assertEqual(plan.load()["P"], 1)
+
+    def test_preferred_breaks_equal_month_scores_by_combined_assignments(self):
+        later = date(2027, 1, 10)
+        both = frozenset({DAY, later})
+        data = self.data({"A": [TEAM, DUTY], "B": [DUTY], "C": [DUTY]})
+        data = replace(data, dates=(DAY, later), free={"A": both, "B": both, "C": frozenset({later})},
+                       limits={"A": (1, 2), "C": (1, 1)})
+        plan = build_plan(data)
+        self.assertEqual(plan.slots[DAY, DUTY], ["A"])
+        self.assertEqual(plan.slots[later, DUTY], ["C"])
+
     def test_extra_seat_respects_adjacent_weeks_after_duty_balancing(self):
         dates = tuple(date(2027, 1, day) for day in (3, 10, 17, 24, 31))
         data = self.data({

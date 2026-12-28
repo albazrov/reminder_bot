@@ -540,7 +540,7 @@ def build_plan(data: PlanInput) -> Plan:
             for candidate in (plan, primary, alternative):
                 _balance_duty(candidate, filtered, duty, anchors)
                 # Дополнительные места зависят от занятости в соседних неделях.
-                _fill_optional(candidate, filtered)
+                _build_plan(filtered, prefilled=candidate)
                 # У независимого расчёта иной набор обязательных мест.
                 # Перепроверяем запасные дни связок по исходному опросу.
                 if candidate is plan or all(
@@ -564,9 +564,14 @@ def _balance_score(plan: Plan, data: PlanInput) -> tuple:
     loads = plan.load()
     duty = next(iter(data.dependencies))
     duty_counts = {}
+    combined = 0
     for week in data.dates:
         for person in plan.slots[week, duty]:
             duty_counts[person] = duty_counts.get(person, 0) + 1
+            if any(person in plan.slots[week, anchor]
+                   and plan.slot_dates.get((week, anchor, person), week) == week
+                   for anchor in data.dependencies[duty]):
+                combined += 1
     excess = deficit = repeats = rotation = 0
     for person in data.free:
         count = loads.get(person, 0)
@@ -581,7 +586,7 @@ def _balance_score(plan: Plan, data: PlanInput) -> tuple:
         -plan.covered_required(),
         sum(loads.get(person, 0) for person in data.reluctant),
         excess, deficit, repeats,
-        sum(n * (n - 1) // 2 for n in duty_counts.values()), rotation,
+        sum(n * (n - 1) // 2 for n in duty_counts.values()), rotation, -combined,
     )
 
 
@@ -593,23 +598,19 @@ def _balance_duty(plan: Plan, data: PlanInput, duty: str, anchors: tuple[str, ..
         current = plan.slots[key]
         if len(current) != 1:
             continue
-        team = {
-            p for anchor in anchors for p in plan.slots[week, anchor]
-            if plan.slot_dates.get((week, anchor, p), week) == week
-        }
         busy = {
             p for (day, task), people in plan.slots.items()
             if (day, task) != key and (day != week or task not in anchors)
             for p in people if plan.slot_dates.get((day, task, p), day) == week
         }
         best = current[0]
-        score = (_balance_score(plan, data), best not in team)
+        score = _balance_score(plan, data)
         for person in sorted(data.free, key=rank.get):
             if (person in busy or plan.slot_dates.get((week, duty, person), week) != week
                     or not _can_serve(data, person, week, duty)):
                 continue
             plan.slots[key] = [person]
-            trial = (_balance_score(plan, data), person not in team)
+            trial = _balance_score(plan, data)
             if trial < score:
                 score, best = trial, person
         plan.slots[key] = [best]
@@ -1042,19 +1043,15 @@ def _fill_optional(plan: Plan, data: PlanInput) -> None:
     rank = _priority(data)
     served: dict[str, set[date]] = {}
     task_counts: dict[str, dict[str, int]] = {}
-    actual_days: dict[str, set[date]] = {}
     for (event_date, task), people in plan.slots.items():
         for person in people:
             served.setdefault(person, set()).add(event_date)
-            actual_days.setdefault(person, set()).add(
-                plan.slot_dates.get((event_date, task, person), event_date)
-            )
             counts = task_counts.setdefault(person, {})
             counts[task] = counts.get(task, 0) + 1
     for event_date in sorted(set(data.dates)):
         seats = [
             task
-            for task, extra in data.extra.items() if task in data.needed and task not in data.dependencies
+            for task, extra in data.extra.items() if task in data.needed
             for _ in range(max(
                 0,
                 data.needed[task] + extra
@@ -1078,8 +1075,6 @@ def _fill_optional(plan: Plan, data: PlanInput) -> None:
             person: {
                 index for index, task in enumerate(seats)
                 if _can_serve(data, person, event_date, task)
-                and plan.slot_dates.get((event_date, task, person), event_date)
-                not in actual_days.get(person, ())
             }
             for person in people
         }
@@ -1116,13 +1111,10 @@ def _fill_optional(plan: Plan, data: PlanInput) -> None:
             person_groups={person: person for person in people},
             group_capacity=capacities,
         ).items()):
-            task = seats[seat]
-            plan.slots[(event_date, task)].append(person)
+            plan.slots[(event_date, seats[seat])].append(person)
             served.setdefault(person, set()).add(event_date)
-            actual_days.setdefault(person, set()).add(
-                plan.slot_dates.get((event_date, task, person), event_date)
-            )
             counts = task_counts.setdefault(person, {})
+            task = seats[seat]
             counts[task] = counts.get(task, 0) + 1
 
 
@@ -1171,9 +1163,10 @@ def fill_preferred_duties(plan: Plan, data: PlanInput) -> None:
             duty_counts[chosen] = duty_counts.get(chosen, 0) + 1
 
 
-def _build_plan(data: PlanInput) -> Plan:
+def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
+    """Для готового распределения обязательных мест выполнить только второй проход."""
     required, optional = _seats(data)
-    plan = Plan(
+    plan = prefilled if prefilled is not None else Plan(
         slots={
             (event_date, task): []
             for event_date in data.dates
@@ -1351,9 +1344,11 @@ def _build_plan(data: PlanInput) -> Plan:
 
     # Обязательные места покрываются первыми; несколько задач одной недели
     # могут назначаться одному человеку, только если это разные фактические дни.
-    for event_date in sorted(set(data.dates)):
-        assign_week(event_date, required, required_pass=True)
-    if data.dependencies or plan.gaps():
+    if prefilled is None:
+        for event_date in sorted(set(data.dates)):
+            assign_week(event_date, required, required_pass=True)
+    rebuild_load = bool(data.dependencies or plan.gaps() or prefilled is not None)
+    if prefilled is None and rebuild_load:
         fixed = {
             (event_date, task): frozenset({person})
             for event_date, person in duty_choices.items()
@@ -1376,6 +1371,7 @@ def _build_plan(data: PlanInput) -> Plan:
                                 if person in plan.slots[week, task]:
                                     fixed[week, task] = frozenset({person})
                     repair_gaps(plan, data, fixed=fixed, include_preferred=True)
+    if rebuild_load:
         used_days.clear()
         served_weeks.clear()
         task_counts.clear()
