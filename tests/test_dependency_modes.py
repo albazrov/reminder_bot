@@ -98,6 +98,26 @@ class DependencyModePlannerTest(unittest.TestCase):
             self.assertEqual(plan.covered(), 5)
             self.assertEqual(plan.load()["P"], 1)
 
+    def test_extra_preserves_anchor_fallback_but_not_duty_fallback(self):
+        earlier = date(2027, 1, 2)
+        for linked, marked, expected in (
+            ((TEAM, "X"), TEAM, ["B", "P"]),
+            ((DUTY, "X"), DUTY, ["B"]),
+            ((TEAM, DUTY, "X"), TEAM, ["B", "P"]),
+            ((TEAM, DUTY, "X"), DUTY, ["B"]),
+        ):
+            with self.subTest(linked=linked, marked=marked):
+                data = self.data({"A": [TEAM, DUTY], "B": ["X"], "P": linked})
+                data = replace(
+                    data, needed={**data.needed, "X": 1}, extra={"X": 1},
+                    slot_dates={(DAY, "X", p): earlier for p in ("B", "P")},
+                    availability={"A": frozenset({DAY}), "P": frozenset({(DAY, marked)})},
+                    bundles={"P": frozenset(linked)}, limits={"B": (1, 1)},
+                )
+                plan = build_plan(data)
+                self.assertEqual(plan.slots[DAY, "X"], expected)
+                self.assertEqual(plan.slots[DAY, DUTY], ["A"])
+
     def test_prefilled_combined_duty_uses_anchor_cost_once_for_extra_seats(self):
         later = date(2027, 1, 17)
         both = frozenset({DAY, later})

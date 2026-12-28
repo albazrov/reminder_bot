@@ -536,11 +536,18 @@ def build_plan(data: PlanInput) -> Plan:
             for week in data.dates:
                 primary.slots[week, duty] = []
             fill_preferred_duties(primary, filtered)
+            # Для дополнительных мест связка основной роли с другой
+            # задачей по-прежнему даёт запасной день. Саму обязанность
+            # нельзя использовать как основание для такого переноса.
+            optional_data = replace(data, bundles={
+                person: bundle - {duty} for person, bundle in data.bundles.items()
+                if len(bundle - {duty}) >= 2
+            })
             candidates = []
             for candidate in (plan, primary, alternative):
                 _balance_duty(candidate, filtered, duty, anchors)
                 # Дополнительные места зависят от занятости в соседних неделях.
-                _build_plan(filtered, prefilled=candidate)
+                _build_plan(optional_data, prefilled=candidate)
                 # У независимого расчёта иной набор обязательных мест.
                 # Перепроверяем запасные дни связок по исходному опросу.
                 if candidate is plan or all(
