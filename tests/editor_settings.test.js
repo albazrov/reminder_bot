@@ -225,7 +225,7 @@ test("publication previews both channels and sends only the confirmed approved m
       capture(payload);
       if (payload.action === "publication_preview")
         accept({telegram: "Текст TG", max: "Текст MAX", confirmation: "one-time"});
-      else accept({channels: {telegram: "Действующая версия", max: "В очереди"}});
+      else accept({channels: {telegram: "Действующая версия", max: "В очереди"}, pin_failed: true, unsent_notice: "Новая смена"});
     };
     settings();
   `);
@@ -236,7 +236,7 @@ test("publication previews both channels and sends only the confirmed approved m
   assert.deepEqual(calls, [{action:"publication_preview", version:"v1", extra:"Разово"}]);
   press(modal, "Подтвердить отправку");
   assert.deepEqual(calls[1], {action:"publication_send", version:"v1", extra:"Разово", confirmation:"one-time"});
-  assert.match(text(modal), /Telegram · Действующая версия.*MAX · В очереди/);
+  assert.match(text(modal), /Telegram · Действующая версия.*MAX · В очереди.*закрепить.*Новая смена/);
 });
 
 test("explicit discard closes the dirty preferences without discarding schedule changes", () => {

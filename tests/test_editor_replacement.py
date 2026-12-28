@@ -131,6 +131,27 @@ class EditorReplacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.r.list_replacements(SERVICE, FIRST))
         self.bot.send_message.assert_not_awaited()
 
+    async def test_service_disabled_after_confirmation_cannot_write_or_queue_notices(self):
+        self.r.add_service_admin(ADMIN, SERVICE, 2002)
+        token = (await self.preview(new="D", actor=2002))[0]["token"]
+        write = self.r.set_replacement_batch
+
+        def disable_then_write(*args, **kwargs):
+            # A second admin commits the change after the web confirmation,
+            # immediately before the replacement takes its SQLite write lock.
+            self.r.set_service_enabled(ADMIN, SERVICE, False)
+            return write(*args, **kwargs)
+
+        with patch.object(self.r, "set_replacement_batch", side_effect=disable_then_write) as attempt:
+            with self.assertRaises(PermissionError):
+                await self.call("commit", token=token, actor=2002)
+        attempt.assert_called_once()
+        self.assertFalse(self.r.get_service(SERVICE)["enabled"])
+        self.assertEqual(self.r.effective_assignments(SERVICE, FIRST)[HEAD], ["A"])
+        self.assertFalse(self.r.list_replacements(SERVICE, FIRST))
+        self.assertFalse(self.r.pending_replacement_notices())
+        self.bot.send_message.assert_not_awaited()
+
     async def test_expired_replayed_and_forged_requests_never_write(self):
         token = (await self.preview())[0]["token"]
         with patch.object(api, "time") as clock:

@@ -34,6 +34,27 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
             send.assert_awaited_once()
             self.assertTrue(send.await_args.kwargs["approved_only"])
 
+    async def test_cleanup_outside_lock_and_partial_failure_recovery(self):
+        from bot.readiness import service_lock
+        self.case.publish()
+        version = self.case.call()["version"]
+        result = await self.call(action="publication_preview", version=version)
+        locks = []
+        async def cleanup(*args):
+            locks.append(service_lock("sound").locked())
+            return False
+        failure = {"pinned": False, "unsent_notice": "Новая смена", "former_fragments": ["private"]}
+        with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value=failure), patch(
+            "bot.schedule_plan.cleanup_former_fragments", side_effect=cleanup,
+        ) as clean:
+            reply = await self.call(action="publication_send", version=version, confirmation=result["confirmation"])
+        clean.assert_awaited_once()
+        self.assertEqual(locks, [False])
+        self.assertNotIn("private", str(reply))
+        self.assertTrue(reply["attention"])
+        self.assertTrue(reply["pin_failed"])
+        self.assertEqual(reply["unsent_notice"], "Новая смена")
+
     async def test_preview_includes_both_channels_without_sending_or_leaking_ids(self):
         r = self.case.r
         r.redeem_max_link_code(r.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")

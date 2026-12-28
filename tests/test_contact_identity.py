@@ -144,3 +144,27 @@ class ContactIdentityTest(unittest.TestCase):
         self.assertNotIn("запланировано", self.forecast())
         self.deliver()
         self.bot.send_message.assert_not_awaited()
+
+    def test_merged_roster_alias_cannot_authorize_the_only_task_contact(self):
+        r = self.registry
+        with r._connection() as db:
+            db.execute("DELETE FROM responsible_contacts WHERE telegram_id=222")
+            db.execute("DELETE FROM service_members WHERE service_id='sound'")
+            db.executemany(
+                "INSERT INTO service_members(service_id,name,telegram_id,source,updated_at) "
+                "VALUES ('sound',?,222,'manual',CURRENT_TIMESTAMP)",
+                [("Б",), ("А",)],
+            )
+        self.assertEqual(
+            {p["name"]: p["telegram_id"] for p in r.readiness_people("sound")},
+            {"Б": 222, "А": 111},
+        )
+        self.assertEqual(r.get_responsible_contact("sound", "звук", "А")["telegram_id"], 111)
+        report = self.report()
+        self.assertNotIn("LINK:", report)
+        self.assertNotIn("уведомления включены", report)
+        forecast = self.forecast()
+        self.assertNotIn("запланировано", forecast)
+        self.assertIn("А\nНе отправляется: нет привязки Telegram", forecast)
+        self.deliver()
+        self.bot.send_message.assert_not_awaited()

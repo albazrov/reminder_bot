@@ -1582,7 +1582,11 @@ function publicationForm(extra = "") {
           const lines = [];
           if (answer.channels.telegram) lines.push(el("p", "Telegram · " + answer.channels.telegram));
           if (answer.channels.max) lines.push(el("p", "MAX · " + answer.channels.max));
-          if (answer.attention) lines.push(el("p", "Проверьте уведомления и прежние публикации в чате.", "warn"));
+          if (answer.pin_failed) lines.push(el("p", "Не удалось закрепить график. Проверьте права бота.", "warn"));
+          if (answer.unsent_notice) lines.push(
+            el("p", "Изменения не дошли в чат. Скопируйте текст и перешлите участникам.", "warn"),
+            el("p", answer.unsent_notice, "channel-preview"));
+          if (answer.attention) lines.push(el("p", "Не удалось удалить прежние сообщения. Проверьте чаты.", "warn"));
           dialog("Публикация · " + monthName(), ...lines, button("Обновить график", () =>
             run({action: "load"}, fresh => install(fresh)), "primary"));
         });

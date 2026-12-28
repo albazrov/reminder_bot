@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector, web
@@ -113,8 +113,10 @@ async def editor_handler(registry, bot, tz=None):
                 lock = service_lock(service)
                 if lock.locked():
                     return error(409, "График обновляется. Повторите после завершения отправки.")
-                async with lock:
-                    if payload["action"] in ("publication_preview", "publication_send"):
+                # Publication releases the service lock before cleaning former chats.
+                publishing = payload["action"] in ("publication_preview", "publication_send")
+                async with nullcontext() if publishing else lock:
+                    if publishing:
                         job = publications.handle(registry, bot, actor, service, month, payload)
                     elif payload["action"] in ("replacement_options", "replacement_preview", "replacement_commit"):
                         job = replacements.handle(registry, bot, actor, service, month, payload)

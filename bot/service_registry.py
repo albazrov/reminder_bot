@@ -5833,12 +5833,16 @@ class ServiceRegistry:
     def set_replacement_batch(
         self, service_id, changes, *, actor_id, expected_together=None,
         notices=(), individual_notices=(), on_max_error=None, on_max_queued=None,
+        require_active=False,
     ) -> list[str] | None:
         """Return polls to stop, or None if only obsolete manual requests were retired."""
         with self._connection(actor=actor_id, origin="exchange") as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._require_service(connection, service_id)
-            self._require_service_editor(connection, actor_id, service_id)
+            if require_active:
+                self.require_active_service_editor(actor_id, service_id, connection=connection)
+            else:
+                self._require_service(connection, service_id)
+                self._require_service_editor(connection, actor_id, service_id)
             self.check_together_revision(service_id, expected_together, connection=connection)
             final = self.validate_replacement_batch(service_id, changes, connection=connection)
             previous, sources, polls, obsolete = {}, [], [], []
@@ -12570,9 +12574,10 @@ class ServiceRegistry:
         ).fetchone() is None:
             raise ValueError(f"Неизвестное служение: {service_id}")
 
-    def require_active_service_editor(self, actor_id: int, service_id: str) -> None:
-        with self._connection(notify=False) as db:
-            db.execute("BEGIN")
+    def require_active_service_editor(self, actor_id: int, service_id: str, *, connection=None) -> None:
+        with nullcontext(connection) if connection is not None else self._connection(notify=False) as db:
+            if connection is None:
+                db.execute("BEGIN")
             self._require_service_editor(db, actor_id, service_id)
             if not db.execute(
                 "SELECT 1 FROM services WHERE id=? AND enabled=1 AND archived=0", (service_id,),

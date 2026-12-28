@@ -622,6 +622,7 @@ function actionsMenu(){
     '<div class="menuList">'+item('history','history','История','Кто что менял')+item('workload','bars','Сводка','Даты и нагрузка')+
     item('swaps','swap','Замены','В действующем графике')+item('picture','picture','Картинка','Текущая версия')+
     item('texts:actions','pencil','Тексты','Шаблоны бота')+item('view','eye','Вид','Формат отправки')+
+    item('pollSettings','poll','Опрос','Сроки, дни и нагрузка')+item('team','users','Команда','Карточки участников')+
     item('publication','send','Публикация',deliveryStatus())+'</div>',backBtn('Закрыть'));
 }
 function picture(){
@@ -1008,16 +1009,25 @@ const partnerLabel=key=>{
   const [type,i]=key.split(':');
   return type==='local'?people[i].name+' · Кухня':directory[i].name+' · '+directory[i].service;
 };
+// Keep the selected service for display, but reserve both representations of one person.
+function partnerIndex(key){
+  if(!key)return -1;
+  const [type,i]=key.split(':');
+  return type==='local'?Number(i):people.findIndex(p=>p.directoryId===Number(i));
+}
 function availablePartners(id){
-  const options=[];
-  people.forEach((p,i)=>{
-    if(i!==id&&(!p.peer||p.peer==='local:'+id))options.push(['local:'+i,p.name,'Кухня']);
-  });
-  directory.forEach((p,i)=>{
-    if(people[id].directoryId===i||people.some((x,j)=>j!==id&&x.peer==='other:'+i))return;
-    if(people.some(x=>x.directoryId===i&&x.peer))return;
-    options.push(['other:'+i,p.name,p.service]);
-  });
+  const options=[],current=people[id].peer;
+  function offer(key,name,service){
+    const index=partnerIndex(key);
+    if(index===id)return;
+    if(key!==current){
+      if(index>=0&&(people[index].peer||people.some(p=>partnerIndex(p.peer)===index)))return;
+      if(index<0&&people.some(p=>p.peer===key))return;
+    }
+    options.push([key,name,service]);
+  }
+  people.forEach((p,i)=>offer('local:'+i,p.name,'Кухня'));
+  directory.forEach((p,i)=>offer('other:'+i,p.name,p.service));
   return options;
 }
 function pairFields(id,p){
@@ -1094,8 +1104,11 @@ function checkMember(id){
 }
 function saveMember(id){
   const old=people[id].peer, next=reviewPerson.peer;
-  if(old?.startsWith('local:'))people[old.split(':')[1]].peer='';
-  if(next?.startsWith('local:'))people[next.split(':')[1]].peer='local:'+id;
+  if(old!==next){
+    const before=partnerIndex(old),after=partnerIndex(next);
+    if(before>=0&&partnerIndex(people[before].peer)===id)people[before].peer='';
+    if(after>=0)people[after].peer='local:'+id;
+  }
   people[id]=reviewPerson;render();
   if(wide.matches)showMember(id);else closeSheet();
   toast('Настройки участника сохранены в макете.');
@@ -1265,6 +1278,10 @@ function saveAdd(){
   const a=addition,other=directory[a.person],full=other?.name||a.name;
   if(a.kind&&(!other?.bound||people.some(p=>p.directoryId===a.person)))return invalid('Выберите доступную карточку с подтверждённой привязкой.');
   const id=people.push({name:a.alias||full,full,tasks:a.tasks,limit:a.limit,bound:Boolean(other),directoryId:a.person})-1;
+  if(other){
+    const partner=people.findIndex(p=>p.peer==='other:'+a.person);
+    if(partner>=0)people[id].peer='local:'+partner;
+  }
   personId=id;taskId=a.tasks[0];
   render();
   if(!other&&!a.bind){startBinding(id,a);return}
@@ -1670,6 +1687,7 @@ function interact(element){
     case 'mode':mode=a;compare=false;render(true);return;
     case 'screen':closeSheet();returnSummary=null;binding=null;screen=a;render(true);if(wide.matches){if(a===0)actionsMenu();else if(a===1)showMember(0);else if(sourceId===0)pollSettings()}return;
     case 'form':navigate(2);return;
+    case 'team':navigate(1);return;
     case 'schedule':navigate(0);return;
     case 'month':showMonth();return;
     case 'setMonth':returnSummary=null;

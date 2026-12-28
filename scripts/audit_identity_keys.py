@@ -81,6 +81,10 @@ def identity_blockers(report):
     for ref in report["label_references"]:
         blockers.append(f"{ref['table']} -> {ref['parent']} ({', '.join(ref['from'])})")
     probe = report["roster_probe"]
+    if not probe["inactive_after_removal"]:
+        blockers.append("removed membership still active")
+    if not probe["new_owner_after_unlinked_rejoin"]:
+        blockers.append("unverified rejoin reused former identity")
     if not (probe["duplicate_rejected"] and probe["duplicate_unchanged"]):
         blockers.append("unresolved duplicate changed the roster")
     if report["distinct_namesake_users"] != 2:

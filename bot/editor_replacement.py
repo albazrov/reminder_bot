@@ -208,7 +208,7 @@ class Replacements:
             saved = await assign_replacement_batch(
                 bot, registry, service, changes, actor_id=actor, admin_actor_id=context.admin_id,
                 logger=logging.getLogger(__name__), report_limit=4096, expected_together=approval.revisions,
-                cancel_replacement_close=getattr(context, "cancel_replacement_close", None),
+                cancel_replacement_close=getattr(context, "cancel_replacement_close", None), require_active=True,
             )
         except (StaleReplacementRequest, StaleTogetherConfirmation) as exc:
             raise EditorConflict from exc

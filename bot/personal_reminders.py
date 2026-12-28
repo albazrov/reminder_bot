@@ -70,9 +70,10 @@ def personal_reminder_forecast(
         raise ValueError("Служение не найдено.")
     people = registry.readiness_people(service_id)
     known_names = {person["name"] for person in people}
-    has_namesakes = len(unambiguous_contacts([*people, *registered], by_task=False)) < len(
-        known_names | {contact["name"] for contact in registered}
-    )
+    # readiness_people merges aliases of one account. Check every roster
+    # spelling before skipping the per-date lookup used by delivery and reports.
+    owners = unambiguous_contacts([*registry.list_service_members(service_id), *registered], by_task=False)
+    has_namesakes = any(contact["name"] not in owners for contact in registered)
     first, last = month.replace(day=1), month_end(month.year, month.month)
     deliveries, confirmations, enabled_recipients = (
         registry.get_personal_reminder_forecast_state(

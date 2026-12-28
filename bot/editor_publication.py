@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 
 from . import schedule_plan as plans
+from .readiness import service_lock
 from .schedule_editor import EditorConflict, execute, publication_status
 from .ui import plain_text
 
@@ -64,6 +65,21 @@ class Publications:
         self.pending = OrderedDict()
 
     async def handle(self, registry, bot, actor, sid, month, payload):
+        async with service_lock(sid):
+            result = await self._locked(registry, bot, actor, sid, month, payload)
+        former = result.pop("former_fragments", None)
+        if former:
+            try:
+                cleaned = await plans.cleanup_former_fragments(bot, registry, sid, former, logging.getLogger(__name__))
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Ошибка очистки прежнего чата (%s)", type(exc).__name__)
+                cleaned = False
+            if not cleaned:
+                result["attention"] = True
+        registry.require_active_service_editor(actor, sid)
+        return result
+
+    async def _locked(self, registry, bot, actor, sid, month, payload):
         extra = payload.get("extra", "")
         if not isinstance(extra, str) or len(extra) > 1000 or payload.get("operations"):
             raise ValueError("Проверьте текст для отправки и сохраните правки отдельно.")
@@ -95,5 +111,9 @@ class Publications:
         for channel in ("telegram", "max"):
             if result.get(channel + "_failed"):
                 status[channel] = "Ошибка отправки"
-        return {"channels": status, "attention": bool(result.get("unsent_notice")
-                or result.get("publication_cleanup_failed") or result.get("fragment_cleanup_failed"))}
+        return {
+            "channels": status, "former_fragments": result.get("former_fragments"),
+            "pin_failed": result.get("pinned") is False,
+            "unsent_notice": result.get("unsent_notice"),
+            "attention": bool(result.get("publication_cleanup_failed") or result.get("fragment_cleanup_failed")),
+        }
