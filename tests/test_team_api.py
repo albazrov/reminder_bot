@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from bot.excel_parser import RosterMember
 from bot.report_server import create_app
 from bot.team_api import install_team_routes
 from tests.test_reminder_journal import signed
@@ -102,3 +103,40 @@ class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
         result = await (await self.post("directory", actor=1001)).json()
         self.assertEqual(len(result["members"]), 2)
         self.assertEqual(sorted(len(p["entries"]) for p in result["members"]), [1, 2])
+
+    async def test_manual_tasks_survive_excel_removal_but_explicit_exclusion_wins(self):
+        roster = {"kitchen": [RosterMember(name, ("A",)) for name in ("Ира", "Оля", "Лена", "Вера")]}
+        registry = self.registry
+        registry.sync_service_rosters(roster)
+        registry.bind_service_member(2001, "kitchen", "Ира", 501)
+        registry.set_service_member_tasks(2001, "kitchen", "Ира", ["D"])
+        registry.set_service_member_tasks(2001, "kitchen", "Лена", [])
+        registry.sync_service_rosters({"kitchen": []})
+        # A manual assignment can also be made after the Excel row disappears.
+        registry.set_service_member_tasks(2001, "kitchen", "Вера", ["D"])
+        registry.initialize(1001, -10001)
+        listing = await (await self.post("list")).json()
+        self.assertNotIn("Вера", {p["local_name"] for p in listing["members"]})
+        registry.bind_service_member(2001, "kitchen", "Вера", 502)
+        registry.set_service_member_tasks(2001, "kitchen", "Оля", ["D"])
+        registry.set_responsible_contact(2001, "kitchen", "D", "Оля", 503)
+        self.assertEqual(
+            {p["name"] for p in registry.readiness_people("kitchen") if p["in_roster"]},
+            {"Анна", "Ира", "Вера", "Оля"},
+        )
+        directory = await (await self.post("directory")).json()
+        members = {p["local_name"]: p["entries"][0]["membership_id"] for p in directory["members"]}
+        self.assertEqual(set(members), {"Анна", "Ира", "Вера", "Оля"})
+        key = members["Ира"]
+        card = await (await self.post("load", membership_id=key)).json()
+        self.assertEqual([task["name"] for task in card["memberships"][0]["tasks"]], ["D"])
+        registry.sync_service_rosters(roster)
+        registry.sync_service_rosters({"kitchen": []})
+        self.assertEqual((await self.post("load", membership_id=key)).status, 200)
+        registry.remove_service_member(2001, "kitchen", "Ира")
+        registry.sync_service_rosters(roster)
+        registry.initialize(1001, -10001)
+        self.assertNotIn("Ира", {p["name"] for p in registry.readiness_people("kitchen")})
+        listing = await (await self.post("list")).json()
+        self.assertNotIn("Ира", {p["local_name"] for p in listing["members"]})
+        self.assertEqual((await self.post("load", membership_id=key)).status, 403)

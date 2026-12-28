@@ -11,7 +11,7 @@ from unittest.mock import patch
 from bot import readiness, schedule_plan
 from bot.excel_parser import RosterMember
 from bot.member_together import coordinate
-from bot.schedule_planner import PlanInput, build_plan
+from bot.schedule_planner import PlanInput, _build_plan, build_plan
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
 from bot.services import task_day_key
 from bot.task_rules import AssignmentWarnings, dependency_modes, dependent_tasks
@@ -41,6 +41,131 @@ class DependencyModePlannerTest(unittest.TestCase):
             self.assertEqual(build_plan(replace(data, dependency_modes=modes)).slots[DAY, DUTY], [])
         blocked = replace(data, unavailable={**data.unavailable, "B": frozenset({DAY})})
         self.assertEqual(build_plan(blocked).slots[DAY, DUTY], [])
+
+    def test_preferred_balances_a_silent_specialist_before_repeating_the_pair(self):
+        dates = tuple(date(2027, 1, day) for day in (3, 10, 17, 24, 31))
+        data = self.data({"A": [TEAM, DUTY], "B": [DUTY], "C": [TEAM]})
+        data = replace(
+            data, dates=dates, free={p: frozenset(dates) for p in data.tasks},
+            limits={p: (1, 3) for p in data.tasks}, answer_order={"A": 0, "C": 1},
+            bundles={"A": frozenset({TEAM, DUTY})},
+        )
+        plan = build_plan(data)
+        self.assertFalse(plan.gaps())
+        self.assertIn("B", plan.load())
+        self.assertLessEqual(max(plan.load().values()), 3)
+        for modes in ({DUTY: "required"}, {}):
+            strict = build_plan(replace(data, dependency_modes=modes))
+            self.assertNotIn("B", strict.load())
+            self.assertFalse(strict.gaps())
+        reserve = build_plan(replace(data, reluctant=frozenset({"B"})))
+        self.assertNotIn("B", reserve.load())
+
+    def test_preferred_keeps_pair_when_separating_would_leave_a_gap(self):
+        data = self.data({"A": [TEAM, DUTY], "B": [DUTY, "Other"]})
+        data = replace(data, needed={**data.needed, "Other": 1},
+                       limits={"B": (1, 2)})
+        plan = build_plan(data)
+        self.assertFalse(plan.gaps())
+        self.assertEqual(plan.slots[DAY, DUTY], ["A"])
+
+    def test_preferred_does_not_expand_a_bundle_beyond_original_availability(self):
+        monday = date(2027, 1, 4)
+        data = self.data({"R": [TEAM], "Q": ["X", DUTY], "P": ["X", "Y"]})
+        data = replace(
+            data, needed={**data.needed, "X": 1, "Y": 1},
+            bundles={"P": frozenset({"X", "Y"})},
+            availability={"P": frozenset({monday}), "Q": frozenset({DAY}),
+                          "R": frozenset({DAY})},
+            slot_dates={(DAY, "Y", "P"): monday},
+        )
+        plan = build_plan(data)
+        self.assertEqual(plan.slots[DAY, "X"], ["Q"])
+        self.assertEqual(plan.slots[DAY, "Y"], ["P"])
+        self.assertEqual(plan.slots[DAY, DUTY], [])
+
+    def test_preferred_extras_use_actual_days_and_respect_monthly_capacity(self):
+        data = self.data({"A": [TEAM, DUTY], "B": ["X"], "C": ["Y"], "P": ["X", "Y"]})
+        data = replace(
+            data, needed={**data.needed, "X": 1, "Y": 1}, extra={"X": 1, "Y": 1},
+            slot_dates={(DAY, "Y", p): date(2027, 1, 4) for p in ("C", "P")},
+        )
+        plan = build_plan(data)
+        self.assertEqual(plan.covered(), 6)
+        self.assertEqual(plan.load()["P"], 2)
+        for restricted in (replace(data, slot_dates={}), replace(data, limits={"P": (0, 1)})):
+            plan = build_plan(restricted)
+            self.assertEqual(plan.covered(), 5)
+            self.assertEqual(plan.load()["P"], 1)
+
+    def test_extra_preserves_anchor_fallback_but_not_duty_fallback(self):
+        earlier = date(2027, 1, 2)
+        for linked, marked, expected in (
+            ((TEAM, "X"), TEAM, ["B", "P"]),
+            ((DUTY, "X"), DUTY, ["B"]),
+            ((TEAM, DUTY, "X"), TEAM, ["B", "P"]),
+            ((TEAM, DUTY, "X"), DUTY, ["B"]),
+        ):
+            with self.subTest(linked=linked, marked=marked):
+                data = self.data({"A": [TEAM, DUTY], "B": ["X"], "P": linked})
+                data = replace(
+                    data, needed={**data.needed, "X": 1}, extra={"X": 1},
+                    slot_dates={(DAY, "X", p): earlier for p in ("B", "P")},
+                    availability={"A": frozenset({DAY}), "P": frozenset({(DAY, marked)})},
+                    bundles={"P": frozenset(linked)}, limits={"B": (1, 1)},
+                )
+                plan = build_plan(data)
+                self.assertEqual(plan.slots[DAY, "X"], expected)
+                self.assertEqual(plan.slots[DAY, DUTY], ["A"])
+
+    def test_prefilled_combined_duty_uses_anchor_cost_once_for_extra_seats(self):
+        later = date(2027, 1, 17)
+        both = frozenset({DAY, later})
+        data = self.data({"A": [TEAM, DUTY], "B": [TEAM, "Other"],
+                          "C": [TEAM, DUTY], "D": ["Other"]})
+        data = replace(
+            data, dates=(DAY, later), needed={**data.needed, "Other": 1},
+            extra={TEAM: 1}, task_difficulty={DUTY: 2},
+            free={"A": both, "B": both, "C": frozenset({later}), "D": frozenset({later})},
+        )
+        expected = _build_plan(data)
+        required = _build_plan(replace(data, extra={}))
+        self.assertEqual(expected.slots[later, TEAM], ["A", "C"])
+        self.assertEqual(_build_plan(data, prefilled=required).slots, expected.slots)
+
+    def test_preferred_breaks_equal_month_scores_by_combined_assignments(self):
+        later = date(2027, 1, 10)
+        both = frozenset({DAY, later})
+        data = self.data({"A": [TEAM, DUTY], "B": [DUTY], "C": [DUTY]})
+        data = replace(data, dates=(DAY, later), free={"A": both, "B": both, "C": frozenset({later})},
+                       limits={"A": (1, 2), "C": (1, 1)})
+        plan = build_plan(data)
+        self.assertEqual(plan.slots[DAY, DUTY], ["A"])
+        self.assertEqual(plan.slots[later, DUTY], ["C"])
+
+    def test_extra_seat_respects_adjacent_weeks_after_duty_balancing(self):
+        dates = tuple(date(2027, 1, day) for day in (3, 10, 17, 24, 31))
+        data = self.data({
+            "A": [TEAM], "B": ["Other"], "C": [TEAM, DUTY],
+            "D": [TEAM, DUTY, "Other"], "E": [TEAM, DUTY],
+        })
+        data = replace(
+            data, dates=dates, needed={**data.needed, "Other": 1}, extra={TEAM: 1},
+            limits={p: (1, 3) for p in data.tasks},
+            free={"A": frozenset((dates[1], *dates[3:])), "B": frozenset(dates),
+                  "C": frozenset(dates[1:]), "D": frozenset(dates[:3]), "E": frozenset(dates)},
+        )
+        plan = build_plan(data)
+        self.assertFalse(plan.gaps())
+        for week in dates:
+            team = plan.slots[week, TEAM]
+            if len(team) > 1:
+                self.assertTrue(any(
+                    not any(p in people and abs((day - week).days) <= 7
+                            for (day, role), people in plan.slots.items()
+                            if (day, role) != (week, TEAM))
+                    for p in team
+                ))
 
     def test_fallback_does_not_double_book_or_lose_to_optional_seat(self):
         data = self.data({"A": [TEAM], "B": ["Other", DUTY], "C": ["Other", DUTY]})
