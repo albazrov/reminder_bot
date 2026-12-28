@@ -484,16 +484,22 @@ cat /srv/reminder_bot/.test-deploy/installed
 командой `gh api repos/albazrov/reminder_bot/branches/test --jq .commit.sha`.
 На Beelink выполните без sudo команду `/usr/local/bin/reminder-release-status test <SHA>`,
 подставив полученный SHA. Она сверит отчёт о версии и текущем процессе.
-Для сверки с GitHub Project на рабочей машине укажите номер успешного
-запуска CI события push в test и SSH-профиль Beelink. Обновите локальные
-сведения о ветке и проверьте план изменений.
+Для сверки с GitHub Project на рабочей машине получите номер успешного
+запуска CI для вершины test и проверьте план изменений. Если список пуст,
+дождитесь успешного CI и повторите блок.
 
 ```bash
+unset RUN_ID
 git fetch origin test &&
+TEST_SHA=$(git rev-parse --verify FETCH_HEAD) &&
+RUN_ID=$(gh run list --repo albazrov/reminder_bot --workflow deploy.yml \
+  --branch test --event push --commit "$TEST_SHA" --status success \
+  --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+test -n "$RUN_ID" &&
 DRY_RUN=true python3 scripts/sync_project_status.py --verify-test "$RUN_ID" reminder-beelink
 ```
 
-После успешной проверки плана примените изменения.
+После успешной проверки плана примените изменения в том же терминале.
 
 ```bash
 DRY_RUN=false python3 scripts/sync_project_status.py --verify-test "$RUN_ID" reminder-beelink
