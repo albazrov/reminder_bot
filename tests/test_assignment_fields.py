@@ -866,6 +866,22 @@ class AssignmentFieldsTest(unittest.TestCase):
         with self.assertRaises(ReplacementResolutionError):
             self.registry.list_replacements("order", day)
 
+        from bot.schedule_editor import execute
+        self.registry.set_service_enabled(1001, "order", True)
+        self.plan("order", {"старший": ["E"]}, sunday=date(2027, 2, 7), approve=False)
+        self.assertEqual(execute(self.registry, 1001, "order", "2027-02", {"action": "load"})["status"], "draft")
+
+    def test_editor_summary_keeps_overlapping_sundays_separate(self):
+        from bot.schedule_editor import execute
+        self.registry.set_service_enabled(1001, "order", True)
+        self.plan("order", {"старший": ["D"]}, {"старший": 1}, sunday=date(2027, 1, 31))
+        self.plan("order", {"старший": ["E"]}, {"старший": -6}, sunday=date(2027, 2, 7))
+        self.registry.set_replacement("order", "2027-02-01", "старший", "E", "Other",
+                                      None, "", "admin", 1001)
+        self.plan("order", {"старший": ["F"]}, {"старший": -6}, sunday=date(2027, 2, 7), approve=False)
+        result = execute(self.registry, 1001, "order", "2027-02", {"action": "load"})
+        self.assertEqual(result["current_dates"], {"D": ["2027-02-01"], "F": ["2027-02-01"]})
+
     def test_legacy_replacement_cannot_be_attributed_if_other_month_disappeared(self):
         day = "2026-12-31"
         self.plan("order", {"старший": ["D"]}, {"старший": -3})

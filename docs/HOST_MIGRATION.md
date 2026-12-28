@@ -122,8 +122,8 @@ bash scripts/prepare_host.sh clone prod "$PROD_SHA" "$PROD_CONFIG_DIR" "$PROD_SN
    `./manage.sh status`, логи, подключение к Telegram и работу с данными.
    Проверьте новый `./manage.sh backup-data` и доступность Web App, если она
    используется. На Debian перейдите к следующему шагу.
-4. На Debian настройте службу test и таймер обновления. Резервные боты
-   Pi запускаются вручную после смены токенов.
+4. Настройте TEST и его таймер на Beelink. Основной Debian обслуживает
+   prod и HTTPS. На Raspberry Pi остаётся SSH-шлюз.
 5. Для prod на Debian подготовьте системного пользователя `reminderbot-prod`,
    каталог приложения `/srv/reminderbot-production/prod` с окружением
    `venv`, конфигурацией и БД. Пользователю службы нужны права на запись
@@ -168,42 +168,8 @@ bash scripts/prepare_host.sh clone prod "$PROD_SHA" "$PROD_CONFIG_DIR" "$PROD_SN
 согласуйте состояние SQLite и кэша перед запуском старого экземпляра.
 Два экземпляра с одним токеном не должны работать одновременно.
 
-## Временный бот test2
-
-На новом хосте test2 — имя Telegram-бота с отдельным токеном. Сервис
-`reminderbot-test` использует штатный test и подготовленный каталог `/srv/reminder_bot/test`, отдельную
-тестовую базу и подкаталог `backup/test`. Для параллельной проверки укажите
-новый токен, отдельный тестовый чат и тестовый источник расписания.
-Рабочие снимки с реальными получателями для этой проверки не загружайте.
-
-Заполните `/srv/reminder_bot/test/reminder_bot_credentials.env` на самом
-сервере, сохранив права 600 и параметр `REMINDER_BOT_BACKUP_DIR`:
-
-```dotenv
-BOT_TOKEN=...
-ADMIN_TG_ID=...
-GROUP_CHAT_ID=...
-YANDEX_PUBLIC_URL=...
-REMINDER_BOT_BACKUP_DIR=/srv/reminder_bot/backup
-```
-
-После заполнения конфигурации установите вспомогательный скрипт проверки
-PID и unit. Сервис вызывает скрипт перед запуском бота:
-
-```bash
-sudo install -d -m 755 /usr/local/lib/reminderbot
-sudo install -m 755 scripts/prepare_test_start.py /usr/local/lib/reminderbot/
-sudo install -m 644 scripts/systemd/reminderbot-test.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now reminderbot-test.service
-systemctl status reminderbot-test.service
-journalctl -u reminderbot-test.service -n 50
-```
-
-Systemd управляет процессом напрямую. Для этой копии используйте
-`systemctl start`, `stop` и `restart`. Cron-watchdog и запуск через
-`manage.sh start` для неё не нужны. При вызове штатных команд резервирования
-для сервиса передавайте `SHM_DIR=/run/reminderbot-test`.
+<details>
+<summary>Перенос старой базы с отдельной службой test до перехода на Beelink</summary>
 
 ## Перенос только базы test
 
@@ -231,18 +197,36 @@ python3 ~/export_test_db.py
 сохраняются привязки чатов и пользователей, расписания и правила
 уведомлений старого test. Проверьте их перед возобновлением рассылок.
 
-## Защищённый деплой test на Raspberry Pi и Debian
+</details>
 
-Для приёмки релиза используется только **Debian TEST2**. После успешного
-push-CI таймер устанавливает код в `/srv/reminder_bot/test`. Служба
-`reminderbot-test.service` должна быть активна. Перейдите к
-[проверке установленного SHA](#проверка-установленного-sha-после-обновления).
-Выпуск prod из `main` описан в [руководстве по автодеплою](PROD_DEPLOY_DEBIAN.md).
+## Защищённый деплой TEST на Beelink
 
-Raspberry Pi предназначен для ручного аварийного запуска test и prod.
-Перед переключением остановите прежний экземпляр или отзовите его токены.
-Обновите данные и токены только нужного окружения. Проверка резервного
-экземпляра выполняется отдельно от приёмки релиза.
+Принимаем релизы на **TEST Beelink**. На Debian удалены прежний тестовый бот
+и таймер его выкладки. На нём продолжает работать nginx. Путь
+`/reports/` на порту 443 идёт через туннель к API в процессе TEST на Beelink
+(127.0.0.1:8095). Порт 8443 относится к [prod Debian](PROD_DEPLOY_DEBIAN.md).
+Оба веб-интерфейса используют авторизацию Telegram.
+
+На Beelink служба `reminderbot-mirror@test.service` запускается при загрузке,
+поднимает `reminder-test-web.service` и перезапускается при сбое.
+Токены выдаёт systemd из зашифрованного комплекта на Beelink.
+Источник данных test — локальная SQLite. Не включайте старые таймеры
+`reminderbot-data@test.timer` и `reminderbot-mirror-sync@test.timer`.
+Команда standby остаётся для prod. Raspberry Pi служит SSH-шлюзом.
+Бэкапы активного prod принимает Beelink. Проверяйте оба таймера `reminderbot-usb@{debian,beelink}.timer`
+и журнал служб. При отсутствии флешки проверенные комплекты остаются в
+`/srv/reminderbot-backups/{debian,beelink}-prod`. Отключайте старые таймеры Pi
+только после проверки экспорта и расписания на Beelink. Для подключения к Beelink используйте `ssh reminder-beelink`
+с персональным ключом и ProxyJump, затем sudo для системных команд.
+Службы ботов не имеют прав sudo. Не передавайте ключи через SSH agent forwarding.
+
+Для Telegram на Beelink используется `reminder-telegram.service` (локальный
+SOCKS5 на 127.0.0.1:1085 с разрешением только к api.telegram.org:443).
+HTTPS и этот маршрут зависят от основного хоста Debian. Перед аварийным
+запуском prod при отказе этого хоста обеспечьте независимый доступ к Telegram
+и HTTPS, проверьте настройки восстановленного экземпляра и отзовите старые токены.
+ Подробности перехода и возврата
+описаны в `reminder-bot-infra/docs/ACTIVE_TEST.md`.
 
 <details>
 <summary>Историческая установка на двух хостах. Не включайте прежний watchdog и автообновление Pi в резервной схеме.</summary>
@@ -343,7 +327,7 @@ gh api repos/albazrov/reminder_bot/rules/branches/test --jq '.[].type'
    с `RuntimeDirectoryPreserve=yes`. На Raspberry Pi оставить
    `manage.sh` для работы от пользователя бота. Согласовать локальную
    блокировку обновления с test-записью cron, чтобы watchdog не запустил
-   процесс посреди подмены файлов. Сохраните задание USB-бэкапа на Pi.
+   процесс посреди подмены файлов. Сохраните действующие таймеры бэкапа на Beelink.
 4. В первом проходе выполнить только проверку GitHub и подготовку
    кандидата. Сверить на обоих хостах один SHA, права на файлы, доступность
    каталога бэкапов и работоспособность локального окружения. До завершения
@@ -495,25 +479,53 @@ cat /srv/reminder_bot/.test-deploy/installed
 
 ### Проверка установленного SHA после обновления
 
-После слияния в `test` дождитесь успешной проверки события `push` и очередного
-запуска таймера Debian. Сверьте SHA ветки в GitHub и установленную версию.
+Дождитесь успешного push CI и проверки защищённой ветки таймером Beelink
+(каждые 15 минут с задержкой до минуты). На рабочей машине получите SHA
+командой `gh api repos/albazrov/reminder_bot/branches/test --jq .commit.sha`.
+На Beelink выполните без sudo команду `/usr/local/bin/reminder-release-status test <SHA>`,
+подставив полученный SHA. Она сверит отчёт о версии и текущем процессе.
+Для сверки с GitHub Project на рабочей машине получите номер успешного
+запуска CI для вершины test и проверьте план изменений. Если список пуст,
+дождитесь успешного CI и повторите блок.
 
 ```bash
-gh api repos/albazrov/reminder_bot/branches/test --jq .commit.sha
-ssh "$DEBIAN_SSH" 'systemctl is-active reminderbot-test.service && test ! -e /srv/reminder_bot/.test-deploy/pending && cat /srv/reminder_bot/.test-deploy/installed'
+unset RUN_ID
+git fetch origin test &&
+TEST_SHA=$(git rev-parse --verify FETCH_HEAD) &&
+RUN_ID=$(gh run list --repo albazrov/reminder_bot --workflow deploy.yml \
+  --branch test --event push --commit "$TEST_SHA" --status success \
+  --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+test -n "$RUN_ID" &&
+DRY_RUN=true python3 scripts/sync_project_status.py --verify-test "$RUN_ID" reminder-beelink
 ```
 
-Для записи результата в GitHub Project сначала просмотрите изменения.
-Укажите номер запуска push-CI в `TEST_RUN_ID` и доверенный адрес SSH
-пользователя `reminderbot` в `DEBIAN_SSH`. Ключ хоста должен быть проверен заранее.
+После успешной проверки плана примените изменения в том же терминале.
 
 ```bash
-git fetch origin test
-DRY_RUN=true python3 scripts/sync_project_status.py --verify-test "$TEST_RUN_ID" "$DEBIAN_SSH"
+DRY_RUN=false python3 scripts/sync_project_status.py --verify-test "$RUN_ID" reminder-beelink
 ```
 
-Если изменения соответствуют релизу, повторите с `DRY_RUN=false`.
-Успех CI сам по себе не подтверждает установку.
+Если отчёт отсутствует или устарел, проверьте маркеры вручную.
+
+```bash
+systemctl is-active reminderbot-mirror@test.service reminder-test-web.service reminder-telegram.service reminderbot-active-test-update.timer
+sudo systemctl show reminderbot-active-test-update.service -p Result
+sudo bash -ec '
+  cd /srv/reminderbot-mirrors/test
+  test ! -e active-pending
+  pid=$(systemctl show reminderbot-mirror@test -p MainPID --value)
+  test "$pid" -gt 0
+  test "$(readlink -f /proc/$pid/cwd)" = "$(readlink -f current)"
+  cmp current/commit data-frozen
+  cmp current/commit current/../.test-deploy/installed
+  cat current/commit
+'
+```
+
+При расхождении изучите `journalctl -u reminderbot-active-test-update.service`.
+Перед сменой кода создаётся копия. При сбое проверки выполняется возврат
+кода без автоматического восстановления БД. Не подтверждайте установку
+только по статусу GitHub Actions. Сверьте работающий процесс на Beelink.
 
 ### Чек-лист приёмки релиза перед `test → main`
 
@@ -523,21 +535,19 @@ DRY_RUN=true python3 scripts/sync_project_status.py --verify-test "$TEST_RUN_ID"
 - [ ] Убедитесь, что обязательные проверки PR прошли. Прочитайте итог ревью
   для этого SHA и проверьте, что замечания разобраны, а обязательные
   одобрения получены.
-- [ ] На Debian TEST2 сверьте маркеры по разделу
+- [ ] Сверьте SHA работающего процесса на Beelink по разделу
   [«Проверка установленного SHA после обновления»](#проверка-установленного-sha-после-обновления).
-  На Debian `installed` должен совпасть с релизным SHA, а `pending`
-  должен отсутствовать.
-- [ ] Проверьте, что тестовый бот на Debian работает и отвечает на
-  `/start` ожидаемым меню в личном чате.
+  Файл `active-pending` должен отсутствовать.
+- [ ] Проверьте ответ на `/start` в личном чате TEST, открытие веб-графика и журнала.
 - [ ] Получите разрешение на продвижение этого релиза. Перед слиянием ещё
   раз убедитесь, что `test` и `head` PR указывают на принятый SHA.
 
 Перед продвижением запишите в отчёт полный SHA релиза, ссылки на запуск
 релизного CI и PR `test → main`, результаты CI и ревью, а также установленный
-SHA, состояние `pending` и результат проверки `/start` на Debian TEST2.
+SHA, состояние `active-pending` и результат проверки `/start` на Beelink.
 
 **Остановите продвижение**, если SHA изменился, расходится или его нельзя
-подтвердить, на Debian TEST2 есть `pending` или тестовый бот не прошёл проверку.
+подтвердить, на Beelink есть `active-pending` или тестовый бот не прошёл проверку.
 Остановитесь также при сбое или незавершённом CI, незавершённом ревью,
 неразобранных замечаниях либо отсутствии обязательных одобрений или разрешения
 на слияние. Повторите приёмку после устранения причины.
@@ -557,7 +567,7 @@ SHA, состояние `pending` и результат проверки `/start
 Результат обязательных проверок PR:
 Итог ревью:
 
-Debian (test) | installed SHA: | pending: | результат /start:
+Beelink (test) | installed SHA: | active-pending: | результат /start:
 
 SHA main:
 Ссылка на запуск деплоя prod:

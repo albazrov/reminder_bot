@@ -289,6 +289,7 @@ class StaleTogetherConfirmation(ValueError):
 
 
 class _RegistryConnection(sqlite3.Connection):
+    recalculated_draft = None
     audit_actor = None
     audit_action = None
     projected = False
@@ -10966,6 +10967,9 @@ class ServiceRegistry:
         """Предложенный (пересчитанный) график: рабочая копия заменяется,
         ручные правки сбрасываются; утверждённая копия остаётся."""
         with self._connection(actor=actor_id, origin="poll" if run_id is not None else "auto") as connection:
+            # History distinguishes an explicit manual recalculation from a replay.
+            if actor_id is not None:
+                connection.recalculated_draft = (service_id, month, "draft")
             connection.execute("BEGIN IMMEDIATE")
             if actor_id is not None:
                 self._require_service_editor(connection, actor_id, service_id)

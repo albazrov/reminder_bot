@@ -24,8 +24,8 @@ albazrov/reminder_bot.
 
 Контекст проекта:
 - Работай в dev. Сверяй текущие версии с GitHub и EXECUTION_PLAN.md.
-- После успешного CI проверяй test только на Debian TEST2. На Raspberry Pi test и prod резервные, включаются вручную после смены токенов.
-  Продакшен работает на Debian. Raspberry Pi забирает комплект prod на USB.
+- После успешного CI проверяй test только на Beelink. Beelink также хранит резерв prod с ручным запуском.
+  Продакшен работает на Debian. Raspberry Pi служит SSH-шлюзом. Beelink сохраняет копии prod на USB или локальный диск.
 - Инструкции по выпуску и подтверждению версии находятся в
   docs/PROD_DEPLOY_DEBIAN.md. Уточняй статус задач в GitHub Issues.
 - Журнал назначений #170 выделен в отдельную задачу.

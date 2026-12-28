@@ -85,13 +85,14 @@ async def editor_handler(registry, bot):
     worker = ServiceRegistry(registry.path, on_change=(
         (lambda: loop.call_soon_threadsafe(callback)) if callback else None
     ))
+    worker.schedule_source_key = getattr(registry, "schedule_source_key", None)
     username = (await bot.me()).username
 
     async def run(raw, args):
         actor, service, month, payload = args
 
         try:
-            if payload["action"] in ("load", "preview"):
+            if payload["action"] in ("load", "preview", "picture", "history"):
                 result = await asyncio.to_thread(execute, worker, actor, service, month, payload)
                 if payload["action"] == "load" and result.get("tasks"):
                     from .schedule_style import editor_accents
@@ -99,7 +100,7 @@ async def editor_handler(registry, bot):
                         await asyncio.to_thread(editor_accents, worker, service, month, result["tasks"])
                     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                         logger.warning("Оформление редактора недоступно (%s)", type(exc).__name__)
-                    await asyncio.to_thread(worker.require_active_service_editor, actor, service)
+                await asyncio.to_thread(worker.require_active_service_editor, actor, service)
             else:
                 await asyncio.to_thread(worker.require_active_service_editor, actor, service)
                 lock = service_lock(service)
@@ -124,10 +125,17 @@ async def editor_handler(registry, bot):
         except Exception as exc:
             logger.error("Ошибка редактора графика (%s)", type(exc).__name__)
             return error(503, "Обновите график и проверьте, сохранились ли изменения.")
-        if result.get("has_approved"):
-            start = f"send_{month.replace('-', '')}_{service}"
-            if username and len(start) <= 64:
-                result["publish_url"] = f"https://t.me/{username}?start={start}"
+        if username and "has_approved" in result:
+            links = result["links"] = {}
+            actions = ["texts", "view", "repl"]
+            if result["has_approved"]:
+                actions.append("send")
+            for action in actions:
+                start = f"{action}_{month.replace('-', '')}_{service}"
+                if len(start) <= 64:
+                    links[action] = f"https://t.me/{username}?start={start}"
+            if "send" in links:
+                result["publish_url"] = links["send"]
         return web.json_response(result)
 
     return run
