@@ -677,8 +677,9 @@ function memberForm(options, day, task, person) {
   search.type = "search";
   search.placeholder = "Имя или служение";
   search.setAttribute("aria-label", search.placeholder);
-  const normalized = value => value.trim().replace(/\s+/g, " ").toLocaleLowerCase("ru")
-    .replaceAll("ё", "е").replaceAll("( ", "(").replaceAll(" )", ")");
+  const normalized = value => Array.from(value, char => options.fold?.[char] ?? char.toLowerCase())
+    .join("").replaceAll("ё", "е").replace(/[\s\u001c-\u001f\u0085]+/gu, " ").trim()
+    .replaceAll("( ", "(").replaceAll(" )", ")");
   let source;
   const selected = el("div", "", "member-selected");
   function filter() {

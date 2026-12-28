@@ -11007,6 +11007,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 await start(entry)
                 rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
                 self.assertEqual(any("01.02" in b.text for row in rows for b in row), expected)
+            self.registry.import_excel_plan(
+                67890, "sound", "2027-02", dates=["2027-02-07"],
+                tasks=[{"name": "звук", "needed": 1}],
+                slots={"2027-02-07": {"звук": ["Анна"]}}, days={"2027-02-07": {"Анна": -6}},
+            )
+            for month in ("202701", "202702"):
+                entry = self.message(actor_id, f"/start repl_{month}_sound")
+                await start(entry)
+                rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual(sum("01.02" in b.text for row in rows for b in row), 1)
             for action, title in (("texts", "Тексты опроса"), ("view", "Вид отправки")):
                 entry = self.message(actor_id, f"/start {action}_202702_sound")
                 await start(entry)

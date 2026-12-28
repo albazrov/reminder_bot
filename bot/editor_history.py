@@ -223,10 +223,10 @@ def history(db, service_id, month, before):
         events.extend(_versions(db, service_id, month))
     else:
         events.extend(_legacy_versions(db, service_id, month))
-    for index, event in enumerate(events):
+    for event in events:
         stamp = _moment(event["created_at"])
         event["time"] = stamp.strftime("%d.%m.%Y %H:%M") if stamp else "Дата неизвестна"
-        event["order"] = (stamp or datetime.min.replace(tzinfo=_MOSCOW), event.get("version_id", index))
+        event["order"] = (stamp or datetime.min.replace(tzinfo=_MOSCOW), event.get("version_id", 0), _cursor(service_id, month, event))
     events.sort(key=lambda event: event["order"], reverse=True)
     start = 0
     if before:

@@ -119,7 +119,9 @@ class TeamCreateTest(CreateFixture, unittest.TestCase):
         self.assertIsNone(binding_account(self.db, new["membership_id"]))
 
     def test_verified_addition_rechecks_both_permissions_and_source_revision(self):
-        existing, = self.request(actor=1001, action="create_options")["existing"]
+        options = self.request(actor=1001, action="create_options")
+        self.assertEqual(options["fold"]["ß"], "ss")
+        existing, = options["existing"]
         self.assertEqual(set(existing), {"membership_id", "local_name", "service_name", "tasks", "revision"})
         self.assertEqual(existing["local_name"], "Фёдор")
         data = dict(source_membership_id=existing["membership_id"], revision=existing["revision"], tasks=["D"])

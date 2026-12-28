@@ -378,15 +378,15 @@ function choices(parent, labels, onSelect) {
   buttons[0].onclick();
 }
 
-const normalized = value => value.trim().toLowerCase().replaceAll("ё", "е")
-  .replace(/\s+/g, " ").replaceAll("( ", "(").replaceAll(" )", ")");
-
 async function createFields() {
   const sid = $("target").value;
   const fields = $("create-fields");
   fields.replaceChildren();
   $("review").disabled = true;
   const options = await api("create_options", {}, sid);
+  const normalized = value => Array.from(value, char => options.fold?.[char] ?? char.toLowerCase())
+    .join("").replaceAll("ё", "е").replace(/[\s\u001c-\u001f\u0085]+/gu, " ").trim()
+    .replaceAll("( ", "(").replaceAll(" )", ")");
   if (!options.tasks.length) {
     fields.append(make("p", "В служении нет активных задач."));
     return;

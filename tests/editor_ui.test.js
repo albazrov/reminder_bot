@@ -198,3 +198,11 @@ test("binding uses only a valid server link and provides a fallback after the me
   assert.equal(evaluate("openBot('https://example.com/?start=bind_test')"), false);
   assert.equal(calls.length, 2);
 });
+
+test("server case folding applies to the editor confirmation", () => {
+  const {evaluate, modal} = editor();
+  evaluate("memberForm({tasks:['Старший'], names:['Anna Gross'], fold:{'ß':'ss'}}, '2027-01-03','Старший','a')");
+  descendants(modal).find(item => item.type === "text").value = "Anna Groß";
+  click(modal, "Позже");
+  assert.ok(find(modal, "button", "Записать").disabled);
+});

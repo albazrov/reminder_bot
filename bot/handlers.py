@@ -17921,20 +17921,23 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     continue
                 key = (moment, item.task, item.name)
                 origins = sources.get(key)
-                sunday = date.fromisoformat(next(iter(origins))) if origins and len(origins) == 1 else anchor
-                spans = range_roles(sunday).get(key)
-                if not origins and spans is None and moment.weekday() != 6:
-                    # Окно после воскресенья попадает в следующую календарную неделю.
-                    previous = moment - timedelta(days=moment.weekday() + 1)
-                    spans = range_roles(previous).get(key)
-                    if spans:
-                        sunday = previous
-                block = weeks.setdefault(sunday, {
-                    "date": sunday, "assignments": [], "moments": [], "spans": {},
-                })
-                block["assignments"].append(item)
-                block["moments"].append(moment)
-                block["spans"][key] = spans or {(moment, moment)}
+                sundays = sorted(map(date.fromisoformat, origins)) if origins else [anchor]
+                for sunday in sundays:
+                    spans = range_roles(sunday).get(key)
+                    if not origins and spans is None and moment.weekday() != 6:
+                        # Окно после воскресенья попадает в следующую календарную неделю.
+                        previous = moment - timedelta(days=moment.weekday() + 1)
+                        spans = range_roles(previous).get(key)
+                        if spans:
+                            sunday = previous
+                    block = weeks.setdefault(sunday, {
+                        "date": sunday, "assignments": [], "moments": [], "spans": {},
+                    })
+                    if origins and key in block["spans"]:
+                        continue
+                    block["assignments"].append(item)
+                    block["moments"].append(moment)
+                    block["spans"][key] = spans or {(moment, moment)}
         for sunday, block in weeks.items():
             spans = set().union(*block["spans"].values())
             block["kind"], block["title"] = schedule_plan.period_label(sunday, spans)

@@ -37,7 +37,7 @@ function page(result) {
       assert.equal(service, "kitchen");
       const responses = {
         directory: {enabled: ["kitchen"], services: {kitchen: "Кухня"}, members: []},
-        create_options: {tasks: ["A"], implicit: true, existing, names: ["Фёдор"]},
+        create_options: {tasks: ["A"], implicit: true, existing, names: ["Фёдор", "Anna Gross"], fold: {"ß": "ss"}},
         create: result
       };
       if (payload.action === "create") calls.push(payload);
@@ -99,4 +99,12 @@ test("no bot link still returns to the saved team instead of resubmitting the fo
   assert.equal(calls.length, 1);
   assert.match(get("status").textContent, /записан без Telegram/);
   assert.ok(get("create").hidden && !get("directory").hidden);
+});
+
+test("server case folding applies to the team confirmation", async () => {
+  const {open, get, find, submit} = page({});
+  await open();
+  find("Имя и фамилия").children[0].value = "Anna Groß";
+  submit();
+  assert.ok(get("confirm").open && get("accept").disabled);
 });

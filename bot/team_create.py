@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from functools import cache
 
 from .identity_catalog import backfill_catalog
 from .service_registry import SHORT_NAME_LIMIT
@@ -98,8 +100,17 @@ def _options(registry, db, actor, service):
     }, reserved, sources
 
 
+@cache
+def _casefold_exceptions():
+    """Only the characters where Unicode folding differs from per-character lowercase."""
+    return {c: c.casefold() for c in map(chr, range(sys.maxunicode + 1)) if c.lower() != c.casefold()}
+
+
 def create_options(registry, db, actor, service):
-    return _options(registry, db, actor, service)[0]
+    options = _options(registry, db, actor, service)[0]
+    if options["names"]:
+        options["fold"] = _casefold_exceptions()
+    return options
 
 
 def create_member(registry, actor, service, payload):

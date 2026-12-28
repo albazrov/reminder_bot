@@ -390,7 +390,7 @@ def associated_pull(discovered, stored, base):
     return None
 
 
-def verified_test_run(run_id, debian):
+def verified_test_run(run_id, test_host):
     run = gh(
         "api", f"repos/{REPOSITORY}/actions/runs/{run_id}",
     )
@@ -404,21 +404,18 @@ def verified_test_run(run_id, debian):
         for job in run_jobs(run_id)
     ):
         raise RuntimeError("Для указанного SHA не подтверждены модульные тесты")
-    if not debian or debian.startswith("-") or any(char.isspace() for char in debian):
+    if not test_host or test_host.startswith("-") or any(char.isspace() for char in test_host):
         raise RuntimeError("Некорректный SSH-адрес тестового хоста")
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-         "-o", "ConnectTimeout=10", debian,
-         'root=/srv/reminder_bot; state="$root/.test-deploy"; '
-         'test "$(id -un)" = reminderbot && test ! -e "$state/pending" && '
-         'systemctl is-active --quiet reminderbot-test.service && cat "$state/installed" && '
-         'test ! -e "$state/pending"'],
+         "-o", "ConnectTimeout=10", test_host,
+         f"/usr/local/bin/reminder-release-status test {sha}"],
         capture_output=True, text=True, timeout=20, check=False,
     )
-    if result.returncode or result.stdout.strip() != sha:
-        raise RuntimeError(f"На {debian} не подтверждён установленный test {sha}")
+    if result.returncode or not re.fullmatch(rf"test {sha} OK PID [1-9][0-9]*", result.stdout.strip()):
+        raise RuntimeError(f"На {test_host} не подтверждён установленный test {sha}")
     if gh("api", f"repos/{REPOSITORY}/branches/test")["commit"]["sha"] != sha:
-        raise RuntimeError("Ветка test изменилась во время проверки Debian")
+        raise RuntimeError("Ветка test изменилась во время проверки Beelink")
     return {"databaseId": run_id, "headSha": sha, "url": run["html_url"]}
 
 
@@ -485,7 +482,7 @@ def changes_for(rows, verified_test=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify-test", nargs=2, metavar=("RUN_ID", "DEBIAN_SSH"),
+    parser.add_argument("--verify-test", nargs=2, metavar=("RUN_ID", "TEST_SSH"),
                         help="подтвердить установленный test по SSH и сверить релизный CI")
     args = parser.parse_args()
     dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
@@ -493,10 +490,10 @@ def main():
         raise RuntimeError("Set the PROJECT_SYNC_TOKEN repository secret")
     evidence = None
     if args.verify_test:
-        run_id, debian = args.verify_test
+        run_id, test_host = args.verify_test
         if not re.fullmatch(r"[1-9][0-9]*", run_id):
             parser.error("--verify-test требует числовой RUN_ID")
-        evidence = verified_test_run(int(run_id), debian)
+        evidence = verified_test_run(int(run_id), test_host)
     project, rows = get_project()
     print(f"{project['title']} (#{PROJECT_NUMBER}): {len(rows)} issues", flush=True)
     fields = {field["name"]: field for field in project["fields"]["nodes"] if field}

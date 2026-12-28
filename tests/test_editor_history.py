@@ -176,6 +176,24 @@ class EditorHistoryTest(unittest.TestCase):
         self.assertEqual(previous["details"], ["31.12 · звук · Анна → Мария"])
         self.assertEqual(len(history(self.db, "sound", "2026-12", 0)["items"]), 1)
 
+    def test_equal_timestamps_stay_ordered_when_a_replacement_is_archived(self):
+        self.install()
+        self.db.executemany(
+            "INSERT INTO service_replacements(service_id,event_date,task,old_name,new_name,source,created_at) "
+            "VALUES ('sound','2027-01-03','звук',?,'Анна','admin','2026-12-28 15:10:00')",
+            [(f"Участник {index}",) for index in range(21)],
+        )
+        first = history(self.db, "sound", MONTH, 0)
+        tail = history(self.db, "sound", MONTH, first["next"])
+        self.assertEqual(len(tail["items"]), 1)
+        self.db.execute(
+            "INSERT INTO service_replacement_history SELECT service_id,event_date,task,old_name,new_name,"
+            "telegram_id,username,source,created_by,created_at,source_sunday FROM service_replacements "
+            "WHERE old_name='Участник 20'"
+        )
+        self.db.execute("DELETE FROM service_replacements WHERE old_name='Участник 20'")
+        self.assertEqual(history(self.db, "sound", MONTH, first["next"]), tail)
+
     def test_cursor_survives_newer_saves_and_rejects_malformed_or_foreign_tokens(self):
         self.install()
         self.assertEqual(history(self.db, "sound", MONTH, 0), {"items": [], "next": 0})
