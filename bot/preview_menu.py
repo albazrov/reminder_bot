@@ -1,12 +1,15 @@
 """Персональное меню администраторов Mini App."""
 import asyncio
+import logging
 import os
 import secrets
 from time import monotonic
 from urllib.parse import urlsplit
 
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
+from aiogram.types import (
+    InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, MenuButtonDefault, MenuButtonWebApp, WebAppInfo,
+)
 
 
 def preview_url():
@@ -60,6 +63,8 @@ class PreviewMenu:
     async def state(self, uid):
         button = await self.bot.get_chat_menu_button(chat_id=uid)
         if isinstance(button, MenuButtonDefault):
+            return await self._inherits_app()
+        if isinstance(button, MenuButtonCommands):
             return False
         if isinstance(button, MenuButtonWebApp):
             if button.web_app.url == self.url:
@@ -68,29 +73,47 @@ class PreviewMenu:
                 return False
         return None
 
+    async def _inherits_app(self):
+        default = await self.bot.get_chat_menu_button()
+        return isinstance(default, MenuButtonWebApp) and default.web_app.url == self.url
+
+    async def _off_button(self):
+        # Restoring the default would reopen the same app for this chat.
+        if await self._inherits_app():
+            return MenuButtonCommands()
+        return MenuButtonDefault()
+
+    async def _set_and_verify(self, uid, target):
+        if not await self.bot.set_chat_menu_button(chat_id=uid, menu_button=target):
+            return False
+        saved = await self.bot.get_chat_menu_button(chat_id=uid)
+        return isinstance(saved, type(target)) and (
+            not isinstance(saved, MenuButtonWebApp) or saved.web_app.url == self.url
+        )
+
     async def revoke_if_removed(self, uid):
         async with self.lock:
             registry = self.registry()
             if uid == self.owner or uid in registry.list_admin_ids():
                 return
-            if await self.state(uid) and uid not in registry.list_admin_ids():
-                await self.bot.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonDefault())
+            if await self.state(uid):
+                target = await self._off_button()
+                if uid not in registry.list_admin_ids() and not await self._set_and_verify(uid, target):
+                    logging.getLogger(__name__).warning("Не удалось подтвердить снятие кнопки приложения.")
 
     async def save(self):
         failed = 0
         for uid in self.changed:
             try:
                 current = await self.state(uid)
+                target = await self._off_button() if current else MenuButtonWebApp(
+                    text="Открыть", web_app=WebAppInfo(url=self.url))
                 registry = self.registry()
                 if (not self.allowed(self.owner) or uid not in admin_names(registry)
                         or current is not self.original[uid]):
                     failed += 1
                     continue
-                target = MenuButtonDefault() if current else MenuButtonWebApp(
-                    text="Открыть", web_app=WebAppInfo(url=self.url))
-                if not await self.bot.set_chat_menu_button(chat_id=uid, menu_button=target):
-                    failed += 1
-                elif await self.state(uid) != (not current):
+                if not await self._set_and_verify(uid, target):
                     failed += 1
             except TelegramAPIError:
                 failed += 1

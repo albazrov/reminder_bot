@@ -39,7 +39,7 @@ const click = (root, label) => {
   control.onclick();
 };
 
-function editor() {
+function editor({miniApp = true} = {}) {
   const calls = [], ids = {};
   const get = id => ids[id] ??= node(id);
   const tg = {
@@ -48,7 +48,8 @@ function editor() {
   };
   const doc = {
     ...node("document"), getElementById: get, createElement: node, createElementNS: (_, tag) => node(tag),
-    querySelector: get, querySelectorAll: () => [],
+    querySelector: selector => selector === "script[data-mini-app]" && !miniApp ? null : get(selector),
+    querySelectorAll: () => [],
   };
   const day = "2027-01-03", actual = "2027-01-02";
   const record = {
@@ -219,6 +220,29 @@ test("open poll and empty schedule link to formation for the same service and mo
   evaluate("render()");
   assert.ok(status.hidden);
   assert.equal(text(status), "");
+});
+
+test("standalone editor ignores stale team=1, shows poll progress and keeps its own settings", () => {
+  const {evaluate, record, modal, get, calls} = editor({miniApp: false});
+  Object.assign(record, {version:"v1", status:"empty", poll_open:true, poll_answered:2, poll_total:4,
+    poll_deadline:"02.01 20:00"});
+  evaluate("render()");
+  const status = get("poll-status");
+  assert.equal(status.hidden, false);
+  assert.match(text(status), /Опрос идёт до 02\.01 20:00 МСКОтветили 2 из 4/);
+  assert.equal(find(status, "button"), undefined);
+  assert.match(text(get("sheet")), /в личном чате с ботом/);
+  assert.equal(find(get("sheet"), "button"), undefined);
+  evaluate("settings()");
+  assert.doesNotMatch(text(modal), /Сформировать график|Команда/);
+  click(modal, "Тексты");
+  assert.equal(calls.at(-1).endpoint, "editor-api");
+  assert.equal(calls.at(-1).payload.action, "settings");
+  record.status = "draft";
+  evaluate("closeModal(); render()");
+  click(get("sheet"), "Анна");
+  assert.doesNotMatch(text(get("dock")), /Добавить в служение/);
+  assert.match(text(get("dock")), /Снять с задачи/);
 });
 
 test("an open poll requires a separate stop or keep decision, while a closed poll sends neither", () => {

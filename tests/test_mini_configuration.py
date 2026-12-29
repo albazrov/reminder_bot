@@ -32,6 +32,25 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
     def save(self, action, **params):
         return self.call(action, version=self.call()["version"], **params)
 
+    def test_launch_requires_chat_and_no_existing_or_skipped_run(self):
+        with self.registry._connection() as db:
+            db.execute("UPDATE services SET group_chat_id=NULL WHERE id='kitchen'")
+        self.assertFalse(self.call()["can_launch"])
+        with self.registry._connection() as db:
+            db.execute("UPDATE services SET group_chat_id=-100 WHERE id='kitchen'")
+        self.assertTrue(self.call()["can_launch"])
+        self.registry.create_readiness_run("kitchen", MONTH, status="skipped")
+        self.assertFalse(self.call()["can_launch"])
+        self.assertIsNone(self.call()["poll"])
+
+    def test_poll_counts_only_people_who_have_tasks(self):
+        with self.registry._connection() as db:
+            snapshot = mini_app._EditorSnapshot(self.registry, db, 2001, "kitchen", MONTH)
+            eligible = next(p["key"] for p in snapshot.people if p["tasks"])
+            snapshot.people = [*snapshot.people, {"key": "other", "tasks": []}]
+            snapshot.summary = SimpleNamespace(answered={eligible: [], "other": []})
+            self.assertEqual(snapshot.poll_counts(), (1, 1))
+
     def test_scoped_directory_config_and_read_only_calculation(self):
         listing = mini_app.directory(self.registry, 2001, 1001, timezone.utc)
         self.assertEqual([s["id"] for s in listing["services"]], ["kitchen"])

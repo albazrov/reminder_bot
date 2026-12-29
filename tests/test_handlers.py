@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -6112,7 +6112,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 await self.callback_handler("on_preview_menu")(callback)
                 if uid != 67890 or chat_type != "private":
                     self.context.bot.get_chat_menu_button.assert_not_awaited()
-            self.context.bot.get_chat_menu_button.assert_awaited_once_with(chat_id=24680)
+            self.assertEqual(self.context.bot.get_chat_menu_button.await_args_list, [call(chat_id=24680), call()])
             self.assertTrue(any("Звук" in name for name in self.inline_labels(callback.message)))
 
         asyncio.run(run())

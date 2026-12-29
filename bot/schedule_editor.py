@@ -642,6 +642,11 @@ class _EditorSnapshot:
                         if self.run and self.run["status"] != "skipped" else None)
         self.catalog = registry.list_service_tasks(service_id, connection=db)
 
+    def poll_counts(self):
+        eligible = {person["key"] for person in self.people if person["tasks"]}
+        answers = self.summary.answered if self.summary else ()
+        return len(eligible.intersection(answers)), len(eligible)
+
     def version(self):
         registry, db, month = self.registry, self.db, self.month
         service_id = self.service["id"]
@@ -730,9 +735,9 @@ def _execute(registry, db, actor, service_id, month, payload):
         "poll_open": poll_open,
     }
     if poll_open:
-        polled = {person["key"] for person in people if person["tasks"]}
+        answered, total = snapshot.poll_counts()
         result.update(
-            poll_answered=len(polled.intersection(summary.answered)), poll_total=len(polled),
+            poll_answered=answered, poll_total=total,
             poll_deadline=readiness.local_text(run["deadline"], ZoneInfo("Europe/Moscow")) if run["deadline"] else None,
         )
     read_only = not plan_current(run, stored) and stored is not None and stored["approved"] is not None

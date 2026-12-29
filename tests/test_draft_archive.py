@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from bot import draft_archive, editor_history, identity_plans, readiness, schedule_plan
+from bot import draft_archive, editor_history, identity_plans, readiness, schedule_editor, schedule_plan, team_binding
 from bot.identity_rehearsal import prepare_test_catalog
 from bot.schedule_editor import EditorConflict
 from bot.service_registry import ServiceRegistry, StaleDraftRefresh
@@ -135,6 +135,30 @@ class DraftArchiveTest(unittest.TestCase):
         self.assertEqual(self.history(), [])
         self.assertEqual(self.stored()["slots"], self.slots)
 
+    def test_open_after_poll_timeout_archives_previous_draft_once_and_can_restore_it(self):
+        self.bot.send_poll.side_effect = asyncio.TimeoutError()
+        with self.assertRaisesRegex(ValueError, "проверьте"):
+            self.launch()
+        run = self.r.get_readiness_run(SERVICE, MONTH)
+        self.assertEqual((run["status"], run["poll_id"]), ("closed", None))
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.stored()["slots"], self.slots)
+
+        # Opening the closed poll in Telegram calculates its first draft.
+        generated = asyncio.run(schedule_plan.ensure_plan(self.r, run, None, LOG))
+        self.assertEqual(generated["run_id"], run["id"])
+        entry, = self.history()
+        self.assertEqual(entry["actor"], "Система")
+        self.assertEqual(entry["reason"], "Архивирован при пересчёте")
+        asyncio.run(schedule_plan.ensure_plan(self.r, run, None, LOG))
+        self.save(person="Борис", run_id=run["id"])
+        self.assertEqual(self.history(), [entry])
+        self.commit(self.preview(entry["id"])[1])
+        restored = self.stored()
+        self.assertEqual(restored["slots"], self.slots)
+        self.assertEqual(restored["days"], self.days)
+        self.assertTrue(schedule_editor.plan_current(run, restored))
+
     def test_attachment_rollback_even_if_stop_fails(self):
         self.bot.stop_poll.side_effect = ValueError("stop")
         with patch("bot.draft_archive.retire", side_effect=ValueError("retire")):
@@ -142,7 +166,13 @@ class DraftArchiveTest(unittest.TestCase):
                 self.launch()
         self.assertEqual(self.history(), [])
         self.assertEqual(self.stored()["slots"], self.slots)
-        self.assertEqual(self.r.get_readiness_run(SERVICE, MONTH)["status"], "closed")
+        run = self.r.get_readiness_run(SERVICE, MONTH)
+        self.assertEqual(run["status"], "closed")
+        with patch("bot.draft_archive.capture", side_effect=sqlite3.OperationalError("disk")):
+            with self.assertRaises(sqlite3.OperationalError):
+                asyncio.run(schedule_plan.ensure_plan(self.r, run, None, LOG))
+        self.assertEqual(self.stored()["slots"], self.slots)
+        self.assertIsNone(self.stored()["run_id"])
 
     def test_changed_draft_during_delivery_is_preserved(self):
         def changed(*args, **kwargs):
@@ -153,6 +183,71 @@ class DraftArchiveTest(unittest.TestCase):
             self.launch()
         self.assertEqual(self.history(), [])
         self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
+
+    def test_unstoppable_poll_archives_changed_draft_with_author_and_can_restore_it(self):
+        def changed(*args, **kwargs):
+            self.save(person="Борис")
+            return self.bot.send_poll.return_value
+
+        self.bot.send_poll.side_effect = changed
+        self.bot.stop_poll.side_effect = RuntimeError("network")
+        with self.assertRaises(StaleDraftRefresh):
+            self.launch()
+        run = self.r.get_readiness_run(SERVICE, MONTH)
+        self.assertEqual((run["status"], run["poll_id"]), ("closed", "poll-1"))
+        self.assertFalse(run["poll_stopped"])
+        self.assertTrue(run["closed_announced"] and run["result_sent"])
+        self.assertIsNone(self.stored())
+        entry, = self.history()
+        self.assertNotEqual(entry["actor"], "Система")
+        with self.r._connection(notify=False) as db:
+            row = db.execute("SELECT actor_id,launch_id,reason FROM schedule_draft_archives").fetchone()
+            self.assertEqual(tuple(row), (ADMIN, run["id"], "poll"))
+        self.commit(self.preview(entry["id"])[1])
+        self.assertEqual(self.stored()["run_id"], run["id"])
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
+        self.assertTrue(schedule_editor.plan_current(run, self.stored()))
+
+    def archive_with_parked_history(self):
+        self.r.save_schedule_draft(
+            SERVICE, MONTH, run_id=None, dates=[DAY], tasks=self.stored()["tasks"], slots=self.slots,
+            last_served={"Алексей": "2026-10-18"},
+        )
+        args = self.r, ADMIN, SERVICE, MONTH
+        loaded = schedule_editor.execute(*args, {"action": "load"})
+        saved = schedule_editor.execute(*args, {"action": "save", "version": loaded["version"]})
+        schedule_editor.execute(*args, {
+            "action": "save", "version": saved["version"],
+            "operations": [{"op": "replace", "day": DAY, "task": ROLE, "person": "Алексей", "new_person": "Борис"}],
+        })
+        parked = self.stored()["last_served"]
+        self.assertNotIn("Алексей", parked)
+        self.assertEqual(list(parked.values()), ["2026-10-18"])
+        return self.archive(), parked
+
+    def test_restore_keeps_account_history_without_slots_across_verified_rebind(self):
+        archive, parked = self.archive_with_parked_history()
+        self.commit(self.preview(archive)[1])
+        self.assertEqual(self.stored()["last_served"], parked)
+        archive = self.archive()
+        with self.r._connection() as db:
+            db.execute("BEGIN")
+            mid, = db.execute("SELECT membership_id FROM service_members WHERE telegram_id=501").fetchone()
+            info = team_binding.binding_info(self.r, db, ADMIN, mid)
+        args = self.r, ADMIN, mid, info["revision"], 599, "new_user"
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+        self.commit(self.preview(archive)[1])
+        self.assertEqual(self.stored()["last_served"], parked)
+        shown = schedule_plan.draft_display(self.stored(), self.r.readiness_people(SERVICE))
+        self.assertEqual(shown["last_served"], {"Алексей": "2026-10-18"})
+        self.assertEqual(shown["slots"][DAY][ROLE], ["Борис"])
+
+    def test_restore_does_not_transfer_parked_history_to_a_namesake(self):
+        archive, _ = self.archive_with_parked_history()
+        self.r.remove_service_member(ADMIN, SERVICE, "Алексей")
+        self.r.bind_service_member(ADMIN, SERVICE, "Алексей", 599, tasks=[ROLE, OTHER])
+        self.commit(self.preview(archive)[1])
+        self.assertEqual(self.stored()["last_served"], {})
 
     def test_missing_member_and_namesake_do_not_inherit_the_slot(self):
         archive = self.archive()

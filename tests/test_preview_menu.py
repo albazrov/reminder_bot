@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiogram.types import MenuButtonDefault, MenuButtonWebApp, WebAppInfo
+from aiogram.types import MenuButtonCommands, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
 
 from bot.preview_menu import PreviewMenu, preview_url
 
@@ -23,7 +23,7 @@ class PreviewMenuTest(unittest.IsolatedAsyncioTestCase):
         self.registry.list_service_admin_details.side_effect = lambda sid: [
             {"telegram_id": i} for i in ([1, 2, 3] if sid == "a" else [2])]
         self.menus = {}
-        self.bot.get_chat_menu_button.side_effect = lambda chat_id: self.menus.get(chat_id, MenuButtonDefault())
+        self.bot.get_chat_menu_button.side_effect = lambda chat_id=None: self.menus.get(chat_id, MenuButtonDefault())
         self.bot.set_chat_menu_button.side_effect = self.set_button
         self.menu = PreviewMenu(self.bot, 1, lambda: self.registry, URL)
 
@@ -47,6 +47,51 @@ class PreviewMenuTest(unittest.IsolatedAsyncioTestCase):
         del self.roles[2]
         await self.menu.revoke_if_removed(2)
         self.assertIsInstance(self.menus[2], MenuButtonDefault)
+
+    async def toggle_first(self):
+        await self.menu.screen(1, "open")
+        await self.menu.screen(1, self.menu.token + ":0")
+        message, _ = await self.menu.screen(1, self.menu.token + ":save")
+        return message
+
+    async def test_uncheck_overrides_matching_default_and_can_be_reversed(self):
+        default = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
+        self.menus[None] = self.menus[2] = default
+        self.assertIn("сохранены", await self.toggle_first())
+        self.assertIsInstance(self.menus[2], MenuButtonCommands)
+        self.assertIs(await self.menu.state(2), False)
+        self.assertIn("сохранены", await self.toggle_first())
+        self.assertIs(await self.menu.state(2), True)
+        self.assertIs(self.menus[None], default)
+
+    async def test_revoke_inherited_app_without_a_personal_override(self):
+        self.menus[None] = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
+        self.assertIs(await self.menu.state(2), True)
+        del self.roles[2]
+        await self.menu.revoke_if_removed(2)
+        self.assertIsInstance(self.menus[2], MenuButtonCommands)
+        self.assertIs(await self.menu.state(2), False)
+        self.assertIs(await self.menu.state(3), True)
+
+    async def test_remove_access_checks_default_and_verifies_chat(self):
+        self.menus[None] = self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
+        del self.roles[2]
+        await self.menu.revoke_if_removed(2)
+        self.assertIsInstance(self.menus[2], MenuButtonCommands)
+        self.bot.get_chat_menu_button.assert_awaited_with(chat_id=2)
+        self.assertIsInstance(self.menus[None], MenuButtonWebApp)
+
+    async def test_uncheck_restores_unrelated_default_and_detects_failed_readback(self):
+        self.menus[None] = MenuButtonWebApp(text="Сайт", web_app=WebAppInfo(url=URL + "?other"))
+        self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
+        self.assertIn("сохранены", await self.toggle_first())
+        self.assertIsInstance(self.menus[2], MenuButtonDefault)
+        self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
+        self.bot.set_chat_menu_button.side_effect = lambda **kwargs: True
+        self.assertIn("Не удалось", await self.toggle_first())
+        del self.roles[2]
+        with self.assertLogs("bot.preview_menu", level="WARNING"):
+            await self.menu.revoke_if_removed(2)
 
     async def test_owner_and_current_role_required(self):
         with self.assertRaises(PermissionError):

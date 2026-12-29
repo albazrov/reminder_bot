@@ -155,3 +155,10 @@ class RelationTest(unittest.TestCase):
                                    'db.execute("SELECT user_id FROM t WHERE name=?")\n'
                                    'rows.get(person["name"])\nrows.get(person["user_id"])'))
         self.assertEqual(sorted(hits), [(1, "sql_review"), (2, "sql_with_id"), (3, "python_label_key")])
+
+    def test_scanner_reports_aliases_and_replacements_but_not_their_ids(self):
+        for label in ("peer_name", "old_name", "new_name", "short_name", "local_name"):
+            with self.subTest(label=label):
+                source = f'keys.get(link["{label}"])\nkeys.get({label})\nkeys.get(link["membership_id"])'
+                self.assertEqual(sorted(inspect_python(source)),
+                                 [(1, "python_label_key"), (2, "python_label_key")])

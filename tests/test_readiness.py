@@ -1568,6 +1568,40 @@ class ReadinessFlowTest(unittest.TestCase):
             [run["id"]],
         )
 
+    def test_unstoppable_auto_poll_archives_the_last_concurrent_edit_as_system(self):
+        from bot import draft_archive, schedule_plan
+        from bot.identity_rehearsal import prepare_test_catalog
+        from bot.service_registry import StaleDraftRefresh
+
+        prepare_test_catalog(self.registry)
+        bot = fake_bot()
+        day, month = "2026-11-01", "2026-11"
+
+        def save(person):
+            self.registry.save_schedule_draft(
+                "sound", month, run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(self.registry, "sound"),
+                slots={day: {"звук": [person]}}, last_served={},
+            )
+
+        def sent(*args, **kwargs):
+            save("Алексей")
+            return bot.send_poll.return_value
+
+        def failed_stop(*args, **kwargs):
+            save("Борис")
+            raise RuntimeError("network")
+
+        bot.send_poll.side_effect = sent
+        bot.stop_poll.side_effect = failed_stop
+        with self.assertRaises(StaleDraftRefresh):
+            self.launch(bot)
+        with self.registry._connection(notify=False) as db:
+            entry, = draft_archive.history(db, "sound", month)
+        self.assertEqual(entry["actor"], "Система")
+        _, params = draft_archive.prepare(self.registry, 1001, "sound", month, entry["id"])
+        draft_archive.commit(self.registry, 1001, "sound", month, **params)
+        self.assertEqual(self.registry.get_schedule_plan("sound", month)["slots"][day]["звук"], ["Борис"])
+
     def test_same_names_stay_distinct(self):
         self.registry.set_responsible_contact(
             1001, "sound", "сборка", "Глеб", 503

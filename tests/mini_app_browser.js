@@ -44,7 +44,7 @@ async function smoke() {
         allocation_priority:1, people:[]}};
     }
     if (endpoint === "app-api") {
-      if (action === "info") return {version:"v1", tasks, channels:["Telegram"], reminders:[], duration:3, draft, archive, count:2, poll};
+      if (action === "info") return {version:"v1", tasks, channels:["Telegram"], reminders:[], duration:3, draft, archive, count:2, poll, can_launch:!poll};
       if (action === "prepare") {
         pending = payload.kind;
         return {preview:marker, nonce:"preview-" + ++serial};

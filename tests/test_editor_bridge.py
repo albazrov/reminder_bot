@@ -1,17 +1,20 @@
 import os
+import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
+from urllib.parse import urljoin
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from bot import editor_bridge, readiness, schedule_plan
+from bot import editor_bridge, mini_app, readiness, schedule_plan
 from bot.excel_parser import RosterMember
 from bot.report_server import create_app
 from bot.service_registry import ServiceRegistry
+from bot.team_api import install_team_routes
 from tests.test_reminder_journal import signed
 
 
@@ -32,6 +35,35 @@ class EditorHttpTest(unittest.IsolatedAsyncioTestCase):
 
     async def post(self, **args):
         return await self.client.post("/reports/editor-api", json={**self.request, **args})
+
+    async def test_report_and_editor_navigation_follows_installed_routes(self):
+        self.registry.set_service_enabled(1001, "sound", True)
+        handler = await editor_bridge.editor_handler(self.registry, self.bot, timezone.utc)
+        app = create_app(self.path, "fixture", 1001, timezone.utc, editor_handler=handler)
+        mini_app.install(app, self.registry, self.bot, "fixture", 1001, timezone.utc)
+        install_team_routes(app, self.registry, "fixture", timezone.utc, bot=self.bot)
+        embedded = TestClient(TestServer(app))
+        await embedded.start_server()
+        self.addAsyncCleanup(embedded.close)
+        async with editor_bridge.editor_bridge(self.registry, self.bot, "fixture", timezone.utc, True):
+            for client, full in ((self.client, False), (embedded, True)):
+                for page in ("/reports/", f"/reports/editor?service=sound&month={self.month}&team=1"):
+                    response = await client.get(page)
+                    self.assertEqual(response.status, 200)
+                    html = await response.text()
+                    self.assertEqual("<script data-mini-app" in html, full)
+                    assets = {urljoin(page, item) for item in re.findall(r'(?:src|href)="([^"]+)"', html)
+                              if not item.startswith("https://")}
+                    for extension in ("js", "css"):
+                        self.assertEqual("/reports/nav." + extension in assets, full)
+                    for asset in assets:
+                        self.assertEqual((await client.get(asset)).status, 200, asset)
+                self.assertEqual((await client.get("/reports/app")).status, 200 if full else 404)
+                directory = await client.post("/reports/directory", headers={"X-Telegram-Init-Data": signed()})
+                self.assertEqual(directory.status, 200 if full else 404)
+                loaded = await client.post("/reports/editor-api", json=self.request)
+                self.assertEqual(loaded.status, 200, await loaded.text())
+                self.assertEqual((await loaded.json())["status"], "empty")
 
     async def test_no_access_to_editor_data_without_valid_signature(self):
         for raw in ("", None, signed(age=901), signed() + "&user=x", signed(-1)):

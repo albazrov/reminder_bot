@@ -12,12 +12,25 @@ class TogetherApproval:
 
 
 def _member_keys(registry, service_id, people):
-    keys = {person["name"]: person["key"] for person in people}
-    by_id = {person["telegram_id"]: person["key"] for person in people
-             if person.get("telegram_id")}
+    # A contact outside the roster may share an unbound member's label.
+    # Do not let the order of the contacts decide which person owns a pair.
+    labels, unbound, by_id = {}, {}, {}
+    for person in people:
+        name, key = person["name"], person["key"]
+        labels.setdefault(name, set()).add(key)
+        if person.get("telegram_id"):
+            by_id[person["telegram_id"]] = key
+        else:
+            unbound.setdefault(name, set()).add(key)
+    keys = {label: next(iter(matches)) for label, matches in labels.items() if len(matches) == 1}
     for member in registry.list_service_members(service_id):
-        if member.get("telegram_id") in by_id:
-            keys[member["name"]] = by_id[member["telegram_id"]]
+        label, account = member["name"], member.get("telegram_id")
+        if account in by_id:
+            keys[label] = by_id[account]
+        elif not account and len(unbound.get(label, ())) == 1:
+            keys[label] = next(iter(unbound[label]))
+        elif account:
+            keys.pop(label, None)
     return keys
 
 

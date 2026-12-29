@@ -59,17 +59,17 @@ def configuration(registry, actor, sid, month, payload):
                 raise ValueError("Данные изменились. Обновите страницу.")
             _save(registry, db, actor, service, tasks, payload)
             return {"saved": True}
+        answered, total = snapshot.poll_counts()
         poll = None
         if run and run["status"] != "skipped":
-            summary = snapshot.summary
             poll = {"open": run["status"] == "open", "deadline": run["deadline"],
-                    "answered": len(summary.answered)}
+                    "answered": answered}
         return {"version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
                 "tasks": tasks, "reminders": service["group_reminders"],
                 "default": service["group_template"], "builtin": DEFAULT_GROUP_TEMPLATE,
                 "channels": [label for label, key in (("Telegram", "group_chat_id"), ("MAX", "max_chat_id"))
                              if service.get(key)], "poll": poll, "duration": settings["duration_days"],
-                "count": sum(bool(p["tasks"]) for p in people),
+                "count": total, "can_launch": run is None and bool(service["group_chat_id"]),
                 "draft": bool(plan and plan["draft_changed"]), "approved": bool(plan and plan["approved"] is not None)}
 
 
@@ -249,6 +249,12 @@ def install(app, registry, bot, token, owner, tz):
             async with slots, readiness.service_lock(sid):
                 if action not in ("prepare", "commit"):
                     result = await asyncio.to_thread(configuration, worker, actor, sid, month, data)
+                    # Disabling a task can also disable its group reminders.
+                    if action == "group" or (action == "task" and data.get("enabled") is False):
+                        context = getattr(registry, "web_context", None)
+                        refresh = getattr(context, "refresh_service_reminder_jobs", None)
+                        if callable(refresh):
+                            await refresh()
                     return web.json_response(result)
                 info = await asyncio.to_thread(configuration, worker, actor, sid, month, {"action": "info"})
                 key = (actor, sid, month)

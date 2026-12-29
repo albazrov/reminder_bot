@@ -11409,11 +11409,17 @@ class ServiceRegistry:
 
             if dependencies(tasks) != dependencies(self.list_service_tasks(service_id, connection=connection)):
                 raise StaleDraftRefresh("Связь задач изменилась во время расчёта. Пересчитайте график.")
-            if actor_id is not None and archive_previous:
+            if archive_previous and (actor_id is not None or run_id is not None):
                 from .draft_archive import capture
                 active = self.get_schedule_plan(service_id, month, connection=connection)
-                if active and (active["slots"], active["tasks"], active["days"], active["dates"], active["run_id"]) != (
-                    slots, tasks, days or {}, dates, run_id,
+                # A lost Telegram response can leave the poll closed without
+                # archiving the old draft. Protect it on the first calculation
+                # for that run, but keep automatic refreshes of the same run quiet.
+                if active and (
+                    active["run_id"] != run_id
+                    or (actor_id is not None and (
+                        active["slots"], active["tasks"], active["days"], active["dates"],
+                    ) != (slots, tasks, days or {}, dates))
                 ):
                     capture(connection, active, actor_id, "calculate")
             connection.execute(

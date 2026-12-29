@@ -50,6 +50,7 @@ from .service_registry import (  # noqa: F401 — шаблоны для экра
     DEFAULT_READINESS_INTRO_REVERSE,
     DEFAULT_READINESS_RANGE_INTRO,
     DEFAULT_READINESS_REMINDER,
+    StaleDraftRefresh,
 )
 from .ui import send_telegram_screen, user_link, visible_units
 
@@ -1170,7 +1171,10 @@ async def launch_run(
         if poll_message is not None:
             # Опрос в чате есть, но без записи его не подсчитать.
             logger.exception("Не удалось сохранить опрос готовности")
-            await _abandon_poll(bot, registry, run, poll_message, chat_id, logger)
+            await _abandon_poll(
+                bot, registry, run, poll_message, chat_id, logger,
+                actor_id=actor_id, archive_draft=isinstance(exc, StaleDraftRefresh),
+            )
         elif sending_poll and isinstance(exc, (TelegramNetworkError,
                                                asyncio.TimeoutError)):
             # Ответ Telegram потерян: опрос мог появиться в чате. Месяц
@@ -1222,7 +1226,7 @@ async def stop_orphan_polls(bot, logger: logging.Logger) -> None:
 
 
 async def _abandon_poll(bot, registry, run: dict, poll_message, chat_id: int,
-                        logger: logging.Logger) -> None:
+                        logger: logging.Logger, *, actor_id=None, archive_draft=False) -> None:
     """Опрос отправлен, но не привязан к записи. Остановлен — запись не
     нужна; не остановлен — запись остаётся закрытой с ID опроса, и
     ежеминутная проверка остановит его позже."""
@@ -1231,9 +1235,13 @@ async def _abandon_poll(bot, registry, run: dict, poll_message, chat_id: int,
     except Exception:  # noqa: BLE001
         logger.warning("Не удалось остановить опрос готовности", exc_info=True)
         try:
+            # A closed replacement run hides a draft from the old run. When the
+            # draft changed in flight, archive its latest version while attaching
+            # the poll so the administrator can restore it under the new run.
             registry.attach_readiness_poll(
                 run["id"], poll_id=poll_message.poll.id, chat_id=chat_id,
-                message_id=poll_message.message_id, intro_message_id=None, archive_draft=False,
+                message_id=poll_message.message_id, intro_message_id=None,
+                actor_id=actor_id, archive_draft=archive_draft,
             )
             registry.close_readiness_run(run["id"])
             registry.mark_readiness_run(

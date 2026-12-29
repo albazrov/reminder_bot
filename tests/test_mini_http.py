@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
 
@@ -50,6 +51,35 @@ class MiniHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(data["draft"])
         self.assertEqual(len(data["archive"]), 1)
         self.bot.send_message.assert_not_called()
+
+    async def test_group_refresh_sees_committed_rules_and_skips_failed_edits(self):
+        observed = []
+
+        async def refresh():
+            reminders = self.registry.get_service("kitchen")["group_reminders"]
+            observed.append([(r["reminder_time"], r["enabled"]) for r in reminders
+                             if r["reminder_time"] in {"15:06", "15:07"}])
+
+        jobs = AsyncMock(side_effect=refresh)
+        self.registry.web_context = SimpleNamespace(refresh_service_reminder_jobs=jobs)
+        info = await self.api("info")
+        task = next(t for t in info["tasks"] if t["name"] == "A")
+        rule = dict(id=None, key=task["key"], days=2, time="15:06", enabled=True,
+                    body="{task} · {task_responsibles}", ttl=7)
+        await self.api("group", version=info["version"], **rule)
+        self.assertEqual(observed, [[("15:06", True)]])
+        await self.api("group", 400, version=info["version"], **rule)
+        info = await self.api("info")
+        rule.update(id=next(r["id"] for r in info["reminders"] if r["task"] == "A"), time="15:07")
+        await self.api("group", 400, version=info["version"], **{**rule, "ttl": 48})
+        jobs.assert_awaited_once_with()
+        await self.api("group", version=info["version"], **rule)
+        self.assertEqual(observed[-1], [("15:07", True)])
+        await self.api("task", version=(await self.api("info"))["version"], key=task["key"],
+                       enabled=False, difficulty=task["difficulty"], show_schedule_label=task["show_schedule_label"],
+                       day_offset=task["day_offset"], min=task["people_needed"], max=task["people_max"])
+        self.assertEqual(jobs.await_count, 3)
+        self.assertEqual(observed[-1], [("15:07", False)])
 
     async def test_reject_stale_calculation_and_revoked_editor(self):
         token = (await self.api("prepare", kind="calculate"))["nonce"]

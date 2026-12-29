@@ -240,7 +240,7 @@
     main.append(group(row("Настройки опроса","Продолжительность · "+info.duration+" дн.",url("editor",{panel:"poll"})),
       row("Тексты и вид отправки","Общие настройки служения",url("editor",{panel:"settings"}))));
     if(poll?.open) main.append(button("Остановить опрос",()=>preview("close")));
-    if(!poll && month===catalog.months[1]) main.append(button("Запустить сейчас",()=>preview("launch")));
+    if(info.can_launch && month===catalog.months[1]) main.append(button("Запустить сейчас",()=>preview("launch")));
     main.append(primary(poll?"Предварительный график по ответам":"Авто · рассчитать график",()=>preview("calculate")),
       button("Загрузить с Яндекс Диска",()=>preview("excel")));
   } else {

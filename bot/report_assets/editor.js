@@ -2,6 +2,8 @@
 
 const tg = window.Telegram?.WebApp;
 const query = new URLSearchParams(location.search);
+const hasMiniApp = Boolean(document.querySelector("script[data-mini-app]"));
+const teamEnabled = hasMiniApp && query.get("team") === "1";
 const service = query.get("service");
 const month = query.get("month");
 const expires = (Number(new URLSearchParams(tg?.initData).get("auth_date")) + 900) * 1000;
@@ -691,7 +693,7 @@ function qualificationNote(key, task) {
   const member = people.get(key);
   if (!member?.in_roster || member.tasks.includes(task)) return;
   const note = el("p", member.name + " · «" + task + "». Разовое назначение не изменит задачи участника. ");
-  if (query.get("team") === "1") {
+  if (teamEnabled) {
     note.append("Постоянное назначение можно настроить в ",
       button("параметрах команды", () => openTeam(member), "link"), ".");
   }
@@ -976,7 +978,7 @@ function edit(target, day, role, person, candidate, seatNumber) {
   });
   filter();
   box.append(title, el("h2", add ? "Выберите участника" : nameOf(person)));
-  if (query.get("team") === "1") {
+  if (teamEnabled) {
     box.append(button("+ Добавить в служение", () => addMember(day, task, person), "wide link"));
   }
   box.append(field, choices, confirm);
@@ -1007,10 +1009,15 @@ function renderSheet(draft) {
   slotNodes.clear();
   if (plan.status === "empty") {
     const text = el("div", "", "panel pad");
-    text.append(el("h2", "Графика на месяц пока нет"), el("p", plan.poll_open
-      ? "Откройте опрос, чтобы проверить ответы и составить график."
-      : "Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто»."),
-      button("Сформировать график", openFormation, "primary wide"));
+    text.append(el("h2", "Графика на месяц пока нет"));
+    if (hasMiniApp) {
+      text.append(el("p", plan.poll_open
+        ? "Откройте опрос, чтобы проверить ответы и составить график."
+        : "Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто»."),
+        button("Сформировать график", openFormation, "primary wide"));
+    } else {
+      text.append(el("p", "Составьте график в личном чате с ботом."));
+    }
     sheet.append(text);
     return;
   }
@@ -1480,7 +1487,7 @@ function replacementPeople(data, slot, filter = "") {
   dialog("Кем заменить?", el("p", (slot.period || date(slot.day)) + " · " + slot.task + " · " + slot.name),
     el("p", "Действующий график", "sub"),
     button("Обмен датами", () => replacementExchange(data, slot, search.value), "wide"),
-    ...(query.get("team") === "1" ? [add] : []), search, list, button("К дате", back, "wide"));
+    ...(teamEnabled ? [add] : []), search, list, button("К дате", back, "wide"));
 }
 
 function replacementExchange(data, slot, search) {
@@ -1626,7 +1633,7 @@ function settings() {
   tile("История", "history", "Кто что менял", journal);
   tile("Сводка", "workload", "Даты и нагрузка", workload);
   if (plan.version) {
-    tile("Сформировать график", "form", "Опрос, авто или файл", openFormation);
+    if (hasMiniApp) tile("Сформировать график", "form", "Опрос, авто или файл", openFormation);
     tile("Замены", "repl", plan.has_approved ? "В действующем графике" : "После утверждения графика",
       openReplacements, !!plan.has_approved);
   } else {
@@ -1639,7 +1646,7 @@ function settings() {
     tile("Тексты", "texts", "Опрос и график", () => load(textPreferences));
     tile("Вид", "view", "Формат отправки", () => load(viewPreferences));
     tile("Опрос", "poll", "Сроки, дни и нагрузка", () => load(pollPreferences));
-    if (query.get("team") === "1") {
+    if (teamEnabled) {
       tile("Команда", "team", "Карточки участников", () => openTeam());
     }
   } else {
@@ -1793,7 +1800,7 @@ function render(message) {
   source.hidden = plan.status === "empty" || !source.textContent;
   const poll = byId("poll-status");
   poll.hidden = !plan.poll_open;
-  poll.replaceChildren(...(plan.poll_open ? [pollAlert(openFormation)] : []));
+  poll.replaceChildren(...(plan.poll_open ? [pollAlert(hasMiniApp ? openFormation : null)] : []));
   byId("undo").disabled = !operations.length;
   byId("undo").hidden = !draft || !operations.length;
   byId("common").textContent = common() || "Не добавлено";

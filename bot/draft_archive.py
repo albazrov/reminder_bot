@@ -103,6 +103,21 @@ def _current_people(db, sid, people):
     return result
 
 
+def _parked_history(history, people):
+    """Keep the original account key even when the owner has no remaining slot."""
+    served = {}
+    for person in people.values():
+        if not person:
+            continue
+        # Match the verified account chain used by schedule_plan._roster_history.
+        # Storing a bare roster key here would let a future namesake inherit it.
+        for account in (person["telegram_id"], *person.get("previous_telegram_ids", ())):
+            parked = schedule_plan._unlinked_one_off(dict(person, telegram_id=account))
+            if parked in history:
+                served[parked] = history[parked]
+    return served
+
+
 def _restore(snapshot, archive_id):
     db, sid, month = snapshot.db, snapshot.service["id"], snapshot.month
     if type(archive_id) is not int or not 0 < archive_id < 2**63:
@@ -116,7 +131,8 @@ def _restore(snapshot, archive_id):
     archived = json.loads(row["snapshot_json"])
     people = _current_people(db, sid, snapshot.people)
     slots = {day: {} for day in archived["dates"]}
-    days, served, names, owners = {}, {}, {}, []
+    served = _parked_history(archived["last_served"], people)
+    days, names, owners = {}, {}, []
     removed = 0
     original = {day: {} for day in archived["slots"]}
     for item in db.execute(
@@ -157,7 +173,7 @@ def _restore(snapshot, archive_id):
         for old_key, new_key in ((key, current), (task_day_key(key, old), task_day_key(current, task))):
             if old_key in overrides:
                 days.setdefault(day, {})[new_key] = overrides[old_key]
-        if key in archived["last_served"]:
+        if key in archived["last_served"] and schedule_plan._FORMER_SUFFIX not in key:
             served[current] = archived["last_served"][key]
     if original != archived["slots"] or not names:
         raise ValueError("Не удалось подтвердить назначения архивного черновика.")

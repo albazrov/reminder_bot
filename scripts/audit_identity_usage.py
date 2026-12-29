@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-LABEL = r"(?:name|local_name|old_name|new_name|peer_name|task|task_name|person_key|short_name)"
+LABELS = frozenset({"name", "local_name", "old_name", "new_name", "peer_name",
+                    "task", "task_name", "person_key", "short_name"})
+LABEL = "(?:" + "|".join(sorted(LABELS)) + ")"
 SQL = re.compile(r"\b(?:SELECT|UPDATE|DELETE|INSERT|JOIN|WHERE|AND|ON)\b", re.I)
 MATCH = re.compile(rf"\b{LABEL}\s*(?:=|IS\b|IN\s*\()|(?:=|IS\s+)\s*\w+\.{LABEL}\b", re.I)
 RELATION = re.compile(r"\b(?:user_id|membership_id|issue_id|account_id|telegram_id|contact_id|replacement_id)\b", re.I)
@@ -17,9 +19,9 @@ JS = re.compile(r"\.(?:find|filter|some|findIndex)\(.*?\.(?:name|task|local_name
 
 def key_label(node):
     if isinstance(node, ast.Name):
-        return node.id in {"name", "task", "person_key", "task_name", "peer_name"}
+        return node.id in LABELS
     if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
-        return node.slice.value in ("name", "task", "person_key", "local_name", "task_name")
+        return node.slice.value in LABELS
     if isinstance(node, ast.Tuple):
         return any(key_label(x) for x in node.elts)
     return False

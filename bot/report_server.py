@@ -298,7 +298,14 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None, public_url="")
         name = request.match_info.get("name", "index.html")
         if name == "editor":
             name = "editor.html"
-        return web.Response(body=(assets / name).read_bytes(),
+        body = (assets / name).read_bytes()
+        # mini_app.install adds its routes after create_app. Standalone servers
+        # have neither the shared navigation assets nor the formation page.
+        if name.endswith(".html") and not any(
+            resource.canonical == "/reports/app-api" for resource in app.router.resources()
+        ):
+            body = b"".join(line for line in body.splitlines(keepends=True) if b"data-mini-app" not in line)
+        return web.Response(body=body,
                             content_type={"index.html": "text/html", "report.css": "text/css",
                                           "report.js": "application/javascript", "editor.html": "text/html",
                                           "editor.js": "application/javascript", "editor.css": "text/css"}[name], charset="utf-8")
