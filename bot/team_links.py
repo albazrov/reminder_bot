@@ -48,12 +48,20 @@ def membership_alias(db, service, membership):
     return row[0] or "" if row else ""
 
 
+def roster_join(db, source="x"):
+    """Match the scoped membership. The label only selects an alias of that owner."""
+    join = f"JOIN service_members r ON r.service_id={source}.service_id "
+    if member_key_migration.installed(db):
+        join += f"AND r.membership_id={source}.membership_id "
+    return join + f"AND r.name=json_extract({source}.source_key,'$[0]') "
+
+
 def roster_entry(db, service, membership):
     """Resolve the current legacy row from a scoped membership, never from a UI label."""
     rows = db.execute(
         "SELECT r.name,r.telegram_id,r.username FROM identity_sources x "
         "JOIN memberships m USING(service_id,membership_id,user_id) "
-        "JOIN service_members r ON r.service_id=x.service_id AND r.name=json_extract(x.source_key,'$[0]') "
+        + roster_join(db) +
         "LEFT JOIN user_accounts a ON a.account_id=x.account_id AND a.user_id=x.user_id "
         "WHERE x.service_id=? AND x.membership_id=? AND m.state='active' "
         "AND x.source_table='service_members' AND x.retired_at IS NULL "
@@ -71,7 +79,7 @@ def pair_members(db, services):
         for row in db.execute(
             "SELECT m.service_id,m.membership_id,m.user_id,m.local_name,r.telegram_id "
             "FROM memberships m JOIN identity_sources x USING(service_id,membership_id,user_id) "
-            "JOIN service_members r ON r.service_id=x.service_id AND r.name=json_extract(x.source_key,'$[0]') "
+            + roster_join(db) +
             "LEFT JOIN user_accounts a ON a.account_id=x.account_id AND a.user_id=m.user_id "
             "WHERE m.service_id=? AND m.state='active' AND x.retired_at IS NULL "
             "AND x.source_table='service_members' AND r.name=m.local_name "

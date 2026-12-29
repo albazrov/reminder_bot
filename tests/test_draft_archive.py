@@ -1,0 +1,231 @@
+import asyncio
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from bot import draft_archive, editor_history, identity_plans, readiness, schedule_plan
+from bot.identity_rehearsal import prepare_test_catalog
+from bot.schedule_editor import EditorConflict
+from bot.service_registry import ServiceRegistry, StaleDraftRefresh
+from bot.services import task_day_key
+from tests.test_readiness import LOG, TZ, fake_bot
+
+ADMIN, SERVICE, MONTH, DAY = 1001, "sound", "2026-11", "2026-11-01"
+ROLE, OTHER = "звук", "сборка"
+
+
+class DraftArchiveTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.r = ServiceRegistry(Path(temp.name) / "registry.sqlite3")
+        self.r.initialize(ADMIN, -10001)
+        self.r.set_group_chat(ADMIN, SERVICE, -1005555, enabled=True)
+        for i, name in enumerate(("Алексей", "Борис"), 501):
+            self.r.bind_service_member(ADMIN, SERVICE, name, i, tasks=[ROLE, OTHER])
+        prepare_test_catalog(self.r)
+        self.bot = fake_bot()
+        self.bot.unpin_chat_message = AsyncMock()
+        self.slots = {DAY: {ROLE: ["Алексей"], OTHER: []}}
+        self.days = {DAY: {task_day_key("Алексей", ROLE): -1}}
+        self.save()
+
+    def save(self, *, actor=None, person="Алексей", run_id=None):
+        return self.r.save_schedule_draft(
+            SERVICE, MONTH, run_id=run_id, dates=[DAY], tasks=schedule_plan.plan_tasks(self.r, SERVICE),
+            slots={DAY: {ROLE: [person], OTHER: []}}, last_served={}, days=self.days if person == "Алексей" else {},
+            actor_id=actor,
+        )
+
+    def stored(self):
+        return self.r.get_schedule_plan(SERVICE, MONTH)
+
+    def history(self):
+        with self.r._connection(notify=False) as db:
+            return draft_archive.history(db, SERVICE, MONTH)
+
+    def last_event(self):
+        with self.r._connection(notify=False) as db:
+            return editor_history.history(db, SERVICE, MONTH, 0)["items"][0]
+
+    def preview(self, archive_id=None):
+        return draft_archive.prepare(self.r, ADMIN, SERVICE, MONTH, archive_id)
+
+    def commit(self, params):
+        draft_archive.commit(self.r, ADMIN, SERVICE, MONTH, **params)
+
+    def archive(self):
+        self.commit(self.preview()[1])
+        return self.history()[0]["id"]
+
+    def launch(self):
+        return asyncio.run(readiness.launch_run(
+            self.bot, self.r, self.r.get_service(SERVICE), 2026, 11,
+            datetime(2026, 10, 22, 20, tzinfo=TZ), TZ, LOG, 4096, actor_id=ADMIN,
+        ))
+
+    def test_manual_archive_restore_and_replace_preserve_ids_and_dates(self):
+        first = self.archive()
+        self.assertIsNone(self.stored())
+        self.assertEqual(self.history()[0]["reason"], "Архивирован вручную")
+        self.assertEqual(self.last_event()["title"], "Черновик архивирован вручную")
+        self.assertNotEqual(self.history()[0]["actor"], "Система")
+        self.save(person="Борис")
+        text, params = self.preview(first)
+        self.assertIn("Алексей (31.10)", text)
+        self.assertIn("Текущий черновик", text)
+        self.assertEqual(len(self.history()), 1)
+        self.commit(params)
+        self.assertEqual(self.stored()["slots"], self.slots)
+        self.assertEqual(self.last_event()["title"], "Черновик возвращён из архива")
+        self.assertEqual(self.stored()["days"], self.days)
+        self.assertTrue(self.stored()["editor_draft"])
+        self.assertIsNone(self.stored()["approved"])
+        self.assertEqual(self.stored()["editor_owners"][0]["telegram_id"], 501)
+        self.assertIn("Борис", self.preview(self.history()[0]["id"])[0])
+        self.assertEqual(len(self.history()), 2)
+        with self.assertRaises(EditorConflict):
+            self.commit(params)
+
+    def test_successful_launch_retains_approval_and_retry_cannot_archive_again(self):
+        approved = self.r.approve_schedule_plan(ADMIN, SERVICE, MONTH, self.slots, chat_id=-1005555,
+                                                message_id=77, days=self.days)
+        self.r.set_schedule_slots(ADMIN, SERVICE, MONTH, {DAY: {ROLE: ["Борис"], OTHER: []}})
+        run = self.launch()
+        self.bot.unpin_chat_message.assert_not_awaited()
+        self.assertFalse(self.stored()["draft_changed"])
+        for field in ("approved", "approved_days", "approved_at", "message_ids", "baseline"):
+            self.assertEqual(self.stored()[field], approved[field])
+        entry, = self.history()
+        self.assertEqual(entry["reason"], "Архивирован из-за запуска опроса")
+        self.assertNotEqual(entry["actor"], "Система")
+        self.commit(self.preview(entry["id"])[1])
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
+        self.assertEqual(self.stored()["approved"], self.slots)
+        self.assertEqual(self.stored()["run_id"], run["id"])
+        self.r.attach_readiness_poll(run["id"], poll_id=run["poll_id"], chat_id=run["chat_id"],
+                                     message_id=run["message_id"], intro_message_id=None)
+        self.assertEqual(self.history(), [entry])
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
+        self.assertEqual(self.r.get_readiness_run(SERVICE, MONTH)["status"], "open")
+
+    def test_auto_preview_preserves_draft_and_successful_start_archives_as_system(self):
+        self.r.set_readiness_settings(ADMIN, SERVICE, enabled=True)
+        for day in (18, 19):
+            asyncio.run(readiness.run_readiness_tick(
+                self.bot, self.r, datetime(2026, 10, day, 10, 0, tzinfo=TZ), TZ, ADMIN, LOG, 4096,
+            ))
+            if day == 18:
+                self.assertEqual(self.history(), [])
+                self.assertEqual(self.stored()["slots"], self.slots)
+        self.bot.send_poll.assert_awaited_once()
+        self.assertIsNone(self.stored())
+        self.assertEqual(self.history()[0]["actor"], "Система")
+        self.assertEqual(self.last_event()["author"], "Система")
+        self.assertEqual(self.last_event()["title"], "Черновик архивирован из-за запуска опроса")
+
+    def test_delivery_failure_keeps_draft(self):
+        self.bot.send_poll.side_effect = ValueError("delivery")
+        with self.assertRaisesRegex(ValueError, "delivery"):
+            self.launch()
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.stored()["slots"], self.slots)
+
+    def test_attachment_rollback_even_if_stop_fails(self):
+        self.bot.stop_poll.side_effect = ValueError("stop")
+        with patch("bot.draft_archive.retire", side_effect=ValueError("retire")):
+            with self.assertRaisesRegex(ValueError, "retire"):
+                self.launch()
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.stored()["slots"], self.slots)
+        self.assertEqual(self.r.get_readiness_run(SERVICE, MONTH)["status"], "closed")
+
+    def test_changed_draft_during_delivery_is_preserved(self):
+        def changed(*args, **kwargs):
+            self.save(person="Борис")
+            return self.bot.send_poll.return_value
+        self.bot.send_poll.side_effect = changed
+        with self.assertRaises(StaleDraftRefresh):
+            self.launch()
+        self.assertEqual(self.history(), [])
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
+
+    def test_missing_member_and_namesake_do_not_inherit_the_slot(self):
+        archive = self.archive()
+        _, params = self.preview(archive)
+        self.r.remove_service_member(ADMIN, SERVICE, "Алексей")
+        self.r.bind_service_member(ADMIN, SERVICE, "Алексей", 599, tasks=[ROLE, OTHER])
+        with self.assertRaises(EditorConflict):
+            self.commit(params)
+        text, fresh = self.preview(archive)
+        self.assertIn("останутся свободными", text)
+        self.assertNotIn("Алексей", text)
+        self.commit(fresh)
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], [])
+        self.assertEqual(self.stored()["days"], {})
+
+    def test_disabled_task_and_wrong_scope_are_rejected(self):
+        archive = self.archive()
+        with self.assertRaises(PermissionError):
+            draft_archive.prepare(self.r, 9899, SERVICE, MONTH, archive)
+        with self.assertRaises(ValueError):
+            draft_archive.prepare(self.r, ADMIN, SERVICE, "2026-12", archive)
+        self.r.set_service_task_enabled(ADMIN, SERVICE, ROLE, False)
+        with self.assertRaisesRegex(ValueError, "отключена"):
+            self.preview(archive)
+        self.assertIsNone(self.stored())
+
+    def test_only_changed_manual_recalculation_archives(self):
+        self.save(actor=ADMIN)
+        self.save(person="Борис")
+        self.assertEqual(self.history(), [])
+        self.save(actor=ADMIN)
+        self.assertEqual(self.history()[0]["reason"], "Архивирован при пересчёте")
+
+    def test_excel_import_archives_working_copy_and_restore_keeps_excel_approval(self):
+        imported = {DAY: {ROLE: ["Борис"], OTHER: []}}
+        self.r.import_excel_plan(ADMIN, SERVICE, MONTH, dates=[DAY], tasks=self.stored()["tasks"],
+                                 slots=imported, days={})
+        entry, = self.history()
+        self.assertIn("Excel", entry["reason"])
+        self.assertFalse(self.stored()["draft_changed"])
+        self.commit(self.preview(entry["id"])[1])
+        self.assertEqual(self.stored()["approved"], imported)
+        self.assertEqual(self.stored()["slots"], self.slots)
+        self.archive()
+        self.assertFalse(self.stored()["draft_changed"])
+        self.assertEqual(self.stored()["approved"], imported)
+
+    def test_unverified_legacy_assignment_is_never_claimed_by_a_new_member(self):
+        self.save(person="Иван")
+        archive = self.archive()
+        self.r.bind_service_member(ADMIN, SERVICE, "Иван", 508, tasks=[ROLE])
+        text, params = self.preview(archive)
+        self.assertIn("останутся свободными", text)
+        self.assertNotIn("Иван", text)
+        self.commit(params)
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], [])
+
+    def test_restore_does_not_grant_an_old_task_after_eligibility_is_removed(self):
+        archive = self.archive()
+        self.r.set_service_member_tasks(ADMIN, SERVICE, "Алексей", [OTHER])
+        text, params = self.preview(archive)
+        self.assertIn("останутся свободными", text)
+        self.commit(params)
+        self.assertEqual(self.stored()["slots"][DAY][ROLE], [])
+
+    def test_archive_survives_startup_and_identity_rehearsal(self):
+        archive = self.archive()
+        self.r.initialize(ADMIN, -10001)
+        prepare_test_catalog(self.r)
+        self.commit(self.preview(archive)[1])
+        with self.r._connection(notify=False) as db, closing(sqlite3.connect(":memory:")) as copy:
+            self.assertEqual(identity_plans.discrepancies(db), [])
+            db.backup(copy)
+            self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(copy.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(draft_archive.history(copy, SERVICE, MONTH)[0]["id"], archive)

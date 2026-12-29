@@ -3388,7 +3388,7 @@ async def _process_user_reminder_schedule(
         return
     send_kwargs = {
         "reply_markup": build_personal_answer_kb(
-            schedule["service_id"], event_date, schedule["task"]
+            schedule["service_id"], event_date, schedule["task"], issue_id=schedule.get("issue_id")
         )
     }
     try:
@@ -4213,6 +4213,7 @@ async def _run_locked(args: CliArgs) -> None:
             )
 
         context.get_template_preview = prepare_template_preview
+        context.mini_app_url = credentials.report_url + "app" if team_enabled else None
         register(dp, context)
 
         if backup_manager is not None:
@@ -4855,6 +4856,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
         context.team_enabled = team_enabled
+        if service_registry is not None:
+            service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)

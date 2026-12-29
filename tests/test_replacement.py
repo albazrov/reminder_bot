@@ -613,6 +613,55 @@ class HandlersTest(Base):
         self.assertEqual(press(), "Ответ сохранён")
         self.context.on_assignment_declined.assert_awaited_once()
 
+    def test_old_substitute_cannot_answer_for_guest_reusing_telegram_display_name(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        reg, day, alias = self.registry, EVENT.isoformat(), "Борис Б."
+        prepare_test_catalog(reg)
+        answer = [item.callback for router in self.routers for item in router.callback_query.handlers
+                  if item.callback.__name__ == "on_personal_answer"][-1]
+        for old, new, account in (("Алексей", alias, MEMBER), (alias, "Вера", 7007), ("Вера", alias, OUTSIDER)):
+            self.assertTrue(reg.set_replacement(
+                "sound", day, "звук", old, new, account, "", "admin", SUPER,
+            ))
+        self.context.load_upcoming_service_events.return_value = [
+            SimpleNamespace(service_id="sound", event_date=EVENT,
+                            assignments=[SimpleNamespace(task="звук", name=alias)]),
+        ]
+        cb = SimpleNamespace(
+            from_user=SimpleNamespace(id=MEMBER),
+            data=f"pcf:c:sound:{EVENT:%Y%m%d}:{task_token('звук')}",
+            answer=AsyncMock(), message=None,
+        )
+        asyncio.run(answer(cb))
+        self.assertIn("устарело", cb.answer.await_args.args[0])
+        self.assertIsNone(reg.get_confirmation("sound", day, "звук", MEMBER))
+        # Also recheck the alias under the write lock after a stale preview.
+        with self.assertRaises(PermissionError):
+            reg.set_assignment_answer("sound", day, "звук", MEMBER, "confirmed", name=alias)
+
+    def test_personal_button_rechecks_issue_id_after_loading_schedule(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        reg, day = self.registry, EVENT.isoformat()
+        prepare_test_catalog(reg)
+        answer = [item.callback for router in self.routers for item in router.callback_query.handlers
+                  if item.callback.__name__ == "on_personal_answer"][-1]
+        with reg._connection() as db:
+            issue = db.execute(
+                "SELECT issue_id FROM responsible_contacts WHERE service_id='sound' AND task='звук' AND telegram_id=?",
+                (MEMBER,),
+            ).fetchone()[0]
+        cb = SimpleNamespace(from_user=SimpleNamespace(id=MEMBER), answer=AsyncMock(), message=None)
+        # Simulate the task having changed after resolving the button.
+        with patch.object(reg, "linked_task_by_token", return_value="звук"):
+            cb.data = f"pcf:c:sound:{EVENT:%Y%m%d}:i{issue+1:x}"
+            asyncio.run(answer(cb))
+            self.assertIsNone(reg.get_confirmation("sound", day, "звук", MEMBER))
+            cb.data = f"pcf:c:sound:{EVENT:%Y%m%d}:i{issue:x}"
+            asyncio.run(answer(cb))
+            self.assertEqual(reg.get_confirmation("sound", day, "звук", MEMBER), "confirmed")
+
     def test_substitute_linked_under_other_name_can_answer(self):
         """Заменяющий привязан к задаче под другим именем — ответ принимается."""
         answer = [

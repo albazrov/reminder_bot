@@ -1,0 +1,274 @@
+"use strict";
+
+// Optional browser smoke test. Run with CHROME=/path/to/chrome node tests/mini_app_browser.js.
+// Only the UI assets are served on loopback. Every API call uses synthetic data in the parent frame.
+const {spawn} = require("node:child_process");
+const {mkdirSync, mkdtempSync, readFileSync, rmSync} = require("node:fs");
+const {createServer} = require("node:http");
+const {join, resolve} = require("node:path");
+const {once} = require("node:events");
+const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+async function smoke() {
+  const calls = [];
+  const services = ["left", "right"].map(id => ({id, name:"Кухня", enabled:true}));
+  const months = ["2026-12", "2027-01", "2027-02"];
+  const tasks = ["101", "202"].map(key => ({key, name:"Смена", enabled:true, people_needed:1,
+    people_max:2, show_schedule_label:true, difficulty:1, day_offset:null, requires_any:[], count:2, rules:[]}));
+  const members = [71, 72].map(membership_id => ({local_name:"Анна", username:"test" + membership_id, entries:[
+    {membership_id, id:"right", local_name:"Анна", tasks:["Смена"], schedule:"approved", dates:[],
+      day_offset:null, month_min:0, month_max:2, notifications:true},
+  ]}));
+  let poll = null, serial = 0, pending, draft, archive;
+  const marker = "Пример " + "текст".repeat(30);
+  function fixture(endpoint, request) {
+    if (endpoint === "directory") return {services, months, journal:false};
+    const {service, month, payload} = JSON.parse(request.body);
+    const {action} = payload;
+    calls.push({endpoint, service, month, ...payload});
+    if (endpoint === "team-api") {
+      if (action === "directory") return {services:{left:"Кухня", right:"Кухня"}, enabled:["left","right"], members};
+      if (action === "load") return {memberships:[{membership_id:payload.membership_id, local_name:"Анна",
+        short_name:"", name:"Кухня", day_offset:null, month_min:null, month_max:null, revision:"rev", tasks:[],
+        choices:tasks.map(t => ({issue_id:+t.key, name:t.name})), peers:[], peer_id:null, can_exclude:true}],
+        other_services:[], additions:[]};
+      if (action === "save") return {saved:true};
+    }
+    if (endpoint === "editor-api") {
+      if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true,
+        source:"auto", people:[], dates:[], tasks:[], errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
+      if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
+      if (action === "publication_send") return {channels:{telegram:"Отправлено"}};
+      if (action === "settings") return {version:"v1", has_chat:true, poll:{start_time:"10:00", deadline_time:"20:00",
+        duration_days:3, remind_days:1, day_from:0, day_to:0, format:"tasks", month_min:0, month_max:null,
+        allocation_priority:1, people:[]}};
+    }
+    if (endpoint === "app-api") {
+      if (action === "info") return {version:"v1", tasks, channels:["Telegram"], reminders:[], duration:3, draft, archive, count:2, poll};
+      if (action === "prepare") {
+        pending = payload.kind;
+        return {preview:marker, nonce:"preview-" + ++serial};
+      }
+      if (action === "commit") {
+        if (pending === "launch") poll = {open:true, deadline:"2027-01-03T17:00:00Z", answered:1};
+        if (pending === "archive") {
+          draft = false;
+          archive = [19553,19552].map(id => ({id, created_at:"2026-12-29T11:00:00Z",
+            reason:"Архивирован вручную", actor:"Администратор"}));
+        }
+        if (pending === "restore") draft = true;
+        return {saved:true};
+      }
+      if (action === "task" || action === "group") return {saved:true};
+    }
+    throw Error("Unexpected request " + endpoint + " " + action);
+  }
+  window.mockFetch = async (endpoint, request) => {
+    const data = fixture(endpoint, request);
+    return {ok:true, status:200, json:async () => structuredClone(data)};
+  };
+  const frame = document.querySelector("iframe");
+  const doc = () => frame.contentDocument;
+  const all = selector => [...doc().querySelectorAll(selector)];
+  const one = selector => doc().querySelector(selector);
+  const count = action => calls.filter(c => c.action === action).length;
+  const last = action => calls.findLast(c => c.action === action);
+  const check = (ok, message) => {
+    if (!ok) throw Error(frame.width + "px " + frame.contentWindow.location.href + " · " + message);
+  };
+  function layout() {
+    check(doc().documentElement.scrollWidth <= +frame.width, "horizontal page overflow");
+    for (const node of all("dialog[open], .mini-nav, main, .linkrow, .mini-nav a")) {
+      if (node.offsetWidth) check(node.scrollWidth <= node.clientWidth + 1, "overflow " + node.outerHTML.slice(0, 100));
+    }
+    check(all(".mini-nav a").length === 4 && all(".mini-nav [aria-current]").length === 1,
+      "navigation " + doc().body.innerText.slice(0, 100));
+    check(all(".mini-nav a").every(a => a.offsetHeight >= 44), "small navigation target");
+    check(!one("[role=alert]"), "unexpected UI error");
+  }
+  function click(selector, label, index = 0) {
+    const node = all(selector).filter(n => n.textContent.includes(label))[index];
+    check(node && node.offsetWidth && !node.disabled, "unavailable " + label);
+    node.click();
+  }
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  async function press(selector, label, index) {
+    click(selector, label, index);
+    await settle();
+    layout();
+  }
+  async function navigate(action) {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("Navigation timed out at " + frame.src)), 4000);
+      frame.onload = () => { clearTimeout(timer); resolve(); };
+      action();
+    });
+    await settle();
+    layout();
+  }
+  const go = (selector, label, index) => navigate(() => click(selector, label, index));
+  const tab = label => go(".mini-nav a", label);
+  const more = async label => { await tab("Ещё"); await go("main .linkrow", label); };
+  for (const width of [320, 390, 1280]) {
+    frame.width = width;
+    poll = null;
+    draft = true;
+    archive = [];
+    calls.length = 0;
+    await navigate(() => { frame.src = "/reports/app?page=services"; });
+    await navigate(() => {
+      const select = one(".hero select");
+      select.value = months[1];
+      select.dispatchEvent(new Event("change"));
+    });
+    const rows = all("main .linkrow");
+    check(rows[0].innerText !== rows[1].innerText, "service labels look identical");
+    await go("main .linkrow", "Кухня", 1);
+    check(last("load")?.service === "right" && last("load").month === months[1], "wrong service or month");
+    await tab("Команда");
+    check(one("#scope").value === "right", "wrong team");
+    const names = all("#list button");
+    check(names[0].innerText !== names[1].innerText, "namesakes look identical in brief mode");
+    await press("#detailed", "Подробно");
+    check(all("#list button")[1].innerText.includes("@test72"), "cannot distinguish namesakes in detail");
+    await press("#list button", "Анна", 1);
+    check(last("load").membership_id === 72 && !one("#card").hidden, "wrong namesake");
+    const choices = all(".task-grid input");
+    check(choices.length === 2, "duplicate task labels collapsed");
+    check(choices[0].parentNode.innerText !== choices[1].parentNode.innerText, "indistinguishable task labels");
+    choices[1].click();
+    const leave = new MouseEvent("click", {bubbles:true, cancelable:true});
+    one(".mini-nav a").dispatchEvent(leave);
+    check(leave.defaultPrevented, "navigation discarded the pending selection");
+    await press("#save", "Проверить");
+    check(count("save") === 0, "saved before confirmation");
+    check(one("#summary").innerText.includes("Смена · №2"), "ambiguous task in confirmation");
+    await press("#accept", "Сохранить");
+    const saved = last("save");
+    check(saved.membership_id === 72 && saved.changes[0].membership_id === 72 &&
+      String(saved.changes[0].fields.issue_ids) === "202", "wrong membership or task");
+    await more("Задачи");
+    await press("main .linkrow", "Смена", 1);
+    await navigate(() => click("dialog .primary", "Сохранить"));
+    check(last("task").key === "202", "wrong task key");
+    await more("Напоминания");
+    await press("main .linkrow", "Добавить напоминание");
+    one("dialog select").selectedIndex = 2;
+    await navigate(() => click("dialog .primary", "Добавить"));
+    check(last("group").key === "202", "wrong reminder target");
+    await more("Сформировать график");
+    for (const [label, kind] of [["Авто", "calculate"], ["Загрузить", "excel"], ["Запустить", "launch"]]) {
+      await press("main button", label);
+      check(last("prepare").kind === kind && one("dialog pre").textContent === marker, "missing " + kind + " preview");
+      await press("dialog button", "Закрыть");
+      check(count("commit") === 0, "committed cancelled preview");
+    }
+    await press("main button", "Запустить");
+    check(count("commit") === 0, "launched without confirmation");
+    const nonce = "preview-" + serial;
+    await navigate(() => click("dialog .primary", "Отправить"));
+    check(count("commit") === 1 && last("commit").nonce === nonce && one(".warn"), "wrong launch confirmation");
+    await press("main button", "Остановить");
+    await press("dialog button", "Закрыть");
+    check(count("commit") === 1, "closed without confirmation");
+    await go("main .linkrow", "Настройки опроса");
+    check(one("dialog[open] .poll-settings"), "poll settings not opened");
+    await press("#modal .close", "×");
+    await press("footer button", "Подготовить отправку");
+    await press("#modal .primary", "Предпросмотр");
+    await press("#modal button", "Назад");
+    await press("#modal .primary", "Предпросмотр");
+    check(count("publication_send") === 0, "published without confirmation");
+    await press("#modal .primary", "Подтвердить отправку");
+    check(count("publication_send") === 1 && last("publication_send").confirmation === "confirm-" + serial,
+      "publication confirmation mismatch");
+    await press("#modal .close", "×");
+    await tab("Ещё");
+    await press("main button", "Архив черновиков");
+    check(one("dialog").innerText.includes("пока нет"), "missing empty archive state");
+    await press("dialog button", "Закрыть");
+    await press("main button", "Архивировать черновик");
+    check(last("prepare").kind === "archive" && !("archive_id" in last("prepare")), "wrong archive request");
+    await press("dialog button", "Закрыть");
+    check(count("commit") === 1, "archived without confirmation");
+    await press("main button", "Архивировать черновик");
+    await navigate(() => click("dialog .primary", "Архивировать черновик"));
+    check(count("commit") === 2 && last("commit").nonce === "preview-" + serial, "wrong archive preview");
+    check(!one("main").innerText.includes("Архивировать черновик"), "retired draft still offered");
+    await press("main button", "Архив черновиков");
+    const versions = all("dialog .linkrow");
+    check(versions.length === 2 && versions[0].innerText !== versions[1].innerText, "ambiguous archive");
+    check(!one("dialog").innerText.includes("1955"), "archive ID exposed");
+    await press("dialog .linkrow", "Архивирован вручную");
+    await press("dialog button", "К архиву");
+    await press("dialog .linkrow", "Архивирован вручную", 1);
+    check(last("prepare").kind === "restore" && last("prepare").archive_id === 19552, "wrong archive selection");
+    check(count("commit") === 2, "restored without confirmation");
+    await navigate(() => click("dialog .primary", "Восстановить черновик"));
+    check(count("commit") === 3 && last("commit").nonce === "preview-" + serial &&
+      frame.contentWindow.location.pathname.endsWith("/editor"), "wrong restore confirmation");
+    check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
+  }
+}
+
+async function run() {
+  const root = resolve(__dirname, "../bot/report_assets");
+  const temp = resolve(__dirname, "../.tmp/tests");
+  mkdirSync(temp, {recursive:true});
+  const pages = new Map();
+  pages.set("/fixture.js", ["application/javascript",
+    "window.Telegram={WebApp:{ready(){},expand(){},initData:'auth_date='+Math.floor(Date.now()/1000)}};" +
+    "window.fetch=parent.mockFetch;window.confirm=()=>false;"]);
+  for (const name of ["app", "team", "editor"]) {
+    const page = readFileSync(join(root, name + ".html"), "utf8").replace(
+      "https://telegram.org/js/telegram-web-app.js", "/fixture.js");
+    pages.set("/reports/" + name, ["text/html", page]);
+  }
+  for (const name of ["nav", "team", "editor"]) {
+    for (const ext of ["js", "css"]) {
+      const file = name + "." + ext;
+      pages.set("/reports/" + file, [ext === "js" ? "application/javascript" : "text/css", readFileSync(join(root, file))]);
+    }
+  }
+  pages.set("/", ["text/html", '<!doctype html><iframe height="760"></iframe><script src="/smoke.js"></script>']);
+  pages.set("/smoke.js", ["application/javascript", "(" + smoke.toString() +
+    ')().then(()=>({}),error=>({error:error.stack})).then(result=>fetch("/done",{method:"POST",body:JSON.stringify(result)}))']);
+  let finish;
+  const completed = new Promise(resolve => { finish = resolve; });
+  const server = createServer((req, res) => {
+    const path = req.url.split("?")[0];
+    if (req.method === "POST" && path === "/done") {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => { res.end(); finish(JSON.parse(body)); });
+      return;
+    }
+    const asset = pages.get(path);
+    if (!asset) return res.writeHead(404).end();
+    res.writeHead(200, {"Content-Type":asset[0] + "; charset=utf-8", "Content-Security-Policy":"default-src 'self'"});
+    res.end(asset[1]);
+  });
+  const profile = mkdtempSync(join(temp, "mini-browser-"));
+  let browser, timeout;
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    browser = spawn(chrome, ["--headless", "--no-first-run", "--disable-background-networking", "--disable-gpu",
+      "--user-data-dir=" + profile, "http://127.0.0.1:" + server.address().port], {stdio:"ignore"});
+    browser.on("error", err => finish({error:err.message}));
+    browser.on("exit", code => finish({error:"Chrome exited early: " + code}));
+    timeout = setTimeout(() => finish({error:"Browser test timed out"}), 30000);
+    const result = await completed;
+    if (result.error) throw Error(result.error);
+    console.log("Mini App navigation, identity, archive and confirmations passed at 320, 390 and 1280 px.");
+  } finally {
+    clearTimeout(timeout);
+    if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {
+      browser.kill();
+      await once(browser, "exit");
+    }
+    server.close();
+    rmSync(profile, {recursive:true, force:true, maxRetries:3});
+  }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });

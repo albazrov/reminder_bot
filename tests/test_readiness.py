@@ -1173,11 +1173,12 @@ class ReadinessFlowTest(unittest.TestCase):
             sorted(recipients), [-1005555, -1005555, 501, 501, 502, 503]
         )
 
-    def test_no_autostart_when_planned_without_poll(self):
+    def test_no_autostart_when_approved_without_poll(self):
         self.registry.save_schedule_draft(
             "sound", "2026-11", run_id=None, dates=["2026-11-01"], tasks=[],
             slots={}, last_served={},
         )
+        self.registry.approve_schedule_plan(1001, "sound", "2026-11", {}, chat_id=None, message_id=None)
         bot = fake_bot()
         self.tick(bot, datetime(2026, 10, 18, 10, 30, tzinfo=TZ))
         self.tick(bot, datetime(2026, 10, 19, 10, 0, tzinfo=TZ))

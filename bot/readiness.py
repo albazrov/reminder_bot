@@ -50,7 +50,6 @@ from .service_registry import (  # noqa: F401 — шаблоны для экра
     DEFAULT_READINESS_INTRO_REVERSE,
     DEFAULT_READINESS_RANGE_INTRO,
     DEFAULT_READINESS_REMINDER,
-    schedule_publications,
 )
 from .ui import send_telegram_screen, user_link, visible_units
 
@@ -1072,6 +1071,8 @@ async def launch_run(
     tz,
     logger: logging.Logger,
     text_limit: int,
+    *,
+    actor_id: int | None = None,
 ) -> dict:
     """Опрос месяца в чате служения. ValueError — запуск невозможен."""
     chat_id = service.get("group_chat_id")
@@ -1082,6 +1083,9 @@ async def launch_run(
     key = month_key(year, month)
     if registry.get_readiness_run(service["id"], key) is not None:
         raise ValueError("Опрос на этот месяц уже есть.")
+    if actor_id is not None:
+        registry.require_active_service_editor(actor_id, service["id"])
+    expected_plan = registry.schedule_plan_version(registry.get_schedule_plan(service["id"], key))
     dates = [day.isoformat() for day in month_sundays(year, month)]
     people = registry.readiness_people(service["id"])
     settings = registry.get_readiness_settings(service["id"])
@@ -1153,6 +1157,7 @@ async def launch_run(
         )
         attached = registry.attach_readiness_poll(
             run["id"],
+            actor_id=actor_id, expected_plan=expected_plan,
             poll_id=poll_message.poll.id,
             chat_id=chat_id,
             message_id=poll_message.message_id,
@@ -1195,20 +1200,7 @@ async def launch_run(
         _LAUNCHING[0] -= 1
     # Опрос записан — ранние голоса учитываются; сбой здесь опрос не отменяет.
     await replay_early_answers(registry, poll_message.poll.id, logger)
-    # Новый опрос отменяет утверждённый график месяца: прежний снимается
-    # с закрепа (новый при утверждении заменит его).
-    try:
-        previous = registry.cancel_schedule_approval(service["id"], key)
-    except Exception:  # noqa: BLE001 — опрос уже в чате
-        logger.exception("Утверждённый график не отменён")
-        previous = None
-    for publication in schedule_publications(previous or {}).values():
-        try:
-            await bot.unpin_chat_message(
-                publication["chat_id"], message_id=publication["message_ids"][0],
-            )
-        except Exception:  # noqa: BLE001
-            logger.info("Прежний график не откреплён", exc_info=True)
+    # Утверждённый график и его публикации действуют до следующего утверждения.
     return attached
 
 
@@ -1241,7 +1233,7 @@ async def _abandon_poll(bot, registry, run: dict, poll_message, chat_id: int,
         try:
             registry.attach_readiness_poll(
                 run["id"], poll_id=poll_message.poll.id, chat_id=chat_id,
-                message_id=poll_message.message_id, intro_message_id=None,
+                message_id=poll_message.message_id, intro_message_id=None, archive_draft=False,
             )
             registry.close_readiness_run(run["id"])
             registry.mark_readiness_run(
@@ -1795,6 +1787,15 @@ async def finish_run(
     from .schedule_plan import ensure_plan, plan_summary, plan_text, visible_schedule
 
     try:
+        # An administrator can approve a provisional schedule before the
+        # deadline. Never propose it again or overwrite an Excel import.
+        current = registry.get_schedule_plan(service["id"], run["month"])
+        if current and current["approved"] is not None and (
+            current.get("source") == "excel"
+            or (current["run_id"] == run["id"] and not current["draft_changed"])
+        ):
+            registry.mark_readiness_run(run["id"], result_sent=True)
+            return
         # Итог — предложенный график (сохраняется в базе для правки).
         plan = await ensure_plan(registry, run, events_loader, logger)
         summary = await asyncio.to_thread(
@@ -1868,9 +1869,9 @@ def _missed(registry, service_id: str, key: str, settings: dict,
         or registry.has_readiness_notice(service_id, key, "launch")
     ):
         return False
-    # График составлен без опроса — опрос и не должен был идти.
+    # Автозапуск пропускает утверждённый график без активного черновика.
     plan = registry.get_schedule_plan(service_id, key)
-    return not (plan is not None and plan["run_id"] is None)
+    return not (plan is not None and plan["run_id"] is None and not plan["draft_changed"])
 
 
 async def _tick_service(
@@ -1918,9 +1919,7 @@ async def _tick_service(
         if registry.get_readiness_run(service["id"], key) is not None:
             return
         free_plan = registry.get_schedule_plan(service["id"], key)
-        if free_plan is not None and free_plan["run_id"] is None:
-            # График месяца уже составлен без опроса — автоопрос (и его
-            # превью) заменил бы его по ответам.
+        if free_plan is not None and free_plan["run_id"] is None and not free_plan["draft_changed"]:
             return
         if start - timedelta(days=1) <= now < start:
             if registry.claim_readiness_notice(service["id"], key, "preview"):

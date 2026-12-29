@@ -377,11 +377,13 @@ async def bot_web(registry, bot, credentials, tz, *, team_enabled=False):
         yield None
         return
 
-    handler = await editor_bridge.editor_handler(registry, bot)
+    handler = await editor_bridge.editor_handler(registry, bot, tz)
     app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
                      editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
     if team_enabled:
+        from . import mini_app
         from .team_api import install_team_routes
+        mini_app.install(app, registry, bot, credentials.bot_token, credentials.admin_tg_id, tz)
         install_team_routes(app, registry, credentials.bot_token, tz, bot=bot)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:

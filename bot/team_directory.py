@@ -24,11 +24,14 @@ def _workload_account(db, service, membership):
 
 def _workload(registry, db, service, membership, month):
     """Compare the live planner view on the copy. Never backfill historical IDs from these keys."""
-    from .schedule_plan import _effective_plan_assignments
+    from .schedule_plan import _effective_plan_assignments, membership_calendar
 
     account = _workload_account(db, service, membership)
     if account is None:
         return None
+    if registry._has_identity_projection(db):
+        dates, _ = membership_calendar(db, service, month)
+        return sorted(day.isoformat() for day in dates.get(membership, ()))
     people = registry.readiness_people(service, connection=db)
     owners = [p for p in people if p["telegram_id"] == account and p["in_roster"]]
     if len(owners) != 1:

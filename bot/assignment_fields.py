@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 _REFERENCE = re.compile(
-    r"service_assignments\[([a-z][a-z0-9_-]*)(?::([a-f0-9]{10}))?\]"
+    r"service_assignments\[([a-z][a-z0-9_-]*)(?::([a-f0-9]{10}|i[1-9a-f][a-f0-9]{0,15}))?\]"
 )
 
 
@@ -25,10 +25,15 @@ def assignment_reference(value: str) -> tuple[str, str | None] | None:
     return (match[1], match[2]) if match else None
 
 
-def assignment_field(service_id: str, task: str | None = None) -> str:
+def assignment_field(service_id: str, task: str | None = None, *, issue_id: int | None = None) -> str:
     from .service_registry import task_token
 
-    reference = service_id + (f":{task_token(task)}" if task else "")
+    if issue_id is not None:
+        if not task or not 0 < issue_id < 2**63:
+            raise ValueError("Не удалось определить задачу поля.")
+        reference = f"{service_id}:i{issue_id:x}"
+    else:
+        reference = service_id + (f":{task_token(task)}" if task else "")
     value = f"service_assignments[{reference}]"
     if assignment_reference(value) is None:
         raise ValueError("Не удалось создать поле для этого служения.")
@@ -56,7 +61,6 @@ def resolve_assignment_fields(
     from .presentation import display_name, person_label, group_task_labels, format_assignment_group, task_emoji
     from .schedule_plan import WEEKDAYS, _effective_plan_assignments
     from .excel_parser import is_informational_name
-    from .service_registry import task_token
     from .services import normalized_name, sort_tasks_for_display
 
     fields = [name for _, name, _, _ in Formatter().parse(template) if name]
@@ -88,7 +92,11 @@ def resolve_assignment_fields(
             raise AssignmentFieldResolutionError(
                 "Служение в поле назначений больше не существует."
             )
-        plan = registry.get_schedule_plan(source_id, sunday[:7])
+        if token:
+            plan, selected = registry.assignment_field_plan(source_id, sunday[:7], token)
+        else:
+            plan = registry.get_schedule_plan(source_id, sunday[:7])
+            selected = None
         if plan is None or plan.get("approved") is None:
             result.warnings.append(
                 f"«{service['name']}»: нет утверждённого графика; поле пустое."
@@ -96,20 +104,6 @@ def resolve_assignment_fields(
             states.append((cache_key, "unapproved"))
             cache[cache_key] = ("", "")
             return cache[cache_key]
-        names = {
-            entry["name"] for entry in plan.get("approved_tasks") or []
-        } | {
-            name for slots in plan["approved"].values() for name in slots
-        }
-        selected = None
-        if token:
-            matches = [name for name in names if task_token(name) == token]
-            if len(matches) != 1:
-                raise AssignmentFieldResolutionError(
-                    f"«{service['name']}»: задача поля удалена, переименована "
-                    "или неоднозначна. Выберите поле заново."
-                )
-            selected = matches[0]
         people = registry.readiness_people(source_id)
         by_key = {person["key"]: person for person in people}
         replacement_people: dict[str, dict] = {}

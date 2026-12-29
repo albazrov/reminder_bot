@@ -198,6 +198,13 @@ def refresh(db, changed=TABLES):
                 raise ValueError("Смена владельца задачи требует проверки.")
 
 
+def index_service_lookups(db):
+    """Cover both fresh databases and upgrades from the previous ID schema."""
+    for table in ("user_reminder_texts", "service_replacements", "service_confirmations", "username_bindings"):
+        db.execute(f"CREATE INDEX IF NOT EXISTS {table}_by_issue ON {table}(service_id,issue_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS username_bindings_by_member ON username_bindings(service_id,membership_id)")
+
+
 def prepare(db):
     if not db.in_transaction or not db.execute("PRAGMA foreign_keys").fetchone()[0]:
         raise RuntimeError("Требуется транзакция с проверкой внешних ключей.")

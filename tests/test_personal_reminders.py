@@ -251,6 +251,22 @@ class PersonalReminderForecastTest(unittest.TestCase):
         self.assertIn("В утверждённом графике нет назначений", text)
         self.assertNotIn("не утверждён", text)
 
+    def test_guest_replacement_does_not_inherit_unique_contacts_reminder(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        self.rule()
+        self.rule("Мария", 3001)
+        self.approve({"2026-11-15": {"Микшер": ["Алексей"]},
+                      "2026-11-22": {"Микшер": ["Мария"]}})
+        prepare_test_catalog(self.registry)
+        self.registry.set_replacement(
+            "sound", "2026-11-15", "Микшер", "Алексей", "Мария", 9909, "", "admin", 1001,
+        )
+        text = self.forecast()
+        self.assertIn("15.11.2026 · Микшер · Мария\nНе отправляется: нет привязки Telegram к задаче.", text)
+        self.assertNotIn("14.11.2026 18:00", text)
+        self.assertIn("21.11.2026 18:00 — запланировано", text)
+
     def test_replacement_is_applied_and_former_assignee_not_predicted(self):
         self.rule()
         self.rule("Мария", 3001)

@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import json
 import re
 
-from .team_links import alias_join
+from .team_links import alias_join, roster_join
+from . import member_key_migration
 from .identity_catalog import _digest, _json, backfill_catalog
 from .service_registry import _utc_now
 
@@ -60,7 +61,7 @@ def _members(db, user):
         "LEFT JOIN identity_sources src ON src.service_id=m.service_id AND src.membership_id=m.membership_id "
         "AND src.user_id=m.user_id AND src.source_table='service_members' AND src.retired_at IS NULL "
         "AND src.source_key=json_array(m.local_name) "
-        "LEFT JOIN service_members r ON r.service_id=src.service_id AND r.name=json_extract(src.source_key,'$[0]') "
+        "LEFT " + roster_join(db, "src")
         + alias_join(db) +
         "WHERE m.user_id=? AND (m.state!='inactive' OR EXISTS (SELECT 1 FROM identity_sources x "
         "WHERE x.membership_id=m.membership_id AND x.retired_at IS NULL)) ORDER BY s.name,s.id,m.membership_id",
@@ -225,7 +226,9 @@ def _apply(registry, db, actor, snapshot, new_id, username):
             "WHERE service_id=? AND telegram_id IS ? AND EXISTS ("
             "SELECT 1 FROM identity_sources x WHERE x.service_id=service_members.service_id "
             "AND x.membership_id=? AND x.user_id=? AND x.retired_at IS NULL "
-            "AND x.source_table='service_members' AND x.source_key=json_array(service_members.name))",
+            "AND x.source_table='service_members' AND x.source_key=json_array(service_members.name)"
+            + (" AND x.membership_id=service_members.membership_id" if member_key_migration.installed(db) else "")
+            + ")",
             (new_id, username, now, service, old_id, member["membership_id"], snapshot.user),
         )
         if updated.rowcount != int(member["tasks_json"] is not None):

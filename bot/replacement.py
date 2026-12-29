@@ -487,7 +487,7 @@ async def assign_replacement(
 
 async def assign_replacement_batch(
     bot, registry, service, changes, *, actor_id, admin_actor_id, logger, report_limit,
-    expected_together, cancel_replacement_close=None, require_active=False,
+    expected_together, cancel_replacement_close=None, require_active=False, expected_editor=None,
 ) -> bool:
     """Commit first, then announce the exchange once, including all changed dates."""
     service_id = service["id"]
@@ -522,6 +522,7 @@ async def assign_replacement_batch(
         polls = registry.set_replacement_batch(
             service_id, changes, actor_id=actor_id, expected_together=expected_together,
             notices=notices, individual_notices=individual, require_active=require_active,
+            expected_editor=expected_editor,
             on_max_error=max_errors.append, on_max_queued=max_messages.append,
         )
     except StaleReplacementRequest:

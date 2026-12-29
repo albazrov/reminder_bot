@@ -196,7 +196,9 @@ def _apply(registry, db, actor, section, fields):
     if "short_name" in fields:
         registry.set_service_member_short_name(*args, fields["short_name"], connection=db)
     if "day_offset" in fields:
-        registry.set_service_member_day(*args, fields["day_offset"], connection=db)
+        from . import member_key_migration
+        mid = section["membership_id"] if member_key_migration.installed(db) else None
+        registry.set_service_member_day(*args, fields["day_offset"], membership_id=mid, connection=db)
     if "limit" in fields:
         limit = fields["limit"]
         if limit is not None and (type(limit) is not list or len(limit) != 2):

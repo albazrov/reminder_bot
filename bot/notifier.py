@@ -38,10 +38,11 @@ def build_service_confirm_kb(token: str, event_date_iso: str) -> InlineKeyboardM
 
 
 def build_personal_answer_kb(
-    service_id: str, event_date, task: str
+    service_id: str, event_date, task: str, *, issue_id: int | None = None
 ) -> InlineKeyboardMarkup:
     """«Принял» / «Не смогу» в личном напоминании (этап 3.2)."""
-    suffix = f"{service_id}:{event_date:%Y%m%d}:{task_token(task)}"
+    token = f"i{issue_id:x}" if issue_id is not None else task_token(task)
+    suffix = f"{service_id}:{event_date:%Y%m%d}:{token}"
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Принял", callback_data=f"pcf:c:{suffix}"),
         InlineKeyboardButton(text="🚫 Не смогу", callback_data=f"pcf:d:{suffix}"),
