@@ -13,19 +13,10 @@
   <main>
     <p id="status" role="status">Загружаем состав…</p>
     <section id="directory" hidden>
-      <button id="to-editor" hidden>‹ К графику</button>
       <label>Служение<select id="scope"></select></label>
       <label>Поиск по имени<input id="search" type="search" autocomplete="off"></label>
-      <button id="add">＋ Добавить в служение</button>
       <div id="list"></div>
     </section>
-    <form id="create" hidden>
-      <button type="button" id="create-back">‹ К команде</button>
-      <h1>Добавить в служение</h1>
-      <label>Служение<select id="target"></select></label>
-      <div id="create-fields"></div>
-      <footer><button type="button" id="create-cancel">Отмена</button><button id="review">Проверить</button></footer>
-    </form>
     <form id="card" hidden>
       <button type="button" id="back">‹ К команде</button>
       <h1 id="name"></h1>
@@ -41,7 +32,6 @@
   </main>
   <dialog id="confirm">
     <h2>Подтвердите изменения</h2><p id="summary"></p>
-    <label class="check" id="namesake" hidden><input type="checkbox" id="separate">Я проверил, это другой человек</label>
     <button id="stay">Назад</button><button id="accept">Подтвердить</button>
   </dialog>
 </body>

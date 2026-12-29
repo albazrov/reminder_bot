@@ -184,9 +184,15 @@ def _previous(conn, service, table, key):
 
 
 def _catalog_issues(conn):
-    """Keep the original composite key, including disabled tasks and implicit services."""
+    """Retain the catalog ID across updates, including disabled tasks and implicit services."""
     issues = {}
     seen = set()
+    stored = {}
+    if any(r[1] == "issue_id" for r in conn.execute("PRAGMA table_info(service_tasks)")):
+        for sid, label, identifier in conn.execute("SELECT service_id,name,issue_id FROM service_tasks"):
+            if (sid, label) in stored:
+                raise ValueError("Неоднозначная задача каталога.")
+            stored[sid, label] = identifier
     rows = conn.execute(
         "SELECT service_id, name, position, enabled, people_needed, people_max, day_offset, "
         "same_week, difficulty, show_schedule_label, 0 AS implicit FROM service_tasks "
@@ -200,6 +206,9 @@ def _catalog_issues(conn):
         service, name = row["service_id"], row["name"]
         table, key = ("services", [service]) if row["implicit"] else ("service_tasks", [name])
         previous = _previous(conn, service, table, key)
+        saved = stored.get((service, name))
+        if saved is not None and (not previous or previous["retired_at"] or previous["issue_id"] != saved):
+            raise ValueError("Нарушена связь задачи со справочником.")
         state = "active" if row["enabled"] else "disabled"
         values = {**dict(row), "state": state}
         if previous and previous["retired_at"] is None:
@@ -366,7 +375,16 @@ def _account(conn, name, telegram_id, table, previous, *, unverified_rejoin=Fals
     return user, account
 
 
-def _people(conn, issues):
+def _people(conn, issues, contact_rebind):
+    # A recreated catalog task must not inherit contacts from its historical namesake.
+    bound = {}
+    if any(r[1] == "issue_id" for r in conn.execute("PRAGMA table_info(responsible_contacts)")):
+        for sid, task, account, issue in conn.execute(
+            "SELECT service_id,task,telegram_id,issue_id FROM responsible_contacts"
+        ):
+            if (sid, task, account) in bound:
+                raise ValueError("Неоднозначная задача контакта.")
+            bound[sid, task, account] = issue
     rows = conn.execute(
         "SELECT * FROM (SELECT service_id, name, telegram_id, NULL AS task, source, in_list, day_offset, "
         "month_min, month_max, updated_at FROM service_members "
@@ -441,7 +459,19 @@ def _people(conn, issues):
                                          row["month_max"], state),
             ).lastrowid
         seen_members.add(membership)
-        issue = _issue_for(conn, issues, service, task) if task is not None else None
+        issue = bound.get((service, task, telegram_id))
+        if issue is not None:
+            origin = previous
+            if contact_rebind and contact_rebind[1] == account:
+                # The verified account change moves the contact in place. Its
+                # old source key still contains the previous Telegram number.
+                origin = _previous(conn, service, table, [task, contact_rebind[0]])
+                if not origin or (origin["user_id"], origin["membership_id"]) != (user, membership):
+                    raise ValueError("Не удалось проверить владельца контакта.")
+            if not origin or origin["retired_at"] or origin["issue_id"] != issue:
+                raise ValueError("Не удалось проверить прежнюю задачу контакта.")
+        elif task is not None:
+            issue = _issue_for(conn, issues, service, task)
         seen_sources.add(_record(conn, service, table, key, dict(row), user=user, account=account,
                                  membership=membership, issue=issue, reasons=sorted(reasons)))
 
@@ -510,7 +540,7 @@ def _membership_issues(conn):
     )
 
 
-def backfill_catalog(conn: sqlite3.Connection) -> dict[str, int]:
+def backfill_catalog(conn: sqlite3.Connection, *, contact_rebind: tuple[int, int] | None = None) -> dict[str, int]:
     """Populate an isolated catalog from a consistent legacy snapshot. No sends or legacy writes."""
     _check_transaction(conn)
     issues = _catalog_issues(conn)
@@ -537,7 +567,7 @@ def backfill_catalog(conn: sqlite3.Connection) -> dict[str, int]:
         if row["source_id"] not in seen:
             conn.execute("UPDATE identity_sources SET retired_at=CURRENT_TIMESTAMP WHERE source_id=?",
                          (row["source_id"],))
-    _people(conn, issues)
+    _people(conn, issues, contact_rebind)
     _membership_issues(conn)
     return {
         table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]

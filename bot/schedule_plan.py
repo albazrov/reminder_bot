@@ -4249,6 +4249,12 @@ async def publish(
     unsent_notice — текст ответа с изменениями, который не ушёл."""
     extra_text = extra_text.strip() if approved_only else ""
     chat_id = _publication_chat(service)
+    if not approved_only and isinstance(registry, ServiceRegistry):
+        from .identity_plans import require_current_tasks
+        with registry._connection() as db:
+            if db.projected:
+                require_current_tasks(db, service["id"], plan["month"],
+                                      (task for tasks in plan["slots"].values() for task in tasks))
     max_chat_id = service.get("max_chat_id")
     expected_draft = None
     offsets = fixed_days = None

@@ -1,21 +1,17 @@
 * { box-sizing: border-box }
-[hidden], :empty:is(#drawer, #dock, #transfers, #publication, #dates) { display: none !important }
+[hidden], :empty:is(#drawer, #dock, #transfers, #publication, #dates) { display: none }
 body {
-  --green: #176353;
-  --line: #dfe9e4;
-  --tint: #e1f2eb;
-  --base: #f1f6f3;
+  --green: #116451;
+  --line: #dce2e5;
   margin: 0;
-  background: var(--base);
-  color: #172e29;
-  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
-  font-variant-numeric: tabular-nums;
+  background: #f4f6f7;
+  color: #202e38;
+  font: 15px/1.45 Arimo, Arial, sans-serif;
   overflow-wrap: anywhere;
 }
 button, input, textarea, select { font: inherit; color: inherit; min-width: 0 }
 button, select, summary { cursor: pointer }
 button {
-  min-height: 44px;
   background: white;
   border: 1px solid #cdd7db;
   border-radius: 9px;
@@ -30,21 +26,18 @@ button:disabled { opacity: .48; cursor: default }
 .link { background: none; border: 0; color: var(--green); padding: 6px }
 .danger { color: #a73536 }
 main, header > div, footer > div { max-width: 1080px; margin: auto; padding: 0 24px }
-header { background: white; border-bottom: 1px solid var(--line); padding-top: env(safe-area-inset-top) }
+header { background: #173932; color: white; padding-top: env(safe-area-inset-top) }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
 header > div { min-height: 60px; padding-block: 8px }
-header b { font-size: 17px; flex: 1; min-width: 0 }
-header button { color: var(--green); border: none; padding: 6px 10px }
+header b { font-size: 17px }
+header button { color: white; background: transparent; border-color: #67817c; padding: 6px 12px }
+header button:hover:enabled { background: #34564c }
 main { padding-bottom: calc(164px + env(safe-area-inset-bottom)) }
 h1 { font-size: 32px; letter-spacing: -.9px; line-height: 1.1; margin: 7px 0 10px }
 h2 { font-size: 19px; margin: 0 0 8px }
 p { margin: 8px 0 14px }
-.sub, small { font-size: 13px; color: #465f57 }
-.top { margin: 18px 0 16px }
-.top h1 { flex: 1 }
-#settings { width: 44px; display: grid; place-items: center; padding: 0; border: 0; color: var(--green); background: var(--tint); border-radius: 14px }
-#settings svg { width: 23px; height: 23px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linejoin: round }
-#settings:hover { background: var(--green); color: white }
+.sub, small { font-size: 13px; color: #51636e }
+.top { margin: 24px 0 18px }
 .tag {
   display: inline-block;
   background: #fff0ca;
@@ -68,17 +61,13 @@ aside {
   max-height: calc(100dvh - 155px);
   overflow: auto;
 }
-.sheet section { scroll-margin-top: 12px; margin-bottom: 16px }
-.day { font-size: 18px; padding: 13px 15px }
-.slot { display: grid; grid-template-columns: 26% minmax(0, 1fr) 44px; border-top: 1px solid var(--line) }
-.slot.read { grid-template-columns: 26% minmax(0, 1fr) }
-.role { padding: 12px 10px 12px 14px; font-weight: 600; font-size: 14px; color: #465f57 }
-.role small:not(.tag) { display: block; font-weight: 400; margin-top: 3px; color: inherit }
-.slot.multiple { display: block }
-.multiple .role { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-block: 6px; background: #f7faf8 }
-.multiple .role small:not(.tag) { flex: 1 1 100% }
-.multiple .role .tag { margin-left: auto }
-.multiple .person { padding-inline: 15px }
+.sheet h2 { background: #dcebd8; color: #284737; text-align: center; margin: 0; padding: 12px; letter-spacing: 1.5px }
+.sheet section { scroll-margin-top: 12px }
+.day { background: #fff1ca; text-align: center; font-size: 16px; padding: 6px; border-block: 1px solid #e6d9ba }
+.slot { display: grid; grid-template-columns: 29% minmax(0, 1fr) 44px; border-bottom: 1px solid var(--line) }
+.slot.read { grid-template-columns: 29% minmax(0, 1fr) }
+.role { padding: 10px 12px; font-weight: 600; border-right: 1px solid var(--line); align-content: center }
+.role small { display: block; font-weight: 400; margin-top: 3px; color: inherit }
 .slot button, .person {
   display: flex;
   justify-content: space-between;
@@ -90,23 +79,17 @@ aside {
   text-align: left;
   align-items: center;
   gap: 4px;
-  min-height: 44px;
+  min-height: 42px;
   padding: 9px 12px;
 }
-.slot button.chosen, .slot .located { background: #e5f4ed; box-shadow: inset 0 0 0 2px var(--green); color: var(--green) }
-.slot .add { font-size: 22px; justify-content: center; color: var(--green); padding: 0; width: 44px }
-.slot .vacancy { justify-content: flex-start; gap: 8px }
-.empty-icon { border-radius: 50%; width: 25px; height: 25px; background: var(--tint); color: var(--green); text-align: center; font-weight: 700; font-size: 18px; flex: none }
-.person-value { flex: 1; min-width: 0 }
-.hints small { display: block; font-size: 12px; margin-top: 2px; font-weight: 400 }
-.hints small:last-child { color: var(--green); font-weight: 550 }
-.chevron { font-size: 18px; line-height: 1; color: var(--green) }
+.slot button.chosen { background: #e5f4ed; box-shadow: inset 0 0 0 2px var(--green); color: var(--green); font-weight: bold }
+.slot .add { font-size: 22px; justify-content: center; color: var(--green); border-left: 1px solid var(--line); padding: 0 }
 .person + .person { border-top: 1px solid var(--line) }
 .warn, .error { padding: 10px 12px; border-radius: 9px; margin: 10px 0; color: #885204; background: #fff6df }
 .error { color: #8d292b; background: #fceded }
 section > .warn, section > .error { margin: 0; border-radius: 0; font-size: 13px }
 .label { font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: bold; color: #5a706a }
-select, textarea, input[type=search], input[type=text] {
+select, textarea, input[type=search] {
   width: 100%; border: 1px solid #bdcbd0; border-radius: 8px;
   padding: 11px; background: white; margin: 6px 0 12px; font-size: 16px;
 }
@@ -114,7 +97,7 @@ textarea { resize: vertical; min-height: 114px }
 label { display: block; font-size: 14px; font-weight: 600 }
 .actions { display: flex; gap: 8px; flex-wrap: wrap }
 .actions > * { flex: 1 1 125px }
-.actions [aria-pressed=true] { color: var(--green); background: var(--tint); border-color: var(--green) }
+.top .actions > * { flex: 1 1 auto }
 hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0 }
 footer { position: fixed; bottom: 0; background: white; left: 0; right: 0; border-top: 1px solid var(--line); z-index: 2 }
 footer > div { padding-block: 14px calc(14px + env(safe-area-inset-bottom)) }
@@ -131,7 +114,7 @@ body:has(dialog[open]) { overflow: hidden }
 #info { font-size: 13px; flex: 1 1 215px }
 summary { font-weight: bold }
 .note { white-space: pre-wrap }
-.close { font-size: 22px; padding: 2px 8px; width: 44px }
+.close { font-size: 22px; padding: 2px 8px }
 .row > h2, .row > .label { flex: 1; margin: 0 }
 .choices { overflow: auto; max-height: min(32vh, 295px); margin-bottom: 12px }
 .choices fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
@@ -145,37 +128,8 @@ summary { font-weight: bold }
 #publication, #transfers { margin: 0 0 14px }
 #transfers { padding: 14px; background: #fff6df; border-radius: 10px }
 #transfers p { margin-top: 0 }
-#channels { font-size: 14px; border-top: 1px solid var(--line); padding-top: 10px }
-#channels p { margin: 0 }
-#modal { --padding: 20px; padding: 0 var(--padding) var(--padding) }
-.dialog-title { position: sticky; top: 0; z-index: 1; background: white; padding-block: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line) }
-.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px }
-.settings-grid button { display: grid; align-content: start; gap: 3px; background: var(--base); border-color: var(--line); border-radius: 14px; text-align: left; padding: 12px }
-.settings-grid button:last-child:nth-child(odd) { grid-column: span 2 }
-.settings-grid button:hover:enabled { border-color: var(--green) }
-.settings-grid button:disabled { opacity: 1; background: white; color: #53665e; border-style: dashed }
-.settings-grid small { font-weight: 400 }
-.settings-grid svg { color: var(--green); height: 22px; width: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; margin-bottom: 4px }
-.settings-grid button:last-child:nth-child(odd) { grid-template-columns: auto 1fr; column-gap: 12px }
-.settings-grid button:last-child:nth-child(odd) svg { grid-row: span 2; align-self: center; margin: 0 }
-.journal { list-style: none; padding: 0 0 0 10px; margin: 18px 0 }
-.journal li { position: relative; border-left: 2px solid var(--line); padding: 0 0 20px 20px }
-.journal li:before { content: ""; position: absolute; left: -7px; top: 4px; background: var(--green); width: 12px; height: 12px; border-radius: 50% }
-.journal small, .member-directory small { display: block; margin-top: 4px }
-.journal p { margin: 5px 0 0; font-size: 14px }
-.workload { margin-bottom: 12px; padding: 14px; display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 8px 14px; font-size: 14px }
-.workload .row { grid-column: span 2; border-bottom: 1px solid var(--line); padding-bottom: 10px; margin-bottom: 4px; font-size: 16px }
-.workload .row b { flex: 1 }
-.date-list { display: flex; flex-wrap: wrap; gap: 5px }
-.date-list button { background: var(--tint); color: var(--green); border: none; padding: 5px 9px }
-.picture { margin-top: 14px; overflow: auto }
-.picture canvas { display: block; max-width: 100%; height: auto }
-.picture .zoomed { max-width: none }
-.member-tasks { min-width: 0; margin: 8px 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px }
-.member-tasks label { display: flex; align-items: center; gap: 8px; min-height: 44px }
-.member-tasks input, .warn input { width: 18px; height: 18px; accent-color: var(--green) }
-.member-directory button { margin-bottom: 5px; text-align: left }
-.member-selected, .member-directory, #modal .actions { margin-block: 12px }
+#publication { display: flex; gap: 6px 18px; flex-wrap: wrap; font-size: 14px }
+#publication p { margin: 0 }
 #loading { margin-block: 32px }
 @media (max-width: 760px) {
   .grid { display: flex; flex-direction: column; gap: 12px }
@@ -186,70 +140,23 @@ summary { font-weight: bold }
   .top { margin: 16px 0 12px }
   h1 { font-size: 26px }
   .pad { padding: 14px }
-  .slot { grid-template-columns: max(86px, 25%) minmax(0, 1fr) 44px }
-  .slot.read { grid-template-columns: max(86px, 25%) minmax(0, 1fr) }
-  .slot button, .person { padding: 10px 6px; font-size: 14px }
-  .role { padding: 12px 5px 12px 12px; font-size: 13px }
+  .slot { grid-template-columns: 29% minmax(0, 1fr) 36px }
+  .slot button, .role, .person { padding: 9px; font-size: 14px }
   .slot .add { font-size: 20px }
   .actions { width: 100% }
   .actions > * { padding: 10px 6px; font-size: 14px; flex-basis: 110px }
-  #drawer, #modal {
+  .top .actions > * { flex-basis: 110px }
+  #drawer {
     width: 100%; max-width: none; margin: auto 0 0;
-    border-radius: 18px 18px 0 0; --padding: 16px; padding: 16px;
-    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    border-radius: 18px 18px 0 0; padding: 18px 18px calc(18px + env(safe-area-inset-bottom));
   }
-  #modal { padding-top: 0 }
   footer > div { padding-block: 9px calc(9px + env(safe-area-inset-bottom)); gap: 5px }
   #info { font-size: 12px; flex-basis: 100% }
   #dates button { padding: 8px 2px }
-  #dates { position: sticky; top: 0; background: var(--base); padding: 6px 0; z-index: 1 }
-  .sheet section { scroll-margin-top: 60px }
+  .sheet h2 { padding: 8px }
+  #dates { position: sticky; top: 0; background: #f4f6f7; padding: 6px 0; z-index: 1 }
+  .sheet section { scroll-margin-top: 54px }
   #dock { display: none }
   #changes .logs { max-height: 20vh }
   main { padding-bottom: calc(184px + env(safe-area-inset-bottom)) }
 }
-
-/* Let the dialog scroll as a whole, including when several sections are open. */
-#modal:has(.poll-settings) > .actions {
-  position: sticky; bottom: 0; padding-block: 10px; margin-bottom: 0;
-  background: white; border-top: 1px solid var(--line);
-}
-.preference-group {
-  display: block; min-width: 0; margin-bottom: 12px; background: white;
-  border: 1px solid var(--line); border-radius: 12px;
-}
-.preference-group > summary {
-  padding: 14px; min-height: 48px; color: var(--green); scroll-margin-top: 85px;
-}
-.preference-group[open] > summary { background: var(--base); border-radius: 12px 12px 0 0 }
-.preference-body { padding: 14px 14px 4px }
-.preference-body input[type=time] {
-  display: block; width: 100%; min-height: 44px; margin: 6px 0 12px;
-  padding: 8px; border-radius: 8px; background: white; border: 1px solid #bdcbd0; font-size: 16px;
-}
-.preference-body :is(select, input), #modal textarea { scroll-margin-block: 90px }
-.preference-check { display: flex; gap: 10px; align-items: center; min-height: 44px; margin-bottom: 8px }
-.preference-check input { width: 20px; height: 20px; accent-color: var(--green); flex-shrink: 0 }
-.preference-row {
-  display: flex; justify-content: space-between; gap: 10px; align-items: center;
-  text-align: left; width: 100%; border: 0; border-radius: 0; padding-inline: 0; border-bottom: 1px solid var(--line);
-}
-.preference-row small { font-weight: normal; text-align: right }
-.preference-body > button.wide { margin-block: 8px }
-.preference-tokens { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
-.preference-tokens button { padding: 6px 10px; color: var(--green); background: var(--base); font-size: 14px }
-.preference-sample { margin: 12px 0; scroll-margin-top: 85px }
-.preference-sample:not(:empty) { padding: 12px; background: var(--base); border-radius: 12px }
-.preference-sample p { margin-bottom: 0 }
-.channel-preview {white-space:pre-wrap; overflow-wrap:anywhere}
-.replacement-dates { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 12px }
-.replacement-dates button { flex: 1; padding-inline: 5px; font-size: 14px }
-.replacement-dates [aria-pressed=true] { background: var(--tint); color: var(--green); border-color: var(--green) }
-.replacement-list { margin-bottom: 14px }
-.replacement-row {
-  display: grid; width: 100%; gap: 4px; padding: 12px 4px; text-align: left;
-  border: 0; border-bottom: 1px solid var(--line); border-radius: 0;
-}
-.replacement-row small { font-weight: normal }
-.replacement-change { padding: 12px; background: var(--base); border-radius: 10px }
-.replacement-change small { display: block; margin-bottom: 4px }

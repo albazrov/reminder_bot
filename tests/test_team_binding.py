@@ -228,7 +228,10 @@ class TeamBindingTest(TeamFixture, unittest.TestCase):
         self.assertEqual(before, list(self.db.iterdump()))
 
     def test_old_menu_and_waiting_username_cannot_bypass_a_change(self):
-        queued, = self.registry.take_username_bindings("pending_old")
+        # Simulate a callback already read into memory before the upgrade.
+        queued = self.db.execute("SELECT * FROM username_bindings WHERE username='pending_old'").fetchone()
+        self.assertIsNotNone(queued)
+        self.assertEqual(self.registry.take_username_bindings("pending_old"), [])
         args = self.args()
         confirm_binding(*args, preview_binding(*args)["token"])
         before = list(self.db.iterdump())

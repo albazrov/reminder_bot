@@ -27,7 +27,7 @@ class MembershipKeysTest(TeamFixture, unittest.TestCase):
         after = read()
         self.assertNotEqual(before["version"], after["version"])
         with self.assertRaises(EditorConflict):
-            read("settings", version=before["version"])
+            read("preview", version=before["version"])
 
     def test_existing_unique_name_index_is_replaced_without_losing_contacts(self):
         with self.db:

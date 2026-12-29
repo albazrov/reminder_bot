@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 from .month_summary import month_end
+from .personal_delivery import conflicting_approved_contacts
 from .presentation import (
     unambiguous_contacts,
     apply_replacements,
@@ -73,8 +74,11 @@ def personal_reminder_forecast(
     # readiness_people merges aliases of one account. Check every roster
     # spelling before skipping the per-date lookup used by delivery and reports.
     owners = unambiguous_contacts([*registry.list_service_members(service_id), *registered], by_task=False)
-    has_namesakes = any(contact["name"] not in owners for contact in registered)
+    check_owners = any(contact["name"] not in owners for contact in registered)
     first, last = month.replace(day=1), month_end(month.year, month.month)
+    if not check_owners:
+        with registry._connection(notify=False) as db:
+            check_owners = bool(conflicting_approved_contacts(db, service_id, first.isoformat(), last.isoformat()))
     deliveries, confirmations, enabled_recipients = (
         registry.get_personal_reminder_forecast_state(
             actor_id, service_id, first, last,
@@ -111,7 +115,7 @@ def personal_reminder_forecast(
     scheduled_ids = set()
     for event_date, raw_assignments in sorted(assignments_by_date.items()):
         event_iso = event_date.isoformat()
-        recipients = registry.one_off_recipients(service_id, event_date) if has_namesakes or event_iso in one_off_dates else {}
+        recipients = registry.one_off_recipients(service_id, event_date) if check_owners or event_iso in one_off_dates else {}
         assignments = apply_replacements(
             raw_assignments, registry.list_replacements(service_id, event_iso)
         )

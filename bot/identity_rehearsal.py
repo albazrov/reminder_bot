@@ -16,7 +16,9 @@ from .service_registry import ServiceRegistry
 from .team_directory import compare_rosters
 
 
-VERSION = 1
+VERSION = 2
+# Last released identity_catalog.py, with the same DDL and label-based contact lookup.
+_PREVIOUS_CATALOG = (1, "b8f0cae538575eda72d6e2ade110cbe3d7702bf27c1634d82f76c886081c9dbb")
 JOURNAL = "identity_migrations"
 CATALOG = {"users", "user_accounts", "memberships", "membership_issues", "issues", "identity_sources", "identity_review"}
 
@@ -66,11 +68,13 @@ def _migrate_connection(db):
     objects = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_schema")}
     counters = _legacy_sequences(db)
     digest = _checksum()
+    history = []
     if JOURNAL in objects:
         history = [tuple(row) for row in db.execute(
             "SELECT version, checksum FROM identity_migrations ORDER BY version"
         )]
-        if history != [(VERSION, digest)] or not CATALOG <= objects:
+        known = ([_PREVIOUS_CATALOG], [(VERSION, digest)], [_PREVIOUS_CATALOG, (VERSION, digest)])
+        if history not in known or not CATALOG <= objects:
             raise MigrationError("Несовместимая версия справочников.")
     else:
         if objects & CATALOG:
@@ -83,10 +87,11 @@ def _migrate_connection(db):
             )
         """)
         identity_catalog.create_catalog(db)
-        db.execute("INSERT INTO identity_migrations(version, checksum) VALUES (?,?)", (VERSION, digest))
 
     if _catalog_schema(db) != _expected_schema():
         raise MigrationError("Схема или индексы справочников не соответствуют версии.")
+    if not history or history == [_PREVIOUS_CATALOG]:
+        db.execute("INSERT INTO identity_migrations(version, checksum) VALUES (?,?)", (VERSION, digest))
     counts = identity_catalog.backfill_catalog(db)
     if _legacy_sequences(db) != counters:
         raise MigrationError("Изменились счётчики исходных таблиц.")
@@ -111,6 +116,11 @@ def _migrate_connection(db):
     differences = identity_sync.prepare(db)
     if any(differences.values()):
         raise MigrationError(f"Расхождения в истории: {differences}")
+    # Rebuilding reminder texts also rebuilds their schedules and delivery children.
+    # Keep counters even when the most recently issued ID has since been deleted.
+    current = dict(_legacy_sequences(db))
+    if any(current.get(name) != seq for name, seq in counters if name not in identity_sync.TABLES):
+        raise MigrationError("Изменились счётчики исходных таблиц.")
     # Historical assignments with no proven owner add distinct review users.
     return {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in counts}
 
@@ -126,16 +136,34 @@ def _source_digest(path):
     return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
 
 
+def _projection_checksum(db):
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_projection'").fetchone():
+        return db.execute("SELECT checksum FROM identity_projection WHERE version=1").fetchone()[0]
+    return None
+
+
+def _migration_state(db):
+    history = ()
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='identity_migrations'").fetchone():
+        history = tuple(tuple(row) for row in db.execute(
+            "SELECT version,checksum FROM identity_migrations ORDER BY version"
+        ))
+    return _projection_checksum(db), history
+
+
 @contextmanager
 def _control_copy(registry, db, revision, *, environment="test"):
     """Retain a verified backup on success or ambiguous commit, not on clean rollback."""
-    if revision is None or db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
-    ).fetchone():
+    from .identity_sync import LABEL_KEY_CHECKSUM
+
+    previous = _migration_state(db)
+    projection, history = previous
+    if revision is None or (projection not in (None, LABEL_KEY_CHECKSUM) and history != (_PREVIOUS_CATALOG,)):
         yield
         return
-    # A stable slot bounds disk use even when SIGKILL prevents cleanup.
-    key = hashlib.sha256(registry.path.name.encode()).hexdigest()[:16]
+    # Keep a separate recovery point for each upgrade, preserving the first install.
+    source = registry.path.name + (repr(previous) if projection or history else "")
+    key = hashlib.sha256(source.encode()).hexdigest()[:16]
     root = registry.path.parent / f"before-identity-{key}"
     created = False
     try:
@@ -171,9 +199,7 @@ def _control_copy(registry, db, revision, *, environment="test"):
     except BaseException:
         # Only this attempt's new private directory can be removed. Never
         # prune prior recovery points. Leave it intact on uncertain DB state.
-        if created and not db.in_transaction and not db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE name='identity_projection'"
-        ).fetchone():
+        if created and not db.in_transaction and _migration_state(db) == previous:
             shutil.rmtree(root)
         raise
 
@@ -210,6 +236,29 @@ def prepare_catalog(registry: ServiceRegistry, *, environment: str, revision: st
         return comparison
 
 
+def _legacy_values(db, original):
+    """Compare every old field independently of the new keys and physical row order."""
+    result = {}
+    for table in ("service_members", "member_together", "service_tasks", "service_task_dependencies",
+                  "service_display_names", "service_member_exclusions", "identity_exclusions",
+                  "responsible_contacts", "service_confirmations", "service_replacements",
+                  "username_bindings", "user_reminder_texts", "user_reminder_schedules",
+                  "user_reminder_deliveries", "identity_projection"):
+        if table not in original["tables"]:
+            continue
+        columns = [preflight._quote(c["name"]) for c in original["tables"][table]["columns"]
+                   if not c["hidden"] and (table, c["name"]) != ("identity_projection", "checksum")]
+        # Roster and task editors use source rowids to preserve the original order.
+        projection = table == "identity_exclusions"
+        fields = ",".join(columns if projection else ["rowid", *columns])
+        digest = hashlib.sha256()
+        order = fields if projection else "rowid"
+        for row in db.execute(f"SELECT {fields} FROM {table} ORDER BY {order}"):
+            digest.update(repr(tuple(row)).encode() + b"\n")
+        result[table] = digest.digest()
+    return result
+
+
 def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
     """Compare every legacy table and repeat the migration on the same restore."""
     with preflight.restored_copy(
@@ -222,7 +271,8 @@ def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
         # Backfill may add review users or retire stale sources, never recycle IDs.
         keys = {"users": "user_id", "memberships": "membership_id,service_id,user_id",
                 "issues": "issue_id,service_id", "user_accounts": "account_id,user_id",
-                "identity_sources": "source_id", "identity_review": "review_id"}
+                "identity_sources": "source_id", "identity_review": "review_id",
+                JOURNAL: "version,checksum,applied_at"}
 
         def identifiers(db):
             return {name: {tuple(r) for r in db.execute(f"SELECT {fields} FROM {name}")}
@@ -230,6 +280,7 @@ def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
 
         with closing(registry._connect()) as db:
             prior_ids = identifiers(db)
+            prior_values = _legacy_values(db, original)
         counts = _migrate_copy(registry)
         with closing(registry._connect()) as db:
             db.execute("PRAGMA trusted_schema=OFF")
@@ -238,10 +289,18 @@ def rehearse(bundle: Path, *, environment: str, expected_sha256: str) -> dict:
             comparison = compare_rosters(registry, db)
             if any(not prior_ids[name] <= current for name, current in identifiers(db).items()):
                 raise MigrationError("Изменились идентификаторы справочников.")
+            if prior_values != _legacy_values(db, original):
+                raise MigrationError("Изменилась исходная таблица.")
         first = preflight._inspect_copy(path)
         # New AUTOINCREMENT tables add rows to SQLite's internal counters.
         for table, metadata in original["tables"].items():
-            if table not in CATALOG and table != "sqlite_sequence" and first["tables"].get(table) != metadata:
+            if table in CATALOG or table in prior_values or table in (JOURNAL, "sqlite_sequence"):
+                continue
+            current = first["tables"].get(table)
+            if table == "assignments" and current:
+                # The authenticated schema upgrade replaces only its unique index.
+                current = {**current, "indexes": metadata["indexes"]}
+            if current != metadata:
                 raise MigrationError("Изменилась исходная таблица.")
         if _migrate_copy(registry) != counts or preflight._inspect_copy(path) != first:
             raise MigrationError("Повторная миграция изменила данные.")
