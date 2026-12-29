@@ -831,7 +831,8 @@ def _execute(registry, db, actor, service_id, month, payload):
             )
             approved, draft, unavailable = snapshot.stored, False, []
             if payload.get("stop_poll"):
-                if not registry.close_readiness_run(run["id"], connection=db):
+                # Explicit approval already shows the result. Only retry closing the poll in chat.
+                if not registry.close_readiness_run(run["id"], connection=db, skip_result=True):
                     raise EditorConflict("Опрос уже завершён. Обновите данные.")
                 snapshot.run = registry.get_readiness_run(service_id, month, connection=db)
                 result["poll_open"] = False

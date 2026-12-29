@@ -103,6 +103,17 @@ def _current_people(db, sid, people):
     return result
 
 
+def pin_unassigned_history(db, sid, people, slots, history):
+    """Pin calculated dates while the draft's roster is known, before a name can be reused."""
+    assigned = {key for tasks in slots.values() for keys in tasks.values() for key in keys}
+    result = dict(history)
+    for person in _current_people(db, sid, people).values():
+        if person and person["key"] not in assigned and person["key"] in result:
+            parked = schedule_plan._unlinked_one_off(person)
+            result[parked] = max(result.get(parked, ""), result.pop(person["key"]))
+    return result
+
+
 def _parked_history(history, people):
     """Keep the original account key even when the owner has no remaining slot."""
     served = {}

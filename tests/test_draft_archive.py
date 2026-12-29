@@ -3,7 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -207,6 +207,36 @@ class DraftArchiveTest(unittest.TestCase):
         self.assertEqual(self.stored()["run_id"], run["id"])
         self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
         self.assertTrue(schedule_editor.plan_current(run, self.stored()))
+
+    def test_restore_keeps_calculated_history_for_person_never_given_a_slot(self):
+        self.r.save_schedule_draft(
+            SERVICE, MONTH, run_id=None, dates=[DAY], tasks=self.stored()["tasks"], slots=self.slots,
+            last_served={"Борис": "2026-10-18"},
+        )
+        self.commit(self.preview(self.archive())[1])
+        shown = schedule_plan.draft_display(self.stored(), self.r.readiness_people(SERVICE))
+        self.assertEqual(shown["last_served"], {"Борис": "2026-10-18"})
+        self.r.remove_service_member(ADMIN, SERVICE, "Борис")
+        self.r.bind_service_member(ADMIN, SERVICE, "Борис", 599, tasks=[ROLE])
+        self.commit(self.preview(self.archive())[1])
+        self.assertEqual(self.stored()["last_served"], {})
+
+    def test_summary_maps_verified_calendar_by_unlinked_membership_only(self):
+        from bot.excel_parser import RosterMember
+        self.r.sync_service_rosters({SERVICE: [RosterMember("Олег", (ROLE,))]})
+        people = self.r.readiness_people(SERVICE, include_membership_ids=True)
+        person = next(p for p in people if p["name"] == "Олег")
+        mid = person["membership_id"]
+        today, before = date.fromisoformat(DAY), date(2026, 10, 25)
+        calendar = {mid: {today}, -1: {before}}, {mid: before}
+        with patch.object(schedule_plan, "membership_calendar", return_value=calendar):
+            _, days, previous = schedule_plan.member_month_assignments(self.r, SERVICE, today, people)
+            self.assertEqual((days, previous), ({"Олег": {today}}, {"Олег": before}))
+            self.r.sync_service_rosters({SERVICE: []})
+            _, days, previous = schedule_plan.member_month_assignments(
+                self.r, SERVICE, today, self.r.readiness_people(SERVICE, include_membership_ids=True),
+            )
+            self.assertEqual((days, previous), ({}, {}))
 
     def archive_with_parked_history(self):
         self.r.save_schedule_draft(

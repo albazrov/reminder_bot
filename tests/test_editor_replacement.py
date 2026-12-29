@@ -10,7 +10,7 @@ from bot import editor_replacement as api
 from bot import replacement, together_approval
 from bot.excel_parser import RosterMember
 from bot.schedule_editor import EditorConflict, execute
-from bot.service_registry import ServiceRegistry
+from bot.service_registry import ServiceRegistry, StaleTogetherConfirmation
 
 
 ADMIN, SERVICE, MONTH = 1001, "kitchen", "2027-01"
@@ -279,6 +279,31 @@ class EditorReplacementTest(unittest.IsolatedAsyncioTestCase):
             await self.call("options", actor=9234)
         self.assertFalse(self.r.list_replacements(SERVICE, FIRST))
         self.bot.send_message.assert_not_awaited()
+
+    async def test_shift_from_previous_month_counts_for_load_but_is_not_a_swap_target(self):
+        self.r.set_service_member_day(ADMIN, SERVICE, "B", 6)
+        slots = {"2026-12-27": {TEAM: ["B"]}}
+        self.r.save_schedule_draft(SERVICE, "2026-12", run_id=None, dates=list(slots),
+                                   tasks=self.r.plan_tasks(SERVICE), slots=slots, last_served={})
+        self.r.approve_schedule_plan(ADMIN, SERVICE, "2026-12", slots, chat_id=None, message_id=None)
+        self.r.set_service_member_day(ADMIN, SERVICE, "B", None)
+        self.r.set_service_member_day(ADMIN, SERVICE, "A", -1)
+        self.approve()
+        slot, candidate = await self.choice()
+        self.assertEqual(slot["day"], "2027-01-02")
+        self.assertTrue(candidate["busy"])
+        self.assertEqual(candidate["load"], 2)
+        self.assertEqual(candidate["dates"], [SECOND])
+
+    def test_both_writers_reject_changed_approval_even_without_pairs(self):
+        stamps = {MONTH: self.r.get_schedule_plan(SERVICE, MONTH)["approved_at"]}
+        self.approve()
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.set_replacement(SERVICE, FIRST, HEAD, "A", "B", 91827361, "", "admin", ADMIN,
+                                   expected_approvals=stamps)
+        with self.assertRaises(StaleTogetherConfirmation):
+            self.r.set_replacement_batch(SERVICE, [], actor_id=ADMIN, expected_approvals=stamps)
+        self.assertEqual(self.r.effective_assignments(SERVICE, FIRST)[HEAD], ["A"])
 
     async def test_real_dates_cross_month_and_expire_at_midnight(self):
         self.r.set_service_member_day(ADMIN, SERVICE, "A", -3)

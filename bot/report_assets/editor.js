@@ -1377,11 +1377,15 @@ function pollPreferences(data) {
       // The window and personal dates can affect validation of the pending edits.
       preferenceGuard = null;
       const message = "Параметры опроса сохранены. Опрос не запускался.";
-      dialog("Настройки опроса", el("p", message), button("Обновить график", refresh));
-      const next = operations.length
-        ? await post({action: "preview", version: result.version, operations}, signal)
-        : await post({action: "load"}, signal);
-      if (active()) install(next, operations, message);
+      plan.version = result.version;
+      const pending = operations.slice();
+      const followUp = pending.length
+        ? {action: "preview", version: result.version, operations: pending}
+        : {action: "load"};
+      const apply = next => install(next, pending, message);
+      dialog("Настройки опроса", el("p", message), button("Обновить график", () => run(followUp, apply)));
+      const next = await post(followUp, signal);
+      if (active()) apply(next);
     });
   }, "primary");
   const update = () => {

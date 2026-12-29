@@ -649,10 +649,11 @@ def progress_text(service_label: str, run: dict, summary: Summary, tz,
                   forecast_text: str | None = None) -> str:
     """reminder — срок напоминания; forecast_text — общий рендер плана."""
     year, month = month_of(run)
-    status = {
-        "open": f"до {local_text(run['deadline'], tz)}",
-        "closed": "завершён",
-    }.get(run["status"], run["status"])
+    status = run["status"]
+    if status == "open" and run.get("deadline"):
+        status = f"до {local_text(run['deadline'], tz)}"
+    elif status == "closed":
+        status = "завершён"
     polled = [person for person in summary.people if person["tasks"]]
     lines = [
         f"📊 Ход опроса · {service_label} · {month_title(year, month)}",
@@ -1802,18 +1803,19 @@ async def finish_run(
             current.get("source") == "excel"
             or (current["run_id"] == run["id"] and not current["draft_changed"])
         ):
-            registry.mark_readiness_run(run["id"], result_sent=True)
-            return
-        # Итог — предложенный график (сохраняется в базе для правки).
-        plan = await ensure_plan(registry, run, events_loader, logger)
-        summary = await asyncio.to_thread(
-            plan_summary, registry, plan, run
-        )
-        settings = registry.get_readiness_settings(service["id"])
-        text = plan_text(
-            service["name"], visible_schedule(registry, plan), summary, tz,
-            (settings["day_from"], settings["day_to"]), empty=phrase(settings, "empty"),
-        )
+            summary = await asyncio.to_thread(summarize, registry, run, with_plan=False)
+            text = progress_text(service["name"], run, summary, tz)
+        else:
+            # Итог — предложенный график (сохраняется в базе для правки).
+            plan = await ensure_plan(registry, run, events_loader, logger)
+            summary = await asyncio.to_thread(
+                plan_summary, registry, plan, run
+            )
+            settings = registry.get_readiness_settings(service["id"])
+            text = plan_text(
+                service["name"], visible_schedule(registry, plan), summary, tz,
+                (settings["day_from"], settings["day_to"]), empty=phrase(settings, "empty"),
+            )
     except Exception:  # noqa: BLE001
         logger.exception("Не удалось подвести итог опроса готовности")
         # Админам — один раз; итог не отмечается, следующая проверка

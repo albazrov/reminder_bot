@@ -2265,9 +2265,21 @@ class ServiceRegistry:
             if cursor.rowcount:
                 self._audit(connection, actor_id, column, service_id, {"value": value})
 
+    @contextmanager
+    def _task_snapshot(self, connection):
+        with nullcontext(connection) if connection is not None else self._connection() as db:
+            if db.in_transaction:
+                yield db
+                return
+            db.execute("BEGIN")
+            try:
+                yield db
+            finally:
+                db.rollback()
+
     def list_service_tasks(self, service_id: str, *, connection=None, include_ids=False) -> list[dict]:
         """Задачи в порядке показа, включая выключенные для настройки."""
-        with nullcontext(connection) if connection is not None else self._connection() as connection:
+        with self._task_snapshot(connection) as connection:
             relational = registry_relations.ready(connection)
             column = "issue_id" if relational else "name"
             if include_ids and not relational:
@@ -5804,6 +5816,15 @@ class ServiceRegistry:
                         "Проверьте назначения и начните поиск заново."
                     )
 
+    @staticmethod
+    def _check_replacement_approvals(connection, service_id, expected):
+        for month, stamp in (expected or {}).items():
+            row = connection.execute(
+                "SELECT approved_at FROM schedule_plans WHERE service_id=? AND month=?", (service_id, month),
+            ).fetchone()
+            if (row[0] if row else None) != stamp:
+                raise StaleTogetherConfirmation("График изменился.")
+
     def set_replacement(
         self,
         service_id: str,
@@ -5824,6 +5845,7 @@ class ServiceRegistry:
         confirm_substitute: bool = False,
         notices=(),
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
+        expected_approvals: dict | None = None,
     ) -> bool:
         """Замена на одну дату.
 
@@ -5846,6 +5868,7 @@ class ServiceRegistry:
             # подряд не назначат замену дважды.
             connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
+            self._check_replacement_approvals(connection, service_id, expected_approvals)
             self.check_together_revision(service_id, expected_together, connection=connection)
             now = _utc_now()
             if request_id is not None:
@@ -5995,7 +6018,7 @@ class ServiceRegistry:
     def set_replacement_batch(
         self, service_id, changes, *, actor_id, expected_together=None,
         notices=(), individual_notices=(), on_max_error=None, on_max_queued=None,
-        require_active=False, expected_editor: tuple[str, str] | None = None,
+        require_active=False, expected_editor: tuple[str, str] | None = None, expected_approvals=None,
     ) -> list[str] | None:
         """Return polls to stop, or None if only obsolete manual requests were retired."""
         with self._connection(actor=actor_id, origin="exchange") as connection:
@@ -6011,6 +6034,7 @@ class ServiceRegistry:
             else:
                 self._require_service(connection, service_id)
                 self._require_service_editor(connection, actor_id, service_id)
+            self._check_replacement_approvals(connection, service_id, expected_approvals)
             self.check_together_revision(service_id, expected_together, connection=connection)
             final = self.validate_replacement_batch(service_id, changes, connection=connection)
             previous, sources, polls, obsolete = {}, [], [], []
@@ -8608,6 +8632,7 @@ class ServiceRegistry:
             if membership_id is not None and (not migrated or type(membership_id) is not int or membership_id <= 0):
                 raise ValueError("Уточните участника в составе.")
             if migrated and membership_id is None:
+                member_key_migration.refresh_pending_members(connection)
                 # A legacy Telegram button supplies a label. Resolve once under
                 # the write lock and reject ambiguous labels before the UPDATE.
                 rowid = member_key_migration.roster_row(connection, service_id, name)
@@ -10776,7 +10801,7 @@ class ServiceRegistry:
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity_projection'"
         ).fetchone() is not None
 
-    def readiness_people(self, service_id: str, *, connection=None) -> list[dict]:
+    def readiness_people(self, service_id: str, *, connection=None, include_membership_ids=False) -> list[dict]:
         """Опрашиваемые: состав («Списки» и добавленные в боте) и привязки
         к задачам. Задачи — только включённые; без задач человек в
         распределении не участвует."""
@@ -10840,6 +10865,8 @@ class ServiceRegistry:
                 "month_limit": _member_limit(row),
                 "week_tasks": _week_tasks(row),
             }
+            if include_membership_ids and relational and not row["telegram_id"]:
+                person["membership_id"] = row["membership_id"]
             if row["telegram_id"] in by_id:
                 by_id[row["telegram_id"]]["tasks"] |= person["tasks"]
                 by_id[row["telegram_id"]]["active"] |= person["active"]
@@ -11085,13 +11112,14 @@ class ServiceRegistry:
                 (month, run_id),
             )
 
-    def close_readiness_run(self, run_id: int, *, connection=None) -> bool:
+    def close_readiness_run(self, run_id: int, *, connection=None, skip_result=False) -> bool:
         """True — опрос закрыт этим вызовом (защита от двойного итога)."""
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             cursor = connection.execute(
-                "UPDATE readiness_runs SET status = 'closed', closed_at = ? "
+                "UPDATE readiness_runs SET status = 'closed', closed_at = ?, "
+                "result_sent = CASE WHEN ? THEN 1 ELSE result_sent END "
                 "WHERE id = ? AND status = 'open'",
-                (_utc_now(), run_id),
+                (_utc_now(), skip_result, run_id),
             )
         return cursor.rowcount > 0
 
@@ -11429,6 +11457,10 @@ class ServiceRegistry:
                     ) != (slots, tasks, days or {}, dates))
                 ):
                     capture(connection, active, actor_id, "calculate")
+            if connection.projected and last_served:
+                from .draft_archive import pin_unassigned_history
+                people = self.readiness_people(service_id, connection=connection)
+                last_served = pin_unassigned_history(connection, service_id, people, slots, last_served)
             connection.execute(
                 "INSERT INTO schedule_plans (service_id, month, run_id, "
                 "dates_json, tasks_json, slots_json, last_served_json, note, "

@@ -2771,7 +2771,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         )
         service = registry.get_service(service_id)
         people = sorted(
-            registry.readiness_people(service_id),
+            registry.readiness_people(service_id, include_membership_ids=True),
             key=lambda person: (person["name"].casefold(), person["key"]),
         )
         selected, dates, previous = await asyncio.to_thread(
@@ -17825,7 +17825,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def close_replacement_poll(
         poll_id: str, substitute: dict | None = None,
         actor_id: int | None = None,
-        *, expected_together: dict | None = None,
+        *, expected_together: dict | None = None, expected_approvals: dict | None = None,
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
     ) -> bool:
         """Итог опроса по сроку (substitute=None) или замена по /change
@@ -17839,7 +17839,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             source="admin" if substitute else "poll", actor_id=actor_id,
             admin_actor_id=context.admin_id, tz=context.timezone,
             logger=debug, report_limit=TELEGRAM_TEXT_LIMIT,
-            old_telegram_id=old_telegram_id,
+            old_telegram_id=old_telegram_id, expected_approvals=expected_approvals,
             **({"expected_together": expected_together} if expected_together is not None else {}),
         )
         cancel = getattr(context, "cancel_replacement_close", None)
@@ -17912,7 +17912,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     async def admin_assign_replacement(
         actor_id: int, service_id: str, event_date, task: str,
         old_name: str, substitute: dict,
-        *, expected_together: dict | None = None,
+        *, expected_together: dict | None = None, expected_approvals: dict | None = None,
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
         request_id: str | None = None,
     ) -> bool:
@@ -17929,7 +17929,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if request is not None:
             return await close_replacement_poll(
                 request["poll_id"], substitute, actor_id, expected_together=expected_together,
-                old_telegram_id=old_telegram_id,
+                old_telegram_id=old_telegram_id, expected_approvals=expected_approvals,
             )
         service = registry.get_service(service_id)
         if service is None:
@@ -17940,6 +17940,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             admin_actor_id=context.admin_id, logger=debug,
             report_limit=TELEGRAM_TEXT_LIMIT, expect_current=True,
             expected_together=expected_together, old_telegram_id=old_telegram_id,
+            expected_approvals=expected_approvals,
         ):
             return False
         interaction.info(
@@ -18852,13 +18853,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         context.bot, registry, registry.get_service(service_id), changes,
                         actor_id=actor_id, admin_actor_id=context.admin_id, logger=debug,
                         report_limit=TELEGRAM_TEXT_LIMIT, expected_together=together.revisions,
+                        expected_approvals=stamps,
                         cancel_replacement_close=getattr(context, "cancel_replacement_close", None),
                     )
                 else:
                     done = await admin_assign_replacement(
                         actor_id, service_id, event.event_date, pending["task"],
                         pending["old_name"], substitute, expected_together=together.revisions,
-                        old_telegram_id=changes[0]["old_telegram_id"],
+                        old_telegram_id=changes[0]["old_telegram_id"], expected_approvals=stamps,
                     )
                 notice = ("✅ Замена назначена\n" + replacement_summary(option) if done else
                           "ℹ️ Назначения изменились или эту замену уже назначили. Проверьте график.")

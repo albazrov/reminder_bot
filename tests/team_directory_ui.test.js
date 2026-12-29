@@ -47,8 +47,14 @@ async function directory(stored) {
   vm.runInNewContext(script, context);
   await context.startTeam();
   assert.equal(storage.size, 0);
-  return {calls, get};
+  return {calls, get, distinguish: context.distinguish};
 }
+
+test("numbered choices reserve literal service captions", async () => {
+  const {distinguish} = await directory(null);
+  assert.deepEqual([...distinguish(["Кухня", "Кухня", "кухня  · №1"])],
+    ["Кухня · №2", "Кухня · №3", "кухня  · №1"]);
+});
 
 test("summary switch, Telegram search and namesakes keep the selected membership", async () => {
   const {get, calls} = await directory(null);

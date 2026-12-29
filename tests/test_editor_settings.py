@@ -189,6 +189,31 @@ class EditorSettingsTest(unittest.TestCase):
             self.call("poll_save", poll=poll)
         self.assertEqual([p["day_offset"] for p in self.registry.list_service_members("sound")], [None, 4])
 
+    def test_tasks_and_dependencies_share_snapshot_and_preserve_outer_transaction(self):
+        from bot import registry_relations
+
+        original = registry_relations.dependencies
+        def read(db, *args):
+            self.assertTrue(db.in_transaction)
+            return original(db, *args)
+
+        with patch.object(registry_relations, "dependencies", side_effect=read):
+            self.registry.list_service_tasks("sound")
+            with self.registry._connection() as db:
+                self.registry.list_service_tasks("sound", connection=db)
+                self.assertFalse(db.in_transaction)
+                db.execute("BEGIN IMMEDIATE")
+                self.registry.list_service_tasks("sound", connection=db)
+                self.assertTrue(db.in_transaction)
+
+    def test_account_and_unlinked_row_with_same_number_have_separate_days(self):
+        with self.registry._connection() as db:
+            row = db.execute("INSERT INTO service_members(service_id,name,source,updated_at) "
+                             "VALUES ('sound','Ира','manual',CURRENT_TIMESTAMP)").lastrowid
+            db.execute("UPDATE service_members SET telegram_id=? WHERE name='Анна'", (row,))
+        self.version = self.call("load")["version"]
+        self.assertEqual(len({p["key"] for p in self.call("settings")["poll"]["people"]}), 2)
+
     def test_legacy_aliases_have_one_shared_personal_day(self):
         with self.registry._connection() as db:
             db.execute("INSERT INTO service_members(service_id,name,telegram_id,source,day_offset,updated_at) "

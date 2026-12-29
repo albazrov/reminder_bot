@@ -316,15 +316,20 @@ def _label_row(db, table, service, name):
     return rows[0][0] if rows else None
 
 
-def current_owner(db, service, name):
-    """Resolve a current source, including contact-only participants, before an edit."""
-    if not installed(db):
-        return None
+def refresh_pending_members(db):
+    """Resolve rows just added in the same migrated transaction."""
     if db.execute(
         "SELECT 1 FROM identity_pending WHERE source IN ('service_members','responsible_contacts')"
     ).fetchone():
         identity_catalog.backfill_catalog(db)
         refresh(db)
+
+
+def current_owner(db, service, name):
+    """Resolve a current source, including contact-only participants, before an edit."""
+    if not installed(db):
+        return None
+    refresh_pending_members(db)
     rows = db.execute(
         "SELECT DISTINCT membership_id FROM identity_sources WHERE service_id=? AND retired_at IS NULL "
         "AND source_table IN ('service_members','responsible_contacts') AND membership_id IS NOT NULL "
