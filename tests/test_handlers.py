@@ -2865,6 +2865,44 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_reminder_picker_rejects_recreated_task_with_same_name(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        self.registry.add_service_task(67890, "sound", "Повтор")
+
+        async def run():
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            tasks = await self._click(card.message, lambda button: button.text == "📌 Задача")
+            with self.registry._connection() as db:
+                db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name='Повтор'")
+            self.registry.add_service_task(67890, "sound", "Повтор")
+            picked = await self._click(tasks.message, lambda button: button.text.endswith(" Повтор"))
+            self.assertIn("изменилась", picked.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_group_reminders("sound")[0]["task"])
+
+        asyncio.run(run())
+
+    def test_task_picker_cannot_replay_an_index_on_another_reminder(self):
+        async def run():
+            self.registry.add_group_reminder(67890, "sound", 3, "10:30")
+            menu = await self._open_sound_reminders()
+            first = await self._click(menu.message, lambda button: button.text == "1")
+            old = await self._click(first.message, lambda button: button.text == "📌 Задача")
+            back = await self._click(old.message, lambda button: button.text == "⬅️ К напоминанию")
+            second = await self._click(back.message, lambda button: button.text == "➡️ Следующее")
+            wrong = await self._click(back.message, lambda button: button.text == "📌 Задача")
+            self.assertIn("устарел", wrong.answer.await_args.args[0])
+            fresh = await self._click(second.message, lambda button: button.text == "📌 Задача")
+            expired = await self._click(old.message, lambda button: button.text.endswith(" звук"))
+            self.assertIn("устарел", expired.answer.await_args.args[0])
+            self.assertEqual([r["task"] for r in self.registry.list_group_reminders("sound")], [None, None])
+            await self._click(fresh.message, lambda button: button.text.endswith(" звук"))
+            self.assertEqual([r["task"] for r in self.registry.list_group_reminders("sound")], [None, "звук"])
+
+        asyncio.run(run())
+
     def test_reminder_task_can_be_chosen_on_card(self):
         async def run():
             menu = await self._open_sound_reminders()

@@ -45,6 +45,19 @@ class RelationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "связь напоминания"):
             identity_rehearsal.prepare_test_catalog(self.r)
 
+    def test_group_create_and_merge_reject_another_issue_before_writing(self):
+        issues = {t["name"]: int(t["key"]) for t in self.r.task_picker_rows("sound")}
+        before = self.r.list_group_reminders("sound")
+        with self.assertRaisesRegex(ValueError, "изменилась"):
+            self.r.add_group_reminder(1001, "sound", 1, "12:04", task="Repeat", issue_id=issues["звук"])
+        with self.assertRaisesRegex(ValueError, "изменилась"):
+            self.r.merge_group_reminder(1001, self.rid, "new", expected_slot=(2, "12:02"),
+                                        expected_task="Repeat", expected_issue_id=issues["звук"])
+        with self.assertRaisesRegex(ValueError, "изменились"):
+            self.r.merge_group_reminder(1001, self.rid, "new", expected_slot=(2, "12:02"),
+                                        expected_task=None)
+        self.assertEqual(self.r.list_group_reminders("sound"), before)
+
     def test_group_scope_update_and_delete(self):
         def link():
             with closing(self.r._connect()) as db:

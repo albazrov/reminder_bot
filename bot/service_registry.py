@@ -4445,13 +4445,16 @@ class ServiceRegistry:
         body: str | None = None,
         *,
         allow_duplicate: bool = False,
-        task: str | None = None, connection=None) -> int:
+        task: str | None = None, issue_id: int | None = None, connection=None,
+    ) -> int:
         _validate_positive_id(actor_id, "actor_id")
         self._validate_group_reminder_values(days, time, body, task)
         with nullcontext(connection) if connection is not None else self._connection() as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
             self._require_service_editor(connection, actor_id, service_id)
-            self._require_reminder_task(connection, service_id, task)
+            self._require_reminder_task(connection, service_id, task, issue_id=issue_id)
             self._ensure_group_schedule_unique(
                 connection, service_id, days, time, allow_duplicate, task=task
             )
@@ -4658,6 +4661,8 @@ class ServiceRegistry:
         *,
         expected_slot: tuple[int, str],
         expected_ttl=_UNSET,
+        expected_task=_UNSET,
+        expected_issue_id: int | None = None,
         source_id: int | None = None,
         source_slot: tuple[int, str] | None = None,
     ) -> None:
@@ -4681,6 +4686,7 @@ class ServiceRegistry:
             "Напоминания изменились. Откройте список напоминаний заново."
         )
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             target = connection.execute(
                 "SELECT * FROM group_reminders WHERE id = ?", (target_id,)
             ).fetchone()
@@ -4695,6 +4701,11 @@ class ServiceRegistry:
                 or not target["enabled"]
             ):
                 raise stale
+            if expected_task is not _UNSET and target["task"] != expected_task:
+                raise stale
+            if expected_issue_id is not None:
+                self._require_reminder_task(connection, target["service_id"], target["task"],
+                                            issue_id=expected_issue_id)
             if expected_ttl is not _UNSET:
                 service = connection.execute(
                     "SELECT group_reminder_ttl_hours FROM services WHERE id = ?",
@@ -6607,21 +6618,27 @@ class ServiceRegistry:
     @staticmethod
     def _require_reminder_task(
         connection: sqlite3.Connection, service_id: str, task: str | None,
+        *, issue_id: int | None = None,
     ) -> None:
-        if task is not None and connection.execute(
-            "SELECT 1 FROM service_tasks "
-            "WHERE service_id = ? AND name = ? AND enabled = 1",
-            (service_id, task),
+        if task is None:
+            if issue_id is not None:
+                raise ValueError("Выберите задачу.")
+            return
+        column, key = registry_relations.task_key(connection, service_id, task, issue_id)
+        if connection.execute(
+            f"SELECT 1 FROM service_tasks WHERE service_id=? AND {column}=? AND enabled=1",
+            (service_id, key),
         ).fetchone() is None:
             raise ValueError(f"Задача «{task}» не из списка служения.")
 
     def set_group_reminder_task(
-        self, actor_id: int, reminder_id: int, task: str | None
+        self, actor_id: int, reminder_id: int, task: str | None, *, issue_id: int | None = None,
     ) -> None:
         """Задача напоминания: только её ответственные; None — все задачи."""
         _validate_positive_id(actor_id, "actor_id")
         _validate_positive_id(reminder_id, "reminder_id")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT service_id, task, enabled, reminder_days, reminder_time, "
                 "active_from, active_until FROM group_reminders WHERE id = ?",
@@ -6630,7 +6647,7 @@ class ServiceRegistry:
             if row is None:
                 raise ValueError("Групповое напоминание больше не существует.")
             self._require_service_editor(connection, actor_id, row["service_id"])
-            self._require_reminder_task(connection, row["service_id"], task)
+            self._require_reminder_task(connection, row["service_id"], task, issue_id=issue_id)
             if task is None:
                 body = connection.execute(
                     "SELECT body FROM group_reminders WHERE id = ?",
@@ -9015,10 +9032,8 @@ class ServiceRegistry:
             ).fetchone():
                 raise ValueError("Участник больше не входит в состав.")
             aliases = self._member_aliases(connection, service_id, name)
-            old_rows = [row for alias in aliases for row in connection.execute(
-                "SELECT peer_service_id, peer_name FROM member_together "
-                "WHERE service_id=? AND name=?", (service_id, alias),
-            )]
+            old_rows = [row for alias in aliases
+                        if (row := registry_relations.pair_for_alias(connection, service_id, alias))]
             peer_identities = {
                 (row["peer_service_id"], self._member_aliases(
                     connection, row["peer_service_id"], row["peer_name"],
@@ -9053,10 +9068,7 @@ class ServiceRegistry:
                     raise ValueError("Выберите другого человека, а не его запись в другом служении.")
                 peer_aliases = self._member_aliases(connection, peer_service_id, peer_name)
                 for alias in peer_aliases:
-                    occupied = connection.execute(
-                        "SELECT peer_service_id, peer_name FROM member_together "
-                        "WHERE service_id=? AND name=?", (peer_service_id, alias),
-                    ).fetchone()
+                    occupied = registry_relations.pair_for_alias(connection, peer_service_id, alias)
                     if occupied and (occupied["peer_service_id"] != service_id
                                      or occupied["peer_name"] not in aliases):
                         raise ValueError("У выбранного участника уже настроена другая пара.")
@@ -9071,10 +9083,7 @@ class ServiceRegistry:
                          "peer_name": peer_name})
 
     def _prepare_pair_removal(self, connection, actor_id: int, service_id: str, name: str) -> None:
-        row = connection.execute(
-            "SELECT peer_service_id FROM member_together WHERE service_id=? AND name=?",
-            (service_id, name),
-        ).fetchone()
+        row = registry_relations.pair_for_alias(connection, service_id, name)
         if row is None:
             return  # Removing an unpaired name cannot cascade to a pair.
         survivors = [alias for alias in self._member_aliases(connection, service_id, name) if alias != name]
@@ -9083,9 +9092,7 @@ class ServiceRegistry:
             return
         # Reject ambiguous legacy bindings before moving either endpoint.
         self._member_together(connection, service_id, name)
-        if any(connection.execute(
-            "SELECT 1 FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
-        ).fetchone() for alias in survivors):
+        if any(registry_relations.pair_for_alias(connection, service_id, alias) for alias in survivors):
             return  # A second, equivalent pair already represents both identities.
         member_key_migration.move_pair(connection, service_id, name, survivors[0])
 

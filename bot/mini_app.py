@@ -84,8 +84,10 @@ def _save(registry, db, actor, service, tasks, data):
         if data["id"] is None:
             if data.get("enabled", True) is not True:
                 raise ValueError("Новое напоминание включается при добавлении.")
-            rid = registry.add_group_reminder(actor, sid, data["days"], data["time"],
-                                              data["body"], task=task, connection=db)
+            rid = registry.add_group_reminder(
+                actor, sid, data["days"], data["time"], data["body"], task=task,
+                issue_id=int(data["key"]) if task is not None else None, connection=db,
+            )
         else:
             rid = data["id"]
             if type(rid) is not int or not any(r["id"] == rid for r in service["group_reminders"]):

@@ -1600,6 +1600,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         label: str,
         *,
         notify_task: str | None = None,
+        notify_issue_id: int | None = None,
         notify_scoped: bool = False,
         notify_no_tasks: bool = False,
         open_reminders: bool = False,
@@ -1674,6 +1675,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "step": "menu",
                 "notify_scoped": notify_scoped,
                 "notify_task": notify_task,
+                "notify_issue_id": notify_issue_id,
                 "notify_no_tasks": notify_no_tasks,
                 "reminder_days": service["reminder_days"],
                 "reminder_time": service["reminder_time"],
@@ -4424,6 +4426,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return
         pending.pop("preview_request_id", None)
         pending.pop("ttl_reminder_id", None)
+        # A preview can return to the same card. Invalidate callbacks only
+        # when moving to another reminder, or presenting a new task picker.
+        if pending.get("reminder_id") not in (None, reminder_id):
+            pending["session_id"] = secrets.token_urlsafe(9)
         pending["step"] = "group_reminder_card"
         pending["reminder_id"] = reminder_id
         now = datetime.now(context.timezone)
@@ -4865,14 +4871,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if pending is None or registry is None:
             await _send_dialog(message, "Настройка устарела.", parse_mode=None)
             return
-        tasks = [
-            task["name"]
-            for task in registry.list_service_tasks(service_id)
-            if task["enabled"]
+        choices = [
+            (task["name"], int(task["key"]) if "key" in task else None)
+            for task in registry.task_picker_rows(service_id) if task["enabled"]
         ]
+        # Indices are only meaningful for this exact list and reminder.
+        pending["session_id"] = secrets.token_urlsafe(9)
         pending["step"] = "group_reminder_task"
         pending["reminder_id"] = reminder_id
-        pending["task_choices"] = tasks
+        pending["task_choices"] = choices
         rows = [[
             InlineKeyboardButton(
                 text="📋 Все задачи",
@@ -4890,7 +4897,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     f"{pending['session_id']}"
                 ),
             )]
-            for index, task in enumerate(tasks, start=1)
+            for index, (task, _) in enumerate(choices, start=1)
         )
         rows.append([
             InlineKeyboardButton(
@@ -5969,7 +5976,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if registry is None or service is None:
             await _send_dialog(message, "Служение не найдено.", parse_mode=None)
             return
-        tasks = registry.list_service_tasks(service_id)
+        tasks = registry.task_picker_rows(service_id)
         if not tasks:
             await ask_for_service_parameters(
                 message,
@@ -5989,6 +5996,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "service_id": service_id,
             "session_id": session_id,
             "step": "reminder_choice",
+            "task_ids": {item["position"]: int(item["key"]) for item in tasks if "key" in item},
         }
         lines = [
             f"🔔 {service_label(service)} · напоминания",
@@ -12253,6 +12261,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         callback.message, actor_id, "service_notify",
                         service_id, service_label(service),
                         notify_task=task["name"] if task else None,
+                        notify_issue_id=task_ids.get(task["position"]) if task else None,
                         notify_scoped=True,
                     )
                     await _answer_callback(callback)
@@ -12664,7 +12673,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         # Совпадение только с выключенным напоминанием не дублирует отправку.
         reminder_id = registry.add_group_reminder(
             actor_id, service_id, draft["days"], draft["time"], draft["body"],
-            task=draft.get("task"),
+            task=draft.get("task"), issue_id=draft.get("issue_id"),
             allow_duplicate=True,
         )
         pending.pop("group_reminder_draft", None)
@@ -12730,6 +12739,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "time": time,
             "body": body,
             "task": target.get("task"),
+            "issue_id": pending["group_reminder_draft"].get("issue_id") if source_id is None else None,
             "merged_body": merged_body,
             "request_id": request_id,
         }
@@ -12939,6 +12949,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await _answer_callback(
                 callback, "⚠️ Настройка устарела. Запустите /service_notify заново."
             )
+            return
+        if action in {"task_menu", "toggle", "reset_text", "delete_prompt", "delete",
+                      "edit_days", "edit_time", "edit_text"} and pending.get("reminder_id") != reminder_id:
+            await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
             return
         if is_preview and (
             pending.get("step") != "group_reminder_card"
@@ -13553,8 +13567,8 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
                 pending["group_reminder_draft"] = {
-                    "task": pending.get("notify_task")
-                    if pending.get("notify_scoped") else None,
+                    "task": pending.get("notify_task") if pending.get("notify_scoped") else None,
+                    "issue_id": pending.get("notify_issue_id") if pending.get("notify_scoped") else None,
                 }
                 await ask_new_group_reminder_step(
                     callback.message, pending, "group_reminder_new_days"
@@ -13592,6 +13606,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             merge["target_id"],
                             expected_slot=merge["target_slot"],
                             expected_ttl=merge["target_ttl"],
+                            expected_task=merge["task"], expected_issue_id=merge["issue_id"],
                             source_id=source_id,
                             source_slot=merge["source_slot"],
                             **merge_changes,
@@ -13608,6 +13623,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         if (
                             target and current_service
                             and target["service_id"] == service_id
+                            and target["task"] == merge["task"]
                             and target["enabled"]
                             and (target["reminder_days"], target["reminder_time"])
                             == merge["target_slot"]
@@ -13650,7 +13666,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             merge["days"],
                             merge["time"],
                             merge["body"],
-                            task=merge["task"],
+                            task=merge["task"], issue_id=merge["issue_id"],
                             allow_duplicate=True,
                         )
                     else:
@@ -13811,15 +13827,13 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 ):
                     await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
                     return
+                task, issue_id = choices[reminder_id - 1] if reminder_id else (None, None)
                 registry.set_group_reminder_task(
-                    actor_id,
-                    pending["reminder_id"],
-                    choices[reminder_id - 1] if reminder_id else None,
+                    actor_id, pending["reminder_id"], task, issue_id=issue_id,
                 )
                 if pending.get("notify_scoped"):
-                    pending["notify_task"] = (
-                        choices[reminder_id - 1] if reminder_id else None
-                    )
+                    pending["notify_task"] = task
+                    pending["notify_issue_id"] = issue_id
                     pending["reminder_page"] = 0
                 await enter_group_reminder_card(
                     callback.message, actor_id, service_id,

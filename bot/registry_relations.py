@@ -99,6 +99,20 @@ def personal_rule(db, actor, sid, label, *, contact=False):
     return rows[0][0] if rows else None
 
 
+def pair_for_alias(db, sid, name):
+    """Only the exact roster alias owns the cascading link, even when aliases share a membership."""
+    if member_key_migration.installed(db):
+        row = member_key_migration.roster_row(db, sid, name)
+        return db.execute(
+            "SELECT p.peer_service_id, p.peer_name FROM service_members r "
+            "JOIN member_together p ON p.service_id=r.service_id AND p.membership_id=r.membership_id "
+            "AND p.roster_row=r.rowid WHERE r.service_id=? AND r.rowid=?", (sid, row),
+        ).fetchone()
+    return db.execute(
+        "SELECT peer_service_id, peer_name FROM member_together WHERE service_id=? AND name=?", (sid, name),
+    ).fetchone()
+
+
 def check_card(db, sid, name, expected):
     """Check the card's original owner under the same lock as its write."""
     if expected is ...:
