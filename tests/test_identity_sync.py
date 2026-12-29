@@ -336,19 +336,57 @@ class ProjectionTest(unittest.TestCase):
 
     def test_recreated_catalog_task_does_not_repoint_existing_plan(self):
         self.prepare()
+        query = ("SELECT contact_id,issue_id FROM responsible_contacts "
+                 "WHERE service_id='sound' AND task=? ORDER BY contact_id")
         with self.registry._connection() as db:
             prior = db.execute("SELECT issue_id FROM assignments WHERE task_name=?", (editor.ROLE,)).fetchone()[0]
+            contacts = db.execute(query, (editor.ROLE,)).fetchall()
+            self.assertTrue(contacts)
+            self.assertEqual({row["issue_id"] for row in contacts}, {prior})
             db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (editor.ROLE,))
+        self.prepare()
+        with self.assertRaisesRegex(ValueError, "прежней задачи"):
+            self.registry.add_service_task(editor.ADMIN, "sound", editor.ROLE)
         with self.registry._connection() as db:
-            db.execute("INSERT INTO service_tasks(service_id,name,position,source) VALUES ('sound',?,42,'admin')",
-                       (editor.ROLE,))
+            self.assertEqual(db.execute(query, (editor.ROLE,)).fetchall(), contacts)
+            db.execute("DELETE FROM responsible_contacts WHERE service_id='sound' AND task=?", (editor.ROLE,))
+        # Only the historical plan still mentions the old task.
+        self.registry.add_service_task(editor.ADMIN, "sound", editor.ROLE)
+        self.prepare()
         with self.registry._connection() as db:
+            self.assertFalse(db.execute(query, (editor.ROLE,)).fetchall())
             fresh = db.execute("SELECT issue_id FROM issues WHERE service_id='sound' AND name=? AND state='active'",
                                (editor.ROLE,)).fetchone()[0]
             self.assertNotEqual(prior, fresh)
             self.assertEqual(db.execute("SELECT DISTINCT issue_id FROM assignments WHERE task_name=?",
                                         (editor.ROLE,)).fetchone()[0], prior)
             self.assertEqual(identity_sync.identity_plans.discrepancies(db), [])
+
+    def test_account_change_carries_contact_id_and_the_original_retired_task(self):
+        from bot import team_binding
+
+        self.prepare()
+        with self.registry._connection() as db:
+            member = db.execute(
+                "SELECT membership_id FROM service_members WHERE service_id='sound' AND telegram_id=111"
+            ).fetchone()[0]
+            contact, issue = db.execute(
+                "SELECT contact_id,issue_id FROM responsible_contacts WHERE service_id='sound' AND task=? "
+                "AND telegram_id=111", (editor.ROLE,),
+            ).fetchone()
+            db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (editor.ROLE,))
+        with self.registry._connection() as db:
+            info = team_binding.binding_info(self.registry, db, editor.ADMIN, member)
+        args = self.registry, editor.ADMIN, member, info["revision"], 777, "new_user"
+        team_binding.confirm_binding(*args, team_binding.preview_binding(*args)["token"])
+        self.prepare()
+        with self.registry._connection() as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT c.issue_id,c.telegram_id,i.state FROM responsible_contacts c JOIN issues i USING(issue_id) "
+                "WHERE c.contact_id=?", (contact,),
+            ).fetchone()), (issue, 777, "historical"))
+        with self.assertRaises(ValueError), self.registry._connection() as db:
+            db.execute("UPDATE responsible_contacts SET telegram_id=888 WHERE contact_id=?", (contact,))
 
     def test_immediate_max_receipt_syncs_without_a_cursor_write(self):
         from datetime import datetime, timezone

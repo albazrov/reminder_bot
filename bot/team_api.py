@@ -15,7 +15,6 @@ from .readiness import service_lock
 from .service_registry import ServiceRegistry
 from .team_links import alias_join
 from .team_changes import StaleCard, editable_card, save_card
-from .team_create import NameConflict, create_member, create_options
 
 
 def _check_access(registry, actor, service):
@@ -25,8 +24,6 @@ def _check_access(registry, actor, service):
 
 def _execute(registry, actor, service, month, payload):
     action = payload["action"]
-    if action == "create":
-        return create_member(registry, actor, service, payload)
     if action == "save" and set(payload) == {"action", "membership_id", "changes"}:
         batch = save_card(registry, actor, service, payload["membership_id"], month, payload["changes"])
         return {"saved": True, "batch": batch}
@@ -36,8 +33,6 @@ def _execute(registry, actor, service, month, payload):
         if not db.execute("SELECT 1 FROM services WHERE id=? AND archived=0", (service,)).fetchone():
             raise PermissionError
         backfill_catalog(db)
-        if action == "create_options" and set(payload) == {"action"}:
-            return create_options(registry, db, actor, service)
         if action == "list" and set(payload) == {"action"}:
             return {"members": [dict(row) for row in db.execute(
                 "SELECT membership_id,local_name FROM memberships "
@@ -46,9 +41,8 @@ def _execute(registry, actor, service, month, payload):
         if action == "directory" and set(payload) == {"action"}:
             people = {}
             services = {}
-            enabled = set()
             for row in db.execute(
-                "SELECT s.id,s.name,s.enabled,m.user_id,m.membership_id,m.local_name,d.short_name,u.display_name,"
+                "SELECT s.id,s.name,m.user_id,m.membership_id,m.local_name,d.short_name,u.display_name,"
                 "EXISTS (SELECT 1 FROM super_admins WHERE telegram_id=:actor) AS is_super "
                 "FROM services s LEFT JOIN memberships m ON m.service_id=s.id AND m.state='active' "
                 "LEFT JOIN users u ON u.user_id=m.user_id "
@@ -58,8 +52,6 @@ def _execute(registry, actor, service, month, payload):
                 "ORDER BY s.name,s.id,m.local_name,m.membership_id", {"actor": actor},
             ):
                 services[row["id"]] = row["name"]
-                if row["enabled"]:
-                    enabled.add(row["id"])
                 if row["membership_id"] is None:
                     continue
                 person = people.setdefault(row["user_id"], {
@@ -67,7 +59,7 @@ def _execute(registry, actor, service, month, payload):
                     "entries": [],
                 })
                 person["entries"].append({key: row[key] for key in ("id", "membership_id", "local_name", "short_name")})
-            return {"members": list(people.values()), "services": services, "enabled": sorted(enabled)}
+            return {"members": list(people.values()), "services": services}
         if action == "load" and set(payload) == {"action", "membership_id"}:
             from .team_binding import binding_info
             card = editable_card(registry, db, actor, service, payload["membership_id"], month)
@@ -95,13 +87,10 @@ def install_team_routes(app, registry, token, tz, *, bot=None):
             if bot is not None and loading:
                 await team_telegram.refresh_profile(registry, bot, actor, service, payload["membership_id"], profiles)
             async with lock, AsyncExitStack() as stack:
-                if payload["action"] in ("save", "create"):
+                if args[3]["action"] == "save":
                     # One batch can touch multiple services, including both ends of a pair.
                     await asyncio.to_thread(_check_access, worker, args[0], args[1])
-                    targets = [service] if payload["action"] == "create" else sorted(
-                        s["id"] for s in await asyncio.to_thread(worker.list_services)
-                    )
-                    for sid in targets:
+                    for sid in sorted(s["id"] for s in await asyncio.to_thread(worker.list_services)):
                         guard = service_lock(sid)
                         if guard.locked():
                             return error(409, "График обновляется. Повторите позже.")
@@ -112,22 +101,19 @@ def install_team_routes(app, registry, token, tz, *, bot=None):
                 except asyncio.CancelledError:
                     await asyncio.gather(task, return_exceptions=True)
                     raise
-            if loading or (payload["action"] == "create" and payload.get("bind")):
+            if loading:
                 info = result["telegram"]
                 revision = info.pop("revision", None)
                 if info["can_bind"] and revision and bot is not None:
                     try:
                         me = await asyncio.wait_for(bot.me(), timeout=3)
                         info["link"] = team_telegram.issue_link(
-                            registry, actor, payload["membership_id"] if loading else result["membership_id"],
-                            revision, me.username,
+                            registry, actor, payload["membership_id"], revision, me.username,
                         )
                     except (TelegramAPIError, asyncio.TimeoutError, OSError):
                         pass
         except PermissionError:
             return error(403, "Нет доступа к участнику или служению.")
-        except NameConflict as exc:
-            return error(409, str(exc))
         except StaleCard:
             return error(409, "Обновите карточку и проверьте состав.")
         except (ValueError, TypeError, OverflowError):

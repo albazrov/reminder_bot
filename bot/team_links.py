@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import re
 
+from . import member_key_migration
+
 
 def editable_services(registry, db, actor):
     result = {}
@@ -28,6 +30,9 @@ def alias_join(db):
         "('service_members','responsible_contacts','service_display_names')"
     ).fetchone():
         return ("LEFT JOIN membership_aliases d ON d.service_id=m.service_id "
+                "AND d.membership_id=m.membership_id AND d.name=m.local_name ")
+    if projected and member_key_migration.installed(db):
+        return (f"LEFT JOIN {member_key_migration.alias_source(db)} d ON d.service_id=m.service_id "
                 "AND d.membership_id=m.membership_id AND d.name=m.local_name ")
     return ("LEFT JOIN service_display_names d ON d.service_id=m.service_id AND d.name=m.local_name "
             "AND NOT EXISTS (SELECT 1 FROM memberships sibling WHERE sibling.service_id=m.service_id "
@@ -108,14 +113,17 @@ def pair_options(db, services, members, user):
         ):
             pairs[sid, mid] = (other, peer)
             pairs[other, peer] = (sid, mid)
-    for sid, mid, other, peer in db.execute(
+    endpoints = (
+        "SELECT service_id,membership_id,peer_service_id,peer_membership_id FROM member_together"
+        if member_key_migration.installed(db) else
         "SELECT t.service_id,x.membership_id,t.peer_service_id,y.membership_id "
         "FROM member_together t "
         "LEFT JOIN identity_sources x ON x.service_id=t.service_id AND x.source_table='service_members' "
         "AND x.retired_at IS NULL AND x.source_key=json_array(t.name) "
         "LEFT JOIN identity_sources y ON y.service_id=t.peer_service_id AND y.source_table='service_members' "
         "AND y.retired_at IS NULL AND y.source_key=json_array(t.peer_name)"
-    ):
+    )
+    for sid, mid, other, peer in db.execute(endpoints):
         left, right = (sid, mid), (other, peer)
         if mid is None or peer is None or (projected and pairs.get(left) != right):
             blocked.update(k for k in (left, right) if k[1] is not None)

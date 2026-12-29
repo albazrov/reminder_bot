@@ -265,7 +265,8 @@ def confirm_binding(registry, actor, membership_id, revision, new_id, username, 
         if token != expected:
             raise ValueError(_STALE)
         account = _apply(registry, db, actor, snapshot, new_id, username)
-        backfill_catalog(db)
+        move = (snapshot.telegram, account) if snapshot.telegram is not None else None
+        backfill_catalog(db, contact_rebind=move)
         saved = _snapshot(registry, db, actor, membership_id)
         ids = [m["membership_id"] for m in snapshot.members]
         if (not saved.info["can_bind"] or saved.user != snapshot.user or saved.account != account

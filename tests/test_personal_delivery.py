@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from bot import app, readiness, replacement, schedule_plan, team_binding, team_changes
+from bot import app, draft_ownership, readiness, replacement, schedule_plan, team_binding, team_changes
 from bot.excel_parser import ServiceAssignment, ServiceEvent
 from bot.identity_rehearsal import prepare_test_catalog
 from bot.month_summary import send_due_month_summaries
@@ -90,7 +90,7 @@ class PersonalDeliveryTest(unittest.TestCase):
             self.assertEqual(draft_owner_accounts(db, 2002), (2002,))
 
     def test_unresolved_account_blocks_only_affected_draft_slots(self):
-        with patch.object(team_changes, "draft_owner_accounts", return_value=()) as resolve:
+        with patch.object(draft_ownership, "draft_owner_accounts", return_value=()) as resolve:
             section = self.section()
             self.assertTrue(section["can_exclude"])
             member = section["membership_id"]
@@ -233,6 +233,75 @@ class PersonalDeliveryTest(unittest.TestCase):
         self.remind()
         self.bot.send_message.assert_not_awaited()
         self.assertEqual(self.registry.get_confirmation("sound", self.day.isoformat(), "звук", 2001), "confirmed")
+
+    def test_unlinked_legacy_slot_does_not_transfer_to_a_namesake(self):
+        self.registry = ServiceRegistry(self.root / "unbound.sqlite3")
+        self.registry.initialize(1001, -10001)
+        self.registry.set_group_chat(1001, "sound", -10055, enabled=True)
+        self.registry.set_service_member_tasks(1001, "sound", "Анна", ["звук"])
+        self.approve()
+        prepare_test_catalog(self.registry)
+        self.check_namesake_delivery()
+
+    def test_pre_migration_approval_does_not_transfer_to_a_namesake(self):
+        self.registry = ServiceRegistry(self.root / "legacy.sqlite3")
+        self.registry.initialize(1001, -10001)
+        self.registry.set_group_chat(1001, "sound", -10055, enabled=True)
+        self.registry.bind_service_member(1001, "sound", "Анна", 2001, tasks=["звук"])
+        self.approve()
+        prepare_test_catalog(self.registry)
+        self.assertEqual(self.registry.contact_name_among(
+            "sound", "звук", ["Анна"], 2001, event_date=self.day.isoformat()), "Анна")
+        self.check_namesake_delivery()
+
+    def test_new_contact_cannot_inherit_a_former_namesakes_approved_slot(self):
+        self.approve()
+        self.check_namesake_delivery()
+
+    def check_namesake_delivery(self):
+        from bot.personal_reminders import personal_reminder_forecast
+
+        reg, day = self.registry, self.day.isoformat()
+        reg.remove_service_member(1001, "sound", "Анна")
+        reg.set_responsible_contact(1001, "sound", "звук", "Анна", 3001)
+        reg.set_user_notifications_enabled(3001, "sound", True)
+        text = reg.ensure_user_text(3001, "sound", "звук")
+        self.rule = reg.add_schedule(text, 1, "18:00")["id"]
+        prepare_test_catalog(reg)
+        self.assertEqual(reg.one_off_contacts("sound", self.day)["звук", "Анна"], {})
+        self.assertIsNone(reg.contact_name_among("sound", "звук", ["Анна"], 3001, event_date=day))
+        forecast = personal_reminder_forecast(reg, 1001, "sound", self.day, self.now.replace(hour=10))
+        self.assertNotIn("запланировано", "\n".join(forecast))
+        self.remind()
+        self.logger.exception.assert_not_called()
+        self.bot.send_message.assert_not_awaited()
+        self.assertFalse(reg.is_user_reminder_delivered(self.rule, day))
+        with self.assertRaises(PermissionError):
+            reg.set_confirmation("sound", day, "звук", 3001, "confirmed")
+        self.assertIsNone(reg.get_confirmation("sound", day, "звук", 3001))
+        # A new approval explicitly assigning the current owner releases the block.
+        self.approve()
+        self.remind()
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], 3001)
+        self.assertTrue(reg.set_confirmation("sound", day, "звук", 3001, "confirmed")[1])
+
+    def test_recreated_task_cannot_claim_a_previous_approval_even_for_the_same_account(self):
+        reg, day, task = self.registry, self.day.isoformat(), "Повтор"
+        reg.add_service_task(1001, "sound", task)
+        reg.set_responsible_contact(1001, "sound", task, "Анна", 2001)
+        slots = {day: {task: ["Анна"]}}
+        reg.save_schedule_draft("sound", "2027-01", run_id=None, dates=[day],
+                                tasks=[{"name": task, "needed": 1}], slots=slots, last_served={})
+        reg.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        reg.set_service_member_tasks(1001, "sound", "Анна", ["звук"])
+        with reg._connection() as db:
+            db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (task,))
+        reg.add_service_task(1001, "sound", task)
+        reg.set_responsible_contact(1001, "sound", task, "Анна", 2001)
+        self.assertEqual(reg.one_off_contacts("sound", self.day)[task, "Анна"], {})
+        with self.assertRaises(PermissionError):
+            reg.set_confirmation("sound", day, task, 2001, "confirmed")
 
     def test_one_off_recipient_changes_without_editing_the_approved_snapshot(self):
         self.approve()

@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
-from .identity_catalog import _check_transaction, _json
+from .identity_catalog import _check_transaction, _json, legacy_task_keys
 
 SOURCE_TABLES = frozenset({
     "service_members", "responsible_contacts", "service_tasks", "services", "service_display_names",
@@ -70,9 +70,10 @@ _CURRENT = {
     "issue_aliases": (3, f"""
         service_id TEXT NOT NULL, issue_id INTEGER NOT NULL, position INTEGER NOT NULL, alias TEXT NOT NULL,
         PRIMARY KEY(service_id,issue_id,position), {_ISSUE}"""),
-    "identity_exclusions": (2, """
-        service_id TEXT NOT NULL REFERENCES services(id), name TEXT NOT NULL, created_at TEXT NOT NULL,
-        PRIMARY KEY(service_id,name)"""),
+    "identity_exclusions": (2, f"""
+        service_id TEXT NOT NULL REFERENCES services(id), exclusion_id INTEGER NOT NULL,
+        name TEXT NOT NULL, created_at TEXT NOT NULL, membership_id INTEGER,
+        PRIMARY KEY(service_id,exclusion_id), {_MEMBER}"""),
     "issue_dependencies": (3, f"""
         service_id TEXT NOT NULL, issue_id INTEGER NOT NULL, anchor_issue_id INTEGER NOT NULL,
         position INTEGER NOT NULL, dependency_mode TEXT CHECK(dependency_mode IN ('preferred','required')),
@@ -187,6 +188,29 @@ def create_schema(db: sqlite3.Connection) -> None:
             BEGIN SELECT RAISE(ABORT,'Multiple dependent duties'); END""")
 
 
+def migrate_exclusion_key(db):
+    """Carry the source row's ID forward. A legacy Excel block has no proven owner."""
+    _check_transaction(db)
+    if db.execute(
+        "SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f "
+        "WHERE s.type='table' AND lower(f.[table])='identity_exclusions' LIMIT 1"
+    ).fetchone():
+        raise sqlite3.IntegrityError("Неизвестная ссылка на исключение из состава.")
+    rows = db.execute(
+        "SELECT i.service_id,e.rowid,i.name,i.created_at FROM identity_exclusions i "
+        "LEFT JOIN service_member_exclusions e USING(service_id,name,created_at)"
+    ).fetchall()
+    if any(row[1] is None for row in rows) or len(rows) != db.execute(
+        "SELECT count(*) FROM service_member_exclusions"
+    ).fetchone()[0]:
+        raise sqlite3.IntegrityError("Расхождение исключений из состава.")
+    db.execute("DROP TABLE identity_exclusions")
+    create_schema(db)
+    db.executemany(
+        "INSERT INTO identity_exclusions(service_id,exclusion_id,name,created_at) VALUES (?,?,?,?)", rows,
+    )
+
+
 def _list(raw):
     try:
         values = json.loads(raw)
@@ -271,7 +295,15 @@ class _Projection:
             (sid, name, label): member for sid, member, name, label, *_ in self.actual["membership_aliases"].values()
             if label is not None
         }
-        for sid, name, label in self.db.execute("SELECT service_id,name,short_name FROM service_display_names"):
+        scoped = "membership_id" in _columns(self.db, "service_display_names")
+        field = "membership_id" if scoped else "NULL"
+        seen_labels = set()
+        for sid, name, label, assigned in self.db.execute(
+            f"SELECT service_id,name,short_name,{field} FROM service_display_names"
+        ):
+            if (sid, name) in seen_labels:
+                raise ValueError("Совпадают подписи участников. Проверьте короткие имена.")
+            seen_labels.add((sid, name))
             candidates = self.names[sid, name]
             owner = previous.get((sid, name, label))
             blocked = self.actual["identity_relation_review"].get(
@@ -280,7 +312,8 @@ class _Projection:
             # A label lacks an edit timestamp. If a previously ambiguous
             # namesake disappears, it still takes an explicit label change
             # to assign that short name to a particular person.
-            if (len(candidates) != 1 or (owner is not None and owner not in candidates)
+            if (len(candidates) != 1 or (scoped and assigned not in candidates)
+                    or (owner is not None and owner not in candidates)
                     or (blocked and blocked[-1] == _json(label))):
                 self.review(sid, "service_display_names", [name], "ambiguous_alias", label)
             else:
@@ -299,7 +332,14 @@ class _Projection:
                 if (sid, member, name) not in self.expected["membership_aliases"]:
                     self.add("membership_aliases", sid, member, name, short.get((sid, name)),
                              "contact", 0, 0, 1, None, None, None)
-        for row in self.db.execute("SELECT service_id,name,created_at FROM service_member_exclusions"):
+        # A registry may reconcile writes before startup finishes upgrading both schemas.
+        if "exclusion_id" not in self.columns["identity_exclusions"]:
+            fields = "service_id,name,created_at"
+        elif "exclusion_id" in _columns(self.db, "service_member_exclusions"):
+            fields = "service_id,exclusion_id,name,created_at,membership_id"
+        else:
+            fields = "service_id,rowid,name,created_at,NULL"
+        for row in self.db.execute(f"SELECT {fields} FROM service_member_exclusions"):
             self.add("identity_exclusions", *row)
         for row in self.db.execute(
             "SELECT service_id,month_min,month_max,day_from,day_to,allocation_priority,"
@@ -473,6 +513,7 @@ class _Projection:
             self.review(sid, "readiness_runs", [run], "invalid_options", raw)
 
     def polls(self):
+        aggregate = legacy_task_keys(self.db)
         for sid, run, *settings in self.db.execute(
             "SELECT service_id,id,poll_id,status,month,dates_json,options_json,reverse_poll,"
             "all_dates_option,created_at,deadline,closed_at,chat_id,message_id,intro_message_id,"
@@ -486,7 +527,8 @@ class _Projection:
             "SELECT service_id,poll_id,task,status,event_date,created_at,deadline,chat_id,message_id,"
             "old_name,old_telegram_id,notice_message_id,filled FROM replacement_polls"
         ):
-            issue = self.references.get((sid, "replacement_polls", (task,)))
+            key = (task,) if aggregate else (poll, task)
+            issue = self.references.get((sid, "replacement_polls", key))
             if issue is None:
                 self.review(sid, "replacement_polls", [poll], "unknown_issue", task)
             self.add("identity_polls", sid, "replacement", poll, poll, status, None, day, issue,
@@ -526,11 +568,13 @@ class _Projection:
             "SELECT telegram_id,enabled,reminder_days,reminder_time,updated_at FROM user_month_summaries"
         ):
             self.attributed("identity_month_summaries", tuple(row), None, row[0], at=row[4])
+        aggregate = legacy_task_keys(self.db)
         for sid, rule, text, telegram, task, *settings in self.db.execute(
             "SELECT t.service_id,s.id,t.id,t.actor_id,t.task,s.reminder_days,s.reminder_time,s.enabled,s.origin "
             "FROM user_reminder_schedules s JOIN user_reminder_texts t ON t.id=s.text_id"
         ):
-            issue = self.references.get((sid, "user_reminder_texts", (task,)))
+            key = (task,) if aggregate else (text, task)
+            issue = self.references.get((sid, "user_reminder_texts", key))
             if issue is None:
                 self.review(sid, "user_reminder_schedules", [rule], "unknown_issue", task)
             self.attributed("identity_reminder_rules", (sid, rule, text, telegram, issue, *settings),

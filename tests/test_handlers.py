@@ -5874,30 +5874,24 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             team, = [b for row in buttons for b in row if b.text == "👥 Команда"]
             self.assertIn("/reports/team?", team.web_app.url)
             self.assertIn("scope=all", team.web_app.url)
-            disabled = self.message(67890, "")
-            await self.callback_handler("on_readiness")(SimpleNamespace(
-                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
-                message=disabled, answer=AsyncMock(),
-            ))
-            fallback = disabled.answer.await_args.kwargs["reply_markup"].inline_keyboard
-            self.assertFalse(any(b.web_app for row in fallback for b in row))
-            self.assertIn("✏️ Изменить", [b.text for row in fallback for b in row])
+            async def graph_rows():
+                graph = self.message(67890, "")
+                graph.message_id = 111
+                graph.answer.return_value = SimpleNamespace(message_id=112)
+                await self.callback_handler("on_readiness")(SimpleNamespace(
+                    data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
+                    message=graph, answer=AsyncMock(),
+                ))
+                return graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
+
+            self.registry.set_service_enabled(67890, "sound", False)
+            rows = await graph_rows()
+            self.assertEqual([b.text for row in rows for b in row if b.web_app], ["👥 Команда"])
             self.registry.set_service_enabled(67890, "sound", True)
-            graph = self.message(67890, "")
-            graph.message_id = 111
-            graph.answer.return_value = SimpleNamespace(message_id=112)
-            await self.callback_handler("on_readiness")(SimpleNamespace(
-                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
-                message=graph, answer=AsyncMock(),
-            ))
-            rows = graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            rows = await graph_rows()
             row, = [row for row in rows if any(b.text == "👥 Команда" for b in row)]
-            self.assertEqual([b.text for b in row], ["⚙️ Параметры графика", "👥 Команда"])
-            self.assertEqual(rows[1][0].text, "🌐 Редактирование графика")
-            self.assertEqual(row[0].web_app.url, rows[1][0].web_app.url + "&panel=settings")
-            self.assertEqual(rows[1][0].web_app.url, row[1].web_app.url.replace("/team?", "/editor?") + "&team=1")
-            self.assertEqual([b.text for r in rows[3:5] for b in r],
-                             ["🗳 Опрос", "🧮 Авто", "📥 Yandex", "📤 Отправить"])
+            self.assertEqual([b.text for b in row], ["🌐 Редактор графика", "👥 Команда"])
+            self.assertEqual(row[1].web_app.url, row[0].web_app.url.replace("/editor?", "/team?"))
 
         asyncio.run(run())
 
@@ -10957,14 +10951,11 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 )
                 await self.callback_handler("on_readiness")(cb)
                 rows = cb.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
-                editor, *others = [button for row in rows for button in row if button.web_app]
+                [editor] = [button for row in rows for button in row if button.web_app]
                 if data.startswith("rdy:month:"):
                     self.assertEqual([b.text for b in rows[0]], ["← Дек 2026", "✓ Янв 2027", "Февр 2027 →"])
                     self.assertEqual(rows[1], [editor])
-                    self.assertEqual(editor.text, "🌐 Редактирование графика")
-                    self.assertEqual(others[0].web_app.url, editor.web_app.url + "&panel=settings")
-                else:
-                    self.assertEqual(editor.text, "🌐 Открыть редактор графика")
+                self.assertEqual(editor.text, "🌐 Открыть редактор графика")
                 self.assertEqual(editor.web_app.url, self.context.report_url + "editor?service=sound&month=2027-01")
             self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01")["source"], "excel")
             start = self.message_handler("on_start")
@@ -10985,43 +10976,6 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 tasks=[{"name": "звук", "needed": 1}],
                 slots={"2027-02-07": {"звук": ["Анна"]}}, days={},
             )
-            self.context.load_upcoming_service_events = AsyncMock(return_value=[
-                ServiceEvent("sound", date(2027, month, day), (ServiceAssignment("звук", "Анна"),))
-                for month, day in ((1, 31), (2, 7), (3, 7))
-            ])
-            entry = self.message(actor_id, "/start repl_202702_sound")
-            await start(entry)
-            labels = [b.text for row in entry.answer.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
-            self.assertTrue(any("07.02" in label for label in labels), labels)
-            self.assertFalse(any("31.01" in label or "07.03" in label for label in labels))
-            self.registry.import_excel_plan(
-                67890, "sound", "2027-01", dates=["2027-01-31"],
-                tasks=[{"name": "звук", "needed": 1}],
-                slots={"2027-01-31": {"звук": ["Анна"]}}, days={"2027-01-31": {"Анна": 1}},
-            )
-            self.context.load_upcoming_service_events.return_value = [
-                ServiceEvent("sound", date(2027, 2, 1), (ServiceAssignment("звук", "Анна"),)),
-            ]
-            for month, expected in (("202701", True), ("202702", False)):
-                entry = self.message(actor_id, f"/start repl_{month}_sound")
-                await start(entry)
-                rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
-                self.assertEqual(any("01.02" in b.text for row in rows for b in row), expected)
-            self.registry.import_excel_plan(
-                67890, "sound", "2027-02", dates=["2027-02-07"],
-                tasks=[{"name": "звук", "needed": 1}],
-                slots={"2027-02-07": {"звук": ["Анна"]}}, days={"2027-02-07": {"Анна": -6}},
-            )
-            for month in ("202701", "202702"):
-                entry = self.message(actor_id, f"/start repl_{month}_sound")
-                await start(entry)
-                rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
-                self.assertEqual(sum("01.02" in b.text for row in rows for b in row), 1)
-            for action, title in (("texts", "Тексты опроса"), ("view", "Вид отправки")):
-                entry = self.message(actor_id, f"/start {action}_202702_sound")
-                await start(entry)
-                self.assertIn(title, entry.answer.await_args.args[0])
-                self.assertIn("rdy:month:sound:202702.0", self.callback_data_list(entry))
             future = self.message(actor_id, "/start send_202702_sound")
             await start(future)
             graph = await self._click(future, lambda b: b.text == "⬅️ К графику", actor_id=actor_id)
@@ -12627,6 +12581,22 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("🎚️ звук · 🔗", back.message.answer.await_args.args[0])
 
         asyncio.run(run())
+
+    def test_username_middleware_passes_the_selected_task_ids(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        self.registry.add_username_binding(67890, "sound", "А", "звук", "task_guest")
+        self.registry.add_username_binding(67890, "sound", "Б", "", "team_guest", ["звук", "сборка"])
+        middleware = next(
+            item for item in self.admin_router.message.outer_middleware
+            if item.__name__ == "username_binding_middleware"
+        )
+        for account, username, tasks in ((111, "task_guest", ["звук"]), (222, "team_guest", ["звук", "сборка"])):
+            user = SimpleNamespace(id=account, username=username, is_bot=False)
+            asyncio.run(middleware(AsyncMock(), SimpleNamespace(from_user=user), {}))
+            self.assertCountEqual(self.registry.list_user_tasks(account, "sound"), tasks)
+        self.assertEqual(self.registry.pending_usernames(), set())
 
     def test_member_binding_by_username_only(self):
         async def run():

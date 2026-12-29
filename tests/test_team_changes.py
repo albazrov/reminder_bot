@@ -122,6 +122,12 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
         for fields in ({"exclude": True}, {"issue_ids": []}):
             with self.assertRaises(StaleCard):
                 self.save(self.change("kitchen", **fields))
+        from bot import identity_sync
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            identity_sync.prepare(self.db)
+        with self.assertRaises(StaleCard):
+            self.registry.remove_service_member(1001, "kitchen", "Анна")
         self.assertEqual(self.db.execute("SELECT slots_json FROM schedule_plans").fetchone()[0], slots)
         self.assertFalse(self.events)
 

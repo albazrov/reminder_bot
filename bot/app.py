@@ -4904,8 +4904,6 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
         context.team_enabled = team_enabled
-        if service_registry is not None:
-            service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)

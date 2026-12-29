@@ -19,6 +19,7 @@ from string import Formatter
 from dataclasses import dataclass, replace
 from typing import Callable
 
+from . import delivery_key_migration, member_key_migration, task_key_migration
 from .presentation import apply_replacements, is_replaced, task_assignment_names
 from .scheduler import in_reminder_period, periods_overlap, reminder_day_offset
 from .secure_fs import open_private_directory
@@ -1188,7 +1189,7 @@ class ServiceRegistry:
                 )
                 if row["pk"]
             ]
-            if contact_primary_key != ["service_id", "task", "telegram_id"]:
+            if contact_primary_key not in (["service_id", "task", "telegram_id"], ["contact_id"]):
                 connection.executescript(
                     """
                     BEGIN IMMEDIATE;
@@ -1794,25 +1795,20 @@ class ServiceRegistry:
                 ),
             )
             for position, task in enumerate(service.tasks):
-                connection.execute(
-                    """
-                    INSERT INTO service_tasks (
-                        service_id, name, position, enabled, aliases_json,
-                        source
-                    ) VALUES (?, ?, ?, ?, ?, 'catalog')
-                    ON CONFLICT(service_id, name) DO UPDATE SET
-                        position = excluded.position,
-                        aliases_json = excluded.aliases_json,
-                        source = 'catalog'
-                    """,
-                    (
-                        service.id,
-                        task.name,
-                        position,
-                        int(task.enabled),
-                        json.dumps(task.aliases, ensure_ascii=False),
-                    ),
-                )
+                aliases = json.dumps(task.aliases, ensure_ascii=False)
+                updated = connection.execute(
+                    "UPDATE service_tasks SET position=?, aliases_json=?, source='catalog' "
+                    "WHERE service_id=? AND name=?",
+                    (position, aliases, service.id, task.name),
+                ).rowcount
+                if updated > 1:
+                    raise ValueError("Неоднозначная задача каталога.")
+                if not updated:
+                    connection.execute(
+                        "INSERT INTO service_tasks (service_id,name,position,enabled,aliases_json,source) "
+                        "VALUES (?,?,?,?,?,'catalog')",
+                        (service.id, task.name, position, int(task.enabled), aliases),
+                    )
             # Задачи, убранные из каталога, удаляются, чтобы не занимать
             # позиции текущих задач (позиция — идентификатор кнопки).
             catalog_names = [task.name for task in service.tasks]
@@ -2708,11 +2704,19 @@ class ServiceRegistry:
                         "DELETE FROM service_task_dependencies WHERE service_id=? AND task=?",
                         (service_id, previous[0]),
                     )
-                connection.execute(
-                    "INSERT INTO service_task_dependencies "
-                    "(service_id, task, anchors_json, dependency_mode) VALUES (?, ?, ?, ?)",
-                    (service_id, task, json.dumps(anchors, ensure_ascii=False), mode),
-                )
+                values = (service_id, task, json.dumps(anchors, ensure_ascii=False), mode)
+                if task_key_migration.migrated(connection):
+                    connection.execute(
+                        "INSERT INTO service_task_dependencies "
+                        "(service_id,task,anchors_json,dependency_mode,issue_id) "
+                        "VALUES (?,?,?,?,(SELECT issue_id FROM service_tasks WHERE service_id=? AND name=?))",
+                        (*values, service_id, task),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO service_task_dependencies "
+                        "(service_id,task,anchors_json,dependency_mode) VALUES (?,?,?,?)", values,
+                    )
                 connection.execute(
                     "UPDATE service_tasks SET people_needed=1, people_max=1, "
                     "day_offset=0, same_week=0 WHERE service_id=? AND name=?",
@@ -3251,6 +3255,11 @@ class ServiceRegistry:
             tasks = self.decline_scope_tasks(
                 service_id, event_date, task, telegram_id, connection=connection, name=answer_name,
             ) if status == "declined" else [task]
+            if len(tasks) > 1 and any(
+                duty in tasks[1:] and account == telegram_id
+                for duty, _, account in self._conflicting_contacts(connection, service_id, event_date)
+            ):
+                raise PermissionError("Не удалось подтвердить владельца дополнительной обязанности.")
             return [(task, answer_name, changed)] + [
                 (other, answer_name, self._save_confirmation(
                     connection, service_id, event_date, other, telegram_id,
@@ -4834,6 +4843,11 @@ class ServiceRegistry:
         connection, service_id: str, event_date: str, task: str,
         telegram_id: int, name: str, status: str,
     ) -> bool:
+        from .task_reuse import stale_contact
+
+        # A linked duty can reach this writer without going through set_confirmation.
+        if stale_contact(connection, service_id, task, telegram_id):
+            raise PermissionError("Задача изменилась. Проверьте привязку участника.")
         stamp = _utc_now()
         if connection.projected:
             from .personal_delivery import delivery_accounts
@@ -4848,16 +4862,18 @@ class ServiceRegistry:
                     stamp = (datetime.fromisoformat(latest[1]) + timedelta(microseconds=1)).isoformat()
         cursor = connection.execute(
             """
-            INSERT INTO service_confirmations (
+            INSERT INTO service_confirmations (rowid,
                 service_id, event_date, task, telegram_id, name, status, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(service_id, event_date, task, telegram_id)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rowid)
             DO UPDATE SET status = excluded.status,
                           name = excluded.name,
                           updated_at = excluded.updated_at
             WHERE service_confirmations.status != excluded.status
             """,
-            (service_id, event_date, task, telegram_id, name, status, stamp),
+            (
+                delivery_key_migration.existing(connection, "service_confirmations", service_id, event_date, task, telegram_id),
+                service_id, event_date, task, telegram_id, name, status, stamp),
         )
         if cursor.rowcount:
             return True
@@ -5054,16 +5070,31 @@ class ServiceRegistry:
                 (poll_id,),
             ).fetchone())
 
+    def _current_poll_task_sql(self, connection) -> str:
+        # A closed poll can still accept /change. Its old task must never
+        # claim a newer task's request, including in an atomic exchange.
+        if not self._has_identity_projection(connection):
+            return "1"
+        from .task_reuse import current_issue_sql
+
+        current = current_issue_sql("p.service_id", "replacement_polls.task")
+        return f"""EXISTS (
+            SELECT 1 FROM identity_polls p
+            WHERE p.service_id=replacement_polls.service_id AND p.kind='replacement'
+            AND p.source_id=replacement_polls.poll_id AND p.issue_id={current}
+        )"""
+
     def find_active_replacement_request(
-        self, service_id: str, event_date: str, task: str, old_name: str
+        self, service_id: str, event_date: str, task: str, old_name: str, *, poll_id: str | None = None,
     ) -> dict | None:
         """Невыполненный запрос замены: идёт опрос или ждёт /change."""
         with self._connection() as connection:
             return self._poll_row(connection.execute(
                 "SELECT * FROM replacement_polls WHERE service_id = ? "
                 "AND event_date = ? AND task = ? AND old_name = ? "
-                "AND filled = 0",
-                (service_id, event_date, task, old_name),
+                "AND filled = 0 AND (? IS NULL OR poll_id=?) "
+                f"AND {self._current_poll_task_sql(connection)}",
+                (service_id, event_date, task, old_name, poll_id, poll_id),
             ).fetchone())
 
     def replacement_poll_by_message(
@@ -5072,7 +5103,8 @@ class ServiceRegistry:
         """Опрос по сообщению опроса или по объявлению перед ним."""
         with self._connection() as connection:
             return self._poll_row(connection.execute(
-                "SELECT * FROM replacement_polls WHERE chat_id = ? "
+                f"SELECT *, {self._current_poll_task_sql(connection)} AS current_task "
+                "FROM replacement_polls WHERE chat_id = ? "
                 "AND (message_id = ? OR notice_message_id = ?) "
                 "ORDER BY created_at DESC LIMIT 1",
                 (chat_id, message_id, message_id),
@@ -5083,7 +5115,8 @@ class ServiceRegistry:
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM replacement_polls WHERE filled = 0 "
-                "AND event_date >= ? ORDER BY event_date, created_at",
+                f"AND event_date >= ? AND {self._current_poll_task_sql(connection)} "
+                "ORDER BY event_date, created_at",
                 (since,),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -5398,14 +5431,17 @@ class ServiceRegistry:
             return None
         # Check the latest revision before testing the owner. An earlier match
         # could belong to a namesake, or precede a change in another service.
+        exclusion_owner = "e.membership_id" if member_key_migration.installed(connection) else "x.membership_id"
         source = connection.execute(
-            "SELECT x.source_id,x.account_id,x.retired_at,m.state,m.local_name "
+            "SELECT x.source_id,x.account_id,x.retired_at,m.state,m.local_name,x.membership_id,"
+            f"{exclusion_owner} AS excluded_id "
             "FROM identity_sources x JOIN memberships m USING(membership_id,service_id,user_id) "
             "JOIN service_member_exclusions e ON e.service_id=x.service_id AND e.name=? "
             "WHERE x.service_id=? AND x.source_table='service_members' AND x.source_key=json_array(?) "
             "ORDER BY x.source_id DESC LIMIT 1", (name, service, name),
         ).fetchone()
         if (not source or source["account_id"] != last["account_id"] or not source["retired_at"]
+                or source["excluded_id"] != source["membership_id"]
                 or source["state"] != "inactive" or source["local_name"] != name):
             return None
         if connection.execute(
@@ -5512,65 +5548,61 @@ class ServiceRegistry:
             # Новая привязка человека заменяет прежние ожидания (любой
             # задачи): иначе старый username мог бы прийти первым.
             self._drop_username_binding(connection, service_id, name)
-            connection.execute(
-                "INSERT INTO username_bindings (service_id, name, task, "
-                "username, tasks_json, actor_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(service_id, name, task) DO UPDATE SET "
-                "username = excluded.username, "
-                "tasks_json = excluded.tasks_json, "
-                "actor_id = excluded.actor_id, "
-                "created_at = excluded.created_at",
-                (
-                    service_id, name, task or "", username,
-                    json.dumps(list(tasks), ensure_ascii=False), actor_id,
-                    _utc_now(),
-                ),
-            )
+            values = (service_id, name, task or "", username,
+                      json.dumps(list(tasks), ensure_ascii=False), actor_id, _utc_now())
+            if member_key_migration.installed(connection):
+                owner = delivery_key_migration.binding_owner(connection, service_id, name)
+                connection.execute(
+                    "INSERT INTO username_bindings (service_id,name,task,username,tasks_json,actor_id,"
+                    "created_at,membership_id) VALUES (?,?,?,?,?,?,?,?)", (*values, owner),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO username_bindings (service_id,name,task,username,tasks_json,actor_id,"
+                    "created_at) VALUES (?,?,?,?,?,?,?)", values,
+                )
             self._audit(
                 connection, actor_id, "username_binding_added", service_id,
                 {"name": name, "task": task or "", "username": username},
             )
 
+    @staticmethod
+    def _pending_bindings(connection, cutoff, predicate="1", params=()):
+        """Only requests whose complete task selection still belongs to this generation."""
+        for row in connection.execute(
+            "SELECT rowid AS locator,* FROM username_bindings WHERE created_at>=? "
+            f"AND {predicate} ORDER BY service_id, name, task", (cutoff, *params),
+        ):
+            issues = delivery_key_migration.binding_issues(connection, row)
+            if issues is not None:
+                yield row, issues
+
     def username_binding(self, service_id: str, name: str) -> str | None:
         """@username, который ждёт привязки к человеку (любая задача)."""
         with self._connection() as connection:
-            row = connection.execute(
-                "SELECT username FROM username_bindings "
-                "WHERE service_id = ? AND name = ? AND created_at >= ? "
-                "ORDER BY task LIMIT 1",
-                (service_id, name, _username_binding_cutoff()),
-            ).fetchone()
-        return row["username"] if row else None
+            rows = self._pending_bindings(
+                connection, _username_binding_cutoff(), "service_id=? AND name=?", (service_id, name),
+            )
+            return next((row["username"] for row, _ in rows), None)
 
     def pending_usernames(self) -> set[str]:
         with self._connection() as connection:
-            return {
-                row["username"].casefold()
-                for row in connection.execute(
-                    "SELECT username FROM username_bindings "
-                    "WHERE created_at >= ?",
-                    (_username_binding_cutoff(),),
-                )
-            }
+            return {row["username"].casefold()
+                    for row, _ in self._pending_bindings(connection, _username_binding_cutoff())}
 
     def take_username_bindings(self, username: str) -> list[dict]:
-        """Забирает (и удаляет) отложенные привязки этого @username."""
+        """Забирает (и удаляет) действующие привязки этого @username."""
         username = (username or "").strip().lstrip("@").casefold()
         if not username:
             return []
         with self._connection() as connection:
-            # Просроченные ожидания — опечатка или чужой username — не
-            # привязываются: удаляются вместе со взятыми.
-            rows = connection.execute(
-                "SELECT service_id, name, task, username, tasks_json, actor_id "
-                "FROM username_bindings WHERE lower(username) = ? "
-                "AND created_at >= ? ORDER BY service_id, name, task",
-                (username, _username_binding_cutoff()),
-            ).fetchall()
+            connection.execute("BEGIN IMMEDIATE")
+            cutoff = _username_binding_cutoff()
+            rows = list(self._pending_bindings(connection, cutoff, "lower(username)=?", (username,)))
+            connection.executemany("DELETE FROM username_bindings WHERE rowid=?",
+                                   ((row["locator"],) for row, _ in rows))
             connection.execute(
-                "DELETE FROM username_bindings WHERE lower(username) = ?",
-                (username,),
+                "DELETE FROM username_bindings WHERE lower(username)=? AND created_at<?", (username, cutoff),
             )
         return [
             {
@@ -5578,8 +5610,10 @@ class ServiceRegistry:
                 "task": row["task"], "username": row["username"],
                 "tasks": json.loads(row["tasks_json"]),
                 "actor_id": row["actor_id"],
+                **({"membership_id": row["membership_id"], "issue_ids": issues}
+                   if "membership_id" in row.keys() else {}),
             }
-            for row in rows
+            for row, issues in rows
         ]
 
     @staticmethod
@@ -5591,6 +5625,16 @@ class ServiceRegistry:
             "DELETE FROM username_bindings WHERE service_id = ? AND name = ?",
             (service_id, name),
         )
+
+        if member_key_migration.installed(connection):
+            # A reissue can delete and recreate the request before the next projection.
+            # Retire this person's direct task and JSON references together.
+            connection.execute(
+                "UPDATE identity_sources SET retired_at=CURRENT_TIMESTAMP "
+                "WHERE service_id=? AND source_table='username_bindings' AND retired_at IS NULL "
+                "AND json_extract(source_key,'$[0]')=?",
+                (service_id, name),
+            )
 
     def find_service_person_by_username(
         self, service_id: str, username: str
@@ -5618,7 +5662,7 @@ class ServiceRegistry:
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             request = connection.execute(
                 "SELECT service_id, event_date, task, old_name, created_at "
-                "FROM replacement_polls WHERE poll_id=?",
+                f"FROM replacement_polls WHERE poll_id=? AND {self._current_poll_task_sql(connection)}",
                 (poll["poll_id"],),
             ).fetchone()
             if request is None or any(
@@ -5860,7 +5904,8 @@ class ServiceRegistry:
                     )
                 rows = connection.execute(
                     "SELECT * FROM replacement_polls WHERE service_id=? AND event_date=? "
-                    "AND task=? AND old_name=? AND filled=0", (service_id, day, task, old),
+                    f"AND task=? AND old_name=? AND filled=0 AND {self._current_poll_task_sql(connection)}",
+                    (service_id, day, task, old),
                 ).fetchall()
                 for poll in rows:
                     try:
@@ -5983,12 +6028,12 @@ class ServiceRegistry:
         )
         connection.execute(
             """
-            INSERT INTO service_replacements (
+            INSERT INTO service_replacements (rowid,
                 service_id, event_date, task, old_name, new_name,
                 telegram_id, username, source, created_by, created_at, source_sunday, revision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                       (SELECT next_value FROM runtime_counters WHERE name='replacement_revision'))
-            ON CONFLICT(service_id, event_date, task, old_name)
+            ON CONFLICT(rowid)
             DO UPDATE SET new_name = excluded.new_name,
                           telegram_id = excluded.telegram_id,
                           username = excluded.username,
@@ -5999,6 +6044,7 @@ class ServiceRegistry:
                           revision = excluded.revision
             """,
             (
+                delivery_key_migration.existing(connection, "service_replacements", service_id, event_date, task, old_name),
                 service_id, event_date, task, old_name, new_name,
                 telegram_id, username, source, created_by, now, source_sunday,
             ),
@@ -6016,12 +6062,13 @@ class ServiceRegistry:
             ).fetchone()["telegram_id"]
             connection.execute(
                 """
-                INSERT OR IGNORE INTO responsible_contacts (
+                INSERT OR IGNORE INTO responsible_contacts (rowid,
                     service_id, task, name, telegram_id, username,
                     updated_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    delivery_key_migration.contact_row(connection, service_id, task, new_name, telegram_id),
                     service_id, task, new_name, telegram_id, username,
                     actor, now,
                 ),
@@ -7824,6 +7871,8 @@ class ServiceRegistry:
         username: str = "",
         *,
         from_username: bool = False,
+        expected_membership=...,
+        expected_issues=None,
         from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к имени в задаче и ко всем задачам этого имени.
@@ -7840,6 +7889,9 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
+            if from_username:
+                delivery_key_migration.require_owner(connection, service_id, name, expected_membership)
+                delivery_key_migration.require_binding_issues(connection, service_id, [task], expected_issues)
             previous_account = self._require_unambiguous_contact(
                 connection, service_id, name, legacy_roster=True,
             )
@@ -7860,15 +7912,16 @@ class ServiceRegistry:
             connection.execute(
                 """
                 INSERT INTO service_members (
-                    service_id, name, telegram_id, username, source,
+                    rowid, service_id, name, telegram_id, username, source,
                     updated_at
-                ) VALUES (?, ?, ?, ?, 'manual', ?)
-                ON CONFLICT(service_id, name) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, 'manual', ?)
+                ON CONFLICT(rowid) DO UPDATE SET
                     telegram_id = excluded.telegram_id,
                     username = excluded.username,
                     updated_at = excluded.updated_at
                 """,
                 (
+                    member_key_migration.roster_row(connection, service_id, name),
                     service_id, name, telegram_id,
                     username.strip().lstrip("@"), _utc_now(),
                 ),
@@ -7900,6 +7953,9 @@ class ServiceRegistry:
         *,
         previous_account: int | None = None,
     ) -> None:
+        locator = delivery_key_migration.contact_row(
+            connection, service_id, task, name, telegram_id, previous_account,
+        )
         if previous_account is not None and previous_account != telegram_id:
             connection.execute(
                 "DELETE FROM responsible_contacts WHERE service_id=? AND task=? AND telegram_id=? AND name=?",
@@ -7907,15 +7963,16 @@ class ServiceRegistry:
             )
         connection.execute(
             """
-            INSERT INTO responsible_contacts (
+            INSERT INTO responsible_contacts (rowid,
                 service_id, task, name, telegram_id, username,
                 updated_by, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(service_id, task, telegram_id) DO UPDATE SET
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rowid) DO UPDATE SET
                 name=excluded.name, username=excluded.username,
                 updated_by=excluded.updated_by, updated_at=excluded.updated_at
             """,
             (
+                locator,
                 service_id, task, name, telegram_id, username, actor_id,
                 _utc_now(),
             ),
@@ -8020,6 +8077,7 @@ class ServiceRegistry:
         """
         now = _utc_now()
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             active = {
                 row["id"]
                 for row in connection.execute(
@@ -8054,14 +8112,26 @@ class ServiceRegistry:
                 # A second row with the same key would overwrite the first.
                 if len(names) != len(set(names)):
                     raise ValueError("Повтор участника в составе. Уточните записи перед импортом.")
+                placeholders = ", ".join("?" for _ in names) or "''"
+                if names and member_key_migration.installed(connection):
+                    # An unverified return creates a new catalog owner. The old
+                    # member's personal overrides belong to the closed period.
+                    connection.execute(
+                        "UPDATE service_members SET day_offset=NULL,month_min=NULL,month_max=NULL,"
+                        "week_tasks_json=NULL,tasks_manual=0 WHERE service_id=? AND source='excel' "
+                        f"AND in_list=0 AND telegram_id IS NULL AND name IN ({placeholders}) "
+                        "AND (tasks_manual!=0 OR day_offset IS NOT NULL OR month_min IS NOT NULL "
+                        "OR month_max IS NOT NULL OR week_tasks_json IS NOT NULL)",
+                        (service_id, *names),
+                    )
                 for member in members:
                     connection.execute(
                         """
                         INSERT INTO service_members (
-                            service_id, name, tasks_json, in_list, source,
+                            rowid, service_id, name, tasks_json, in_list, source,
                             updated_at
-                        ) VALUES (?, ?, ?, 1, 'excel', ?)
-                        ON CONFLICT(service_id, name) DO UPDATE SET
+                        ) VALUES (?, ?, ?, ?, 1, 'excel', ?)
+                        ON CONFLICT(rowid) DO UPDATE SET
                             tasks_json = CASE
                                 WHEN service_members.tasks_manual = 1
                                 THEN service_members.tasks_json
@@ -8076,13 +8146,13 @@ class ServiceRegistry:
                            OR service_members.in_list = 0
                         """,
                         (
+                            member_key_migration.roster_row(connection, service_id, member.name),
                             service_id,
                             member.name,
                             json.dumps(list(member.tasks), ensure_ascii=False),
                             now,
                         ),
                     )
-                placeholders = ", ".join("?" for _ in names) or "''"
                 connection.execute(
                     "UPDATE service_members SET in_list = 0 "
                     "WHERE service_id = ? AND in_list = 1 "
@@ -8117,6 +8187,8 @@ class ServiceRegistry:
         from_readiness: bool = False,
         connection: sqlite3.Connection | None = None,
         from_username: bool = False,
+        expected_membership=...,
+        expected_issues=None,
         from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к человеку служения во всех его задачах.
@@ -8142,6 +8214,11 @@ class ServiceRegistry:
             # Админ служения — как и супер-администратор (кроме назначения
             # админов, всё по своему служению).
             self._require_service_editor(connection, actor_id, service_id)
+            if from_username:
+                delivery_key_migration.require_owner(connection, service_id, name, expected_membership)
+                tasks = tuple(tasks)
+                if tasks or expected_membership is not ...:
+                    delivery_key_migration.require_binding_issues(connection, service_id, tasks, expected_issues)
             previous_account = self._require_unambiguous_contact(
                 connection, service_id, name, legacy_roster=True,
             )
@@ -8153,10 +8230,11 @@ class ServiceRegistry:
                     allow_return=from_assignment and not (from_username or from_readiness),
                 )
             self._require_service(connection, service_id)
+            roster_row = member_key_migration.roster_row(connection, service_id, name)
             member = connection.execute(
                 "SELECT tasks_json, telegram_id, tasks_manual "
-                "FROM service_members WHERE service_id = ? AND name = ?",
-                (service_id, name),
+                "FROM service_members WHERE rowid = ?",
+                (roster_row,),
             ).fetchone()
             # Имя уже у другого Telegram — в составе или в привязках
             # «👥 Команда»: чужие привязки не перезаписываются.
@@ -8191,11 +8269,8 @@ class ServiceRegistry:
                     "UPDATE service_members SET telegram_id = ?, "
                     "username = ?, updated_at = ?, source = CASE "
                     "WHEN ? AND in_list = 0 THEN 'manual' ELSE source END "
-                    "WHERE service_id = ? AND name = ?",
-                    (
-                        telegram_id, username, now, int(from_readiness),
-                        service_id, name,
-                    ),
+                    "WHERE rowid = ?",
+                    (telegram_id, username, now, int(from_readiness), roster_row),
                 )
                 self._retain_manual_members(connection, service_id, name)
                 roster_tasks = json.loads(member["tasks_json"])
@@ -8271,10 +8346,11 @@ class ServiceRegistry:
             unknown = [task for task in tasks if task not in known]
             if unknown:
                 raise ValueError(f"Задача «{unknown[0]}» не найдена.")
+            roster_row = member_key_migration.roster_row(connection, service_id, name)
             member = connection.execute(
                 "SELECT telegram_id, username FROM service_members "
-                "WHERE service_id = ? AND name = ?",
-                (service_id, name),
+                "WHERE rowid = ?",
+                (roster_row,),
             ).fetchone()
             contact = connection.execute(
                 "SELECT telegram_id, username FROM responsible_contacts "
@@ -8303,8 +8379,8 @@ class ServiceRegistry:
                 connection.execute(
                     "UPDATE service_members SET tasks_json = ?, "
                     "tasks_manual = 1, updated_at = ? "
-                    "WHERE service_id = ? AND name = ?",
-                    (json.dumps(tasks, ensure_ascii=False), now, service_id, name),
+                    "WHERE rowid = ?",
+                    (json.dumps(tasks, ensure_ascii=False), now, roster_row),
                 )
                 self._retain_manual_members(connection, service_id, name)
             # json_each: список задач может быть и пустым.
@@ -8564,6 +8640,14 @@ class ServiceRegistry:
 
     @staticmethod
     def _member_aliases(connection, service_id, name) -> list[str]:
+        if member_key_migration.installed(connection):
+            rowid = member_key_migration.roster_row(connection, service_id, name)
+            rows = connection.execute(
+                "SELECT b.name FROM service_members a JOIN service_members b USING(service_id,membership_id) "
+                "WHERE a.rowid=? AND a.membership_id>0 ORDER BY b.name", (rowid,),
+            ).fetchall()
+            if rows:
+                return [r[0] for r in rows]
         row = connection.execute(
             "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?",
             (service_id, name),
@@ -8581,6 +8665,14 @@ class ServiceRegistry:
             return self._member_together(connection, service_id, name)
 
     def _member_together(self, connection, service_id: str, name: str) -> dict | None:
+        if member_key_migration.installed(connection):
+            row = connection.execute(
+                "SELECT p.peer_service_id AS service_id, p.peer_name AS name FROM service_members r "
+                "JOIN member_together p USING(service_id,membership_id) WHERE r.rowid=?",
+                (member_key_migration.roster_row(connection, service_id, name),),
+            ).fetchone()
+            return dict(row) if row else None
+
         def targets(service, aliases):
             rows = [row for alias in aliases for row in connection.execute(
                 "SELECT peer_service_id AS service_id, peer_name AS name "
@@ -8777,18 +8869,11 @@ class ServiceRegistry:
                     if occupied and (occupied["peer_service_id"] != service_id
                                      or occupied["peer_name"] not in aliases):
                         raise ValueError("У выбранного участника уже настроена другая пара.")
-            for alias in aliases:
-                connection.execute(
-                    "DELETE FROM member_together WHERE (service_id=? AND name=?) "
-                    "OR (peer_service_id=? AND peer_name=?)",
-                    (service_id, alias, service_id, alias),
-                )
+            member_key_migration.remove_pair(connection, service_id, name, aliases)
             if peer_service_id is not None:
                 now = _utc_now()
-                connection.executemany(
-                    "INSERT INTO member_together VALUES (?, ?, ?, ?, ?, ?)",
-                    [(service_id, name, peer_service_id, peer_name, actor_id, now),
-                     (peer_service_id, peer_name, service_id, name, actor_id, now)],
+                member_key_migration.insert_pair(
+                    connection, service_id, name, peer_service_id, peer_name, actor_id, now,
                 )
             self._audit(connection, actor_id, "member_together", service_id,
                         {"name": name, "peer_service_id": peer_service_id,
@@ -8811,14 +8896,7 @@ class ServiceRegistry:
             "SELECT 1 FROM member_together WHERE service_id=? AND name=?", (service_id, alias),
         ).fetchone() for alias in survivors):
             return  # A second, equivalent pair already represents both identities.
-        connection.execute(
-            "UPDATE member_together SET name=? WHERE service_id=? AND name=?",
-            (survivors[0], service_id, name),
-        )
-        connection.execute(
-            "UPDATE member_together SET peer_name=? WHERE peer_service_id=? AND peer_name=?",
-            (survivors[0], service_id, name),
-        )
+        member_key_migration.move_pair(connection, service_id, name, survivors[0])
 
     def remove_service_member(
         self, actor_id: int, service_id: str, name: str,
@@ -8834,15 +8912,14 @@ class ServiceRegistry:
             previous_account = self._require_unambiguous_contact(
                 connection, service_id, name, legacy_roster=True,
             )
+            owner = member_key_migration.current_owner(connection, service_id, name)
             self._prepare_pair_removal(connection, actor_id, service_id, name)
+            roster_row = member_key_migration.roster_row(connection, service_id, name)
             member = connection.execute(
-                "SELECT in_list FROM service_members "
-                "WHERE service_id = ? AND name = ?",
-                (service_id, name),
+                "SELECT in_list FROM service_members WHERE rowid = ?", (roster_row,),
             ).fetchone()
             removed = connection.execute(
-                "DELETE FROM service_members WHERE service_id = ? AND name = ?",
-                (service_id, name),
+                "DELETE FROM service_members WHERE rowid = ?", (roster_row,),
             ).rowcount + connection.execute(
                 "DELETE FROM responsible_contacts "
                 "WHERE service_id = ? AND telegram_id = ? AND name = ?",
@@ -8851,11 +8928,7 @@ class ServiceRegistry:
             if not removed:
                 raise ValueError(f"«{name}» нет в составе.")
             self._drop_username_binding(connection, service_id, name)
-            connection.execute(
-                "INSERT OR IGNORE INTO service_member_exclusions "
-                "(service_id, name, created_at) VALUES (?, ?, ?)",
-                (service_id, name, _utc_now()),
-            )
+            member_key_migration.exclude(connection, service_id, name, _utc_now(), owner)
             self._drop_from_plans(connection, service_id, name, owner=previous_account)
             self._cleanup_unbound_user_data(connection, service_id)
             self._audit(
@@ -8874,6 +8947,10 @@ class ServiceRegistry:
         Опубликованная копия остаётся — правка станет видна как
         неопубликованная."""
         from .personal_delivery import draft_owner_accounts
+
+        if member_key_migration.installed(connection):
+            from .draft_ownership import check_draft_owners
+            check_draft_owners(connection, service_id, name, kept_tasks or (), account=owner)
 
         # A confirmed account change may leave the former key in a draft.
         # A namesake's numeric suffix alone is never evidence of ownership.
@@ -8941,11 +9018,7 @@ class ServiceRegistry:
         connection: sqlite3.Connection, service_id: str, name: str,
     ) -> None:
         """Человека снова добавили в боте — «Списки» снова его ведут."""
-        connection.execute(
-            "DELETE FROM service_member_exclusions "
-            "WHERE service_id = ? AND name = ?",
-            (service_id, name),
-        )
+        member_key_migration.clear_exclusion(connection, service_id, name)
 
     def _one_off_assignments(self, connection, service_id, day):
         """Resolve saved owners on their actual dates, including shifted Sundays."""
@@ -8974,12 +9047,27 @@ class ServiceRegistry:
             for key, contacts in self.one_off_recipients(service_id, day).items()
         }
 
+    def _conflicting_contacts(self, db, service, event_date):
+        from .personal_delivery import conflicting_approved_contacts, delivery_accounts
+
+        conflicts = conflicting_approved_contacts(db, service, event_date)
+        if conflicts:
+            # A substitute is selected after approval. Keep the explicit account
+            # from an effective replacement, including an audited account change.
+            for item in self.list_replacements(service, event_date, connection=db):
+                if item["telegram_id"]:
+                    accounts = delivery_accounts(db, item["telegram_id"])
+                    if accounts:
+                        conflicts.discard((item["task"], item["new_name"], accounts[0]))
+        return conflicts
+
     def one_off_recipients(self, service_id: str, day: date) -> dict:
         """Keep all assigned accounts for personal reminders, including regular namesakes."""
         with self._connection(notify=False) as db:
             if not db.in_transaction:
                 db.execute("BEGIN")
             items, people = self._one_off_assignments(db, service_id, day)
+            conflicts = self._conflicting_contacts(db, service_id, day.isoformat())
             # Match the ownership check for confirmations. A task may have
             # just one contact, yet a different roster member has this name.
             duplicates = {
@@ -8994,7 +9082,7 @@ class ServiceRegistry:
                 )
             }
             if not items and not duplicates:
-                return {}
+                return {(task, name): [{}] for task, name, _ in conflicts}
             if not people:
                 people = {p["key"]: p for p in self.readiness_people(service_id, connection=db)}
             strict = self.effective_assignments(
@@ -9050,6 +9138,9 @@ class ServiceRegistry:
                 # Mask a misleading contact even in consumers that fall back
                 # to a task-specific lookup when no override is present.
                 recipients.setdefault((task, name), [{}])
+        for task, name, account in conflicts:
+            contacts = recipients.get((task, name), ())
+            recipients[task, name] = [c for c in contacts if c.get("telegram_id") != account] or [{}]
         return recipients
 
     @staticmethod
@@ -9152,12 +9243,13 @@ class ServiceRegistry:
                 )
             connection.execute(
                 """
-                INSERT OR IGNORE INTO responsible_contacts (
+                INSERT OR IGNORE INTO responsible_contacts (rowid,
                     service_id, task, name, telegram_id, username,
                     updated_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    delivery_key_migration.contact_row(connection, service_id, task, name, member["telegram_id"]),
                     service_id, task, name, member["telegram_id"],
                     member["username"],
                     actor["telegram_id"] if actor else member["telegram_id"],
@@ -9523,13 +9615,15 @@ class ServiceRegistry:
                 )
             connection.execute(
                 """
-                INSERT INTO user_reminder_texts (
+                INSERT INTO user_reminder_texts (rowid,
                     actor_id, service_id, task, body
-                ) VALUES (?, ?, ?, ?)
-                ON CONFLICT(actor_id, service_id, task) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(rowid) DO UPDATE SET
                     body = excluded.body
                 """,
-                (actor_id, service_id, task, body),
+                (
+                    delivery_key_migration.existing(connection, "user_reminder_texts", actor_id, service_id, task),
+                    actor_id, service_id, task, body),
             )
             row = connection.execute(
                 "SELECT id FROM user_reminder_texts "
@@ -9588,12 +9682,14 @@ class ServiceRegistry:
                 raise ValueError("Пользователь не привязан к этой задаче")
             connection.execute(
                 """
-                INSERT INTO user_reminder_texts (
+                INSERT INTO user_reminder_texts (rowid,
                     actor_id, service_id, task, body
-                ) VALUES (?, ?, ?, NULL)
-                ON CONFLICT(actor_id, service_id, task) DO NOTHING
+                ) VALUES (?, ?, ?, ?, NULL)
+                ON CONFLICT(rowid) DO NOTHING
                 """,
-                (actor_id, service_id, task),
+                (
+                    delivery_key_migration.existing(connection, "user_reminder_texts", actor_id, service_id, task),
+                    actor_id, service_id, task),
             )
             row = connection.execute(
                 "SELECT id FROM user_reminder_texts "
@@ -9838,9 +9934,11 @@ class ServiceRegistry:
                     raise ValueError("Пользователь не привязан к этой задаче")
                 connection.execute(
                     "INSERT INTO user_reminder_texts "
-                    "(actor_id, service_id, task, body) VALUES (?, ?, ?, NULL) "
-                    "ON CONFLICT(actor_id, service_id, task) DO NOTHING",
-                    (actor_id, service_id, task),
+                    "(rowid, actor_id, service_id, task, body) VALUES (?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(rowid) DO NOTHING",
+                    (
+                        delivery_key_migration.existing(connection, "user_reminder_texts", actor_id, service_id, task),
+                        actor_id, service_id, task),
                 )
                 text_id = connection.execute(
                     "SELECT id FROM user_reminder_texts "
@@ -9922,8 +10020,12 @@ class ServiceRegistry:
         if actor_id is not None:
             query += " AND texts.actor_id = ?"
             parameters = (actor_id,)
-        query += " ORDER BY schedules.id"
         with self._connection() as connection:
+            from .task_reuse import current_issue_sql, stale_contact
+
+            if member_key_migration.installed(connection):
+                query += " AND texts.issue_id=" + current_issue_sql("texts.service_id", "texts.task")
+            query += " ORDER BY schedules.id"
             rows = connection.execute(query, parameters).fetchall()
             result = []
             for row in rows:
@@ -9933,7 +10035,7 @@ class ServiceRegistry:
                     "ORDER BY name LIMIT 1",
                     (row["service_id"], row["task"], row["actor_id"]),
                 ).fetchone()
-                if contact is None:
+                if contact is None or stale_contact(connection, row["service_id"], row["task"], row["actor_id"]):
                     continue
                 result.append({
                     **dict(row),
@@ -9954,7 +10056,7 @@ class ServiceRegistry:
         short_name = short_name.strip()
         if len(short_name) > SHORT_NAME_LIMIT:
             raise ValueError(f"Короткое имя — не более {SHORT_NAME_LIMIT} символов.")
-        with self._member_edit(connection) as connection:
+        with self._member_edit(connection, immediate=True) as connection:
             self._require_service_editor(connection, actor_id, service_id)
             exists = connection.execute(
                 "SELECT 1 FROM service_members WHERE service_id = ? AND name = ? "
@@ -9964,19 +10066,7 @@ class ServiceRegistry:
             ).fetchone()
             if exists is None:
                 raise ValueError("Человека больше нет в составе или привязках.")
-            if short_name:
-                connection.execute(
-                    "INSERT INTO service_display_names(service_id, name, short_name) "
-                    "VALUES (?, ?, ?) ON CONFLICT(service_id, name) "
-                    "DO UPDATE SET short_name = excluded.short_name "
-                    "WHERE service_display_names.short_name != excluded.short_name",
-                    (service_id, name, short_name),
-                )
-            else:
-                connection.execute(
-                    "DELETE FROM service_display_names WHERE service_id = ? AND name = ?",
-                    (service_id, name),
-                )
+            member_key_migration.set_alias(connection, service_id, name, short_name)
             self._audit(
                 connection, actor_id, "service_member_short_name", service_id,
                 {"name": name, "short_name": short_name},
@@ -9985,7 +10075,7 @@ class ServiceRegistry:
     def service_display_names(self, service_id: str, *, connection=None) -> dict[str, str]:
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             rows = connection.execute(
-                "SELECT name, short_name FROM service_display_names WHERE service_id = ?",
+                f"SELECT name, short_name FROM {member_key_migration.alias_source(connection)} WHERE service_id = ?",
                 (service_id,),
             ).fetchall()
         return {row["name"]: row["short_name"] for row in rows}
@@ -10013,7 +10103,7 @@ class ServiceRegistry:
             ).fetchall()
             contacts = connection.execute(
                 "SELECT c.task, c.telegram_id, c.name, c.username, d.short_name "
-                "FROM responsible_contacts c LEFT JOIN service_display_names d "
+                f"FROM responsible_contacts c LEFT JOIN {member_key_migration.alias_source(connection)} d "
                 "ON d.service_id = c.service_id AND d.name = c.name "
                 "WHERE c.service_id = ? ORDER BY c.name",
                 (service_id,),
@@ -10094,7 +10184,7 @@ class ServiceRegistry:
                 return None
             contact = connection.execute(
                 "SELECT c.name, c.username, d.short_name FROM responsible_contacts c "
-                "LEFT JOIN service_display_names d "
+                f"LEFT JOIN {member_key_migration.alias_source(connection)} d "
                 "ON d.service_id = c.service_id AND d.name = c.name "
                 "WHERE c.service_id = ? AND c.task = ? AND c.telegram_id = ? "
                 "ORDER BY c.name LIMIT 1",
@@ -10161,6 +10251,12 @@ class ServiceRegistry:
         return dict(rows[0]) if len(rows) == 1 else None
 
     def _confirmed_contact_owner(self, db, service, task, name, account, event_date):
+        from .task_reuse import stale_contact
+
+        if stale_contact(db, service, task, account):
+            return False
+        if event_date and (task, name, account) in self._conflicting_contacts(db, service, event_date):
+            return False
         try:
             self._require_unambiguous_contact(db, service, name)
         except ValueError:
@@ -10207,7 +10303,7 @@ class ServiceRegistry:
             self._require_service(connection, service_id)
             rows = connection.execute(
                 "SELECT c.task, c.name, c.telegram_id, c.username, d.short_name "
-                "FROM responsible_contacts c LEFT JOIN service_display_names d "
+                f"FROM responsible_contacts c LEFT JOIN {member_key_migration.alias_source(connection)} d "
                 "ON d.service_id = c.service_id AND d.name = c.name "
                 "WHERE c.service_id = ? ORDER BY c.task, c.name",
                 (service_id,),
@@ -11772,20 +11868,23 @@ class ServiceRegistry:
                     )
                 )
             connection.execute(
-                "INSERT INTO service_members (service_id, name, telegram_id, username, "
-                "tasks_json, source, tasks_manual, updated_at) VALUES (?, ?, ?, ?, ?, 'manual', 1, ?) "
-                "ON CONFLICT(service_id, name) DO UPDATE SET tasks_json = excluded.tasks_json, "
+                "INSERT INTO service_members (rowid, service_id, name, telegram_id, username, "
+                "tasks_json, source, tasks_manual, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'manual', 1, ?) "
+                "ON CONFLICT(rowid) DO UPDATE SET tasks_json = excluded.tasks_json, "
                 "source = CASE WHEN in_list = 0 THEN 'manual' ELSE service_members.source END, "
                 "tasks_manual = 1, updated_at = excluded.updated_at",
-                (service_id, name, change["telegram_id"], change["username"],
+                (member_key_migration.roster_row(connection, service_id, name),
+                 service_id, name, change["telegram_id"], change["username"],
                  json.dumps(list(dict.fromkeys([*tasks, task])), ensure_ascii=False), now),
             )
             self._clear_member_exclusion(connection, service_id, name)
             if change["telegram_id"]:
                 connection.execute(
-                    "INSERT OR IGNORE INTO responsible_contacts (service_id, task, name, "
-                    "telegram_id, username, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
+                    "INSERT OR IGNORE INTO responsible_contacts (rowid, service_id, task, name, "
+                    "telegram_id, username, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        delivery_key_migration.contact_row(connection, service_id, task, name, change["telegram_id"]),
+                        service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
                 )
 
     @staticmethod

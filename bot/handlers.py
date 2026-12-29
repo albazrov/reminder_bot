@@ -559,11 +559,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     registry.set_responsible_contact(
                         binding["actor_id"], service_id, binding["task"],
                         name, user.id, username, from_username=True,
+                        expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
                 else:
                     registry.bind_service_member(
                         binding["actor_id"], service_id, name, user.id,
                         username, tasks=binding["tasks"], from_username=True,
+                        expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
             except (PermissionError, ValueError, sqlite3.Error) as exc:
                 debug.warning(
@@ -2048,25 +2052,19 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
     def editor_rows(message, service_id, month, *, team=False):
         url = getattr(context, "report_url", None)
         if not (url and message.chat.type == ChatType.PRIVATE
-                and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)
-                and (service_registry().get_service(service_id) or {}).get("enabled")):
+                and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)):
             return []
         query = urlencode({"service": service_id, "month": month})
-        enabled = getattr(context, "team_enabled", False)
-        editor = f"{url}editor?{query}" + ("&team=1" if enabled else "")
-        rows = [[InlineKeyboardButton(
-            text="🌐 Редактирование графика" if team else "🌐 Открыть редактор графика",
-            web_app=WebAppInfo(url=editor),
-        )]]
-        if team:
-            rows.append([InlineKeyboardButton(
-                text="⚙️ Параметры графика", web_app=WebAppInfo(url=editor + "&panel=settings"),
-            )])
-            if enabled:
-                rows[-1].append(InlineKeyboardButton(
-                    text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}"),
-                ))
-        return rows
+        show_team = team and getattr(context, "team_enabled", False)
+        row = []
+        if (service_registry().get_service(service_id) or {}).get("enabled"):
+            row.append(InlineKeyboardButton(
+                text="🌐 Редактор графика" if show_team else "🌐 Открыть редактор графика",
+                web_app=WebAppInfo(url=f"{url}editor?{query}"),
+            ))
+        if show_team:
+            row.append(InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")))
+        return [row] if row else []
 
     def approval_details(registry, service, draft, current):
         service_id = service["id"]
@@ -6398,10 +6396,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             publication_button("⚙️ Вид", "settings", service_id, month_key),
         ]]
         if not summary:
-            web_rows = editor_rows(message, service_id, month.strftime("%Y-%m"), team=True)
-            if web_rows:
-                _, creation, publication = rows
-                rows = [*web_rows, creation[:3], [publication[1]]]
+            rows = editor_rows(message, service_id, month.strftime("%Y-%m"), team=True) + rows
         paging = []
         action = "summary" if summary else "month"
         month_names = (
@@ -6565,32 +6560,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 lines.append("При повторе без изменений MAX получит сообщение из очереди с исходным заголовком.")
         lines.append("Если изменить текст, график или формат, это будет новая отправка.")
         return "\n".join(lines)
-
-    def publication_settings_rows(service, month_with_origin, mode, back):
-        service_id = service["id"]
-        formats = schedule_plan.PUBLICATION_FORMATS
-        show_changes = service.get("schedule_publication_show_changes", True)
-        rows = [[
-            publication_button(
-                ("✅ " if choice == mode else "") + label,
-                "set", service_id, f"{month_with_origin}.{choice}",
-            )
-            for choice, label in schedule_send_formats.items() if choice in formats
-        ]]
-        rows.append([publication_button(
-            f"Показать изменения · {'да' if show_changes else 'нет'}",
-            "changes", service_id, f"{month_with_origin}.{int(not show_changes)}",
-        )])
-        for setting, (title, options) in publication_policy_options.items():
-            selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
-            rows.append([publication_button(
-                f"{title} · {options[selected]}", "policy", service_id,
-                f"{month_with_origin}.{setting}",
-            )])
-        rows.append([back, publication_button(
-            "❓ Справка", "help", service_id, f"{month_with_origin}.settings",
-        )])
-        return rows
 
     async def show_publication_composer(
         message, actor_id, service, month, extra="", *, edit=None, version=None, state=None,
@@ -6878,6 +6847,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         mode = retry_mode or service.get("schedule_publication_format", "text")
                         if mode not in formats:
                             mode = formats[0]
+                        show_changes = service.get("schedule_publication_show_changes", True)
                         if action == "policy":
                             if mode_arg not in publication_policy_options:
                                 raise ValueError("Раздел настроек больше не доступен.")
@@ -6898,7 +6868,26 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                             )
                             await _answer_callback(callback)
                             return
-                        rows = publication_settings_rows(service, month_with_origin, mode, back)
+                        rows = [[
+                            publication_button(
+                                ("✅ " if choice == mode else "") + label,
+                                "set", service_id, f"{month_with_origin}.{choice}",
+                            )
+                            for choice, label in schedule_send_formats.items() if choice in formats
+                        ]]
+                        rows.append([publication_button(
+                            f"Показать изменения · {'да' if show_changes else 'нет'}",
+                            "changes", service_id, f"{month_with_origin}.{int(not show_changes)}",
+                        )])
+                        for setting, (title, options) in publication_policy_options.items():
+                            selected = service.get(f"schedule_publication_{setting}", next(iter(options)))
+                            rows.append([publication_button(
+                                f"{title} · {options[selected]}", "policy", service_id,
+                                f"{month_with_origin}.{setting}",
+                            )])
+                        rows.append([back, publication_button(
+                            "❓ Справка", "help", service_id, f"{month_with_origin}.settings",
+                        )])
                         await _send_dialog_locked(
                             message, f"⚙️ {heading} › Вид отправки\n\n"
                             "Выберите формат и способ обновления.",
@@ -10580,33 +10569,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     return
             if action == "graphhelp":
                 displayed_month = month or now.date()
-                web = editor_rows(callback.message, service_id, displayed_month.strftime("%Y-%m"))
-                if web:
-                    help_text = (
-                        "🌐 Редактирование графика — правки черновика и утверждение.\n\n"
-                        "⚙️ Параметры графика — история, сводка, замены, картинка, тексты, "
-                        "вид отправки и публикация. Эти же действия доступны по шестерёнке в редакторе.\n\n"
-                        "🗳 Опрос, 🧮 Авто и 📥 Yandex — способы подготовки графика.\n\n"
-                        "📤 Отправить — проверить и отправить утверждённый график в чат."
-                    )
-                else:
-                    help_text = (
-                        "✏️ Изменить — исправить рабочую копию графика; "
-                        "она станет действующей после утверждения.\n\n"
-                        "🔁 Замены — заменить участника в утверждённом графике.\n\n"
-                        "📥 Yandex — загрузить график из Excel на Яндекс Диске.\n\n"
-                        "📝 Тексты — шаблоны опроса и публикации графика.\n\n"
-                        "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
-                        "🧮 Авто — открыть график выбранного месяца без пересчёта. "
-                        "Если графика нет, бот покажет опрос этого месяца или составит "
-                        "черновик без опроса.\n\n"
-                        "📊 Сводка — посмотреть график и нагрузку участников "
-                        "за выбранный месяц.\n\n"
-                        "🖼 картинка — открыть PNG этого месяца в личном чате с ботом.\n\n"
-                        "📤 Отправить — проверить и отправить утверждённый график в чат."
-                    )
                 await _send_dialog(
-                    callback.message, f"❓ {service_label(service)} › График › Справка\n\n{help_text}",
+                    callback.message,
+                    f"❓ {service_label(service)} › График › Справка\n\n"
+                    "✏️ Изменить — исправить рабочую копию графика; "
+                    "она станет действующей после утверждения.\n\n"
+                    "🔁 Замены — заменить участника в утверждённом графике.\n\n"
+                    "📥 Yandex — загрузить график из Excel на Яндекс Диске.\n\n"
+                    "📝 Тексты — шаблоны опроса и публикации графика.\n\n"
+                    "🗳 Опрос — настроить опрос и составить график по ответам.\n\n"
+                    "🧮 Авто — открыть график выбранного месяца без пересчёта. "
+                    "Если графика нет, бот покажет опрос этого месяца или составит "
+                    "черновик без опроса.\n\n"
+                    "📊 Сводка — посмотреть график и нагрузку участников "
+                    "за выбранный месяц.\n\n"
+                    "🖼 картинка — открыть PNG этого месяца в личном чате с ботом.\n\n"
+                    "📤 Отправить — проверить и отправить утверждённый график в чат.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         readiness_button(
                             "⬅️ К графику", "month", service_id,
@@ -15355,7 +15333,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if len(payload) == 2 and payload[1].startswith("bind_"):
             await start_team_binding(message, payload[1][5:])
             return
-        if len(payload) == 2 and payload[1].startswith(("send_", "repl_", "view_", "texts_")):
+        if len(payload) == 2 and payload[1].startswith("send_"):
             await open_editor_publication(message, payload[1])
             return
         await show_start(message, message.from_user)
@@ -15464,10 +15442,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         pending = {}
         pending_inputs[actor_id] = pending
         try:
-            match = re.fullmatch(r"(send|repl|view|texts)_([0-9]{6})_([a-zA-Z0-9_-]+)", payload)
+            match = re.fullmatch(r"send_([0-9]{6})_([a-zA-Z0-9_-]+)", payload)
             if not match or len(payload) > 64 or not getattr(context, "report_url", None):
                 raise ValueError("Ссылка устарела. Откройте график в служении.")
-            action, month_arg, service_id = match.groups()
+            month_arg, service_id = match.groups()
             if not is_service_admin(actor_id, service_id):
                 raise PermissionError("Недостаточно прав.")
             registry = service_registry()
@@ -15477,24 +15455,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             month = graph_month(month_arg)
             if month is None:
                 raise ValueError("Ссылка устарела. Выберите месяц в редакторе заново.")
-            if action == "send":
-                await show_publication_composer(message, actor_id, service, month, state=pending)
-            elif action == "repl":
-                await open_replace_dates(message, actor_id, service_id, month=month)
-            elif action == "texts":
-                await show_readiness_texts(message, service_id, origin=f"{month_arg}.0")
-            else:
-                mode = service.get("schedule_publication_format", "text")
-                back = readiness_button("⬅️ Назад", "month", service_id, f"{month_arg}.0")
-                rows = publication_settings_rows(service, month_arg, mode, back)
-                await _send_dialog(
-                    message, f"⚙️ {service_label(service)} › График › Вид отправки\n\n"
-                    "Выберите формат и способ обновления.",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                    _dialog_keep_rows=True, _dialog_add_button_icons=False, _dialog_keyboard_limit=7,
-                )
-            if pending_inputs.get(actor_id) is pending and not pending:
-                pending_inputs.pop(actor_id)
+            await show_publication_composer(message, actor_id, service, month, state=pending)
             return
         except (ValueError, PermissionError) as exc:
             notice = f"⚠️ {exc}"
@@ -17816,13 +17777,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         old_name: str, substitute: dict,
         *, expected_together: dict | None = None,
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
+        request_id: str | None = None,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
         registry = service_registry()
         request = registry.find_active_replacement_request(
-            service_id, event_date.isoformat(), task, old_name
+            service_id, event_date.isoformat(), task, old_name, poll_id=request_id,
         )
+        if request_id is not None and request is None:
+            # The selected request disappeared while the bot checked the schedule.
+            # Do not silently turn a reply into a new assignment by name.
+            return False
         if request is not None:
             return await close_replacement_poll(
                 request["poll_id"], substitute, actor_id, expected_together=expected_together,
@@ -17874,10 +17840,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
         return (next_month + timedelta(days=32)).replace(day=1) - timedelta(days=1)
 
-    def replace_events_window(events: list, service_id: str, end=None) -> list:
+    def replace_events_window(events: list, service_id: str) -> list:
         """События служения с сегодня: текущий и следующий месяц."""
         today = datetime.now(context.timezone).date()
-        last = end or replace_window_end()
+        last = replace_window_end()
         return [
             event for event in events
             if event.service_id == service_id
@@ -17888,7 +17854,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             )
         ]
 
-    def replace_weeks(events: list, service_id: str, range_cache: dict, hidden: set[str], sources) -> list[dict]:
+    def replace_weeks(events: list, service_id: str, range_cache: dict, hidden: set[str]) -> list[dict]:
         registry = service_registry()
         own = {task["name"]: task["day"] for task in registry.plan_tasks(service_id)
                if task.get("day") is not None}
@@ -17916,24 +17882,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 if item.is_informational or not item.name or normalized_name(item.task) in hidden:
                     continue
                 key = (moment, item.task, item.name)
-                origins = sources.get(key)
-                sundays = sorted(map(date.fromisoformat, origins)) if origins else [anchor]
-                for sunday in sundays:
-                    spans = range_roles(sunday).get(key)
-                    if not origins and spans is None and moment.weekday() != 6:
-                        # Окно после воскресенья попадает в следующую календарную неделю.
-                        previous = moment - timedelta(days=moment.weekday() + 1)
-                        spans = range_roles(previous).get(key)
-                        if spans:
-                            sunday = previous
-                    block = weeks.setdefault(sunday, {
-                        "date": sunday, "assignments": [], "moments": [], "spans": {},
-                    })
-                    if origins and key in block["spans"]:
-                        continue
-                    block["assignments"].append(item)
-                    block["moments"].append(moment)
-                    block["spans"][key] = spans or {(moment, moment)}
+                sunday = anchor
+                spans = range_roles(sunday).get(key)
+                if spans is None and moment.weekday() != 6:
+                    # Окно после воскресенья попадает в следующую календарную неделю.
+                    previous = moment - timedelta(days=moment.weekday() + 1)
+                    spans = range_roles(previous).get(key)
+                    if spans:
+                        sunday = previous
+                block = weeks.setdefault(sunday, {
+                    "date": sunday, "assignments": [], "moments": [], "spans": {},
+                })
+                block["assignments"].append(item)
+                block["moments"].append(moment)
+                block["spans"][key] = spans or {(moment, moment)}
         for sunday, block in weeks.items():
             spans = set().union(*block["spans"].values())
             block["kind"], block["title"] = schedule_plan.period_label(sunday, spans)
@@ -18184,7 +18146,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     async def open_replace_dates(
         message: Message, actor_id: int, service_id: str, notice: str = "",
-        week: date | None = None, *, month: date | None = None,
+        week: date | None = None,
     ) -> None:
         """«📅 График» → «🔁 Замены»: недели текущего и следующего месяца
         (решение 17, 5в). week — сразу открыть неделю (после замены)."""
@@ -18200,37 +18162,22 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             # С начала месяца — для графика над кнопками (прошедшие недели
             # и задачи месяца тоже); кнопки замены — только с сегодня.
             # Понедельник недели 1-го числа: первая неделя месяца целиком.
-            month_start = (month or today).replace(day=1)
-            end = (date(*next_month(month.year, month.month), 1) + timedelta(days=5)
-                   if month else replace_window_end())
+            month_start = today.replace(day=1)
             month_start -= timedelta(days=month_start.weekday())
             loaded = await loader(
-                since=month_start, until=end,
+                since=month_start, until=replace_window_end(),
             )
-            events = replace_events_window(loaded, service_id, end)
+            events = replace_events_window(loaded, service_id)
             month_events = [
                 event for event in loaded
                 if event.service_id == service_id
-                and month_start <= event.event_date <= end
+                and month_start <= event.event_date <= replace_window_end()
             ]
             range_cache = {}
             approvals = replacement_approvals(registry, service_id, events)
             hidden = schedule_plan.disabled_schedule_tasks(registry.list_service_tasks(service_id))
-            sources = {}
-            if month:
-                # A personal shift may put a duty in the adjacent calendar month.
-                moments = {event.event_date for event in month_events if event.event_date.weekday() != 6}
-                if moments:
-                    contacts, sources = replace_approved_details(
-                        registry, service_id, {month: {"moments": moments}}, None, approvals, True,
-                    )
-                    if contacts is None:
-                        raise ValueError("График изменился во время загрузки.")
-            weeks = replace_weeks(events, service_id, range_cache, hidden, sources)
-            month_weeks = replace_weeks(month_events, service_id, range_cache, hidden, sources)
-            if month:
-                weeks = [w for w in weeks if w["date"].replace(day=1) == month]
-                month_weeks = [w for w in month_weeks if w["date"].replace(day=1) == month]
+            weeks = replace_weeks(events, service_id, range_cache, hidden)
+            month_weeks = replace_weeks(month_events, service_id, range_cache, hidden)
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
             debug.exception("Не удалось загрузить график для замены")
             events = None
@@ -18244,7 +18191,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             "events": events or [],
             "approvals": approvals if events else {},
             "hidden_tasks": hidden if events else set(),
-            "graph_month": month,
             "weeks": weeks,
             "month_weeks": month_weeks,
             "label": service_label(service),
@@ -18262,8 +18208,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if events is None:
             text = f"{title}\n{notice}\n⚠️ Не удалось загрузить график. Попробуйте позже."
         elif not pending["weeks"]:
-            period = "выбранном месяце" if month else "этом и следующем месяце"
-            text = f"{title}\n{notice}\n⚪ В {period} назначений в графике нет."
+            text = (
+                f"{title}\n{notice}\n⚪ В этом и следующем месяце назначений в графике "
+                "нет."
+            )
         else:
             prompt = period_prompt(block["kind"] for block in pending["weeks"])
             text = "\n".join(filter(None, [title, notice, f"Выберите {prompt}, затем задачу."]))
@@ -18645,15 +18593,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if action in {"graph", "card"}:
             # «📅 К графику» — раздел «📅 График» (замены теперь там).
             await clean_and_clear_pending_actor(actor_id)
-            await show_month_graph(message, actor_id, service_id, month=pending.get("graph_month"))
+            await show_month_graph(message, actor_id, service_id)
         elif action == "dates":
-            await open_replace_dates(message, actor_id, service_id, month=pending.get("graph_month"))
+            await open_replace_dates(message, actor_id, service_id)
         elif pending.get("hidden_tasks", set()) != schedule_plan.disabled_schedule_tasks(
             registry.list_service_tasks(service_id)
         ):
             await open_replace_dates(
                 message, actor_id, service_id, "⚠️ Состав задач изменился. Выберите дату заново.",
-                month=pending.get("graph_month"),
             )
         elif action == "week":
             block = pick(pending.get("weeks", []), arg)
@@ -18770,7 +18717,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 notice = "⚠️ Не удалось подтвердить замену. Проверьте актуальный график."
             await open_replace_dates(
                 message, actor_id, service_id, notice,
-                week=return_week, month=pending.get("graph_month"),
+                week=return_week,
             )
         else:
             await _answer_callback(callback, "⚠️ Этот экран уже устарел.")
@@ -18827,7 +18774,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             poll = registry.replacement_poll_by_message(
                 message.chat.id, reply_to.message_id
             )
-            if poll is not None and poll["filled"]:
+            if poll is not None and (poll["filled"] or not poll["current_task"]):
                 await reply("ℹ️ Этот поиск замены уже завершён.")
                 return
             if (
@@ -18974,6 +18921,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 message.from_user.id, service_id, target_date, task,
                 names[0], substitute,
                 expected_together=together.revisions,
+                request_id=polls[0]["poll_id"] if polls else None,
             )
         except StaleTogetherConfirmation:
             await reply("⚠️ Связанные назначения изменились. Откройте «📅 График» → «🔁 Замены» заново.")

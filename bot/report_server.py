@@ -377,7 +377,7 @@ async def bot_web(registry, bot, credentials, tz, *, team_enabled=False):
         yield None
         return
 
-    handler = await editor_bridge.editor_handler(registry, bot, tz)
+    handler = await editor_bridge.editor_handler(registry, bot)
     app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
                      editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
     if team_enabled:

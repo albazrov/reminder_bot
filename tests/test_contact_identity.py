@@ -49,6 +49,8 @@ class ContactIdentityTest(unittest.TestCase):
                 "INSERT INTO responsible_contacts(service_id,task,name,telegram_id,updated_by,updated_at) "
                 "VALUES ('sound','звук','А',222,1001,CURRENT_TIMESTAMP)"
             )
+        with r._connection() as db:
+            db.execute("UPDATE schedule_plans SET approved_at='2025-01-03T00:00:00'")
         prepare_test_catalog(r, revision="a" * 40)
         self.credentials = SimpleNamespace(admin_tg_id=1001, yandex_public_url="unused")
         self.bot = SimpleNamespace(send_message=AsyncMock())

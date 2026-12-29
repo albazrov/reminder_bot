@@ -3,22 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import uuid
 
 from .identity_catalog import backfill_catalog
-from .personal_delivery import draft_owner_accounts
+from .draft_ownership import StaleCard, _UnverifiedDraftOwner, _draft_rows, check_draft_owners as _check_draft_owners
 from .service_registry import ServiceRegistry
 from .team_directory import _workload, team_card
 from .team_links import can_add, editable_services, membership_alias, pair_members, pair_options, roster_entry
-
-
-class StaleCard(ValueError):
-    """The reviewed card or one of its dependencies changed."""
-
-
-class _UnverifiedDraftOwner(StaleCard):
-    """The account history cannot establish who owns a draft assignment."""
 
 
 def _target(db, section):
@@ -45,14 +36,6 @@ def _target(db, section):
 
 def _digest(evidence):
     return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-
-
-def _draft_rows(db, service):
-    return db.execute(
-        "SELECT month,slots_json,editor_owners_json,editor_draft,approved_json,"
-        "approved_one_off_json,approved_exceptions_json FROM schedule_plans WHERE service_id=? ORDER BY month",
-        (service,),
-    )
 
 
 def _revision(db, section):
@@ -172,52 +155,6 @@ def _require_pair_access(registry, db, actor, service, name):
         (service, name, service, name),
     ):
         registry._require_service_editor(db, actor, peer)
-
-
-def _check_draft_owners(db, service, name, kept=()):
-    """Return all affected Sunday blocks. Abort if the remover would also match a namesake."""
-    from .schedule_plan import _approved_identities
-
-    account, = db.execute(
-        "SELECT telegram_id FROM service_members WHERE service_id=? AND name=?", (service, name),
-    ).fetchone()
-    accounts = None
-    suffix = re.compile(re.escape(name) + r" · (\d+|без Telegram)")
-    sundays = set()
-    for row in _draft_rows(db, service):
-        affected = [(day, task, key, match)
-                    for day, tasks in json.loads(row["slots_json"]).items()
-                    for task, keys in tasks.items() if task not in kept
-                    for key in keys if (match := suffix.fullmatch(key)) or key == name]
-        if not affected:
-            continue
-        if accounts is None:
-            accounts = draft_owner_accounts(db, account) if account else (None,)
-            if not accounts or accounts[0] != account:
-                raise _UnverifiedDraftOwner("Сначала уточните привязку участника.")
-            suffixes = {str(value or "без Telegram") for value in accounts}
-        owners = row["editor_owners_json"]
-        if owners is not None:
-            identities = json.loads(owners)
-        else:
-            # Approval clears editor_owners. Retained slots still have their
-            # approved owners, including exceptions on other duties that day.
-            identities = _approved_identities({
-                "approved": json.loads(row["approved_json"] or "{}"),
-                "approved_one_off": json.loads(row["approved_one_off_json"] or "[]"),
-                "approved_exceptions": json.loads(row["approved_exceptions_json"] or "[]"),
-            }, ())
-        conflicts = {(item["sunday"], item["task"], item["key"]) for item in identities
-                     if item["telegram_id"] not in accounts}
-        # Like schedule_editor._draft_view, legacy editor drafts translate
-        # the same retained key across the entire working copy.
-        aliases = {key for _, _, key in conflicts} if owners is None and row["editor_draft"] else set()
-        for day, task, key, match in affected:
-            if ((match and match[1] not in suffixes)
-                    or (day, task, key) in conflicts or key in aliases):
-                raise StaleCard("В черновике есть назначение другого участника с таким именем.")
-            sundays.add(day)
-    return sorted(sundays)
 
 
 def _apply(registry, db, actor, section, fields):
