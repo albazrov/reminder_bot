@@ -1370,6 +1370,32 @@ class ReminderBotEntrypointTest(unittest.TestCase):
 
         asyncio.run(load())
 
+    def test_upcoming_events_refresh_reference_data_only_when_enabled(self):
+        from bot import app
+
+        services = [{"id": "sound"}]
+        registry = MagicMock()
+
+        async def load(refresh_reference_data):
+            with tempfile.TemporaryDirectory() as root, patch.object(
+                app, "_download_schedule", new=AsyncMock(),
+            ), patch.object(
+                app, "_refresh_schedule_reference_data", new=AsyncMock(),
+            ) as refresh, patch.object(app, "parse_service_events", return_value={}) as parse:
+                await app._load_upcoming_service_events(
+                    SimpleNamespace(yandex_public_url="https://example.invalid"),
+                    Path(root), ZoneInfo("UTC"), MagicMock(), services=services,
+                    registry=registry, refresh_reference_data=refresh_reference_data,
+                )
+                self.assertEqual(refresh.await_count, int(refresh_reference_data))
+                for parsed in parse.call_args_list:
+                    self.assertIs(parsed.args[3], services)
+                    self.assertNotIn("include_unknown_tasks", parsed.kwargs)
+
+        for refresh_reference_data in (False, True):
+            with self.subTest(refresh_reference_data=refresh_reference_data):
+                asyncio.run(load(refresh_reference_data))
+
     def test_upcoming_events_skip_empty_later_sheet(self):
         from bot import app
         from bot.excel_parser import ServiceEvent, SheetEmptyError
