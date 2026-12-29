@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from aiohttp.test_utils import TestClient, TestServer
 
 from bot import identity_sync, mini_app
+from bot.schedule_plan import month_end, previous_month
 from bot.report_server import create_app
 from tests.test_reminder_journal import signed
 from tests.test_team_directory import TeamFixture
@@ -80,6 +81,19 @@ class MiniHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
                        day_offset=task["day_offset"], min=task["people_needed"], max=task["people_max"])
         self.assertEqual(jobs.await_count, 3)
         self.assertEqual(observed[-1], [("15:07", False)])
+
+    async def test_calculation_preview_loads_excel_without_refreshing_reference_data(self):
+        loader = AsyncMock(return_value=[])
+        self.registry.web_context = SimpleNamespace(load_upcoming_service_events=loader)
+        year, month = previous_month(*map(int, self.month.split("-")))
+
+        await self.api("prepare", kind="calculate")
+
+        loader.assert_awaited_once_with(
+            since=date(year, month, 1), until=month_end(year, month),
+            excel_only=True, refresh_reference_data=False,
+        )
+        self.assertIsNone(self.registry.get_schedule_plan("kitchen", self.month))
 
     async def test_reject_stale_calculation_and_revoked_editor(self):
         token = (await self.api("prepare", kind="calculate"))["nonce"]

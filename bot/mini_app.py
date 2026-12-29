@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from aiohttp import web
@@ -203,6 +204,8 @@ async def prepare(registry, actor, sid, month, kind, tz):
     if kind != "calculate":
         raise ValueError("Действие недоступно.")
     run = current if current and current["status"] != "skipped" else schedule_plan.free_run(sid, year, number)
+    if loader is not None:
+        loader = partial(loader, refresh_reference_data=False)
     plan, summary = await schedule_plan.prepare_draft(registry, run, loader, LOG)
     text = schedule_plan.plan_text(service["name"], schedule_plan.visible_schedule(registry, plan), summary,
                                    tz, (settings["day_from"], settings["day_to"]))
