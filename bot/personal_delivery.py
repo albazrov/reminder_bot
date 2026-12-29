@@ -114,27 +114,31 @@ def conflicting_approved_contacts(db, service, first, last=None):
         return set()
     # Check only current approvals, on the actual service date. A confirmed
     # Telegram change keeps user_id. An unrelated contact reusing a label does not.
-    # Several namesakes may each have a verified slot on the same task.
+    # Compare owners on each service date. A flexible window and a fixed
+    # slot can overlap for one day without sharing the rest of the window.
     conflicts = set()
     for task, name, account, explicit in db.execute(
+        "WITH RECURSIVE events(day) AS (SELECT :first UNION ALL "
+        "SELECT date(day,'+1 day') FROM events WHERE day<:last) "
         "SELECT c.task,c.name,c.telegram_id,group_concat(DISTINCT CASE "
         "WHEN a.resolution='review' AND a.issue_id=c.issue_id THEN a.telegram_id END) "
         "FROM assignments a "
         "JOIN plan_heads h ON h.version_id=a.version_id AND h.kind='approved' "
+        "JOIN events e ON e.day BETWEEN a.starts_on AND a.ends_on "
         "JOIN responsible_contacts c ON c.service_id=a.service_id AND c.task=a.task_name "
         "AND (c.name=a.label OR a.person_key=c.name || ' · ' || a.telegram_id) "
         "LEFT JOIN user_accounts u ON u.provider='telegram' AND u.valid_to IS NULL "
         "AND u.external_id=CAST(c.telegram_id AS TEXT) "
-        "WHERE a.service_id=? AND a.starts_on<=? AND a.ends_on>=? "
+        "WHERE a.service_id=:service AND a.starts_on<=:last AND a.ends_on>=:first "
         "AND (a.resolution='verified' OR a.issue_id!=c.issue_id OR a.telegram_id IS NOT NULL OR EXISTS ("
         "SELECT 1 FROM identity_sources x WHERE x.service_id=c.service_id "
         "AND x.source_table IN ('service_members','responsible_contacts') "
         "AND x.user_id IS NOT NULL AND x.user_id IS NOT u.user_id "
         "AND json_extract(x.source_json,'$.name')=c.name "
         "AND (x.issue_id IS NULL OR x.issue_id=a.issue_id))) "
-        "GROUP BY c.task,c.name,c.telegram_id,a.starts_on,a.ends_on "
-        "HAVING MAX(a.issue_id=c.issue_id AND a.user_id=u.user_id) IS NOT 1",
-        (service, last or first, first),
+        "GROUP BY c.task,c.name,c.telegram_id,c.issue_id,u.user_id,e.day "
+        "HAVING MAX(a.resolution='verified' AND a.issue_id=c.issue_id AND a.user_id=u.user_id) IS NOT 1",
+        {"service": service, "first": first, "last": last or first},
     ):
         # A legacy approval may predate account history. Its explicit recipient
         # remains authoritative only for that account or a verified rebind.
