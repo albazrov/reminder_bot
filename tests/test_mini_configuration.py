@@ -130,6 +130,15 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
         self.assertEqual(self.call()["default"], next(text for text in outcomes if text))
         self.registry.on_change.assert_called_once()
 
+    def test_bulk_schedule_reuses_the_individual_rule_and_rolls_back_missing_contact(self):
+        original = self.registry.ensure_user_text(3001, "kitchen", "A")
+        self.registry.set_user_service_schedule(3001, "kitchen", ["A"], 2, "18:05")
+        self.assertEqual(self.registry.ensure_user_text(3001, "kitchen", "A"), original)
+        with self.assertRaises(ValueError):
+            self.registry.set_user_service_schedule(3001, "kitchen", ["A", "Unknown"], 3, "19:12")
+        rule, = self.task()["rules"]
+        self.assertEqual((rule["days"], rule["time"]), (2, "18:05"))
+
     def test_templates_reset_independently_and_rules_do_not_expose_private_messages(self):
         key = self.task()["key"]
         self.registry.set_user_service_schedule(3001, "kitchen", ["A"], 2, "18:05")

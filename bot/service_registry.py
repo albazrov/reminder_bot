@@ -9853,23 +9853,21 @@ class ServiceRegistry:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
-            registered = registry_relations.personal_rule(connection, actor_id, service_id, task, contact=True)
-            if registered is None:
-                raise ValueError("Пользователь не привязан к этой задаче")
-            existing = registry_relations.personal_rule(connection, actor_id, service_id, task)
-            cursor = connection.execute(
-                """
-                INSERT INTO user_reminder_texts (rowid,
-                    actor_id, service_id, task, body
-                ) VALUES (?, ?, ?, ?, NULL)
-                ON CONFLICT(rowid) DO NOTHING
-                """,
-                (
-                    existing,
-                    actor_id, service_id, task),
-            )
-            text_id = existing if existing is not None else cursor.lastrowid
-        return text_id
+            return self._ensure_personal_rule(connection, actor_id, service_id, task)
+
+    @staticmethod
+    def _ensure_personal_rule(connection, actor_id, service_id, task):
+        """Resolve a single issue inside the caller's write transaction."""
+        registered = registry_relations.personal_rule(connection, actor_id, service_id, task, contact=True)
+        if registered is None:
+            raise ValueError("Пользователь не привязан к этой задаче")
+        existing = registry_relations.personal_rule(connection, actor_id, service_id, task)
+        if existing is not None:
+            return existing
+        return connection.execute(
+            "INSERT INTO user_reminder_texts (actor_id, service_id, task, body) VALUES (?, ?, ?, NULL)",
+            (actor_id, service_id, task),
+        ).lastrowid
 
     def delete_user_text(
         self, actor_id: int, service_id: str, task: str
@@ -10097,28 +10095,10 @@ class ServiceRegistry:
         if not tasks:
             raise ValueError("Нет задач для личного напоминания")
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             self._require_service(connection, service_id)
             for task in tasks:
-                registered = connection.execute(
-                    "SELECT 1 FROM responsible_contacts "
-                    "WHERE service_id = ? AND task = ? AND telegram_id = ?",
-                    (service_id, task, actor_id),
-                ).fetchone()
-                if registered is None:
-                    raise ValueError("Пользователь не привязан к этой задаче")
-                connection.execute(
-                    "INSERT INTO user_reminder_texts "
-                    "(rowid, actor_id, service_id, task, body) VALUES (?, ?, ?, ?, NULL) "
-                    "ON CONFLICT(rowid) DO NOTHING",
-                    (
-                        delivery_key_migration.existing(connection, "user_reminder_texts", actor_id, service_id, task),
-                        actor_id, service_id, task),
-                )
-                text_id = connection.execute(
-                    "SELECT id FROM user_reminder_texts "
-                    "WHERE actor_id = ? AND service_id = ? AND task = ?",
-                    (actor_id, service_id, task),
-                ).fetchone()["id"]
+                text_id = self._ensure_personal_rule(connection, actor_id, service_id, task)
                 # Только напоминания с текстом админа: свои не меняются.
                 schedule_ids = [
                     row["id"]
