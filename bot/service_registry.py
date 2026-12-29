@@ -4843,6 +4843,11 @@ class ServiceRegistry:
         connection, service_id: str, event_date: str, task: str,
         telegram_id: int, name: str, status: str,
     ) -> bool:
+        from .task_reuse import stale_contact
+
+        # A linked duty can reach this writer without going through set_confirmation.
+        if stale_contact(connection, service_id, task, telegram_id):
+            raise PermissionError("Задача изменилась. Проверьте привязку участника.")
         stamp = _utc_now()
         if connection.projected:
             from .personal_delivery import delivery_accounts
@@ -5065,16 +5070,31 @@ class ServiceRegistry:
                 (poll_id,),
             ).fetchone())
 
+    def _current_poll_task_sql(self, connection) -> str:
+        # A closed poll can still accept /change. Its old task must never
+        # claim a newer task's request, including in an atomic exchange.
+        if not self._has_identity_projection(connection):
+            return "1"
+        from .task_reuse import current_issue_sql
+
+        current = current_issue_sql("p.service_id", "replacement_polls.task")
+        return f"""EXISTS (
+            SELECT 1 FROM identity_polls p
+            WHERE p.service_id=replacement_polls.service_id AND p.kind='replacement'
+            AND p.source_id=replacement_polls.poll_id AND p.issue_id={current}
+        )"""
+
     def find_active_replacement_request(
-        self, service_id: str, event_date: str, task: str, old_name: str
+        self, service_id: str, event_date: str, task: str, old_name: str, *, poll_id: str | None = None,
     ) -> dict | None:
         """Невыполненный запрос замены: идёт опрос или ждёт /change."""
         with self._connection() as connection:
             return self._poll_row(connection.execute(
                 "SELECT * FROM replacement_polls WHERE service_id = ? "
                 "AND event_date = ? AND task = ? AND old_name = ? "
-                "AND filled = 0",
-                (service_id, event_date, task, old_name),
+                "AND filled = 0 AND (? IS NULL OR poll_id=?) "
+                f"AND {self._current_poll_task_sql(connection)}",
+                (service_id, event_date, task, old_name, poll_id, poll_id),
             ).fetchone())
 
     def replacement_poll_by_message(
@@ -5083,7 +5103,8 @@ class ServiceRegistry:
         """Опрос по сообщению опроса или по объявлению перед ним."""
         with self._connection() as connection:
             return self._poll_row(connection.execute(
-                "SELECT * FROM replacement_polls WHERE chat_id = ? "
+                f"SELECT *, {self._current_poll_task_sql(connection)} AS current_task "
+                "FROM replacement_polls WHERE chat_id = ? "
                 "AND (message_id = ? OR notice_message_id = ?) "
                 "ORDER BY created_at DESC LIMIT 1",
                 (chat_id, message_id, message_id),
@@ -5094,7 +5115,8 @@ class ServiceRegistry:
         with self._connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM replacement_polls WHERE filled = 0 "
-                "AND event_date >= ? ORDER BY event_date, created_at",
+                f"AND event_date >= ? AND {self._current_poll_task_sql(connection)} "
+                "ORDER BY event_date, created_at",
                 (since,),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -5544,47 +5566,43 @@ class ServiceRegistry:
                 {"name": name, "task": task or "", "username": username},
             )
 
+    @staticmethod
+    def _pending_bindings(connection, cutoff, predicate="1", params=()):
+        """Only requests whose complete task selection still belongs to this generation."""
+        for row in connection.execute(
+            "SELECT rowid AS locator,* FROM username_bindings WHERE created_at>=? "
+            f"AND {predicate} ORDER BY service_id, name, task", (cutoff, *params),
+        ):
+            issues = delivery_key_migration.binding_issues(connection, row)
+            if issues is not None:
+                yield row, issues
+
     def username_binding(self, service_id: str, name: str) -> str | None:
         """@username, который ждёт привязки к человеку (любая задача)."""
         with self._connection() as connection:
-            safe = " AND needs_review=0 " if member_key_migration.installed(connection) else ""
-            row = connection.execute(
-                "SELECT username FROM username_bindings "
-                "WHERE service_id = ? AND name = ? AND created_at >= ? "
-                + safe + "ORDER BY task LIMIT 1",
-                (service_id, name, _username_binding_cutoff()),
-            ).fetchone()
-        return row["username"] if row else None
+            rows = self._pending_bindings(
+                connection, _username_binding_cutoff(), "service_id=? AND name=?", (service_id, name),
+            )
+            return next((row["username"] for row, _ in rows), None)
 
     def pending_usernames(self) -> set[str]:
         with self._connection() as connection:
-            safe = " AND needs_review=0 " if member_key_migration.installed(connection) else ""
-            return {
-                row["username"].casefold()
-                for row in connection.execute(
-                    "SELECT username FROM username_bindings "
-                    "WHERE created_at >= ?" + safe,
-                    (_username_binding_cutoff(),),
-                )
-            }
+            return {row["username"].casefold()
+                    for row, _ in self._pending_bindings(connection, _username_binding_cutoff())}
 
     def take_username_bindings(self, username: str) -> list[dict]:
-        """Забирает (и удаляет) отложенные привязки этого @username."""
+        """Забирает (и удаляет) действующие привязки этого @username."""
         username = (username or "").strip().lstrip("@").casefold()
         if not username:
             return []
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            # Requests predating membership IDs require a new confirmation by the administrator.
-            safe = " AND needs_review=0" if member_key_migration.installed(connection) else ""
             cutoff = _username_binding_cutoff()
-            rows = connection.execute(
-                "SELECT * FROM username_bindings WHERE lower(username)=? AND created_at>=? "
-                + safe + " ORDER BY service_id, name, task", (username, cutoff),
-            ).fetchall()
+            rows = list(self._pending_bindings(connection, cutoff, "lower(username)=?", (username,)))
+            connection.executemany("DELETE FROM username_bindings WHERE rowid=?",
+                                   ((row["locator"],) for row, _ in rows))
             connection.execute(
-                "DELETE FROM username_bindings WHERE lower(username)=? AND "
-                "(created_at<? OR (created_at>=?" + safe + "))", (username, cutoff, cutoff),
+                "DELETE FROM username_bindings WHERE lower(username)=? AND created_at<?", (username, cutoff),
             )
         return [
             {
@@ -5592,9 +5610,10 @@ class ServiceRegistry:
                 "task": row["task"], "username": row["username"],
                 "tasks": json.loads(row["tasks_json"]),
                 "actor_id": row["actor_id"],
-                **({"membership_id": row["membership_id"]} if "membership_id" in row.keys() else {}),
+                **({"membership_id": row["membership_id"], "issue_ids": issues}
+                   if "membership_id" in row.keys() else {}),
             }
-            for row in rows
+            for row, issues in rows
         ]
 
     @staticmethod
@@ -5609,11 +5628,11 @@ class ServiceRegistry:
 
         if member_key_migration.installed(connection):
             # A reissue can delete and recreate the request before the next projection.
-            # Retire only this person's JSON references, never the shared task label.
+            # Retire this person's direct task and JSON references together.
             connection.execute(
                 "UPDATE identity_sources SET retired_at=CURRENT_TIMESTAMP "
                 "WHERE service_id=? AND source_table='username_bindings' AND retired_at IS NULL "
-                "AND json_extract(source_key,'$[2]')='tasks_json' AND json_extract(source_key,'$[0]')=?",
+                "AND json_extract(source_key,'$[0]')=?",
                 (service_id, name),
             )
 
@@ -5643,7 +5662,7 @@ class ServiceRegistry:
         with nullcontext(connection) if connection is not None else self._connection() as connection:
             request = connection.execute(
                 "SELECT service_id, event_date, task, old_name, created_at "
-                "FROM replacement_polls WHERE poll_id=?",
+                f"FROM replacement_polls WHERE poll_id=? AND {self._current_poll_task_sql(connection)}",
                 (poll["poll_id"],),
             ).fetchone()
             if request is None or any(
@@ -5885,7 +5904,8 @@ class ServiceRegistry:
                     )
                 rows = connection.execute(
                     "SELECT * FROM replacement_polls WHERE service_id=? AND event_date=? "
-                    "AND task=? AND old_name=? AND filled=0", (service_id, day, task, old),
+                    f"AND task=? AND old_name=? AND filled=0 AND {self._current_poll_task_sql(connection)}",
+                    (service_id, day, task, old),
                 ).fetchall()
                 for poll in rows:
                     try:
@@ -6048,7 +6068,7 @@ class ServiceRegistry:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    delivery_key_migration.existing(connection, "responsible_contacts", service_id, task, telegram_id),
+                    delivery_key_migration.contact_row(connection, service_id, task, new_name, telegram_id),
                     service_id, task, new_name, telegram_id, username,
                     actor, now,
                 ),
@@ -7852,6 +7872,7 @@ class ServiceRegistry:
         *,
         from_username: bool = False,
         expected_membership=...,
+        expected_issues=None,
         from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к имени в задаче и ко всем задачам этого имени.
@@ -7870,6 +7891,7 @@ class ServiceRegistry:
             self._require_service_editor(connection, actor_id, service_id)
             if from_username:
                 delivery_key_migration.require_owner(connection, service_id, name, expected_membership)
+                delivery_key_migration.require_binding_issues(connection, service_id, [task], expected_issues)
             previous_account = self._require_unambiguous_contact(
                 connection, service_id, name, legacy_roster=True,
             )
@@ -7931,6 +7953,9 @@ class ServiceRegistry:
         *,
         previous_account: int | None = None,
     ) -> None:
+        locator = delivery_key_migration.contact_row(
+            connection, service_id, task, name, telegram_id, previous_account,
+        )
         if previous_account is not None and previous_account != telegram_id:
             connection.execute(
                 "DELETE FROM responsible_contacts WHERE service_id=? AND task=? AND telegram_id=? AND name=?",
@@ -7947,7 +7972,7 @@ class ServiceRegistry:
                 updated_by=excluded.updated_by, updated_at=excluded.updated_at
             """,
             (
-                delivery_key_migration.existing(connection, "responsible_contacts", service_id, task, telegram_id),
+                locator,
                 service_id, task, name, telegram_id, username, actor_id,
                 _utc_now(),
             ),
@@ -8163,6 +8188,7 @@ class ServiceRegistry:
         connection: sqlite3.Connection | None = None,
         from_username: bool = False,
         expected_membership=...,
+        expected_issues=None,
         from_assignment: bool = False,
     ) -> None:
         """Привязывает Telegram к человеку служения во всех его задачах.
@@ -8190,6 +8216,9 @@ class ServiceRegistry:
             self._require_service_editor(connection, actor_id, service_id)
             if from_username:
                 delivery_key_migration.require_owner(connection, service_id, name, expected_membership)
+                tasks = tuple(tasks)
+                if tasks or expected_membership is not ...:
+                    delivery_key_migration.require_binding_issues(connection, service_id, tasks, expected_issues)
             previous_account = self._require_unambiguous_contact(
                 connection, service_id, name, legacy_roster=True,
             )
@@ -9220,7 +9249,7 @@ class ServiceRegistry:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    delivery_key_migration.existing(connection, "responsible_contacts", service_id, task, member["telegram_id"]),
+                    delivery_key_migration.contact_row(connection, service_id, task, name, member["telegram_id"]),
                     service_id, task, name, member["telegram_id"],
                     member["username"],
                     actor["telegram_id"] if actor else member["telegram_id"],
@@ -9991,8 +10020,12 @@ class ServiceRegistry:
         if actor_id is not None:
             query += " AND texts.actor_id = ?"
             parameters = (actor_id,)
-        query += " ORDER BY schedules.id"
         with self._connection() as connection:
+            from .task_reuse import current_issue_sql, stale_contact
+
+            if member_key_migration.installed(connection):
+                query += " AND texts.issue_id=" + current_issue_sql("texts.service_id", "texts.task")
+            query += " ORDER BY schedules.id"
             rows = connection.execute(query, parameters).fetchall()
             result = []
             for row in rows:
@@ -10002,7 +10035,7 @@ class ServiceRegistry:
                     "ORDER BY name LIMIT 1",
                     (row["service_id"], row["task"], row["actor_id"]),
                 ).fetchone()
-                if contact is None:
+                if contact is None or stale_contact(connection, row["service_id"], row["task"], row["actor_id"]):
                     continue
                 result.append({
                     **dict(row),
@@ -10218,6 +10251,10 @@ class ServiceRegistry:
         return dict(rows[0]) if len(rows) == 1 else None
 
     def _confirmed_contact_owner(self, db, service, task, name, account, event_date):
+        from .task_reuse import stale_contact
+
+        if stale_contact(db, service, task, account):
+            return False
         if event_date and (task, name, account) in self._conflicting_contacts(db, service, event_date):
             return False
         try:
@@ -11846,7 +11883,7 @@ class ServiceRegistry:
                     "INSERT OR IGNORE INTO responsible_contacts (rowid, service_id, task, name, "
                     "telegram_id, username, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        delivery_key_migration.existing(connection, "responsible_contacts", service_id, task, change["telegram_id"]),
+                        delivery_key_migration.contact_row(connection, service_id, task, name, change["telegram_id"]),
                         service_id, task, name, change["telegram_id"], change["username"], actor_id, now),
                 )
 

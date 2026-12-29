@@ -8,6 +8,31 @@ closed polls, answers, and delivery receipts remain historical evidence.
 """
 
 
+def current_issue_sql(service, task):
+    """Resolve trusted SQL expressions just like identity_catalog._issue_for."""
+    return f"""COALESCE(
+        (SELECT i.issue_id FROM issues i WHERE i.service_id={service}
+         AND i.name={task} AND i.state!='historical'),
+        (SELECT x.issue_id FROM identity_sources x WHERE x.service_id={service}
+         AND x.source_table='historical_task' AND x.retired_at IS NULL
+         AND json_extract(x.source_key,'$[0]')={task})
+    )"""
+
+
+def stale_contact(db, service, task, account):
+    from .member_key_migration import installed
+
+    if not installed(db):
+        return False
+    # A new contact in the same replacement transaction gets an ID at commit.
+    current = current_issue_sql(":service", ":task")
+    return db.execute(
+        "SELECT 1 FROM responsible_contacts WHERE service_id=:service AND task=:task "
+        f"AND telegram_id=:account AND issue_id IS NOT NULL AND issue_id IS NOT {current} LIMIT 1",
+        {"service": service, "task": task, "account": account},
+    ).fetchone() is not None
+
+
 def reject_active_reuse(db):
     from .service_registry import _username_binding_cutoff
 
@@ -24,7 +49,7 @@ def reject_active_reuse(db):
                                'group_reminders','user_reminder_texts','service_confirmations','service_replacements')
             OR (x.source_table='replacement_polls' AND EXISTS (
                 SELECT 1 FROM replacement_polls p WHERE p.service_id=t.service_id
-                AND p.task=t.name AND p.status='open'
+                AND p.poll_id=json_extract(x.source_key,'$[0]') AND p.task=t.name AND p.status='open'
             ))
             OR (x.source_table='readiness_runs' AND EXISTS (
                 SELECT 1 FROM readiness_runs p WHERE p.service_id=t.service_id

@@ -560,12 +560,14 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                         binding["actor_id"], service_id, binding["task"],
                         name, user.id, username, from_username=True,
                         expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
                 else:
                     registry.bind_service_member(
                         binding["actor_id"], service_id, name, user.id,
                         username, tasks=binding["tasks"], from_username=True,
                         expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
             except (PermissionError, ValueError, sqlite3.Error) as exc:
                 debug.warning(
@@ -2053,14 +2055,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)):
             return []
         query = urlencode({"service": service_id, "month": month})
-        if team and getattr(context, "team_enabled", False):
-            return [[
-                InlineKeyboardButton(text="🌐 Редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}")),
-                InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")),
-            ]]
-        return [[InlineKeyboardButton(
-            text="🌐 Открыть редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}"),
-        )]]
+        show_team = team and getattr(context, "team_enabled", False)
+        row = []
+        if (service_registry().get_service(service_id) or {}).get("enabled"):
+            row.append(InlineKeyboardButton(
+                text="🌐 Редактор графика" if show_team else "🌐 Открыть редактор графика",
+                web_app=WebAppInfo(url=f"{url}editor?{query}"),
+            ))
+        if show_team:
+            row.append(InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")))
+        return [row] if row else []
 
     def approval_details(registry, service, draft, current):
         service_id = service["id"]
@@ -17773,13 +17777,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         old_name: str, substitute: dict,
         *, expected_together: dict | None = None,
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
+        request_id: str | None = None,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
         registry = service_registry()
         request = registry.find_active_replacement_request(
-            service_id, event_date.isoformat(), task, old_name
+            service_id, event_date.isoformat(), task, old_name, poll_id=request_id,
         )
+        if request_id is not None and request is None:
+            # The selected request disappeared while the bot checked the schedule.
+            # Do not silently turn a reply into a new assignment by name.
+            return False
         if request is not None:
             return await close_replacement_poll(
                 request["poll_id"], substitute, actor_id, expected_together=expected_together,
@@ -18765,7 +18774,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             poll = registry.replacement_poll_by_message(
                 message.chat.id, reply_to.message_id
             )
-            if poll is not None and poll["filled"]:
+            if poll is not None and (poll["filled"] or not poll["current_task"]):
                 await reply("ℹ️ Этот поиск замены уже завершён.")
                 return
             if (
@@ -18912,6 +18921,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 message.from_user.id, service_id, target_date, task,
                 names[0], substitute,
                 expected_together=together.revisions,
+                request_id=polls[0]["poll_id"] if polls else None,
             )
         except StaleTogetherConfirmation:
             await reply("⚠️ Связанные назначения изменились. Откройте «📅 График» → «🔁 Замены» заново.")

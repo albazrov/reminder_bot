@@ -260,9 +260,51 @@ _TASK_SNAPSHOTS = (
 )
 
 
+def legacy_task_keys(conn):
+    # initialize() may synchronize the old projection before the authenticated
+    # migration runs. Keep its aggregate keys until the v2 journal entry.
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='identity_migrations'"
+    ).fetchone() and conn.execute("SELECT MAX(version) FROM identity_migrations").fetchone()[0] == 1)
+
+
+_SCOPED_TASK_KEYS = {
+    "replacement_polls": "poll_id",
+    "service_replacements": "event_date",
+    "service_replacement_history": "event_date",
+    "service_confirmations": "event_date",
+    "user_reminder_texts": "id",
+    "username_bindings": "name",
+}
+
+
+def split_task_sources(conn):
+    """Preserve v1's observed issue, even if the task label has since been reused."""
+    _check_transaction(conn)
+    for table, field in _SCOPED_TASK_KEYS.items():
+        rows = conn.execute(
+            f"SELECT DISTINCT p.service_id,p.{field},p.task,x.issue_id FROM {table} p "
+            "JOIN identity_sources x ON x.service_id=p.service_id AND x.source_table=? "
+            "AND x.retired_at IS NULL AND json_array_length(x.source_key)=1 "
+            "AND json_extract(x.source_key,'$[0]')=p.task ORDER BY 1,2,3", (table,),
+        ).fetchall()
+        for service, locator, task, issue in rows:
+            _record(conn, service, table, [locator, task], {"task": task}, issue=issue,
+                    reasons=["unknown_service"] if issue is None else ())
+    # Normal backfill retires the aggregate source and preserves its history.
+
+
 def _task_references(conn, seen):
     """Read task keys only. Never assign a historical slot to today's owner of a label."""
+    aggregate = legacy_task_keys(conn)
     for table in _DIRECT_TASK_SOURCES:
+        if table in _SCOPED_TASK_KEYS and not aggregate:
+            field = _SCOPED_TASK_KEYS[table]
+            for service, locator, task in conn.execute(
+                f"SELECT DISTINCT service_id,{field},task FROM {table} WHERE task!='' ORDER BY 1,3,2"
+            ):
+                yield service, table, [locator, task], task
+            continue
         for row in conn.execute(
             f"SELECT DISTINCT service_id, task FROM {table} WHERE task IS NOT NULL AND task != '' "
             "ORDER BY service_id, task"

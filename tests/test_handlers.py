@@ -5874,14 +5874,21 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             team, = [b for row in buttons for b in row if b.text == "👥 Команда"]
             self.assertIn("/reports/team?", team.web_app.url)
             self.assertIn("scope=all", team.web_app.url)
-            graph = self.message(67890, "")
-            graph.message_id = 111
-            graph.answer.return_value = SimpleNamespace(message_id=112)
-            await self.callback_handler("on_readiness")(SimpleNamespace(
-                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
-                message=graph, answer=AsyncMock(),
-            ))
-            rows = graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            async def graph_rows():
+                graph = self.message(67890, "")
+                graph.message_id = 111
+                graph.answer.return_value = SimpleNamespace(message_id=112)
+                await self.callback_handler("on_readiness")(SimpleNamespace(
+                    data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
+                    message=graph, answer=AsyncMock(),
+                ))
+                return graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
+
+            self.registry.set_service_enabled(67890, "sound", False)
+            rows = await graph_rows()
+            self.assertEqual([b.text for row in rows for b in row if b.web_app], ["👥 Команда"])
+            self.registry.set_service_enabled(67890, "sound", True)
+            rows = await graph_rows()
             row, = [row for row in rows if any(b.text == "👥 Команда" for b in row)]
             self.assertEqual([b.text for b in row], ["🌐 Редактор графика", "👥 Команда"])
             self.assertEqual(row[1].web_app.url, row[0].web_app.url.replace("/editor?", "/team?"))
@@ -12574,6 +12581,22 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             self.assertIn("🎚️ звук · 🔗", back.message.answer.await_args.args[0])
 
         asyncio.run(run())
+
+    def test_username_middleware_passes_the_selected_task_ids(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        self.registry.add_username_binding(67890, "sound", "А", "звук", "task_guest")
+        self.registry.add_username_binding(67890, "sound", "Б", "", "team_guest", ["звук", "сборка"])
+        middleware = next(
+            item for item in self.admin_router.message.outer_middleware
+            if item.__name__ == "username_binding_middleware"
+        )
+        for account, username, tasks in ((111, "task_guest", ["звук"]), (222, "team_guest", ["звук", "сборка"])):
+            user = SimpleNamespace(id=account, username=username, is_bot=False)
+            asyncio.run(middleware(AsyncMock(), SimpleNamespace(from_user=user), {}))
+            self.assertCountEqual(self.registry.list_user_tasks(account, "sound"), tasks)
+        self.assertEqual(self.registry.pending_usernames(), set())
 
     def test_member_binding_by_username_only(self):
         async def run():

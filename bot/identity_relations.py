@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
-from .identity_catalog import _check_transaction, _json
+from .identity_catalog import _check_transaction, _json, legacy_task_keys
 
 SOURCE_TABLES = frozenset({
     "service_members", "responsible_contacts", "service_tasks", "services", "service_display_names",
@@ -513,6 +513,7 @@ class _Projection:
             self.review(sid, "readiness_runs", [run], "invalid_options", raw)
 
     def polls(self):
+        aggregate = legacy_task_keys(self.db)
         for sid, run, *settings in self.db.execute(
             "SELECT service_id,id,poll_id,status,month,dates_json,options_json,reverse_poll,"
             "all_dates_option,created_at,deadline,closed_at,chat_id,message_id,intro_message_id,"
@@ -526,7 +527,8 @@ class _Projection:
             "SELECT service_id,poll_id,task,status,event_date,created_at,deadline,chat_id,message_id,"
             "old_name,old_telegram_id,notice_message_id,filled FROM replacement_polls"
         ):
-            issue = self.references.get((sid, "replacement_polls", (task,)))
+            key = (task,) if aggregate else (poll, task)
+            issue = self.references.get((sid, "replacement_polls", key))
             if issue is None:
                 self.review(sid, "replacement_polls", [poll], "unknown_issue", task)
             self.add("identity_polls", sid, "replacement", poll, poll, status, None, day, issue,
@@ -566,11 +568,13 @@ class _Projection:
             "SELECT telegram_id,enabled,reminder_days,reminder_time,updated_at FROM user_month_summaries"
         ):
             self.attributed("identity_month_summaries", tuple(row), None, row[0], at=row[4])
+        aggregate = legacy_task_keys(self.db)
         for sid, rule, text, telegram, task, *settings in self.db.execute(
             "SELECT t.service_id,s.id,t.id,t.actor_id,t.task,s.reminder_days,s.reminder_time,s.enabled,s.origin "
             "FROM user_reminder_schedules s JOIN user_reminder_texts t ON t.id=s.text_id"
         ):
-            issue = self.references.get((sid, "user_reminder_texts", (task,)))
+            key = (task,) if aggregate else (text, task)
+            issue = self.references.get((sid, "user_reminder_texts", key))
             if issue is None:
                 self.review(sid, "user_reminder_schedules", [rule], "unknown_issue", task)
             self.attributed("identity_reminder_rules", (sid, rule, text, telegram, issue, *settings),

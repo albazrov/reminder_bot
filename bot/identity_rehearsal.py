@@ -90,6 +90,8 @@ def _migrate_connection(db):
 
     if _catalog_schema(db) != _expected_schema():
         raise MigrationError("Схема или индексы справочников не соответствуют версии.")
+    if history == [_PREVIOUS_CATALOG]:
+        identity_catalog.split_task_sources(db)
     if not history or history == [_PREVIOUS_CATALOG]:
         db.execute("INSERT INTO identity_migrations(version, checksum) VALUES (?,?)", (VERSION, digest))
     counts = identity_catalog.backfill_catalog(db)

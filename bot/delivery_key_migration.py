@@ -1,5 +1,8 @@
 """Upgrade mutable delivery inputs without changing receipts or the append-only audit."""
-from .identity_catalog import _previous, _json
+import json
+
+from .identity_catalog import _SCOPED_TASK_KEYS, _previous, _json
+from .task_reuse import current_issue_sql
 
 _KEYS = {
     "responsible_contacts": ("service_id", "task", "telegram_id"),
@@ -59,10 +62,88 @@ def require_owner(db, sid, name, expected):
         raise ValueError("Состав изменился. Повторите привязку Telegram.")
 
 
+def _issues_current(db, sid, expected):
+    current = current_issue_sql(":service", ":task")
+    return all(issue is not None and db.execute(
+        f"SELECT {current}", {"service": sid, "task": task},
+    ).fetchone()[0] == issue for task, issue in expected.items())
+
+
+def binding_issues(db, row):
+    """Snapshot the original issues while the request and its sources still exist."""
+    if "needs_review" not in row.keys():
+        return {}  # Registry without the catalog.
+    if row["needs_review"]:
+        return None
+    sid, name, task = row["service_id"], row["name"], row["task"]
+    if task:
+        expected = {task: row["issue_id"]}
+    else:
+        try:
+            tasks = json.loads(row["tasks_json"])
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(tasks, list) or not all(isinstance(t, str) and t.strip() for t in tasks):
+            return None
+        expected = {}
+        for label in tasks:
+            source = _previous(db, sid, "username_bindings", [name, task, "tasks_json", label])
+            if not source or source["retired_at"]:
+                return None
+            expected[label] = source["issue_id"]
+    return expected if _issues_current(db, sid, expected) else None
+
+
+def require_binding_issues(db, sid, tasks, expected):
+    """Recheck the request after dequeue under the same lock as the contact write."""
+    from .member_key_migration import installed
+
+    if installed(db) and (not isinstance(expected, dict) or set(tasks) != expected.keys()
+                          or not _issues_current(db, sid, expected)):
+        raise ValueError("Задачи изменились. Повторите привязку Telegram.")
+
+
+def contact_row(db, sid, task, name, account, previous=None):
+    """Check inherited roster duties and contacts after expanding the requested tasks."""
+    from .member_key_migration import installed
+    from .task_reuse import stale_contact
+
+    locator = existing(db, "responsible_contacts", sid, task, account)
+    if installed(db):
+        for field in ("tasks_json", "week_tasks_json"):
+            source = _previous(db, sid, "service_members", [name, field, task])
+            if source and not source["retired_at"] and not _issues_current(db, sid, {task: source["issue_id"]}):
+                raise ValueError("Задачи изменились. Проверьте задачи участника.")
+        if any(stale_contact(db, sid, task, user) for user in {previous, account} if user is not None):
+            raise ValueError("Задачи изменились. Проверьте привязку участника.")
+    return locator
+
+
+def _check_day_owner(db, service, day, task):
+    """A replacement and all answers for the same day must agree on the task."""
+    from .member_key_migration import installed
+    from .service_registry import StaleReplacementRequest
+
+    if not installed(db):
+        return
+    current = current_issue_sql(":service", ":task")
+    if db.execute(
+        "SELECT 1 FROM ("
+        "SELECT issue_id FROM service_confirmations WHERE service_id=:service AND event_date=:day AND task=:task "
+        "UNION ALL SELECT issue_id FROM service_replacements "
+        "WHERE service_id=:service AND event_date=:day AND task=:task"
+        f") WHERE issue_id IS NOT NULL AND issue_id IS NOT {current} LIMIT 1",
+        {"service": service, "day": day, "task": task},
+    ).fetchone():
+        raise StaleReplacementRequest("Задача назначения изменилась. Проверьте график заново.")
+
+
 def existing(db, table, *key):
     """Resolve the legacy command once under a writer lock. Never pick an arbitrary match."""
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
+    if table in ("service_confirmations", "service_replacements"):
+        _check_day_owner(db, *key[:3])
     predicate = " AND ".join(f"{col}=?" for col in _KEYS[table])
     rows = db.execute(f"SELECT rowid FROM {table} WHERE {predicate} LIMIT 2", key).fetchall()
     if len(rows) > 1:
@@ -102,16 +183,12 @@ def refresh(db, changed=TABLES):
                     db.execute("UPDATE service_replacements SET replacement_id=?,issue_id=? WHERE change_id=?",
                                (replacement, issue, row["locator"]))
                 continue
-            if table == "username_bindings":
-                if not task or row["issue_id"] is not None:
-                    continue
-                current = db.execute("SELECT issue_id FROM service_tasks WHERE service_id=? AND name=?",
-                                     (sid, task)).fetchall()
-                if len(current) == 1 and current[0][0] and not row["needs_review"]:
-                    db.execute("UPDATE username_bindings SET issue_id=? WHERE request_id=?",
-                               (current[0][0], row["locator"]))
-                    continue
-            key = [task, row["telegram_id"]] if table == "responsible_contacts" else [task]
+            if table == "username_bindings" and not task:
+                continue  # Membership-wide requests have no single direct task.
+            if table == "responsible_contacts":
+                key = [task, row["telegram_id"]]
+            else:
+                key = [row[_SCOPED_TASK_KEYS[table]], task]
             source = _previous(db, sid, table, key)
             if not source or source["retired_at"] or source["issue_id"] is None:
                 raise ValueError("Не удалось проверить задачу записи доставки.")
