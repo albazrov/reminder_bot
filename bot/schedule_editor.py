@@ -390,7 +390,17 @@ def _periods(plan, by_key, names, *, frozen):
     return days, person_periods
 
 
-def _validate(registry, db, plan, people, summary, bundles, settings, served, names):
+def _preferred_links(catalog, active_tasks):
+    """Translate current preferred links to the task labels saved in the draft."""
+    links = {item["name"]: item["requires_any"] for item in catalog
+             if item.get("dependency_mode") == "preferred" and item.get("requires_any")}
+    return {
+        task: [anchor for anchor, name in active_tasks.items() if name in links[current]]
+        for task, current in active_tasks.items() if current in links
+    }
+
+
+def _validate(registry, db, plan, people, summary, bundles, settings, served, names, preferred):
     issues = []
     by_key = {person["key"]: person for person in people}
 
@@ -433,6 +443,14 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served, na
                 issue(prefix + "превышен максимум.", day, task, error=bool(role.get("requires_any")))
             if len(set(keys)) != len(keys):
                 issue(prefix + "человек назначен дважды.", day, task, error=True)
+            # Advisory only. Compare the resulting day, regardless of which side was edited.
+            if task in preferred:
+                assigned = plan["slots"].get(day, {})
+                team = {key for anchor in preferred[task] for key in assigned.get(anchor, [])}
+                for key in keys:
+                    if key not in team:
+                        issue(f"⚠️ {date.fromisoformat(day):%d.%m} · {task}. "
+                              f"{names[key]} не входит в смену. Связь желательная.", day, task)
             for key in keys:
                 person = by_key.get(key)
                 name = names[key]
@@ -722,6 +740,7 @@ def _execute(registry, db, actor, service_id, month, payload):
     names = {card["key"]: card["name"] for card in cards}
     issues, dependencies = _validate(
         registry, db, plan, editor_people, summary, bundles, settings, served, names,
+        _preferred_links(catalog, active_tasks),
     ) if draft else ([], [])
     errors = [item["text"] for item in issues if item["level"] == "error"]
     warnings = [item["text"] for item in issues if item["level"] == "warning"]
