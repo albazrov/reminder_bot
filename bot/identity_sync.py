@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 
 from . import identity_catalog, identity_delivery, identity_plans, identity_relations
+from . import delivery_key_migration, member_key_migration, task_key_migration
 
 
 STAGES = (identity_relations, identity_plans, identity_delivery)
@@ -17,6 +18,8 @@ CATALOG_INPUTS = {
 }
 INPUTS = CATALOG_INPUTS.union(*(m.SOURCE_TABLES for m in STAGES))
 TABLES = CORE.union(*(m.TABLES for m in STAGES))
+# Released schema and tracking triggers before the assignment and exclusion key migration.
+LABEL_KEY_CHECKSUM = "046f9a260f8e69b109248410ec33c57c1928b1298c2fa9d6c94276866d267472"
 
 
 class ProjectionError(RuntimeError):
@@ -67,6 +70,15 @@ def _stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _checksum(schema, triggers):
+    return hashlib.sha256(json.dumps([schema, triggers], sort_keys=True).encode()).hexdigest()
+
+
+def _installed_triggers(db):
+    return dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' "
+                           "AND name GLOB 'identity_track_*'"))
+
+
 def _install(db):
     with closing(sqlite3.connect(":memory:")) as clean:
         clean.execute("PRAGMA foreign_keys=ON")
@@ -74,7 +86,7 @@ def _install(db):
         _create(clean)
         expected = _schema(clean)
     triggers = dict(_triggers())
-    checksum = hashlib.sha256(json.dumps([expected, triggers], sort_keys=True).encode()).hexdigest()
+    checksum = _checksum(expected, triggers)
     objects = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_schema")}
     first = "identity_projection" not in objects
     if first:
@@ -84,10 +96,16 @@ def _install(db):
         for sql in triggers.values():
             db.execute(sql)
         db.execute("INSERT INTO identity_projection VALUES (1,?,?)", (checksum, _stamp()))
-    actual = dict(db.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger' "
-                             "AND name GLOB 'identity_track_*'"))
-    if (_schema(db) != expected or actual != triggers or
-            [tuple(r) for r in db.execute("SELECT version,checksum FROM identity_projection")] != [(1, checksum)]):
+    actual = _installed_triggers(db)
+    installed = [tuple(r) for r in db.execute("SELECT version,checksum FROM identity_projection")]
+    if not first and installed == [(1, LABEL_KEY_CHECKSUM)]:
+        if _checksum(_schema(db), actual) != LABEL_KEY_CHECKSUM:
+            raise ProjectionError("Повреждена прежняя схема истории.")
+        identity_plans.migrate_assignment_key(db)
+        identity_relations.migrate_exclusion_key(db)
+        db.execute("UPDATE identity_projection SET checksum=? WHERE version=1", (checksum,))
+        installed = [tuple(r) for r in db.execute("SELECT version,checksum FROM identity_projection")]
+    if _schema(db) != expected or actual != triggers or installed != [(1, checksum)]:
         raise ProjectionError("Схема или версия истории не совпадает.")
     return first
 
@@ -111,18 +129,30 @@ def sync(db, *, actor=None, origin=None, baseline=False):
         return
     if dirty & CATALOG_INPUTS and not baseline:
         identity_catalog.backfill_catalog(db)
+        if "service_tasks" in dirty:
+            task_key_migration.refresh(db)
+        if "service_members" in dirty:
+            member_key_migration.refresh(db)
     operation = _operation(db, actor, origin or "registry")
     for module in STAGES:
         if baseline or dirty.intersection(module.SOURCE_TABLES) or (
             module is identity_relations and dirty.intersection(CATALOG_INPUTS)
         ):
             module.sync(db, operation, baseline=baseline)
+    if dirty & delivery_key_migration.TABLES:
+        delivery_key_migration.refresh(db, dirty)
     db.execute("DELETE FROM identity_pending")
 
 
 def prepare(db):
     first = _install(db)
     sync(db, baseline=first, origin="baseline" if first else "reconciliation")
+    task_key_migration.prepare(db)
+    delivery_key_migration.prepare(db)
+    task_key_migration.reject_active_reuse(db)
+    member_key_migration.prepare(db)
+    if _installed_triggers(db) != dict(_triggers()):
+        raise ProjectionError("Нарушена регистрация изменений после переноса ключей.")
     result = {module.__name__.split(".")[-1]: len(module.discrepancies(db)) for module in STAGES}
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ProjectionError("Нарушена целостность истории.")

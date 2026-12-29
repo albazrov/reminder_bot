@@ -78,6 +78,7 @@ if __package__:
         send_assignments,
     )
     from .presentation import (
+        unambiguous_contacts,
         apply_replacements,
         display_name,
         format_informational_notes,
@@ -87,7 +88,6 @@ if __package__:
         format_task_responsibles,
         person_label,
         personal_reminder_header,
-        replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
     )
@@ -98,7 +98,8 @@ if __package__:
     from .personal_reminders import personal_reminder_block_reason
     from .readiness import run_readiness_tick
     from .schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events, range_assignment_roles,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window,
+        plan_events, range_assignment_roles, range_role_accounts,
     )
     from .scheduler import (
         add_service_reminder_jobs,
@@ -163,6 +164,7 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         send_assignments,
     )
     from bot.presentation import (
+        unambiguous_contacts,
         apply_replacements,
         display_name,
         format_informational_notes,
@@ -172,7 +174,6 @@ else:  # pragma: no cover - поддержка запуска файла нап�
         format_task_responsibles,
         person_label,
         personal_reminder_header,
-        replacements_for_assignments,
         task_assignment_names,
         task_is_informational,
     )
@@ -183,7 +184,8 @@ else:  # pragma: no cover - поддержка запуска файла нап�
     from bot.personal_reminders import personal_reminder_block_reason
     from bot.readiness import run_readiness_tick
     from bot.schedule_plan import (
-        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window, plan_events, range_assignment_roles,
+        WEEKDAYS, _effective_plan_assignments, approved_range_week, approved_range_window,
+        plan_events, range_assignment_roles, range_role_accounts,
     )
     from bot.scheduler import (
         add_service_reminder_jobs,
@@ -1648,9 +1650,7 @@ async def get_group_reminder_preview(
     contacts = registry.list_responsible_contacts(
         credentials.admin_tg_id, service["id"]
     )
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     if range_snapshot is None:
         contacts_by_name.update(registry.one_off_contacts(service["id"], event_date))
     result["event_date"] = event_date.isoformat()
@@ -1812,7 +1812,7 @@ async def get_template_preview(
                 {"task": None},
                 service,
                 assignments,
-                {(item["task"], item["name"]): item for item in contacts}
+                unambiguous_contacts(contacts)
                 | registry.one_off_contacts(service_id, event_date),
                 date_text,
                 registry.service_display_names(service_id),
@@ -2308,9 +2308,7 @@ async def _process_service_reminder(
             f"{type(exc).__name__}: {exc}",
         )
         return
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     contacts_by_name.update(temporary_contacts)
     for task, task_info in assignments.items():
         if not task_is_informational(task_info):
@@ -3306,69 +3304,20 @@ async def _process_user_reminder_schedule(
                 "%s; отправляется дата без подписи диапазона",
                 schedule_id,
             )
-        range_snapshot = (
-            approved_range_week(
-                registry, schedule["service_id"],
-                date.fromisoformat(range_source),
-            )
-            if range_source else None
-        )
+        source_day = date.fromisoformat(range_source) if range_source else None
+        window = approved_range_window(registry, schedule["service_id"], source_day) if source_day else None
         range_label = None
-        if (
-            range_snapshot is not None
-            and range_snapshot[0][0] != range_snapshot[0][1]
-        ):
-            plan = registry.get_schedule_plan(
-                schedule["service_id"], range_source[:7],
+        if window is not None and window[0][0] != window[0][1]:
+            # Use the same effective roles as the report, including replacements.
+            # A namesake on the same day may have a different deadline.
+            roles = range_role_accounts(registry, schedule["service_id"], source_day, schedule["task"])
+            is_fixed_assignment = any(
+                moment == event_date and fixed and schedule["actor_id"] in owners
+                for (moment, fixed, _), owners in roles.items()
             )
-            fixed = (
-                (plan or {}).get("approved_fixed_days", {})
-                .get(range_source, {}).get(schedule["task"], {})
-            )
-            source_day = date.fromisoformat(range_source)
-            people = registry.readiness_people(schedule["service_id"])
-            by_key = {person["key"]: person for person in people}
-            fixed_keys = {
-                key for key, offset in fixed.items()
-                if source_day + timedelta(days=offset) == event_date
-            }
-            person_keys = {
-                person["key"] for person in people
-                if person.get("telegram_id") == schedule["actor_id"]
-                and person["name"] == schedule["name"]
-            }
-            is_fixed_assignment = bool(person_keys.intersection(fixed_keys))
-            if fixed_keys and not is_fixed_assignment:
-                fixed_names = [
-                    by_key.get(key, {}).get("name", key)
-                    for key in fixed_keys
-                ]
-                replacements = registry.list_replacements(
-                    schedule["service_id"], event_date.isoformat(),
-                    source_sunday=range_source,
-                )
-                replacements = replacements_for_assignments(
-                    {schedule["task"]: fixed_names}, replacements,
-                )
-                effective_fixed_names = apply_replacements(
-                    {schedule["task"]: fixed_names}, replacements,
-                ).get(schedule["task"], [])
-                replacement_ids = {
-                    item["new_name"]: item.get("telegram_id")
-                    for item in replacements
-                    if item["task"] == schedule["task"]
-                }
-                is_fixed_assignment = any(
-                    person["name"] in effective_fixed_names
-                    and person.get("telegram_id") == schedule["actor_id"]
-                    for person in people
-                ) or any(
-                    replacement_ids.get(name) == schedule["actor_id"]
-                    for name in effective_fixed_names
-                )
             if not is_fixed_assignment:
-                start = source_day + timedelta(days=range_snapshot[0][0])
-                end = source_day + timedelta(days=range_snapshot[0][1])
+                start = source_day + timedelta(days=window[0][0])
+                end = source_day + timedelta(days=window[0][1])
                 range_label = (
                     f"{start:%d.%m} ({WEEKDAYS[start.weekday()]}) – "
                     f"{end:%d.%m} ({WEEKDAYS[end.weekday()]})"
@@ -3478,6 +3427,14 @@ async def _process_user_reminder_schedule(
     if (registry.get_user_reminder_schedule(schedule_id) != schedule
             or registry.is_user_reminder_delivered(schedule_id, event_iso)):
         return
+    if recipients is None:
+        # A rule identifies its subscriber, but a name-only assignment may
+        # match multiple subscribers. Only a scoped, unique contact is safe.
+        if not registry.contact_name_among(
+            schedule["service_id"], schedule["task"], [schedule["name"]],
+            schedule["actor_id"], event_date=event_iso,
+        ):
+            return
     try:
         sent_message = await send_telegram_screen(
             bot.send_message,
@@ -3540,9 +3497,7 @@ async def _prepare_service_test_previews(
     contacts = registry.list_responsible_contacts(
         credentials.admin_tg_id, service_id
     )
-    contacts_by_name = {
-        (contact["task"], contact["name"]): contact for contact in contacts
-    }
+    contacts_by_name = unambiguous_contacts(contacts)
     contacts_by_name.update(registry.one_off_contacts(service_id, sunday_date))
     rendered_assignment_names: dict[str, list[str]] = {}
     personal_messages = []

@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 from collections import Counter
 
-from .identity_catalog import _check_transaction, _digest, _json
+from .identity_catalog import _check_transaction, _digest, _json, legacy_task_keys
+from .task_reuse import current_issue_sql
 
 
 TABLES = {"replacements", "publications", "receipts", "delivery_markers"}
@@ -170,7 +171,7 @@ def _original(db, item, revision):
     return None
 
 
-def _add_replacement(db, operation, key, values):
+def _add_replacement(db, operation, key, values, *, baseline, aggregate):
     from .identity_plans import account_owner
 
     raw, historical, revision, approval = values
@@ -189,18 +190,28 @@ def _add_replacement(db, operation, key, values):
     def isolated_user(name):
         return db.execute("INSERT INTO users(display_name, state) VALUES (?, 'review')", (name,)).lastrowid
 
-    issue = db.execute(
+    source_key = [item["task"]] if aggregate else [item["event_date"], item["task"]]
+    reference = db.execute(
         "SELECT issue_id FROM identity_sources WHERE service_id=? AND source_table=? "
         "AND source_key=? AND retired_at IS NULL",
-        (service, "service_replacement_history" if historical else "service_replacements", _json([item["task"]])),
+        (service, "service_replacement_history" if historical else "service_replacements", _json(source_key)),
     ).fetchone()
+    issue = reference and reference[0]
+    if not (historical or aggregate or baseline):
+        # A retained day may still belong to a deleted task. Reject the entire
+        # write, including a poll claim, instead of changing an old chain's owner.
+        current = db.execute(f"SELECT {current_issue_sql(':service_id', ':task')}", item).fetchone()[0]
+        if issue is None or issue != current or (slot and slot["issue_id"] != issue):
+            from .service_registry import StaleReplacementRequest
+
+            raise StaleReplacementRequest("Задача замены изменилась. Проверьте график заново.")
     db.execute("""
         INSERT INTO replacements(source_key,source_json,historical,revision,approval_revision,
             service_id,issue_id,version_id,assignment_id,old_user_id,new_user_id,event_date,source_sunday,
             source,created_at,actor_telegram_id,review_reason,operation_id)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (key, raw, historical, revision, approval, service,
-          slot["issue_id"] if slot else issue and issue[0], slot and slot["version_id"],
+          slot["issue_id"] if slot else issue, slot and slot["version_id"],
           slot and slot["assignment_id"], slot["user_id"] if slot else isolated_user(item["old_name"]),
           owner[0] if owner else isolated_user(item["new_name"]), item["event_date"], item["source_sunday"],
           item["source"], item["created_at"], item["created_by"], ",".join(reasons) or None, operation))
@@ -310,7 +321,8 @@ def _receipt_version(db, service, event_date, queued_at):
     return versions[0][0] if len(versions) == 1 else None
 
 
-def _sync_replacements(db, operation_id):
+def _sync_replacements(db, operation_id, *, baseline):
+    aggregate = legacy_task_keys(db)
     for key, previous, values in _replacements_delta(db):
         if not values:
             db.execute("UPDATE replacements SET retired_by=? WHERE source_key=? AND retired_by IS NULL",
@@ -320,7 +332,7 @@ def _sync_replacements(db, operation_id):
                        "approval_revision=coalesce(?,approval_revision) "
                        "WHERE source_key=? AND retired_by IS NULL", (*values[1:], key))
         else:
-            _add_replacement(db, operation_id, key, values)
+            _add_replacement(db, operation_id, key, values, baseline=baseline, aggregate=aggregate)
 
 
 def _sync_publications(db, operation_id):
@@ -354,7 +366,7 @@ def sync(db, operation_id, baseline=False):
     dirty = set() if baseline else {row[0] for row in db.execute("SELECT source FROM identity_pending")}
     dirty = dirty or SOURCE_TABLES
     if dirty & _REPLACEMENTS:
-        _sync_replacements(db, operation_id)
+        _sync_replacements(db, operation_id, baseline=baseline)
     if dirty & _PUBLICATIONS:
         _sync_publications(db, operation_id)
     if "reminder_journal" in dirty:

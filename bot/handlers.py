@@ -88,6 +88,7 @@ from .month_summary import (
     service_labels,
 )
 from .presentation import (
+    unambiguous_contacts,
     display_name,
     format_task_assignments,
     informational_label,
@@ -558,11 +559,15 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     registry.set_responsible_contact(
                         binding["actor_id"], service_id, binding["task"],
                         name, user.id, username, from_username=True,
+                        expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
                 else:
                     registry.bind_service_member(
                         binding["actor_id"], service_id, name, user.id,
                         username, tasks=binding["tasks"], from_username=True,
+                        expected_membership=binding.get("membership_id", ...),
+                        expected_issues=binding.get("issue_ids"),
                     )
             except (PermissionError, ValueError, sqlite3.Error) as exc:
                 debug.warning(
@@ -2050,14 +2055,16 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 and graph_month(month.replace("-", "")) and is_service_admin(message.chat.id, service_id)):
             return []
         query = urlencode({"service": service_id, "month": month})
-        if team and getattr(context, "team_enabled", False):
-            return [[
-                InlineKeyboardButton(text="🌐 Редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}")),
-                InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")),
-            ]]
-        return [[InlineKeyboardButton(
-            text="🌐 Открыть редактор графика", web_app=WebAppInfo(url=f"{url}editor?{query}"),
-        )]]
+        show_team = team and getattr(context, "team_enabled", False)
+        row = []
+        if (service_registry().get_service(service_id) or {}).get("enabled"):
+            row.append(InlineKeyboardButton(
+                text="🌐 Редактор графика" if show_team else "🌐 Открыть редактор графика",
+                web_app=WebAppInfo(url=f"{url}editor?{query}"),
+            ))
+        if show_team:
+            row.append(InlineKeyboardButton(text="👥 Команда", web_app=WebAppInfo(url=f"{url}team?{query}")))
+        return [row] if row else []
 
     def approval_details(registry, service, draft, current):
         service_id = service["id"]
@@ -2494,9 +2501,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if choice[:2] == (actor_id, service_id):
                 pending_contact_navigation.pop(token, None)
         registered = pending.get("registered_contacts", {}).get(task, [])
-        contacts_by_name = {
-            contact["name"]: contact for contact in registered
-        }
+        contacts_by_name = unambiguous_contacts(registered, by_task=False)
         rows = []
         bound_count = 0
         names = task_assignment_names(
@@ -2559,11 +2564,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             for name in task_assignment_names(task_info):
                 if name not in removed:
                     schedule_tasks.setdefault(name, []).append(task)
-        bound = {
-            contact["name"]: contact
-            for contacts in pending.get("registered_contacts", {}).values()
-            for contact in contacts
-        }
+        bound = unambiguous_contacts(
+            (contact for contacts in pending.get("registered_contacts", {}).values() for contact in contacts),
+            by_task=False,
+        )
         people: dict[str, dict] = {}
         for member in registry.list_service_members(service_id):
             people[member["name"]] = {
@@ -3803,9 +3807,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 "этого служения в графике нет."
             )
         event = events[index]
-        by_person = {
-            (contact["task"], contact["name"]): contact for contact in contacts
-        }
+        by_person = unambiguous_contacts(contacts)
         lines = [
             title,
             f"🗓 {event.event_date:%d.%m.%Y}, "
@@ -9505,7 +9507,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                     source = (run if run is not None and run["status"] == "closed"
                               else schedule_plan.plan_run(plan, run))
                     plan = await schedule_plan.build_draft(
-                        registry, source, loader, debug,
+                        registry, source, loader, debug, actor_id=actor_id,
                     )
             if not plan_current(run, plan):
                 await show_readiness(callback.message, service_id, notice)
@@ -11255,7 +11257,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                                 plan = await schedule_plan.build_draft(
                                     registry, run,
                                     getattr(context, "load_upcoming_service_events", None),
-                                    debug,
+                                    debug, actor_id=actor_id,
                                 )
                             except StaleDraftRefresh:
                                 notice += (
@@ -17775,13 +17777,18 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         old_name: str, substitute: dict,
         *, expected_together: dict | None = None,
         old_telegram_id=NO_REPLACEMENT_PREVIEW,
+        request_id: str | None = None,
     ) -> bool:
         """Замена от админа — без отказа участника. Если по этому человеку
         уже есть запрос (опрос), он закрывается этой заменой."""
         registry = service_registry()
         request = registry.find_active_replacement_request(
-            service_id, event_date.isoformat(), task, old_name
+            service_id, event_date.isoformat(), task, old_name, poll_id=request_id,
         )
+        if request_id is not None and request is None:
+            # The selected request disappeared while the bot checked the schedule.
+            # Do not silently turn a reply into a new assignment by name.
+            return False
         if request is not None:
             return await close_replacement_poll(
                 request["poll_id"], substitute, actor_id, expected_together=expected_together,
@@ -18027,10 +18034,9 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             # The buttons still describe the previously loaded events.
             shown = {"schedule_labels": shown["schedule_labels"]}
         options = schedule_display_options(registry, service_id)
-        contacts = {
-            (item["task"], item["name"]): item
-            for item in registry.list_responsible_contacts(pending["actor_id"], service_id)
-        }
+        contacts = unambiguous_contacts(
+            registry.list_responsible_contacts(pending["actor_id"], service_id)
+        )
         short_names = registry.service_display_names(service_id)
         by_date = {}
         weeks = {
@@ -18291,10 +18297,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             item.name for item in pending["event"].assignments
             if item.task == task
         }
-        candidates: dict[str, dict] = {}
+        candidates = []
         for member in registry.list_service_members(service_id):
             if task in member["tasks"] and member["name"] not in busy:
-                candidates.setdefault(member["name"], {
+                candidates.append({
                     "name": member["name"],
                     "telegram_id": member["telegram_id"],
                     "username": member["username"] or "",
@@ -18303,12 +18309,12 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             context.admin_id, service_id
         ):
             if contact["task"] == task and contact["name"] not in busy:
-                candidates.setdefault(contact["name"], {
+                candidates.append({
                     "name": contact["name"],
                     "telegram_id": contact["telegram_id"],
                     "username": contact["username"] or "",
                 })
-        return list(candidates.values())
+        return list(unambiguous_contacts(candidates, by_task=False).values())
 
     async def show_replace_candidates(
         message: Message, actor_id: int, pending: dict
@@ -18768,7 +18774,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             poll = registry.replacement_poll_by_message(
                 message.chat.id, reply_to.message_id
             )
-            if poll is not None and poll["filled"]:
+            if poll is not None and (poll["filled"] or not poll["current_task"]):
                 await reply("ℹ️ Этот поиск замены уже завершён.")
                 return
             if (
@@ -18915,6 +18921,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 message.from_user.id, service_id, target_date, task,
                 names[0], substitute,
                 expected_together=together.revisions,
+                request_id=polls[0]["poll_id"] if polls else None,
             )
         except StaleTogetherConfirmation:
             await reply("⚠️ Связанные назначения изменились. Откройте «📅 График» → «🔁 Замены» заново.")
@@ -20743,7 +20750,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             if not names:
                 return True, None
             name = registry.contact_name_among(
-                service_id, task, names, telegram_id
+                service_id, task, names, telegram_id, event_date=event_date.isoformat(),
             )
             if name:
                 return True, name

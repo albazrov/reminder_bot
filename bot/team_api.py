@@ -13,6 +13,7 @@ from .editor_bridge import checked_request, error
 from .identity_catalog import backfill_catalog
 from .readiness import service_lock
 from .service_registry import ServiceRegistry
+from .team_links import alias_join
 from .team_changes import StaleCard, editable_card, save_card
 
 
@@ -45,7 +46,7 @@ def _execute(registry, actor, service, month, payload):
                 "EXISTS (SELECT 1 FROM super_admins WHERE telegram_id=:actor) AS is_super "
                 "FROM services s LEFT JOIN memberships m ON m.service_id=s.id AND m.state='active' "
                 "LEFT JOIN users u ON u.user_id=m.user_id "
-                "LEFT JOIN service_display_names d ON d.service_id=s.id AND d.name=m.local_name "
+                + alias_join(db) +
                 "WHERE s.archived=0 AND (EXISTS (SELECT 1 FROM super_admins WHERE telegram_id=:actor) "
                 "OR EXISTS (SELECT 1 FROM service_admins a WHERE a.service_id=s.id AND a.telegram_id=:actor)) "
                 "ORDER BY s.name,s.id,m.local_name,m.membership_id", {"actor": actor},

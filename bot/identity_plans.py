@@ -82,7 +82,7 @@ _DDL = (
         FOREIGN KEY (service_id, issue_id) REFERENCES issues(service_id, issue_id),
         FOREIGN KEY (service_id, membership_id, user_id)
             REFERENCES memberships(service_id, membership_id, user_id),
-        UNIQUE (version_id, source_day, task_name, position),
+        UNIQUE (version_id, source_day, issue_id, position),
         UNIQUE (service_id, version_id, assignment_id)
     )""",
     """CREATE INDEX IF NOT EXISTS assignments_event
@@ -134,6 +134,39 @@ def create_schema(db: sqlite3.Connection) -> None:
                 f"CREATE TRIGGER IF NOT EXISTS {table}_no_{action.lower()} BEFORE {action} ON {table} "
                 "BEGIN SELECT RAISE(ABORT, 'Immutable plan history'); END"
             )
+
+
+def migrate_assignment_key(db: sqlite3.Connection) -> None:
+    """Rebuild the authenticated old schema in the caller's migration transaction."""
+    from . import identity_delivery
+
+    _check_transaction(db)
+    if db.execute(
+        "SELECT 1 FROM assignments GROUP BY version_id, source_day, issue_id, position "
+        "HAVING count(*) > 1 LIMIT 1"
+    ).fetchone():
+        raise sqlite3.IntegrityError("Неоднозначные позиции назначений. Требуется проверка истории.")
+
+    # Keep FK enforcement on throughout. Stage all three referencing tables
+    # before dropping the parent, then restore the same IDs in dependency order.
+    tables = ("assignments", "assignment_changes", "identity_plan_review", "replacements")
+    for child, parent in db.execute(
+        "SELECT s.name, f.\"table\" FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f "
+        "WHERE s.type='table'"
+    ):
+        if parent.lower() in tables and child not in tables:
+            raise sqlite3.IntegrityError("Неизвестная ссылка на историю назначений.")
+    counters = [tuple(row) for row in db.execute("SELECT rowid,name,seq FROM sqlite_sequence") if row[1] in tables]
+    for table in reversed(tables):
+        db.execute(f"CREATE TEMP TABLE saved_{table} AS SELECT * FROM main.{table}")
+        db.execute(f"DROP TABLE main.{table}")
+    create_schema(db)
+    identity_delivery.create_schema(db)
+    for table in tables:
+        db.execute(f"INSERT INTO main.{table} SELECT * FROM temp.saved_{table}")
+        db.execute(f"DROP TABLE temp.saved_{table}")
+        db.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
+    db.executemany("INSERT INTO sqlite_sequence(rowid,name,seq) VALUES (?,?,?)", counters)
 
 
 def account_owner(db, service_id, telegram_id, at=None):
@@ -263,6 +296,27 @@ def _issues(db, service, month, kind, source, snapshot):
             raise ValueError("Missing assignment task crosswalk")
         result[name] = found[0]
     return result
+
+
+def require_current_tasks(db, service, month, task_names):
+    """A retained monthly label cannot identify a second generation of the same task."""
+    for name in set(task_names):
+        # A first approval can already have a new crosswalk while its draft
+        # still points to the original task. Check both live streams together.
+        if db.execute(
+            "SELECT 1 FROM identity_sources x JOIN issues i ON i.service_id=x.service_id "
+            "AND i.name=? AND i.state!='historical' AND i.issue_id!=x.issue_id "
+            "WHERE x.service_id=? AND x.source_table='schedule_plans' AND x.retired_at IS NULL "
+            "AND x.source_key IN (?,?) LIMIT 1",
+            (name, service, _json([month, "slots_json", name]), _json([month, "approved_json", name])),
+        ).fetchone():
+            # At commit the publication may already be in Telegram. Signal a
+            # definite rejection so publish can roll back its new messages.
+            from .service_registry import StaleDraftRefresh
+            raise StaleDraftRefresh(
+                "В графике за этот месяц есть прежняя задача с таким названием. "
+                "Уточните задачу перед сохранением."
+            )
 
 
 def _rows(snapshot, issues):
@@ -419,6 +473,7 @@ def _insert_assignments(db, key, version, previous, source, baseline, edited_mem
                 "INSERT INTO identity_plan_review(version_id,assignment_id,reason) VALUES (?,?,'unknown_owner')",
                 (version, assignment),
             )
+    return issues
 
 
 def _record_changes(db, operation, service, plan, previous, version):
@@ -521,7 +576,10 @@ def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> N
         source = sources.get(key)
         raw = _json(source) if source is not None else None
         plan, previous, old = heads.get(key, (None, None, None))
-        if _unchanged(kind, raw, old) and not (kind == "draft" and _days_changed(db, previous, edited_members)):
+        recalculated = key == getattr(db, "recalculated_draft", None)
+        if not recalculated and _unchanged(kind, raw, old) and not (
+            kind == "draft" and _days_changed(db, previous, edited_members)
+        ):
             continue
         if plan is None:
             current = db.execute(
@@ -544,13 +602,18 @@ def sync(db: sqlite3.Connection, operation_id: str, baseline: bool = False) -> N
         else:
             db.execute("SAVEPOINT normalize_plan")
             try:
-                _insert_assignments(db, key, version, previous, source, baseline, edited_members)
+                issues = _insert_assignments(db, key, version, previous, source, baseline, edited_members)
             except _INVALID_SOURCE:
                 db.execute("ROLLBACK TO normalize_plan")
                 valid = False
                 db.execute(
                     "INSERT INTO identity_plan_review(version_id,reason) VALUES (?,'invalid_snapshot')", (version,),
                 )
+            else:
+                # Reject an ambiguous write atomically. It is not a malformed
+                # historical snapshot that can be retained for later review.
+                if not baseline and kind in ("draft", "approved"):
+                    require_current_tasks(db, service, month, issues)
             db.execute("RELEASE normalize_plan")
             db.execute(
                 "INSERT INTO plan_heads(plan_id,kind,version_id) VALUES (?,?,?) "

@@ -2588,7 +2588,7 @@ class ServiceRegistryTest(unittest.TestCase):
             [("Павел", 5005, "pavel")],
         )
 
-    def test_initialization_cleans_existing_duplicate_contact_names(self):
+    def test_initialization_preserves_contacts_with_identical_names(self):
         self.registry.set_responsible_contact(
             1001, "sound", "Микшер", "Алексей", 4004, "alex_old"
         )
@@ -2614,10 +2614,23 @@ class ServiceRegistryTest(unittest.TestCase):
             for item in self.registry.list_responsible_contacts(1001, "sound")
             if item["task"] == "Микшер"
         ]
-        self.assertEqual(
+        self.assertCountEqual(
             [(item["name"], item["telegram_id"], item["username"]) for item in contacts],
-            [("Алексей", 5005, "alex_new")],
+            [("Алексей", 4004, "alex_old"), ("Алексей", 5005, "alex_new")],
         )
+        self.registry.initialize(1001, -10001)
+        self.assertIsNone(self.registry.get_responsible_contact("sound", "Микшер", "Алексей"))
+        from bot.identity_rehearsal import prepare_test_catalog
+        prepare_test_catalog(self.registry, revision="a" * 40)
+        with self.assertRaisesRegex(ValueError, "совпадает имя"):
+            self.registry.remove_service_member(1001, "sound", "Алексей")
+        with self.assertRaisesRegex(ValueError, "совпадает имя"):
+            self.registry.set_service_member_tasks(1001, "sound", "Алексей", [])
+        with closing(self.registry._connect()) as db:
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM responsible_contacts WHERE service_id='sound' AND task='Микшер'"
+            ).fetchone()[0], 2)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_migrates_contact_primary_key_from_name_to_telegram_id(self):
         self.registry.set_responsible_contact(

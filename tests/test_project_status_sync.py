@@ -121,23 +121,22 @@ class ProjectStatusSyncTests(unittest.TestCase):
     @patch.object(sync, "run_jobs", return_value=[{"name": "Модульные тесты", "conclusion": "success"}])
     @patch.object(sync.subprocess, "run")
     @patch.object(sync, "gh")
-    def test_verified_test_requires_only_debian_on_the_release_sha(self, gh, ssh, jobs):
+    def test_verified_test_requires_only_beelink_on_the_release_sha(self, gh, ssh, jobs):
         sha = "a" * 40
         url = f"{sync.REPO_URL}/actions/runs/50"
         run = {"head_branch": "test", "event": "push", "path": ".github/workflows/deploy.yml",
                "status": "completed", "conclusion": "success", "head_sha": sha, "html_url": url,
                "head_repository": {"full_name": sync.REPOSITORY}}
         gh.side_effect = [run, {"commit": {"sha": sha}}, run]
-        installed = CompletedProcess([], 0, stdout=f"{sha}\n")
+        installed = CompletedProcess([], 0, stdout=f"test {sha} OK PID 125\n")
         ssh.side_effect = [installed, CompletedProcess([], 1, stdout="")]
-        self.assertEqual(sync.verified_test_run(50, "debian"),
+        self.assertEqual(sync.verified_test_run(50, "beelink"),
                          {"databaseId": 50, "headSha": sha, "url": url})
         ssh.assert_called_once()
-        self.assertEqual(ssh.call_args.args[0][-2], "debian")
-        self.assertIn('test "$(id -un)" = reminderbot', ssh.call_args.args[0][-1])
-        self.assertIn("systemctl is-active --quiet reminderbot-test.service", ssh.call_args.args[0][-1])
-        with self.assertRaisesRegex(RuntimeError, "debian"):
-            sync.verified_test_run(50, "debian")
+        self.assertEqual(ssh.call_args.args[0][-2], "beelink")
+        self.assertEqual(ssh.call_args.args[0][-1], f"/usr/local/bin/reminder-release-status test {sha}")
+        with self.assertRaisesRegex(RuntimeError, "beelink"):
+            sync.verified_test_run(50, "beelink")
 
     @patch.object(sync, "saved_deployment", return_value=None)
     @patch.object(sync, "review_status", return_value="Без замечаний")

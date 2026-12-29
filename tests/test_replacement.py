@@ -666,6 +666,51 @@ class HandlersTest(Base):
         asyncio.run(self.change(done))
         self.assertIn("✅ Замена назначена", done.answer.await_args.args[0])
 
+    def test_change_reply_cannot_select_a_different_generation_of_the_task(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        r = self.registry
+        r.add_service_task(SUPER, "sound", "Repeat")
+        prepare_test_catalog(r)
+        for poll, message in (("earlier", 101), ("current", 102)):
+            r.create_replacement_poll(
+                poll, "sound", EVENT.isoformat(), "Repeat", "A", OLD, -1005, message, None,
+                "2099-01-01T00:00:00+00:00", status="closed",
+            )
+            if poll == "earlier":
+                with r._connection() as db:
+                    db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name='Repeat'")
+                r.add_service_task(SUPER, "sound", "Repeat")
+        stale = self.message(ADMIN, "/change Repeat @boris_b", -1005, SimpleNamespace(message_id=101))
+        asyncio.run(self.change(stale))
+        self.assertIn("уже завершён", stale.answer.await_args.args[0])
+        self.assertEqual(r.list_replacements("sound", EVENT.isoformat()), [])
+        self.assertFalse(r.get_replacement_poll("current")["filled"])
+        done = self.message(ADMIN, "/change Repeat @boris_b", -1005)
+        asyncio.run(self.change(done))
+        self.assertIn("✅ Замена назначена", done.answer.await_args.args[0])
+        self.assertFalse(r.get_replacement_poll("earlier")["filled"])
+        self.assertTrue(r.get_replacement_poll("current")["filled"])
+
+    def test_change_keeps_the_selected_request_while_loading_the_schedule(self):
+        poll = self.start()
+
+        async def change_request(**kwargs):
+            self.assertTrue(self.registry.claim_replacement_request(poll["poll_id"]))
+            self.registry.create_replacement_poll(
+                "later", "sound", EVENT.isoformat(), "звук", "Алексей", OLD,
+                -1005, 302, None, "2099-01-01T00:00:00+00:00",
+            )
+            return []
+
+        self.context.load_upcoming_service_events = change_request
+        reply = SimpleNamespace(message_id=poll["message_id"])
+        message = self.message(ADMIN, "/change звук @boris_b", -1005, reply)
+        asyncio.run(self.change(message))
+        self.assertIn("уже завершён", message.answer.await_args.args[0])
+        self.assertEqual(self.registry.list_replacements("sound", EVENT.isoformat()), [])
+        self.assertFalse(self.registry.get_replacement_poll("later")["filled"])
+
     def test_change_command(self):
         none = self.message(ADMIN, "/change звук @boris_b")
         asyncio.run(self.change(none))
