@@ -310,7 +310,10 @@ def require_current_tasks(db, service, month, task_names):
             "AND x.source_key IN (?,?) LIMIT 1",
             (name, service, _json([month, "slots_json", name]), _json([month, "approved_json", name])),
         ).fetchone():
-            raise ValueError(
+            # At commit the publication may already be in Telegram. Signal a
+            # definite rejection so publish can roll back its new messages.
+            from .service_registry import StaleDraftRefresh
+            raise StaleDraftRefresh(
                 "В графике за этот месяц есть прежняя задача с таким названием. "
                 "Уточните задачу перед сохранением."
             )

@@ -1,14 +1,18 @@
 """Fresh and released registries must keep exactly the same assignment evidence."""
+import asyncio
 import json
+import logging
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from bot import db_preflight, identity_plans, identity_rehearsal, identity_relations, identity_sync
-from bot.service_registry import ServiceRegistry
+from bot.schedule_plan import publish
+from bot.service_registry import ServiceRegistry, StaleDraftRefresh
 
 
 DAY = "2027-01-03"
@@ -150,11 +154,6 @@ class AssignmentKeysTest(unittest.TestCase):
             with closing(registry._connect()) as db:
                 self.assertEqual(self.rows(db), before)
                 self.assertFalse(db.execute("SELECT 1 FROM identity_pending").fetchone())
-        import asyncio
-        import logging
-        from unittest.mock import AsyncMock
-        from bot.schedule_plan import publish
-
         bot = AsyncMock()
         with self.assertRaisesRegex(ValueError, "прежняя задача"):
             asyncio.run(publish(bot, registry, {"id": "sound", "group_chat_id": -10001},
@@ -168,6 +167,43 @@ class AssignmentKeysTest(unittest.TestCase):
                 "SELECT source_day, issue_id FROM assignments WHERE task_name=? ORDER BY version_id",
                 (task,),
             )], [("2027-02-07", original)] * 2 + [("2027-03-07", original)] + [("2027-04-04", current)] * 2)
+            self.assertEqual(identity_plans.discrepancies(db), [])
+
+    def test_task_recreated_during_publish_rolls_back_approval_and_telegram_post(self):
+        registry = self.registry
+        task = "Повтор"
+        month, day = "2027-03", "2027-03-07"
+        registry.set_group_chat(1001, "sound", -100555, enabled=True)
+        registry.add_service_task(1001, "sound", task)
+        identity_rehearsal.prepare_test_catalog(registry)
+        approved = {day: {task: ["Первый"]}}
+        registry.save_schedule_draft(
+            "sound", month, run_id=None, dates=[day], tasks=[{"name": task, "needed": 1}],
+            slots=approved, last_served={},
+        )
+        registry.approve_schedule_plan(1001, "sound", month, approved, chat_id=None, message_id=None)
+        plan = registry.set_schedule_slots(1001, "sound", month, {day: {task: ["Второй"]}})
+        bot = AsyncMock()
+
+        async def send(*args, **kwargs):
+            with registry._connection() as db:
+                db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (task,))
+            registry.add_service_task(1001, "sound", task)
+            return SimpleNamespace(message_id=55)
+
+        bot.send_message.side_effect = send
+        with self.assertRaisesRegex(StaleDraftRefresh, "прежняя задача"):
+            asyncio.run(publish(bot, registry, registry.get_service("sound"), plan, 1001,
+                                logging.getLogger(__name__), 4096))
+        bot.send_message.assert_awaited_once()
+        bot.delete_message.assert_awaited_once_with(-100555, 55)
+        bot.pin_chat_message.assert_not_awaited()
+        self.assertEqual(registry.list_schedule_cleanup("sound"), [])
+        current = registry.get_schedule_plan("sound", month)
+        self.assertEqual(current["approved"], approved)
+        self.assertEqual(current["slots"], plan["slots"])
+        self.assertFalse(current["message_ids"])
+        with closing(registry._connect()) as db:
             self.assertEqual(identity_plans.discrepancies(db), [])
 
     def test_upgrade_preserves_references_counters_and_recovery_point(self):
