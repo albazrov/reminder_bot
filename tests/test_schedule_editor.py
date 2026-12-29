@@ -675,6 +675,35 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(shown["last_served"], {})
         self.assertEqual(plan["last_served"], {"A": "2026-10-18"})
 
+    def test_preferred_duty_warns_when_either_side_changes_in_draft(self):
+        self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="preferred")
+        self.slots = {ONE: {ROLE: ["A"], OTHER: ["A"]}, TWO: {ROLE: ["B"], OTHER: ["B"]}}
+        self.draft()
+        state = self.call()
+        for task, outside in ((ROLE, "A"), (OTHER, "C")):
+            with self.subTest(task=task):
+                ops = [dict(self.replace(), task=task)]
+                preview = self.call("preview", state, operations=ops)
+                added = [i for i in preview["issues"] if i not in state["issues"]]
+                self.assertEqual([(i["day"], i["task"], i["level"]) for i in added],
+                                 [(ONE, OTHER, "warning")])
+                self.assertIn(outside, added[0]["text"])
+                self.assertIn("желательная", added[0]["text"])
+                self.assertEqual(self.stored()["slots"], self.slots)
+        with self.assertRaisesRegex(ValueError, "подтвердите"):
+            self.call("approve", state, operations=ops, acknowledged_warnings=state["warnings"])
+        self.call("approve", state, operations=ops, acknowledged_warnings=preview["warnings"])
+        self.assertEqual(self.stored()["slots"][ONE], {ROLE: ["A"], OTHER: ["C"]})
+
+    def test_preferred_duty_keeps_link_with_another_anchor_on_same_day(self):
+        self.r.add_service_task(ADMIN, "sound", "Дежурный")
+        self.r.set_service_member_tasks(ADMIN, "sound", "A", [ROLE, OTHER, "Дежурный"])
+        self.r.set_task_dependency(ADMIN, "sound", "Дежурный", [ROLE, OTHER], mode="preferred")
+        self.slots = {ONE: {ROLE: ["A"], OTHER: ["A"], "Дежурный": ["A"]}}
+        self.draft()
+        preview = self.call("preview", self.call(), operations=[self.replace()])
+        self.assertFalse(any("желательная" in w for w in preview["warnings"]))
+
     def test_required_duty_accepts_team_account_after_namesake_changes_key(self):
         self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
         self.slots = {ONE: {ROLE: ["A"], OTHER: []}}
