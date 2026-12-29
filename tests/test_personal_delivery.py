@@ -107,6 +107,87 @@ class PersonalDeliveryTest(unittest.TestCase):
                 with self.assertRaisesRegex(team_changes.StaleCard, "привязку"):
                     team_changes._check_draft_owners(db, "sound", "Анна")
 
+    def _replace_with_anna(self, account, **kwargs):
+        reg, day = self.registry, self.day.isoformat()
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        self.approve("Борис")
+        self.assertTrue(reg.set_replacement(
+            "sound", day, "звук", "Борис", "Анна", account, "", "admin", 1001, **kwargs,
+        ))
+
+    def _check_guest_namesake(self, account):
+        reg, day = self.registry, self.day.isoformat()
+        self._replace_with_anna(account)
+        self.assertEqual(reg.one_off_contacts("sound", self.day)["звук", "Анна"], {})
+        self.assertIsNone(reg.contact_name_among("sound", "звук", ["Анна"], 2001, event_date=day))
+        self.remind()
+        self.logger.exception.assert_not_called()
+        self.bot.send_message.assert_not_awaited()
+        self.assertFalse(reg.is_user_reminder_delivered(self.rule, day))
+        with self.assertRaises(PermissionError):
+            reg.set_confirmation("sound", day, "звук", 2001, "confirmed")
+        self.assertIsNone(reg.get_confirmation("sound", day, "звук", 2001))
+
+    def test_guest_with_different_account_does_not_notify_or_authorize_namesake(self):
+        self._check_guest_namesake(9909)
+        # Reapproval retires the guest even though the saved row is retained.
+        self.approve()
+        self.remind()
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2001)
+
+    def test_guest_without_account_does_not_notify_or_authorize_namesake(self):
+        self._check_guest_namesake(None)
+
+    def test_intermediate_account_cannot_claim_chain_ending_in_guest_with_same_name(self):
+        reg, day = self.registry, self.day.isoformat()
+        self._replace_with_anna(2001)
+        for old, new, account in (("Анна", "Вера", 9123), ("Вера", "Анна", 9909)):
+            self.assertTrue(reg.set_replacement(
+                "sound", day, "звук", old, new, account, "", "admin", 1001,
+            ))
+        self.assertEqual(reg.one_off_contacts("sound", self.day)["звук", "Анна"], {})
+        with self.assertRaises(PermissionError):
+            reg.set_confirmation("sound", day, "звук", 2001, "confirmed")
+        self.remind()
+        self.bot.send_message.assert_not_awaited()
+
+    def test_substitute_delivery_and_confirmation_follow_verified_account_change(self):
+        reg, day = self.registry, self.day.isoformat()
+        self._replace_with_anna(2001)
+        self.switch()
+        self.remind()
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual(self.bot.send_message.await_args.args[0], 2002)
+        self.assertTrue(reg.set_confirmation("sound", day, "звук", 2002, "confirmed")[1])
+        with self.assertRaises(PermissionError):
+            reg.set_confirmation("sound", day, "звук", 2001, "confirmed")
+
+    def test_substitute_alias_accepts_only_the_verified_new_account(self):
+        from bot.personal_delivery import substitute_name_among
+
+        reg, day = self.registry, self.day.isoformat()
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        self.approve("Борис")
+        reg.set_replacement("sound", day, "звук", "Борис", "Аня", 2001, "", "admin", 1001)
+        self.switch()
+        args = reg, "sound", day, "звук", ["Аня"]
+        self.assertIsNone(substitute_name_among(*args, 2001))
+        self.assertEqual(substitute_name_among(*args, 2002), "Аня")
+        self.assertTrue(reg.set_confirmation("sound", day, "звук", 2002, "confirmed", name="Аня")[1])
+
+    def test_overwritten_replacement_uses_new_identity_during_automatic_confirmation(self):
+        reg, day = self.registry, self.day.isoformat()
+        reg.bind_service_member(1001, "sound", "Борис", 3001, tasks=["звук"])
+        self.approve("Борис")
+        self.assertTrue(reg.set_replacement(
+            "sound", day, "звук", "Борис", "Гость", 9909, "", "admin", 1001,
+        ))
+        self.assertTrue(reg.set_replacement(
+            "sound", day, "звук", "Борис", "Анна", 2001, "", "admin", 1001, confirm_substitute=True,
+        ))
+        self.assertEqual(reg.get_confirmation("sound", day, "звук", 2001), "confirmed")
+
     def test_substitute_stays_in_team_and_next_replacement_checks_current_account(self):
         from bot.replacement_options import build_options
 
@@ -285,6 +366,53 @@ class PersonalDeliveryTest(unittest.TestCase):
         self.bot.send_message.assert_awaited_once()
         self.assertEqual(self.bot.send_message.await_args.args[0], 3001)
         self.assertTrue(reg.set_confirmation("sound", day, "звук", 3001, "confirmed")[1])
+
+    def test_queued_job_and_forecast_cannot_use_retired_rule_for_new_issue(self):
+        reg, day, task = self.registry, self.day.isoformat(), "Повтор"
+        reg.add_service_task(1001, "sound", task)
+        reg.set_responsible_contact(1001, "sound", task, "Анна", 2001)
+        reg.set_service_member_short_name(1001, "sound", "Анна", "Аня")
+        text = reg.ensure_user_text(2001, "sound", task)
+        rule = reg.add_schedule(text, 1, "18:00")["id"]
+        row = reg.get_user_reminder_schedule(rule)
+        self.assertIn(row, reg.list_service_user_reminder_schedules(1001, "sound"))
+        self.assertEqual(row["short_name"], "Аня")
+        with reg._connection() as db:
+            issue = db.execute(
+                "SELECT issue_id FROM service_tasks WHERE service_id='sound' AND name=?", (task,),
+            ).fetchone()[0]
+            self.assertEqual(row["issue_id"], issue)
+            db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (task,))
+        reg.create_replacement_poll(
+            "excel", "sound", day, task, "Анна", None, -55, 1, None, "2027-01-02T18:00",
+        )
+        self.assertIsNone(reg.get_user_reminder_schedule(rule))
+        self.assertNotIn(rule, {r["schedule_id"] for r in reg.list_service_user_reminder_schedules(1001, "sound")})
+        self.assertIsNotNone(reg.get_user_reminder_schedule(self.rule))
+
+    def test_excel_task_cannot_inherit_same_accounts_confirmation_for_retired_issue(self):
+        reg, day, task = self.registry, self.day.isoformat(), "Повтор"
+        reg.add_service_task(1001, "sound", task)
+        with reg._connection() as db:
+            reg._save_confirmation(db, "sound", day, task, 2001, "Анна", "confirmed")
+        self.assertEqual(reg.get_confirmation("sound", day, task, 2001), "confirmed")
+        with reg._connection() as db:
+            db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name=?", (task,))
+        reg.create_replacement_poll(
+            "excel", "sound", day, task, "Анна", None, -55, 1, None, "2027-01-02T18:00",
+        )
+        reg.set_responsible_contact(1001, "sound", task, "Анна", 2001)
+        self.assertIsNone(reg.get_confirmation("sound", day, task, 2001))
+        self.assertNotIn((task, 2001), reg.list_confirmations("sound", day))
+        _, answers, _ = reg.get_personal_reminder_forecast_state(1001, "sound", self.day, self.day)
+        self.assertNotIn((day, task, 2001), answers)
+        with reg._connection() as db:
+            saved, current, status = db.execute(
+                "SELECT s.issue_id,c.issue_id,s.status FROM service_confirmations s "
+                "JOIN responsible_contacts c USING(service_id,task,telegram_id) WHERE s.task=?", (task,),
+            ).fetchone()
+        self.assertNotEqual(saved, current)
+        self.assertEqual(status, "confirmed")
 
     def test_recreated_task_cannot_claim_a_previous_approval_even_for_the_same_account(self):
         reg, day, task = self.registry, self.day.isoformat(), "Повтор"

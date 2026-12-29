@@ -1,9 +1,12 @@
+import asyncio
 import json
+import logging
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from bot import readiness, schedule_plan
 from bot.readiness import option_key
@@ -51,6 +54,61 @@ class ScheduleEditorTest(unittest.TestCase):
     @staticmethod
     def replace(name="C"):
         return {"op": "replace", "day": ONE, "task": ROLE, "person": "A", "new_person": name}
+
+    def test_dates_png_and_history_are_private_read_only_views(self):
+        from bot import identity_catalog, identity_sync
+        with self.r._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            identity_catalog.create_catalog(db)
+            identity_catalog.backfill_catalog(db)
+            identity_sync.prepare(db)
+        state = self.call()
+        self.assertIsNone(state["previous_dates"])
+        self.assertEqual(state["current_dates"]["D"], [ONE, TWO])
+        self.assertEqual(state["slot_dates"][ONE][ROLE]["A"], ONE)
+        self.assertTrue(all(person.get("membership_id") for person in state["people"]))
+        before = len(self.call("history")["items"])
+        self.r.save_schedule_draft("sound", MONTH, run_id=None, dates=list(self.slots),
+                                   tasks=schedule_plan.plan_tasks(self.r, "sound"),
+                                   slots=self.slots, last_served={}, actor_id=ADMIN)
+        state = self.call()
+        self.r.on_change = Mock()
+        history = self.call("history")["items"]
+        self.assertEqual(len(history), before + 1)
+        self.assertIn("Пересчитан", history[0]["title"])
+        with patch("bot.schedule_plan.plan_png", return_value=b"png") as render:
+            self.assertEqual(self.call("picture", state), {"png": "cG5n"})
+            self.assertTrue(render.call_args.kwargs["working"])
+            with self.assertRaises(EditorConflict):
+                self.call("picture")
+            for action in ("history", "picture"):
+                with self.assertRaises(PermissionError):
+                    self.call(action, state, actor=888)
+            render.assert_called_once()
+        self.r.on_change.assert_not_called()
+
+    def test_previous_dates_use_approved_snapshot_and_count_distinct_days(self):
+        day = "2026-12-27"
+        self.r.import_excel_plan(ADMIN, "sound", "2026-12", dates=[day],
+                                 tasks=schedule_plan.plan_tasks(self.r, "sound"),
+                                 slots={day: {ROLE: ["A"], OTHER: ["A"]}}, days={})
+        self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+
+    def test_calendar_load_includes_neighboring_approvals_and_ignores_external_substitute(self):
+        day = "2026-12-27"
+        self.r.import_excel_plan(ADMIN, "sound", "2026-12", dates=[day],
+                                 tasks=schedule_plan.plan_tasks(self.r, "sound"),
+                                 slots={day: {ROLE: ["A"], OTHER: ["B", "D"]}},
+                                 days={day: {"B": 6}})
+        self.r.set_replacement("sound", day, ROLE, "A", "Гость", None, "", "admin", ADMIN)
+        self.draft(days={ONE: {"A": -3}})
+        data = self.call()
+        self.assertEqual(data["previous_dates"], {"D": [day]})
+        self.assertEqual(data["current_dates"]["B"], ["2027-01-02", TWO])
+        self.assertNotIn("A", data["current_dates"])
+        loads = {card["key"]: card["load"] for card in data["people"]}
+        self.assertEqual((loads["A"], loads["B"]), (0, 2))
+        self.assertEqual(data["slot_dates"][ONE][ROLE]["A"], "2026-12-31")
 
     def test_load_empty_no_writes_or_data_from_other_services(self):
         self.r.on_change = Mock()
@@ -215,6 +273,25 @@ class ScheduleEditorTest(unittest.TestCase):
             self.r.set_service_task_enabled(ADMIN, "sound", task, True)
         self.assertEqual(self.stored()["slots"], self.slots)
 
+    def test_disabled_task_rejects_all_manual_changes_but_keeps_saved_assignments(self):
+        state = self.call()
+        self.r.set_service_task_enabled(ADMIN, "sound", ROLE, False)
+        fresh = self.call()
+        self.assertEqual(fresh["slots"], self.slots)
+        before = self.stored()
+        for operation in (self.replace(), dict(self.replace(), op="add", over_limit=True),
+                          dict(op="remove", day=ONE, task=ROLE, person="A"),
+                          dict(op="swap", day=ONE, task=ROLE, person="A", other_day=TWO, other_person="B")):
+            for action in ("preview", "save", "approve"):
+                with self.subTest(operation=operation, action=action):
+                    with self.assertRaises(EditorConflict):
+                        self.call(action, state, operations=[operation])
+                    with self.assertRaisesRegex(ValueError, "выключена|действующие задачи"):
+                        self.call(action, fresh, operations=[operation])
+        self.assertEqual(self.stored(), before)
+        saved = self.call("save", fresh, operations=[dict(self.replace(), task=OTHER, person="D")])
+        self.assertEqual(saved["slots"][ONE], {ROLE: ["A"], OTHER: ["C"]})
+
     def test_swap_legacy_task_alias_follows_catalog_and_preserves_saved_spelling(self):
         alias = "Сборка оборудования"
         for slots in self.slots.values():
@@ -245,6 +322,8 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertFalse(any(alias in person["tasks"] for person in state["people"]))
         with self.assertRaisesRegex(ValueError, "действующие задачи"):
             self.call("save", state, operations=[{**op, "person": "D", "other_person": "A"}])
+        with self.assertRaisesRegex(ValueError, "выключена"):
+            self.call("save", state, operations=[dict(self.replace(), task=alias)])
 
     def test_swap_implicit_task_between_dates_for_service_without_catalog(self):
         self.r.set_service_enabled(ADMIN, "books", True)
@@ -619,6 +698,35 @@ class ScheduleEditorTest(unittest.TestCase):
         shown = schedule_plan.draft_display(plan, people)
         self.assertEqual(shown["last_served"], {})
         self.assertEqual(plan["last_served"], {"A": "2026-10-18"})
+
+    def test_preferred_duty_warns_when_either_side_changes_in_draft(self):
+        self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="preferred")
+        self.slots = {ONE: {ROLE: ["A"], OTHER: ["A"]}, TWO: {ROLE: ["B"], OTHER: ["B"]}}
+        self.draft()
+        state = self.call()
+        for task, outside in ((ROLE, "A"), (OTHER, "C")):
+            with self.subTest(task=task):
+                ops = [dict(self.replace(), task=task)]
+                preview = self.call("preview", state, operations=ops)
+                added = [i for i in preview["issues"] if i not in state["issues"]]
+                self.assertEqual([(i["day"], i["task"], i["level"]) for i in added],
+                                 [(ONE, OTHER, "warning")])
+                self.assertIn(outside, added[0]["text"])
+                self.assertIn("желательная", added[0]["text"])
+                self.assertEqual(self.stored()["slots"], self.slots)
+        with self.assertRaisesRegex(ValueError, "подтвердите"):
+            self.call("approve", state, operations=ops, acknowledged_warnings=state["warnings"])
+        self.call("approve", state, operations=ops, acknowledged_warnings=preview["warnings"])
+        self.assertEqual(self.stored()["slots"][ONE], {ROLE: ["A"], OTHER: ["C"]})
+
+    def test_preferred_duty_keeps_link_with_another_anchor_on_same_day(self):
+        self.r.add_service_task(ADMIN, "sound", "Дежурный")
+        self.r.set_service_member_tasks(ADMIN, "sound", "A", [ROLE, OTHER, "Дежурный"])
+        self.r.set_task_dependency(ADMIN, "sound", "Дежурный", [ROLE, OTHER], mode="preferred")
+        self.slots = {ONE: {ROLE: ["A"], OTHER: ["A"], "Дежурный": ["A"]}}
+        self.draft()
+        preview = self.call("preview", self.call(), operations=[self.replace()])
+        self.assertFalse(any("желательная" in w for w in preview["warnings"]))
 
     def test_required_duty_accepts_team_account_after_namesake_changes_key(self):
         self.r.set_task_dependency(ADMIN, "sound", OTHER, [ROLE], mode="required")
@@ -1076,7 +1184,70 @@ class ScheduleEditorTest(unittest.TestCase):
             self.assertEqual(self.call()["source"], "excel")
             self.assertEqual(self.call()["status"], "approved")
 
-    def test_new_poll_hides_old_autoplan_and_stale_poll_draft_but_excel_precedes_poll(self):
+    def test_approval_and_poll_close_are_atomic_and_require_an_explicit_choice(self):
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO], poll_id="early",
+                                          deadline="2026-12-30T16:30:00+00:00")
+        self.draft(run_id=run["id"])
+        self.r.record_readiness_answer("early", 111, "", "A", [ONE])
+        initial = self.call()
+        self.assertTrue(initial["poll_open"])
+        self.assertEqual((initial["poll_answered"], initial["poll_total"], initial["poll_deadline"]),
+                         (1, 4, "30.12 19:30"))
+        for choice in ({}, {"stop_poll": 1}, {"stop_poll": "false"}, {"stop_poll": None}):
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "опрос"):
+                self.call("approve", initial, acknowledged_warnings=initial["warnings"], **choice)
+        with self.assertRaisesRegex(ValueError, "опрос"):
+            self.call("save", initial, stop_poll=True)
+        self.r.record_readiness_answer("early", 112, "", "B", [TWO])
+        with self.assertRaises(EditorConflict):
+            self.call("approve", initial, acknowledged_warnings=initial["warnings"], stop_poll=True)
+        save = self.call("save", self.call(), operations=[self.replace()])
+        self.assertTrue(save["poll_open"])
+        with patch.object(self.r, "close_readiness_run", return_value=False), self.assertRaises(EditorConflict):
+            self.call("approve", save, acknowledged_warnings=save["warnings"], stop_poll=True)
+        self.assertIsNone(self.stored()["approved"])
+        self.assertEqual(self.r.get_readiness_run_by_id(run["id"])["status"], "open")
+        approved = self.call("approve", save, acknowledged_warnings=save["warnings"], stop_poll=True)
+        self.assertFalse(approved["poll_open"])
+        self.assertEqual(self.stored()["approved"][ONE][ROLE], ["C"])
+        self.assertFalse(self.r.record_readiness_answer("early", 112, "", "B", [ONE]))
+        self.assertEqual(len(self.r.list_readiness_answers(run["id"])), 2)
+        self.assertEqual(approved["version"], self.call()["version"])
+
+    def test_leave_poll_open_accepts_more_answers_and_later_close_preserves_approval(self):
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO], poll_id="more")
+        self.draft(run_id=run["id"])
+        saved = self.call("save", self.call(), operations=[self.replace()])
+        approved = self.call("approve", saved, acknowledged_warnings=saved["warnings"], stop_poll=False)
+        self.assertTrue(approved["poll_open"])
+        self.assertTrue(self.r.record_readiness_answer("more", 113, "", "C", [TWO]))
+        before = self.stored()
+        self.assertEqual(before["approved"][ONE][ROLE], ["C"])
+        bot = AsyncMock()
+        with patch("bot.schedule_plan.ensure_plan") as build:
+            asyncio.run(readiness.close_run(bot, self.r, run, self.r.get_service("sound"), timezone.utc,
+                                            ADMIN, logging.getLogger(__name__), 4096))
+            build.assert_not_called()
+        self.assertEqual(self.stored(), before)
+        self.assertEqual(self.r.list_unfinished_readiness_runs(), [])
+        self.assertFalse(self.call()["poll_open"])
+
+    def test_closing_open_poll_preserves_independent_excel_approval_and_manual_edits(self):
+        run = self.r.create_readiness_run("sound", MONTH, status="open", dates=[ONE, TWO], poll_id="excel")
+        self.r.import_excel_plan(ADMIN, "sound", MONTH, dates=list(self.slots), tasks=self.stored()["tasks"],
+                                 slots=self.slots, days={})
+        draft = self.call("create", self.call())
+        saved = self.call("save", draft, operations=[self.replace()])
+        self.call("approve", saved, acknowledged_warnings=saved["warnings"], stop_poll=False)
+        before = self.stored()
+        self.assertEqual(before["approved"][ONE][ROLE], ["C"])
+        with patch("bot.schedule_plan.ensure_plan") as build:
+            asyncio.run(readiness.close_run(AsyncMock(), self.r, run, self.r.get_service("sound"), timezone.utc,
+                                            ADMIN, logging.getLogger(__name__), 4096))
+            build.assert_not_called()
+        self.assertEqual(self.stored(), before)
+
+    def test_new_poll_hides_old_autoplan_but_its_own_draft_and_excel_are_available(self):
         self.publish()
         prior = self.call()
         self.r.cancel_schedule_approval("sound", MONTH)
@@ -1087,7 +1258,7 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(self.call()["status"], "empty")
         self.assertIsNone(self.stored()["approved"])
         self.draft(run_id=run["id"])
-        self.assertEqual(self.call()["status"], "empty")
+        self.assertEqual(self.call()["status"], "draft")
         slots, tasks = self.slots, self.stored()["tasks"]
         self.r.import_excel_plan(ADMIN, "sound", MONTH, dates=list(slots), tasks=tasks, slots=slots, days={})
         load = self.call()
@@ -1100,7 +1271,14 @@ class ScheduleEditorTest(unittest.TestCase):
         self.draft(run_id=run["id"])
         with self.r._connection() as db:
             db.execute("UPDATE schedule_plans SET run_id=NULL WHERE service_id='sound'")
-        self.assertEqual(self.call()["status"], "empty")
+        locked = self.call()
+        self.assertEqual(locked["status"], "approved")
+        self.assertTrue(locked["read_only"])
+        with self.assertRaises(EditorConflict):
+            self.call("create", locked)
+        with patch("bot.schedule_plan.plan_png", return_value=b"png") as render:
+            self.call("picture", locked)
+            self.assertFalse(render.call_args.kwargs["working"])
         with self.assertRaises(StaleDraftRefresh):
             self.r.approve_schedule_without_publication(
                 ADMIN, "sound", MONTH, expected_version=self.r.schedule_plan_version(self.stored()),

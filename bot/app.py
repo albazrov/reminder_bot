@@ -977,6 +977,7 @@ async def _load_upcoming_service_events(
     registry: ServiceRegistry | None = None,
     source_out: dict[str, str] | None = None,
     *, excel_candidate: bool = False, required_month: date | None = None,
+    refresh_reference_data: bool = True,
 ) -> list:
     """Read schedule events from today (or since, if it is earlier) through
     the given number of weeks (or through until, if it is later)."""
@@ -1012,7 +1013,7 @@ async def _load_upcoming_service_events(
             cache_dir=shm_dir / "schedule-source",
             force=force,
         )
-        if registry is not None and not excel_candidate:
+        if registry is not None and not excel_candidate and refresh_reference_data:
             await _refresh_schedule_reference_data(
                 registry, credentials.yandex_public_url, xlsx_path, debug_logger,
                 shm_dir / "schedule-source",
@@ -3388,7 +3389,7 @@ async def _process_user_reminder_schedule(
         return
     send_kwargs = {
         "reply_markup": build_personal_answer_kb(
-            schedule["service_id"], event_date, schedule["task"]
+            schedule["service_id"], event_date, schedule["task"], issue_id=schedule.get("issue_id")
         )
     }
     try:
@@ -4096,6 +4097,7 @@ async def _run_locked(args: CliArgs) -> None:
             excel_only: bool = False, approved_only: bool | None = None,
             source_out: dict[str, str] | None = None,
             *, excel_candidate: bool = False, required_month: date | None = None,
+            refresh_reference_data: bool = True,
         ) -> list:
             # Утверждённый график читается только из БД. Кэш ниже нужен
             # для Excel-кандидатов; force обновляет проверку источника.
@@ -4150,6 +4152,7 @@ async def _run_locked(args: CliArgs) -> None:
                     not force
                     and upcoming_cache.get("required_month") == required_month
                     and upcoming_cache.get("excel_candidate") == excel_candidate
+                    and upcoming_cache.get("refresh_reference_data") == refresh_reference_data
                     and loaded_at is not None
                     and time.monotonic() - loaded_at
                     < UPCOMING_EVENTS_CACHE_SECONDS
@@ -4181,10 +4184,12 @@ async def _run_locked(args: CliArgs) -> None:
                     registry=service_registry,
                     source_out=loaded_source,
                     excel_candidate=excel_candidate, required_month=required_month,
+                    refresh_reference_data=refresh_reference_data,
                 )
                 upcoming_cache.update(
                     loaded_at=time.monotonic(), events=events,
                     excel_candidate=excel_candidate, required_month=required_month,
+                    refresh_reference_data=refresh_reference_data,
                     until=max(end_of_next_month, limit),
                     since=min(month_start, start),
                     digest=loaded_source.get("digest"),
@@ -4213,6 +4218,7 @@ async def _run_locked(args: CliArgs) -> None:
             )
 
         context.get_template_preview = prepare_template_preview
+        context.mini_app_url = credentials.report_url + "app" if team_enabled else None
         register(dp, context)
 
         if backup_manager is not None:
@@ -4855,6 +4861,8 @@ async def _run_locked(args: CliArgs) -> None:
         await _configure_webapp_menu(bot, PROJECT_DIR, debug_logger)
         from .report_server import bot_web
         context.team_enabled = team_enabled
+        if service_registry is not None:
+            service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
             await dp.start_polling(bot, close_bot_session=False)

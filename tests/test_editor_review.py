@@ -8,6 +8,9 @@ from pathlib import Path
 
 @unittest.skipUnless(shutil.which("node"), "Для проверки JavaScript нужен Node.js")
 class EditorReviewTest(unittest.TestCase):
+    def test_editor_ui(self):
+        subprocess.run(["node", "--test", str(Path(__file__).with_name("editor_ui.test.js"))], check=True)
+
     def test_initial_plan_and_changes_to_approved_plan(self):
         editor = Path(__file__).resolve().parents[1] / "bot/report_assets/editor.js"
         script = editor.read_text(encoding="utf-8").removesuffix("refresh();\n")

@@ -159,10 +159,21 @@ def audit(directory, revision, full):
             ("responsible_contacts", ["service_id", "task", "name"]),
             ("member_together", ["peer_service_id", "peer_name"]),
             ("memberships", ["service_id", "membership_id"]),
+            ("service_members_by_id", ["service_id", "membership_id"]),
+            ("responsible_contacts_by_id", ["service_id", "issue_id", "telegram_id"]),
+            ("group_reminder_issues", ["service_id", "issue_id"]),
+            ("user_reminder_texts", ["service_id", "issue_id"]),
+            ("service_confirmations", ["service_id", "issue_id"]),
+            ("service_replacements", ["service_id", "issue_id"]),
+            ("username_bindings", ["service_id", "membership_id"]),
+            ("issue_dependencies", ["service_id", "issue_id"]),
+            ("membership_issues", ["service_id", "membership_id"]),
         ):
+            label = table
+            table = table.removesuffix("_by_id")
             if table in current and set(columns) <= set(current[table]["columns"]):
                 predicate = " AND ".join(f"{column}=?" for column in columns)
-                plans[table] = [row["detail"] for row in db.execute(
+                plans[label] = [row["detail"] for row in db.execute(
                     f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE {predicate}", [None] * len(columns),
                 )]
         ids = set(map(tuple, db.execute("SELECT service_id,membership_id,user_id FROM memberships")))

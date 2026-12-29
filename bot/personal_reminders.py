@@ -78,7 +78,8 @@ def personal_reminder_forecast(
     first, last = month.replace(day=1), month_end(month.year, month.month)
     if not check_owners:
         with registry._connection(notify=False) as db:
-            check_owners = bool(conflicting_approved_contacts(db, service_id, first.isoformat(), last.isoformat()))
+            if getattr(db, "projected", True):
+                check_owners = bool(conflicting_approved_contacts(db, service_id, first.isoformat(), last.isoformat()))
     deliveries, confirmations, enabled_recipients = (
         registry.get_personal_reminder_forecast_state(
             actor_id, service_id, first, last,
@@ -115,10 +116,12 @@ def personal_reminder_forecast(
     scheduled_ids = set()
     for event_date, raw_assignments in sorted(assignments_by_date.items()):
         event_iso = event_date.isoformat()
-        recipients = registry.one_off_recipients(service_id, event_date) if check_owners or event_iso in one_off_dates else {}
-        assignments = apply_replacements(
-            raw_assignments, registry.list_replacements(service_id, event_iso)
-        )
+        replacements = registry.list_replacements(service_id, event_iso)
+        # A guest can collide with a unique contact even when every approved
+        # slot in this month has a verified owner.
+        recipients = (registry.one_off_recipients(service_id, event_date)
+                      if replacements or check_owners or event_iso in one_off_dates else {})
+        assignments = apply_replacements(raw_assignments, replacements)
         for task, info in ordered_task_assignments(assignments, service_id):
             if task_is_informational(info):
                 continue

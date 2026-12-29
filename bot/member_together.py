@@ -461,13 +461,10 @@ def reconcile(registry, run, primary):
                 last_served=served, with_together=False,
             )
             queue.append(peer_service)
-    people = {(service, p["name"]): p["key"]
-              for service, summary in summaries.items() for p in summary.people}
-    for service, summary in summaries.items():
-        by_id = {p["telegram_id"]: p["key"] for p in summary.people if p["telegram_id"]}
-        for member in registry.list_service_members(service):
-            if member["telegram_id"] in by_id:
-                people[(service, member["name"])] = by_id[member["telegram_id"]]
+    from .together_approval import _member_keys
+
+    people = {(service, label): key for service, summary in summaries.items()
+              for label, key in _member_keys(registry, service, summary.people).items()}
     labels = {s["id"]: s["name"] for s in service_rows}
     names = {(service, p["key"]): f"{p['name']} — {labels.get(service, service)}"
              for service, summary in summaries.items() for p in summary.people}
@@ -522,11 +519,9 @@ def saved_pair_notes(registry, plan, summary, *, draft: bool):
         for assigned in tasks.values():
             for person in assigned:
                 own.setdefault(person, set()).add(day)
-    by_name = {p["name"]: p["key"] for p in summary.people}
-    by_id = {p["telegram_id"]: p["key"] for p in summary.people if p["telegram_id"]}
-    for member in registry.list_service_members(plan["service_id"]):
-        if member["telegram_id"] in by_id:
-            by_name[member["name"]] = by_id[member["telegram_id"]]
+    from .together_approval import _member_keys
+
+    by_name = _member_keys(registry, plan["service_id"], summary.people)
     labels = {s["id"]: s["name"] for s in registry.list_services()}
     notes, seen = [], set()
     for link in links:
@@ -550,16 +545,13 @@ def saved_pair_notes(registry, plan, summary, *, draft: bool):
             peer_days = set()
             if peer:
                 people = registry.readiness_people(right[0])
-                member = next((m for m in registry.list_service_members(right[0]) if m["name"] == right[1]), None)
-                person = next((p for p in people if p["name"] == right[1] or (
-                    member and member["telegram_id"] and p["telegram_id"] == member["telegram_id"]
-                )), None)
-                if person:
+                peer_key = _member_keys(registry, right[0], people).get(right[1])
+                if peer_key is not None:
                     effective = _pair_assignments(
                         registry, peer, people, draft=peer.get("approved") is None,
                     )
                     peer_days = {day for day, tasks in effective.items()
-                                 if any(person["key"] in assigned for assigned in tasks.values())}
+                                 if any(peer_key in assigned for assigned in tasks.values())}
         if not own_days or own_days != peer_days:
             reason = ("график второго служения ещё не сформирован" if missing else
                       "допустимые даты или назначения не совпадают")

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -2862,6 +2862,44 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 first.message, lambda button: button.text == "➡️ Следующее"
             )
             self.assertIsNotNone(stale.answer.await_args)
+
+        asyncio.run(run())
+
+    def test_reminder_picker_rejects_recreated_task_with_same_name(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        self.registry.add_service_task(67890, "sound", "Повтор")
+
+        async def run():
+            menu = await self._open_sound_reminders()
+            card = await self._click(menu.message, lambda button: button.text == "1")
+            tasks = await self._click(card.message, lambda button: button.text == "📌 Задача")
+            with self.registry._connection() as db:
+                db.execute("DELETE FROM service_tasks WHERE service_id='sound' AND name='Повтор'")
+            self.registry.add_service_task(67890, "sound", "Повтор")
+            picked = await self._click(tasks.message, lambda button: button.text.endswith(" Повтор"))
+            self.assertIn("изменилась", picked.answer.await_args.args[0])
+            self.assertIsNone(self.registry.list_group_reminders("sound")[0]["task"])
+
+        asyncio.run(run())
+
+    def test_task_picker_cannot_replay_an_index_on_another_reminder(self):
+        async def run():
+            self.registry.add_group_reminder(67890, "sound", 3, "10:30")
+            menu = await self._open_sound_reminders()
+            first = await self._click(menu.message, lambda button: button.text == "1")
+            old = await self._click(first.message, lambda button: button.text == "📌 Задача")
+            back = await self._click(old.message, lambda button: button.text == "⬅️ К напоминанию")
+            second = await self._click(back.message, lambda button: button.text == "➡️ Следующее")
+            wrong = await self._click(back.message, lambda button: button.text == "📌 Задача")
+            self.assertIn("устарел", wrong.answer.await_args.args[0])
+            fresh = await self._click(second.message, lambda button: button.text == "📌 Задача")
+            expired = await self._click(old.message, lambda button: button.text.endswith(" звук"))
+            self.assertIn("устарел", expired.answer.await_args.args[0])
+            self.assertEqual([r["task"] for r in self.registry.list_group_reminders("sound")], [None, None])
+            await self._click(fresh.message, lambda button: button.text.endswith(" звук"))
+            self.assertEqual([r["task"] for r in self.registry.list_group_reminders("sound")], [None, "звук"])
 
         asyncio.run(run())
 
@@ -5874,24 +5912,30 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             team, = [b for row in buttons for b in row if b.text == "👥 Команда"]
             self.assertIn("/reports/team?", team.web_app.url)
             self.assertIn("scope=all", team.web_app.url)
-            async def graph_rows():
-                graph = self.message(67890, "")
-                graph.message_id = 111
-                graph.answer.return_value = SimpleNamespace(message_id=112)
-                await self.callback_handler("on_readiness")(SimpleNamespace(
-                    data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
-                    message=graph, answer=AsyncMock(),
-                ))
-                return graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
-
-            self.registry.set_service_enabled(67890, "sound", False)
-            rows = await graph_rows()
-            self.assertEqual([b.text for row in rows for b in row if b.web_app], ["👥 Команда"])
+            disabled = self.message(67890, "")
+            await self.callback_handler("on_readiness")(SimpleNamespace(
+                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
+                message=disabled, answer=AsyncMock(),
+            ))
+            fallback = disabled.answer.await_args.kwargs["reply_markup"].inline_keyboard
+            self.assertFalse(any(b.web_app for row in fallback for b in row))
+            self.assertIn("✏️ Изменить", [b.text for row in fallback for b in row])
             self.registry.set_service_enabled(67890, "sound", True)
-            rows = await graph_rows()
+            graph = self.message(67890, "")
+            graph.message_id = 111
+            graph.answer.return_value = SimpleNamespace(message_id=112)
+            await self.callback_handler("on_readiness")(SimpleNamespace(
+                data="rdy:month:sound", from_user=SimpleNamespace(id=67890),
+                message=graph, answer=AsyncMock(),
+            ))
+            rows = graph.answer.await_args.kwargs["reply_markup"].inline_keyboard
             row, = [row for row in rows if any(b.text == "👥 Команда" for b in row)]
-            self.assertEqual([b.text for b in row], ["🌐 Редактор графика", "👥 Команда"])
-            self.assertEqual(row[1].web_app.url, row[0].web_app.url.replace("/editor?", "/team?"))
+            self.assertEqual([b.text for b in row], ["⚙️ Параметры графика", "👥 Команда"])
+            self.assertEqual(rows[1][0].text, "🌐 Редактирование графика")
+            self.assertEqual(row[0].web_app.url, rows[1][0].web_app.url + "&panel=settings")
+            self.assertEqual(rows[1][0].web_app.url, row[1].web_app.url.replace("/team?", "/editor?") + "&team=1")
+            self.assertEqual([b.text for r in rows[3:5] for b in r],
+                             ["🗳 Опрос", "🧮 Авто", "📥 Yandex", "📤 Отправить"])
 
         asyncio.run(run())
 
@@ -6084,6 +6128,32 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             "history": [{"sha": "b" * 40, "installed_at": "2026-12-16T10:01:00+00:00"}],
             "release": {"repository": "albazrov/reminder_bot", "sha": "b" * 40, "branch": "test", "pr": 165, "issues": [162]},
         }
+
+    def test_test_app_button_only_in_private_owner_menu(self):
+        from aiogram.types import MenuButtonDefault
+
+        async def run():
+            self.registry.add_service_admin(67890, "sound", 24680)
+            self.context.bot.get_chat_menu_button = AsyncMock(return_value=MenuButtonDefault())
+            self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
+            with patch("bot.preview_menu.preview_url", return_value="https://example.org/index.html"):
+                register(self.dispatcher, self.context)
+            self.admin_router = self.dispatcher.include_router.call_args_list[-2].args[0]
+            callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
+                                       message=self.message(67890, ""), answer=AsyncMock())
+            await self.callback_handler("on_start_menu")(callback)
+            self.assertIn("⚙️ Доступ к приложению", self.inline_labels(callback.message))
+            callback.data = "preview:open"
+            for uid, chat_type in [(24680, "private"), (67890, "group"), (67890, "private")]:
+                callback.message = self.message(uid, "", chat_type)
+                callback.from_user.id = uid
+                await self.callback_handler("on_preview_menu")(callback)
+                if uid != 67890 or chat_type != "private":
+                    self.context.bot.get_chat_menu_button.assert_not_awaited()
+            self.assertEqual(self.context.bot.get_chat_menu_button.await_args_list, [call(chat_id=24680), call()])
+            self.assertTrue(any("Звук" in name for name in self.inline_labels(callback.message)))
+
+        asyncio.run(run())
 
     def test_system_info_is_visible_to_super_admin_and_refresh_is_read_only(self):
         from bot.ui import plain_text
@@ -10951,11 +11021,14 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 )
                 await self.callback_handler("on_readiness")(cb)
                 rows = cb.message.answer.await_args.kwargs["reply_markup"].inline_keyboard
-                [editor] = [button for row in rows for button in row if button.web_app]
+                editor, *others = [button for row in rows for button in row if button.web_app]
                 if data.startswith("rdy:month:"):
                     self.assertEqual([b.text for b in rows[0]], ["← Дек 2026", "✓ Янв 2027", "Февр 2027 →"])
                     self.assertEqual(rows[1], [editor])
-                self.assertEqual(editor.text, "🌐 Открыть редактор графика")
+                    self.assertEqual(editor.text, "🌐 Редактирование графика")
+                    self.assertEqual(others[0].web_app.url, editor.web_app.url + "&panel=settings")
+                else:
+                    self.assertEqual(editor.text, "🌐 Открыть редактор графика")
                 self.assertEqual(editor.web_app.url, self.context.report_url + "editor?service=sound&month=2027-01")
             self.assertEqual(self.registry.get_schedule_plan("sound", "2027-01")["source"], "excel")
             start = self.message_handler("on_start")
@@ -10976,6 +11049,43 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 tasks=[{"name": "звук", "needed": 1}],
                 slots={"2027-02-07": {"звук": ["Анна"]}}, days={},
             )
+            self.context.load_upcoming_service_events = AsyncMock(return_value=[
+                ServiceEvent("sound", date(2027, month, day), (ServiceAssignment("звук", "Анна"),))
+                for month, day in ((1, 31), (2, 7), (3, 7))
+            ])
+            entry = self.message(actor_id, "/start repl_202702_sound")
+            await start(entry)
+            labels = [b.text for row in entry.answer.await_args.kwargs["reply_markup"].inline_keyboard for b in row]
+            self.assertTrue(any("07.02" in label for label in labels), labels)
+            self.assertFalse(any("31.01" in label or "07.03" in label for label in labels))
+            self.registry.import_excel_plan(
+                67890, "sound", "2027-01", dates=["2027-01-31"],
+                tasks=[{"name": "звук", "needed": 1}],
+                slots={"2027-01-31": {"звук": ["Анна"]}}, days={"2027-01-31": {"Анна": 1}},
+            )
+            self.context.load_upcoming_service_events.return_value = [
+                ServiceEvent("sound", date(2027, 2, 1), (ServiceAssignment("звук", "Анна"),)),
+            ]
+            for month, expected in (("202701", True), ("202702", False)):
+                entry = self.message(actor_id, f"/start repl_{month}_sound")
+                await start(entry)
+                rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual(any("01.02" in b.text for row in rows for b in row), expected)
+            self.registry.import_excel_plan(
+                67890, "sound", "2027-02", dates=["2027-02-07"],
+                tasks=[{"name": "звук", "needed": 1}],
+                slots={"2027-02-07": {"звук": ["Анна"]}}, days={"2027-02-07": {"Анна": -6}},
+            )
+            for month in ("202701", "202702"):
+                entry = self.message(actor_id, f"/start repl_{month}_sound")
+                await start(entry)
+                rows = entry.answer.await_args.kwargs["reply_markup"].inline_keyboard
+                self.assertEqual(sum("01.02" in b.text for row in rows for b in row), 1)
+            for action, title in (("texts", "Тексты опроса"), ("view", "Вид отправки")):
+                entry = self.message(actor_id, f"/start {action}_202702_sound")
+                await start(entry)
+                self.assertIn(title, entry.answer.await_args.args[0])
+                self.assertIn("rdy:month:sound:202702.0", self.callback_data_list(entry))
             future = self.message(actor_id, "/start send_202702_sound")
             await start(future)
             graph = await self._click(future, lambda b: b.text == "⬅️ К графику", actor_id=actor_id)

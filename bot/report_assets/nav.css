@@ -1,0 +1,39 @@
+.mini,.mini-nav{font:16px/1.45 system-ui,sans-serif;color:#17362f;overflow-wrap:anywhere}
+.mini{margin:0;background:#f1f6f3;padding-bottom:calc(30px + env(safe-area-inset-bottom))}
+.mini *,.mini-nav *{box-sizing:border-box}
+.mini-nav{display:flex;gap:4px;padding:8px 8px 10px;max-width:780px;margin:auto}
+.mini-nav a,.mini a,.mini button{font:inherit;text-decoration:none;cursor:pointer;min-height:44px;color:#115e50;font-weight:650;border-radius:12px}
+.mini-nav a{background:#fff;border:1px solid #d5e0dc;flex:1;display:grid;place-items:center;min-width:0;font-size:clamp(12px,3.55vw,16px)}
+.mini-nav a[aria-current],.mini .primary{background:#116354;color:white;border:0}
+.mini main{max-width:760px;margin:auto;padding:0 14px}
+.mini h1,.mini h2,.mini p{margin:0 0 12px}
+.mini h1{font-size:clamp(24px,6vw,32px);line-height:1.2}
+.mini h2{font-size:20px;line-height:1.25;margin-top:22px}
+.mini section,.mini .linkrow,.mini dialog{background:white;border:1px solid #d9e5e0;border-radius:18px;color:inherit}
+.mini section{margin-bottom:14px;overflow:hidden}
+.mini .linkrow{display:flex;gap:12px;align-items:center;justify-content:space-between;text-align:left;width:100%;padding:14px 16px;margin:0 0 8px}
+.mini section .linkrow{border:0;border-radius:0;margin:0;border-bottom:1px solid #e1ebe6}
+.mini section .linkrow:last-child{border-bottom:0}
+.mini .linkrow:after{content:"›";font-size:22px;color:#527169}
+.mini .linkrow:hover,.mini .linkrow:focus-visible{background:#ecf7f2}
+.mini small{display:block;color:#506960;font-size:14px;font-weight:400;margin-top:3px}
+.mini .hero{padding:18px;background:white;border-radius:18px;margin-bottom:16px}
+.mini .badge{display:inline-block;font-size:13px;font-weight:650;padding:4px 10px;border-radius:22px;background:#dff3ea;color:#075645;margin-bottom:6px}
+.mini .off{background:#edf0f1;color:#485859}
+.mini .warn{background:#fff1ce;color:#814507;padding:12px;border-radius:12px}
+.mini button{width:100%;padding:11px;background:#e1f2eb;border:0;margin:6px 0}
+.mini button:disabled{opacity:.55;cursor:wait}
+.mini dialog{width:min(96vw,540px);max-height:90dvh;padding:18px;overscroll-behavior:contain}
+.mini dialog::backdrop{background:#122c2980}
+.mini #mini-title{margin:0 0 18px;font-size:23px}
+.mini label{display:block;margin-bottom:14px;font-weight:600}
+.mini input,.mini textarea,.mini select{font:inherit;font-weight:400;display:block;width:100%;max-width:100%;margin-top:5px;border:1px solid #b2c8c0;border-radius:10px;padding:10px;background:white;color:inherit}
+.mini input[type=checkbox]{display:inline-grid;appearance:none;place-content:center;vertical-align:middle;width:22px;height:22px;margin:0 9px 0 0;padding:0;border-radius:6px}
+.mini input:checked{background:#126353;color:white}
+.mini input:checked:after{content:"✓"}
+.mini textarea{min-height:145px}
+.mini pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}
+.mini .pair{display:flex;gap:10px;align-items:end}
+.mini .pair>*{flex:1;min-width:0}
+.mini [role=alert]{color:#a72424;margin:6px 0}
+.mini :focus-visible,.mini-nav :focus-visible{outline:3px solid #2773bc;outline-offset:-3px}

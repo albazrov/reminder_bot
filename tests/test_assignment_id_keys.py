@@ -63,6 +63,7 @@ class AssignmentKeysTest(unittest.TestCase):
         service_id TEXT NOT NULL REFERENCES services(id), name TEXT NOT NULL, created_at TEXT NOT NULL,
         PRIMARY KEY(service_id,name)""")
         with (patch.object(identity_plans, "_DDL", ddl), patch.object(identity_sync, "prepare", install),
+              patch.object(identity_sync.reminder_issues, "create", return_value=None),
               patch.dict(identity_relations._RELATIONS, {"identity_exclusions": exclusion}),
               patch.object(identity_rehearsal, "VERSION", 1),
               patch.object(identity_rehearsal, "_checksum", return_value=identity_rehearsal._PREVIOUS_CATALOG[1])):
