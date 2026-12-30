@@ -11460,7 +11460,7 @@ class ServiceRegistry:
             if connection.projected and last_served:
                 from .draft_archive import pin_unassigned_history
                 people = self.readiness_people(service_id, connection=connection)
-                last_served = pin_unassigned_history(connection, service_id, people, slots, last_served)
+                last_served = pin_unassigned_history(connection, service_id, month, people, slots, last_served)
             connection.execute(
                 "INSERT INTO schedule_plans (service_id, month, run_id, "
                 "dates_json, tasks_json, slots_json, last_served_json, note, "

@@ -280,6 +280,17 @@ class EditorReplacementTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.r.list_replacements(SERVICE, FIRST))
         self.bot.send_message.assert_not_awaited()
 
+    async def test_workload_resolves_approved_alias_on_another_day(self):
+        self.r.bind_service_member(ADMIN, SERVICE, "B-old", 91827361, tasks=[HEAD])
+        slots = {FIRST: {HEAD: ["A"]}, SECOND: {HEAD: ["B-old"]}}
+        self.r.save_schedule_draft(SERVICE, MONTH, run_id=None, dates=list(slots), tasks=self.r.plan_tasks(SERVICE),
+                                   slots=slots, last_served={})
+        self.r.approve_schedule_plan(ADMIN, SERVICE, MONTH, slots, chat_id=None, message_id=None)
+        self.version = self.load()["version"]
+        _, candidate = await self.choice()
+        self.assertEqual(candidate["load"], 1)
+        self.assertFalse(candidate["busy"])
+
     async def test_shift_from_previous_month_counts_for_load_but_is_not_a_swap_target(self):
         self.r.set_service_member_day(ADMIN, SERVICE, "B", 6)
         slots = {"2026-12-27": {TEAM: ["B"]}}

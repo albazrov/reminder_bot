@@ -28,22 +28,23 @@ def _workload(registry, db, sid, people, selected, hidden):
     months = {day.replace(day=1) for day in selected}
     sources = {day.strftime("%Y-%m") for first in months
                for day in (first - timedelta(days=1), first, first + timedelta(days=32))}
-    dates = defaultdict(set)
+    days = set()
     for source in sorted(sources):
         plan = registry.get_schedule_plan(sid, source, connection=db)
-        if not plan or not plan["approved"]:
-            continue
-        for sunday in plan["approved"]:
-            actual = schedule_plan._effective_plan_assignments(
-                registry, plan, people, source_sunday=sunday, keyed=True, connection=db,
-            )
-            for day, tasks in actual.items():
-                first = day.replace(day=1)
-                if first in months:
-                    for task, keys in tasks.items():
-                        if normalized_name(task) not in hidden:
-                            for key in keys:
-                                dates[first, key].add(day)
+        if plan and plan["approved"]:
+            days.update(event.event_date for event in schedule_plan.plan_events(plan, people)
+                        if event.event_date.replace(day=1) in months)
+    dates = defaultdict(set)
+    for day in sorted(days):
+        # Resolve all overlapping Sunday blocks together. Replay replacements
+        # before aliases, with distinct keys for external substitutes.
+        actual = registry.effective_assignments(
+            sid, day.isoformat(), keyed=True, connection=db, replacement_people={},
+        )
+        for task, keys in actual.items():
+            if normalized_name(task) not in hidden:
+                for key in keys:
+                    dates[day.replace(day=1), key].add(day)
     return dates
 
 

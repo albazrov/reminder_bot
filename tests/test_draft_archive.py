@@ -208,7 +208,27 @@ class DraftArchiveTest(unittest.TestCase):
         self.assertEqual(self.stored()["slots"][DAY][ROLE], ["Борис"])
         self.assertTrue(schedule_editor.plan_current(run, self.stored()))
 
+    def approve_previous_service(self):
+        slots = {"2026-10-18": {ROLE: ["Борис"], OTHER: []}}
+        self.r.save_schedule_draft(
+            SERVICE, "2026-10", run_id=None, dates=list(slots), tasks=self.stored()["tasks"],
+            slots=slots, last_served={},
+        )
+        self.r.approve_schedule_plan(ADMIN, SERVICE, "2026-10", slots, chat_id=None, message_id=None)
+
+    def test_namesake_before_calculation_does_not_inherit_approved_history_on_restore(self):
+        self.approve_previous_service()
+        self.r.remove_service_member(ADMIN, SERVICE, "Борис")
+        self.r.bind_service_member(ADMIN, SERVICE, "Борис", 599, tasks=[ROLE])
+        self.r.save_schedule_draft(
+            SERVICE, MONTH, run_id=None, dates=[DAY], tasks=self.stored()["tasks"], slots=self.slots,
+            last_served={"Борис": "2026-10-18"},
+        )
+        self.commit(self.preview(self.archive())[1])
+        self.assertEqual(self.stored()["last_served"], {})
+
     def test_restore_keeps_calculated_history_for_person_never_given_a_slot(self):
+        self.approve_previous_service()
         self.r.save_schedule_draft(
             SERVICE, MONTH, run_id=None, dates=[DAY], tasks=self.stored()["tasks"], slots=self.slots,
             last_served={"Борис": "2026-10-18"},
