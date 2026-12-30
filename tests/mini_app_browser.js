@@ -44,7 +44,7 @@ async function smoke() {
           has_approved:true, read_only:approved, tasks:roles.map(name => ({name, max:1, needed:1})),
           dates:[day], slots:{[day]:{[roles[0]]:[key]}}, approved:{[day]:{}},
           people:[{key:"1",name:"Сергей",tasks:roles},{key:"2",name:"Денис",tasks:roles}], errors:[], warnings:[],
-          changes:[], publication:{}, previous_dates:{}, current_dates:{[key]:[day]}};
+          changes:[], publication:{telegram:"Ещё не отправляли"}, previous_dates:{}, current_dates:{[key]:[day]}};
       }
       if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true, publication_format:"text", publication_heading:"initial",publication_view:{format:"text",show_changes:true,update:"edit",switch:"replace"},
         source:"auto", people:[], dates:[month+"-03"], tasks:[{name:"Смена",needed:1,max:1}], slots:{}, errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
@@ -55,7 +55,7 @@ async function smoke() {
         allocation_priority:1, people:[]}};
     }
     if (endpoint === "app-api") {
-      if (action === "info") return {version:"v1", tasks, channels:["Telegram"], reminders:[], duration:3, draft, archive, count:2, poll, can_launch:!poll};
+      if (action === "info") return {version:"v1", tasks, task_builtin:"Задача {task}", default:"Общий", channels:["Telegram"], reminders:[{id:7,task:"Музыка",enabled:false}], duration:3, draft, archive, count:2, poll, can_launch:!poll};
       if (action === "prepare") {
         pending = payload.kind;
         return {preview:marker, nonce:"preview-" + ++serial};
@@ -189,8 +189,14 @@ async function smoke() {
     await navigate(() => click("dialog .primary", "Сохранить"));
     check(!last("task").enabled && last("task").key === "202", "wrong task key");
     await more("Напоминания");
+    await press("main .linkrow","Музыка");
+    check(one("dialog pre:last-of-type").textContent==="Задача Музыка","wrong existing task preview");
+    await press("dialog .mini-close","×");
     await press("main .linkrow", "Добавить напоминание");
+    check(one("dialog pre").textContent==="Общий","service template");
     one("dialog select").selectedIndex = 2;
+    one("dialog select").dispatchEvent(new Event("change"));
+    check(one("dialog pre").textContent==="Задача {task}", "wrong default for new task reminder");
     one("dialog input[type=checkbox]").click();
     const source = all("dialog select").at(-1);
     source.value="own";
@@ -295,6 +301,16 @@ async function smoke() {
     await press(".date-toggle", "Даты");
     check(one(".hints").innerText.includes("03.01") && one("#dates").innerText.includes("03.01"), "draft dates");
     check(!one("#buttons").hidden && one("#sheet .add") && one("#sheet").innerText.includes("Сергей"), "restore draft");
+    await press("#settings","");
+    await press("#modal button","Публикация");
+    one("#modal textarea").value="Оставить";
+    await press("#modal .close","×");
+    await press("#modal button","Сохранить и выйти");
+    const prepared=count("prepare");
+    await press("#modal button","Архивировать черновик");
+    check(count("prepare")===prepared && one("#modal .settings-grid"),"archive lost suspended settings");
+    await press("#modal button","Публикация");
+    check(one("#modal textarea").value==="Оставить","lost suspended publication");
     compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
   }

@@ -9,7 +9,7 @@ from aiohttp import web
 
 from . import draft_archive, editor_bridge, readiness, schedule_plan
 from .notifier import TELEGRAM_TEXT_LIMIT
-from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE, DEFAULT_ADMIN_REPORT_TEMPLATE
+from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE, DEFAULT_ADMIN_REPORT_TEMPLATE, DEFAULT_TASK_TEMPLATE
 from .ui import plain_text
 from .schedule_editor import _EditorSnapshot
 
@@ -90,7 +90,7 @@ def configuration(registry, actor, sid, month, payload):
         return {"calendar": calendar, "admins": admins, "version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
                 "tasks": tasks, "reminders": service["group_reminders"],
                 "report": service.get("admin_report_template"), "report_builtin": DEFAULT_ADMIN_REPORT_TEMPLATE,
-                "ttl": service.get("group_reminder_ttl_hours"),
+                "task_builtin": DEFAULT_TASK_TEMPLATE, "ttl": service.get("group_reminder_ttl_hours"),
                 "default": service["group_template"], "builtin": DEFAULT_GROUP_TEMPLATE,
                 "channels": [label for label, key in (("Telegram", "group_chat_id"), ("MAX", "max_chat_id"))
                              if service.get(key)], "poll": poll, "duration": settings["duration_days"],

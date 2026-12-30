@@ -159,6 +159,24 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(publish.await_args.kwargs["mode"], "text")
         self.assertEqual(self.case.call(), state)
 
+    async def test_explicit_heading_signature_survives_partial_delivery(self):
+        from bot import schedule_plan
+        self.case.publish()
+        state = self.case.call()
+        data = dict(version=state["version"], heading="updated",
+                    view=dict(state["publication_view"], format="text", update="new", show_changes=True))
+        signatures = []
+        for automatic in (False, True):
+            with patch.object(schedule_plan, "publication_is_update", return_value=automatic), patch.object(
+                schedule_plan, "publish", new_callable=AsyncMock, return_value={},
+            ) as publish:
+                preview = await self.call(action="publication_preview", **data)
+                await self.call(action="publication_send", confirmation=preview["confirmation"], **data)
+                service = publish.await_args.args[2]
+                signatures.append(schedule_plan._publication_title_signature(service, fixture.MONTH, {}, ""))
+        self.assertTrue(signatures[0])
+        self.assertEqual(signatures[0], signatures[1])
+
     async def test_note_position_is_confirmed_and_shared_by_both_channels(self):
         registry = self.case.r
         registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")

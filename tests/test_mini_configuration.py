@@ -64,6 +64,7 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
         listing = mini_app.directory(self.registry, 2001, 1001, timezone.utc)
         self.assertEqual([s["id"] for s in listing["services"]], ["kitchen"])
         self.assertFalse(listing["journal"])
+        self.assertEqual(self.call()["task_builtin"], self.registry.resolve_group_text({"task": "A"}, {}))
         self.assertIsNone(listing["system"])
         self.assertEqual(self.call()["admins"], [])
         self.assertTrue(self.call(actor=1001)["admins"])

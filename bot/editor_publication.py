@@ -24,7 +24,9 @@ def _render(registry, actor, sid, month, version, extra, extra_after, view, head
         service = {**service, **{"schedule_publication_" + k: v for k, v in view.items()}}
     changes = service["schedule_publication_show_changes"]
     update = changes and plans.publication_is_update(registry, service, plan)
-    if heading is not None and (heading == "updated") != bool(update):
+    # A partial delivery changes the automatic heading on retry. Keep an
+    # explicit selection in the signature even when it matches that default.
+    if heading is not None:
         service = {**service, "_publication_heading": heading}
     mode = service["schedule_publication_format"]
     if extra_after and mode != "text":

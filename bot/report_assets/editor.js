@@ -744,12 +744,18 @@ function swap(day, task, person, selected) {
   filter();
 }
 
+function canLeaveForms() {
+  return !(publicationDraft.version || formDrafts.size) ||
+    window.confirm("Выйти без сохранения данных отложенных форм?");
+}
+
 function openTeam(member) {
   if (operations.length) {
     dialog("Сохраните изменения", el("p", "Перед переходом в команду сохраните черновик или отмените правки."),
       button("К графику", closeModal, "wide"));
     return;
   }
+  if (!canLeaveForms()) return;
   try {
     const key = "editor:teamMember";
     if (member?.membership_id != null) {
@@ -1781,6 +1787,7 @@ function openFormation() {
       button("К графику", closeModal, "wide"));
     return;
   }
+  if (!canLeaveForms()) return;
   location.href = "app?" + new URLSearchParams({service, month, page: "form"});
 }
 
@@ -1861,6 +1868,7 @@ function settings() {
             backButton("К параметрам",settings,"wide"));
           return;
         }
+        if (!canLeaveForms()) return;
         location.assign("app?"+new URLSearchParams({service,month,page:"more",panel:"archive"}));
       });
       tile("Даты задач","form","Дни и назначения месяца",()=>taskDates(),plan.status!=="empty");

@@ -497,8 +497,10 @@
     const sample=el("pre",null,"template-sample");
     function renderText(){
       text.hidden=value(source)!=="own";
-      previewText.textContent=text.hidden ? info.default || info.builtin : value(text);
-      sample.textContent=reminderSample(previewText.textContent,r?.task || info.tasks.find(t=>t.key===value(task))?.caption);
+      const selectedTask=r ? r.task : info.tasks.find(t=>t.key===value(task))?.caption;
+      const fallback=selectedTask ? info.task_builtin : info.default || info.builtin;
+      previewText.textContent=text.hidden ? fallback : value(text).trim() || fallback;
+      sample.textContent=reminderSample(previewText.textContent,selectedTask);
     }
     task.controlNode.onchange=source.controlNode.onchange=text.controlNode.oninput=renderText;
     renderText();
