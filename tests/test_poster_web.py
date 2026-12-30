@@ -62,7 +62,39 @@ class PosterWeb(unittest.IsolatedAsyncioTestCase):
                 clock.now.return_value = now + timedelta(minutes=3)
                 data.update(anchor=preview["anchor"],fingerprint=preview["fingerprint"])
                 self.assertEqual((await client.post("/reports/posters?action=save",json=data)).status,200)
+                saved = await (await client.post("/reports/posters")).json()
+                self.assertEqual(saved["config"]["freq"], 2)
+                self.assertFalse(saved["config"]["paused"])
+                self.assertEqual(saved["anchor"], preview["anchor"])
+                self.assertTrue(saved["approved"])
                 clock.now.return_value = now + timedelta(days=10)
                 next_preview = await (await client.post("/reports/posters")).json()
                 self.assertEqual(next_preview["start"],"2027-01-24")
                 self.assertFalse(next_preview["approved"])
+
+    async def test_next_approval_keeps_current_disk_refresh(self):
+        from datetime import datetime
+        from bot.posters.runtime import MOSCOW, DEFAULT, Publisher, occurrence
+
+        now = datetime(2027, 1, 9, 18, tzinfo=MOSCOW)
+        anchor = datetime(2027, 1, 4, 18, tzinfo=MOSCOW)
+        config = dict(DEFAULT, day=0, lead=48, paused=False)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, REMINDER_POSTER_ROOT=folder), patch(
+            "bot.report_server.telegram_actor", return_value=123
+        ), patch("bot.posters.web.datetime") as clock, patch("bot.posters.web.build", return_value=(
+            occurrence(config,now,anchor), {}, {}, "next", "Период"
+        )), patch.object(Publisher, "run", return_value=None):
+            clock.fromisoformat = datetime.fromisoformat
+            clock.now.return_value = now
+            store = Publisher(Path(folder), MagicMock(), MagicMock())
+            store.store(dict(config=config, actor=123, anchor=anchor.isoformat(), revision=0, log=[],
+                             published="2027-01-10", approved="previous"), "Опубликовано")
+            app = web.Application()
+            install(app, MagicMock(), MagicMock(), "test")
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post("/reports/posters?action=save",json={
+                    "revision":1, "config":config, "fingerprint":"next"
+                })
+                self.assertEqual(response.status,200)
+                self.assertEqual(store.read()["approved"],"next")
+                self.assertEqual(store.read()["published"],"2027-01-10")

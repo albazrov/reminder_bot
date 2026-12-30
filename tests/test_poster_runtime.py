@@ -94,7 +94,10 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
 
     async def test_changed_before_first_send_requires_new_approval(self):
         release = occurrence(self.c, self.now, self.anchor)
-        with patch("bot.posters.runtime.Disk") as disk, patch("bot.posters.runtime.build", return_value=(
+        (self.root/"yandex").write_text("mock")
+        with patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(self.root)), patch(
+            "bot.posters.runtime.Disk", return_value=AsyncMock()
+        ) as disk, patch("bot.posters.runtime.build", return_value=(
             release, {"16x9":"/file.png"}, {"tg": b"tg", "slide": b"slide"}, "changed", "Период"
         )):
             await self.publisher.tick(self.now)

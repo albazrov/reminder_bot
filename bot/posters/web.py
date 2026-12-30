@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 
 from aiohttp import web
 
-from .runtime import MOSCOW, Publisher, build, load_templates, render_png, validate
+from .runtime import MOSCOW, Publisher, build, load_templates, occurrence, render_png, validate
 
 
 def install(app, registry, bot, token):
@@ -146,9 +146,12 @@ def install(app, registry, bot, token):
                     if fingerprint != data["fingerprint"]:
                         raise ValueError("Данные изменились. Проверьте новый предпросмотр.")
                     registry.require_active_service_editor(actor, "assembly")
+                    # A long lead may overlap the previous Sunday's Disk refresh window.
+                    delivery = occurrence(c, now, anchor, delivery=True)
+                    preserve = c == state["config"] and delivery.start != release.start
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=fingerprint,
                                  channel=result.get("channel"), rejected=None,
-                                 checked=None, published=None)
+                                 checked=None, published=state.get("published") if preserve else None)
                     publisher.store(state, "Выпуск одобрен · "+period)
                     return web.json_response({"saved": True})
                 return web.json_response(dict(result, period=period, start=release.start.isoformat(), anchor=anchor.isoformat(),
