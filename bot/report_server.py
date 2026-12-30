@@ -298,7 +298,14 @@ def create_app(path, token, admin_id, tz, *, editor_handler=None, public_url="")
         name = request.match_info.get("name", "index.html")
         if name == "editor":
             name = "editor.html"
-        return web.Response(body=(assets / name).read_bytes(),
+        body = (assets / name).read_bytes()
+        # mini_app.install adds its routes after create_app. Standalone servers
+        # have neither the shared navigation assets nor the formation page.
+        if name.endswith(".html") and not any(
+            resource.canonical == "/reports/app-api" for resource in app.router.resources()
+        ):
+            body = b"".join(line for line in body.splitlines(keepends=True) if b"data-mini-app" not in line)
+        return web.Response(body=body,
                             content_type={"index.html": "text/html", "report.css": "text/css",
                                           "report.js": "application/javascript", "editor.html": "text/html",
                                           "editor.js": "application/javascript", "editor.css": "text/css"}[name], charset="utf-8")
@@ -377,11 +384,13 @@ async def bot_web(registry, bot, credentials, tz, *, team_enabled=False):
         yield None
         return
 
-    handler = await editor_bridge.editor_handler(registry, bot)
+    handler = await editor_bridge.editor_handler(registry, bot, tz)
     app = create_app(registry.path, credentials.bot_token, credentials.admin_tg_id, tz,
                      editor_handler=handler, public_url=getattr(credentials, "yandex_public_url", ""))
     if team_enabled:
+        from . import mini_app
         from .team_api import install_team_routes
+        mini_app.install(app, registry, bot, credentials.bot_token, credentials.admin_tg_id, tz)
         install_team_routes(app, registry, credentials.bot_token, tz, bot=bot)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     try:

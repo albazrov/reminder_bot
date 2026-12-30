@@ -156,11 +156,11 @@ def _migration_state(db):
 @contextmanager
 def _control_copy(registry, db, revision, *, environment="test"):
     """Retain a verified backup on success or ambiguous commit, not on clean rollback."""
-    from .identity_sync import LABEL_KEY_CHECKSUM
+    from .identity_sync import LABEL_KEY_CHECKSUM, PRE_REMINDER_CHECKSUM
 
     previous = _migration_state(db)
     projection, history = previous
-    if revision is None or (projection not in (None, LABEL_KEY_CHECKSUM) and history != (_PREVIOUS_CATALOG,)):
+    if revision is None or (projection not in (None, LABEL_KEY_CHECKSUM, PRE_REMINDER_CHECKSUM) and history != (_PREVIOUS_CATALOG,)):
         yield
         return
     # Keep a separate recovery point for each upgrade, preserving the first install.

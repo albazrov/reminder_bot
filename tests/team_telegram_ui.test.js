@@ -47,16 +47,17 @@ const info = {bound: true, can_bind: true, username: "anna_example", link: "http
 test("Telegram status and private handoff use the card's server-provided link", async () => {
   const {open, calls} = page();
   const [status, button] = await open(info);
-  assert.equal(status.textContent, "Telegram · @anna_example");
+  assert.equal(status.textContent, "@anna_example");
   assert.equal(button.type, "button");
-  assert.equal(button.textContent, "🔄 Сменить аккаунт Telegram");
+  assert.equal(button.textContent, "Сменить");
+  assert.equal(button["aria-label"], "Сменить Telegram");
   assert.deepEqual(calls, []);
   button.onclick();
   assert.deepEqual(calls, [info.link, "closed"]);
-  assert.equal((await open({...info, username: ""}))[0].textContent, "Telegram · Привязан");
+  assert.equal((await open({...info, username: ""}))[0].textContent, "Telegram привязан");
   const [unbound, bind] = await open({...info, username: "", bound: false});
-  assert.equal(unbound.textContent, "Telegram · Не привязан");
-  assert.equal(bind.textContent, "➕ Привязать Telegram");
+  assert.equal(unbound.textContent, "Telegram не привязан");
+  assert.equal(bind.textContent, "Привязать");
 });
 
 test("restricted and ambiguous cards remove the previous username and actions", async () => {
@@ -64,7 +65,7 @@ test("restricted and ambiguous cards remove the previous username and actions", 
   await open(info);
   const restricted = await open({...info, can_bind: false, services: []});
   assert.deepEqual(restricted.map(node => node.textContent),
-    ["Telegram · Привязан", "Для смены Telegram обратитесь к суперадминистратору."]);
+    ["Telegram привязан", "Для смены Telegram обратитесь к суперадминистратору."]);
   const ambiguous = await open({...info, can_bind: false, services: ["Звук"]});
   assert.equal(ambiguous[1].textContent, "Сначала уточните запись участника в составе.");
   assert.ok(!ambiguous.some(node => node.tag === "button"));

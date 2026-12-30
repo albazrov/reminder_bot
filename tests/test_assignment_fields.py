@@ -80,6 +80,23 @@ class AssignmentFieldsTest(unittest.TestCase):
             self.registry, "sound", event, template, cutoff, task,
         )
 
+    def test_catalog_fields_select_the_approved_issue_in_the_requested_service(self):
+        from bot.identity_rehearsal import prepare_test_catalog
+
+        prepare_test_catalog(self.registry)
+        def issue_id(sid, name):
+            return next(int(t["key"]) for t in self.registry.task_picker_rows(sid) if t["name"] == name)
+        current = issue_id("order", "старший")
+        strong = assignment_field("order", "старший", issue_id=current)
+        old = assignment_field("order", "старший")
+        self.assertIn(f":i{current:x}]", strong)
+        self.assertEqual(list(self.resolve(strong).services.values()), list(self.resolve(old).services.values()))
+        self.assertIn("D", next(iter(self.resolve(strong).services.values())))
+        with self.assertRaises(AssignmentFieldResolutionError):
+            self.resolve(assignment_field("order", "старший", issue_id=issue_id("sound", "звук")))
+        with self.assertRaises(AssignmentFieldResolutionError):
+            self.resolve("{service_assignments[order:iffffffffffffffff]}")
+
     def test_week_uses_actual_dates_today_and_order_without_mutation(self):
         before = copy.deepcopy(self.registry.get_schedule_plan("sound", "2027-01"))
         text = plain_text(self.resolve().week)
@@ -865,6 +882,22 @@ class AssignmentFieldsTest(unittest.TestCase):
                   sunday=date(2026, 12, 27))
         with self.assertRaises(ReplacementResolutionError):
             self.registry.list_replacements("order", day)
+
+        from bot.schedule_editor import execute
+        self.registry.set_service_enabled(1001, "order", True)
+        self.plan("order", {"старший": ["E"]}, sunday=date(2027, 2, 7), approve=False)
+        self.assertEqual(execute(self.registry, 1001, "order", "2027-02", {"action": "load"})["status"], "draft")
+
+    def test_editor_summary_keeps_overlapping_sundays_separate(self):
+        from bot.schedule_editor import execute
+        self.registry.set_service_enabled(1001, "order", True)
+        self.plan("order", {"старший": ["D"]}, {"старший": 1}, sunday=date(2027, 1, 31))
+        self.plan("order", {"старший": ["E"]}, {"старший": -6}, sunday=date(2027, 2, 7))
+        self.registry.set_replacement("order", "2027-02-01", "старший", "E", "Other",
+                                      None, "", "admin", 1001)
+        self.plan("order", {"старший": ["F"]}, {"старший": -6}, sunday=date(2027, 2, 7), approve=False)
+        result = execute(self.registry, 1001, "order", "2027-02", {"action": "load"})
+        self.assertEqual(result["current_dates"], {"D": ["2027-02-01"], "F": ["2027-02-01"]})
 
     def test_legacy_replacement_cannot_be_attributed_if_other_month_disappeared(self):
         day = "2026-12-31"

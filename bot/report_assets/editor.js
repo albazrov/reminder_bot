@@ -2,6 +2,8 @@
 
 const tg = window.Telegram?.WebApp;
 const query = new URLSearchParams(location.search);
+const hasMiniApp = Boolean(document.querySelector("script[data-mini-app]"));
+const teamEnabled = hasMiniApp && query.get("team") === "1";
 const service = query.get("service");
 const month = query.get("month");
 const expires = (Number(new URLSearchParams(tg?.initData).get("auth_date")) + 900) * 1000;
@@ -11,12 +13,17 @@ const modal = byId("modal");
 const drawer = byId("drawer");
 const footer = document.querySelector("footer");
 const palette = new Map();
+const assignmentNodes = new Map();
+const slotNodes = new Map();
+let initialPanel = query.get("panel");
+let mostDaysFirst = true;
 let plan;
 let operations = [];
 let people;
 let request;
 let locked = false;
 let expiryTimer;
+let preferenceGuard;
 
 function el(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -47,17 +54,21 @@ function closeButton(action) {
 }
 
 function closeModal() {
+  if (preferenceGuard) return leavePreference(closeModal);
   modal.close();
   modal.replaceChildren();
 }
 
 function dialog(title, ...items) {
-  const row = el("div", "", "row");
+  preferenceGuard = null;
+  const row = el("div", "", "row dialog-title");
   const heading = el("h2", title);
   heading.id = "modal-heading";
-  row.append(heading, closeButton(closeModal));
+  const close = closeButton(closeModal);
+  row.append(heading, close);
   modal.replaceChildren(row, ...items);
   if (!modal.open) modal.showModal();
+  else close.focus({preventScroll: true});
   modal.scrollTop = 0;
 }
 
@@ -67,6 +78,9 @@ function lock() {
   clearTimeout(expiryTimer);
   operations = [];
   plan = people = null;
+  assignmentNodes.clear();
+  slotNodes.clear();
+  preferenceGuard = null;
   modal.replaceChildren();
   drawer.replaceChildren();
   footer.replaceChildren();
@@ -88,8 +102,8 @@ function active() {
   return true;
 }
 
-async function post(payload, signal) {
-  const response = await fetch("editor-api", {
+async function post(payload, signal, endpoint = "editor-api") {
+  const response = await fetch(endpoint, {
     method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal,
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({init_data: tg.initData, service, month, payload}),
@@ -101,7 +115,7 @@ async function post(payload, signal) {
   if (!response.ok) {
     const error = new Error();
     error.status = response.status;
-    if (response.status === 400) {
+    if (response.status === 400 || endpoint === "team-api" && response.status === 409) {
       // Only a validation message prepared by the editor API can be shown here.
       error.validation = (await response.json().catch(() => ({}))).error;
     }
@@ -111,7 +125,7 @@ async function post(payload, signal) {
 }
 
 // A response is always tied to one immutable list of unsaved operations.
-async function run(payload, accept) {
+async function run(payload, accept, endpoint = "editor-api") {
   if (request || !active()) return;
   request = new AbortController();
   const timeout = setTimeout(() => request?.abort(), 30000);
@@ -119,11 +133,13 @@ async function run(payload, accept) {
   for (const control of controls) control.inert = true;
   document.body.setAttribute("aria-busy", "true");
   try {
-    const result = await post(payload, request.signal);
-    if (active()) accept(result);
+    const result = await post(payload, request.signal, endpoint);
+    if (active()) await accept(result, request.signal);
   } catch (error) {
     if (!active()) return;
-    if (error.status === 409) {
+    if (error.status === 409 && preferenceGuard && endpoint === "editor-api") {
+      error.validation = "Настройки или график изменились. Ваш ввод остался в форме. Скопируйте нужные правки и обновите график.";
+    } else if (error.status === 409 && endpoint === "editor-api") {
       try {
         const fresh = await post({action: "load"}, request.signal);
         if (active()) conflict(fresh);
@@ -132,7 +148,13 @@ async function run(payload, accept) {
         if (!active()) return;
       }
     }
-    const message = error.validation || (error.status === 413
+    const message = error.validation || (payload.action === "publication_send"
+      ? "Результат отправки неизвестен. Проверьте чаты и обновите график перед повтором."
+      : payload.action === "picture"
+      ? "Не удалось показать картинку. Обновите график и попробуйте ещё раз."
+      : endpoint === "team-api" && payload.action === "create"
+      ? "Не удалось подтвердить запись. Перед повтором обновите график и проверьте состав команды."
+      : error.status === 413
       ? "Слишком много правок за один раз. Отмените последние шаги и сохраните часть изменений."
       : "Не удалось получить ответ от бота. Проверьте соединение и обновите график, чтобы увидеть сохранённые изменения.");
     if (!plan) {
@@ -163,6 +185,152 @@ function monthName() {
     month: "long", year: "numeric", timeZone: "UTC",
   }).replace(/\s*г\.$/, "");
 }
+
+const shortMonths = ["янв", "фев", "мар", "апр", "мае", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+function monthLabel(offset) {
+  const first = new Date(month + "-01T00:00:00Z");
+  first.setUTCMonth(first.getUTCMonth() + offset);
+  const value = first.toLocaleDateString("ru-RU", {month: "long", timeZone: "UTC"});
+  return value[0].toLocaleUpperCase("ru") + value.slice(1);
+}
+
+function datesFor(key, previous = false) {
+  const source = previous ? plan.previous_dates : plan.current_dates;
+  const list = source && Object.hasOwn(source, key) ? source[key] : [];
+  return [...new Set(list)].sort();
+}
+
+function dateHints(key) {
+  const previous = datesFor(key, true).map(date).join(", ");
+  const current = datesFor(key).map(date).join(", ");
+  const hints = el("span", "", "hints");
+  hints.append(el("small", "Ранее: " + (plan.previous_dates == null ? "Нет данных" : previous || "—")),
+    el("small", "В " + shortMonths[Number(month.slice(5)) - 1] + ": " + (current || "—")));
+  return hints;
+}
+
+function daysLabel(count) {
+  const suffix = count % 100 >= 11 && count % 100 <= 14 ? "дней"
+    : count % 10 === 1 ? "день" : [2, 3, 4].includes(count % 10) ? "дня" : "дней";
+  return count + " " + suffix;
+}
+
+function intervals(previous, current) {
+  const days = [...new Set([...previous, ...current])].sort();
+  return days.slice(1).map((day, i) => {
+    const gap = (Date.parse(day) - Date.parse(days[i])) / 604800000;
+    return date(days[i]) + "–" + date(day) + " · " +
+      gap.toLocaleString("ru-RU", {maximumFractionDigits: 1}) + " нед.";
+  });
+}
+
+function workKey(key, day) {
+  return JSON.stringify([key, day]);
+}
+
+function focusAssignment(key, day) {
+  const targets = assignmentNodes.get(workKey(key, day));
+  if (!targets?.length) return;
+  closeModal();
+  document.querySelectorAll(".located").forEach(node => node.classList.remove("located"));
+  for (const target of targets) target.classList.add("located");
+  targets[0].focus({preventScroll: true});
+  targets[0].scrollIntoView({block: "center"});
+}
+
+function workload() {
+  const sort = el("select");
+  sort.setAttribute("aria-label", "Порядок по числу дней в выбранном месяце");
+  sort.append(new Option("Больше дней сначала", "desc"), new Option("Меньше дней сначала", "asc"));
+  sort.value = mostDaysFirst ? "desc" : "asc";
+  const list = el("div", "", "work-list");
+  const first = monthLabel(-1), second = monthLabel(0);
+  const rows = plan.people.map(({key, name, in_roster}) => ({
+    key, name, in_roster, previous: datesFor(key, true), current: datesFor(key),
+  })).filter(item => item.in_roster !== false || item.previous.length || item.current.length);
+  function show() {
+    list.replaceChildren();
+    rows.sort((a, b) => (mostDaysFirst ? -1 : 1) * (a.current.length - b.current.length) ||
+      a.name.localeCompare(b.name, "ru"));
+    for (const {key, name, previous, current} of rows) {
+      const card = el("section", "", "panel workload");
+      const title = el("div", "", "row");
+      title.append(el("b", name), el("span", daysLabel(current.length), "tag ok"));
+      const dates = el("div", "", "date-list");
+      for (const day of current) {
+        if (assignmentNodes.has(workKey(key, day))) {
+          const link = button(date(day), () => focusAssignment(key, day));
+          link.setAttribute("aria-label", name + " · " + date(day) + " · к назначению");
+          dates.append(link);
+        } else dates.append(el("span", date(day)));
+      }
+      if (!current.length) dates.append(el("span", "Нет назначений", "sub"));
+      const weeks = intervals(previous, current);
+      card.append(title, el("small", first),
+        el("span", plan.previous_dates == null ? "Нет данных" : previous.map(date).join(" · ") || "Нет назначений"),
+        el("small", second), dates, el("small", "Интервалы"), el("span", weeks.join("\n") || "Нет данных", "note"));
+      list.append(card);
+    }
+    if (!rows.length) list.append(el("p", "Нет данных о назначениях за этот месяц.", "sub"));
+  }
+  sort.addEventListener("change", () => { mostDaysFirst = sort.value === "desc"; show(); });
+  show();
+  dialog("Сводка · " + monthName(), sort,
+    el("p", "Нажмите дату выбранного месяца, чтобы найти назначение. Две задачи в один день считаются одним днём.", "sub"),
+    list, button("К параметрам", settings, "wide"));
+}
+
+function journal() {
+  const list = el("ol", "", "journal");
+  const more = button("Показать ещё", () => page(next), "wide");
+  let next;
+  function page(before) {
+    run({action: "history", before}, result => {
+      if (!before) {
+        const source = {auto: "Авто", excel: "Яндекс Диск", poll: "Опрос"}[plan.source];
+        dialog("История · " + monthName(),
+          el("p", (source ? "Источник · " + source + ". " : "") + "Только сохранённые события.", "sub"),
+          list, more, button("К параметрам", settings, "wide"));
+      }
+      for (const event of result.items) {
+        const item = el("li");
+        item.append(el("b", event.title), el("small", [event.time, event.author || "Автор неизвестен"].filter(Boolean).join(" · ")));
+        for (const detail of event.details || []) item.append(el("p", detail));
+        list.append(item);
+      }
+      if (!list.childElementCount) list.append(el("li", "История пока пуста.", "sub"));
+      next = result.next;
+      more.hidden = !next;
+    });
+  }
+  page(0);
+}
+
+async function picture({png}) {
+  const bytes = Uint8Array.from(atob(png), char => char.charCodeAt(0));
+  const blob = new Blob([bytes], {type: "image/png"});
+  const bitmap = await createImageBitmap(blob);
+  try {
+    if (!active()) return;
+    const canvas = el("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    canvas.setAttribute("aria-label", "График · " + plan.service.name + " · " + monthName());
+    const viewport = el("div", "", "picture");
+    viewport.append(canvas);
+    const zoom = button("Увеличить", () => {
+      zoom.textContent = canvas.classList.toggle("zoomed") ? "Уместить" : "Увеличить";
+    });
+    dialog("Картинка · " + monthName(),
+      el("p", (plan.status === "draft" ? "Сохранённый черновик." : "Утверждённый график.") +
+        (operations.length ? " Несохранённые правки не показаны." : "") + " В чаты ничего не отправлено.",
+      operations.length ? "warn" : "sub"), actions(button("К параметрам", settings), zoom), viewport);
+  } finally {
+    bitmap.close();
+  }
+}
 function transferNames(item, field) {
   return item[field].map(key => {
     const bounds = item[field + "_windows"]?.[key];
@@ -174,7 +342,7 @@ function transferNames(item, field) {
 }
 
 const date = day => day.slice(8) + "." + day.slice(5, 7);
-const assignments = (slots, day, task) => slots?.[day]?.[task] ?? [];
+const assignments = (slots, day, task) => slots?.[day]?.[task]?.filter(key => key != null) ?? [];
 const nameOf = key => people.get(key)?.name || "Участник вне состава";
 const names = keys => keys.map(nameOf).join(", ") || "Нет назначений";
 function actual(day, task, snapshot = plan) {
@@ -310,8 +478,9 @@ function change(op) {
   const pending = [...operations, op];
   run({action: "preview", version: plan.version, operations: pending}, result => {
     const added = result.warnings.filter(item => !plan.warnings.includes(item));
-    if (added.length && op.op !== "remove") {
-      dialog("Проверить назначение", ...added.map(item => el("p", item, "warn")),
+    const note = op.new_person && qualificationNote(op.new_person, op.task);
+    if ((added.length || note) && op.op !== "remove") {
+      dialog("Проверить назначение", ...added.map(item => el("p", item, "warn")), ...(note ? [note] : []),
         actions(button("Назад", closeModal), button("Принять изменения", () => install(result, pending), "primary")));
     } else {
       install(result, pending);
@@ -397,6 +566,7 @@ function clearSelection() {
   const draft = plan.status === "draft";
   help.append(el("div", "Редактор", "label"), el("h2", draft ? "Выберите имя" : "График утверждён"),
     el("p", draft ? "Нажмите на имя для замены или обмена. Кнопка «+» добавляет человека к задаче."
+      : plan.read_only ? "График доступен для просмотра. Дождитесь завершения нового опроса."
       : "Создайте черновик, чтобы изменить назначения. Действующий график останется прежним."));
   dock.replaceChildren(help);
   dock.hidden = plan.status === "empty";
@@ -411,17 +581,15 @@ function swap(day, task, person, selected) {
   const other = el("select");
   const pairs = [];
   const current = assignments(plan.slots, day, task);
-  const roles = plan.tasks.filter(role => role.enabled !== false && (selected || role.name === task));
+  const roles = plan.tasks.filter(role => role.enabled !== false);
   for (const other_day of plan.dates) {
     for (const {name: other_task} of roles) {
+      if (other_day === day && other_task === task) continue;
       const assigned = assignments(plan.slots, other_day, other_task);
       if (assigned.includes(person)) continue;
       for (const other_person of assigned) {
         if (selected && other_person !== selected) continue;
         if (current.includes(other_person) || !people.get(other_person)?.in_roster) continue;
-        const label = personPeriod(plan, other_day, other_task, other_person) + " · " +
-          other_task + " · " + nameOf(other_person);
-        other.append(new Option(label, String(pairs.length)));
         const pair = {day, task, person, other_day, other_person};
         pairs.push(other_task === task ? {...pair, op: "swap"} :
           {...pair, op: "swap_tasks", other_task, confirm_cross_task: true});
@@ -431,14 +599,13 @@ function swap(day, task, person, selected) {
   const title = "Обмен · " + task;
   if (!pairs.length || !people.get(person)?.in_roster || !roles.some(role => role.name === task)) {
     const reason = selected ? "Нет подходящего назначения для обмена с выбранным участником. Можно выбрать «Заменить»."
-      : "Нет пары для обмена по этой задаче.";
+      : "Нет подходящих назначений для обмена.";
     dialog(title, el("p", reason), button("Назад", closeModal));
     return;
   }
-  const field = el("label", selected ? "Выберите назначение для обмена" :
-    "С кем поменять " + nameOf(person) + " за " + personPeriod(plan, day, task, person) + "?");
+  const same = preferenceCheck("Только эта задача в другие дни", false);
+  const field = el("label", "Выберите встречное назначение");
   field.append(other);
-  field.hidden = pairs.length === 1;
   const review = el("div");
   let prepared;
   const confirm = button("Подтвердить обмен", () => {
@@ -448,7 +615,11 @@ function swap(day, task, person, selected) {
     modal.querySelector("[role=alert]")?.remove();
     prepared = null;
     confirm.disabled = true;
-    const pair = pairs[other.value];
+    const pair = other.value === "" ? null : pairs[other.value];
+    if (!pair) {
+      review.replaceChildren(el("p", "В другие дни по этой задаче нет подходящих назначений. Снимите отметку, чтобы увидеть другие задачи.", "sub"));
+      return;
+    }
     const {other_day, other_task = task, other_person} = pair;
     const pending = [...operations, pair];
     review.replaceChildren(el("p", "Проверяем назначения…", "sub"));
@@ -465,24 +636,74 @@ function swap(day, task, person, selected) {
       for (const warning of result.warnings) {
         if (!plan.warnings.includes(warning)) review.append(el("p", warning, "warn"));
       }
+      if (task !== other_task) {
+        for (const note of [qualificationNote(other_person, task), qualificationNote(person, other_task)]) {
+          if (note) review.append(note);
+        }
+      }
       prepared = {result, pending, pair};
       confirm.disabled = false;
     }).finally(() => {
       if (!prepared && review.isConnected) review.replaceChildren(button("Повторить проверку", show));
     });
   }
+  function filter() {
+    const previous = other.value;
+    const options = [];
+    pairs.forEach(({other_day, other_task = task, other_person}, index) => {
+      if (same.input.checked && other_task !== task) return;
+      const label = personPeriod(plan, other_day, other_task, other_person) + " · " +
+        other_task + " · " + nameOf(other_person);
+      options.push(new Option(label, String(index)));
+    });
+    other.replaceChildren(...options);
+    other.value = options.find(option => option.value === previous)?.value ?? options[0]?.value ?? "";
+    field.hidden = options.length < 2;
+    confirm.hidden = !options.length;
+    show();
+  }
+  same.input.addEventListener("change", filter);
   other.addEventListener("change", show);
-  dialog(title, field, review, el("p", "Остальные задачи сохранятся.", "sub"),
+  dialog(title, el("p", nameOf(person) + " · " + personPeriod(plan, day, task, person)),
+    same.field, field, review, el("p", "Остальные задачи сохранятся.", "sub"),
     actions(button("Назад", closeModal), confirm));
-  show();
+  filter();
+}
+
+function openTeam(member) {
+  if (operations.length) {
+    dialog("Сохраните изменения", el("p", "Перед переходом в команду сохраните черновик или отмените правки."),
+      button("К графику", closeModal, "wide"));
+    return;
+  }
+  try {
+    const key = "editor:teamMember";
+    if (member?.membership_id != null) {
+      sessionStorage.setItem(key, JSON.stringify({service, month, membership_id: member.membership_id}));
+    } else {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Some WebViews disable session storage. The team directory is still available.
+  }
+  location.href = "team?" + new URLSearchParams({service, month, from: "editor"});
+}
+
+function qualificationNote(key, task) {
+  const member = people.get(key);
+  if (!member?.in_roster || member.tasks.includes(task)) return;
+  const note = el("p", member.name + " · «" + task + "». Разовое назначение не изменит задачи участника. ");
+  if (teamEnabled) {
+    note.append("Постоянное назначение можно настроить в ",
+      button("параметрах команды", () => openTeam(member), "link"), ".");
+  }
+  return note;
 }
 
 function candidateDetails(user, day, task) {
   const answer = user.answers_by_task?.[day]?.[task] || "Нет ответа";
-  const source = answer !== "Без опроса" ? answer :
-    ({auto: "авто", excel: "Яндекс Диск"}[plan.source] || answer);
   const info = user.in_roster === false ? "Вне состава" :
-    user.tasks.includes(task) ? source : "Нет в задаче · " + source;
+    user.tasks.includes(task) ? answer : "Нет в задаче · " + answer;
   const months = ["янв.", "февр.", "мар.", "апр.", "мае", "июне", "июле", "авг.", "сент.", "окт.", "нояб.", "дек."];
   const count = user.load;
   const times = count % 10 >= 2 && count % 10 <= 4 && !(count % 100 >= 12 && count % 100 <= 14)
@@ -490,12 +711,197 @@ function candidateDetails(user, day, task) {
   return "(" + info + ") · в " + months[Number(plan.month.slice(5)) - 1] + " — " + count + " " + times;
 }
 
-function edit(target, day, role, person) {
+function addMember(day, task, person) {
+  const options = () => run({action: "create_options"}, result => memberForm(result, day, task, person), "team-api");
+  if (!operations.length) return options();
+  dialog("Сохранить правки?", el("p", "Добавление человека изменит состав служения. Сначала сохраните черновик. Утверждение и отправка не требуются."),
+    actions(button("Назад", closeModal), button("Сохранить и продолжить", () => {
+      run({action: "save", version: plan.version, operations}, async (result, signal) => {
+        install(result, [], "Черновик сохранён.");
+        const available = await post({action: "create_options"}, signal, "team-api");
+        if (active()) memberForm(available, day, task, person);
+      });
+    }, "primary")));
+}
+
+function memberForm(options, day, task, person, afterCreate) {
+  if (!options.tasks.length) {
+    dialog("Добавить в служение", el("p", "В служении нет активных задач. Проверьте их в боте."),
+      button("Назад", closeModal));
+    return;
+  }
+  const existing = options.existing || [];
+  const matchingMembers = new Map();
+  for (const item of existing) {
+    const key = JSON.stringify([item.local_name, item.service_name, item.tasks]);
+    if (!matchingMembers.has(key)) matchingMembers.set(key, []);
+    matchingMembers.get(key).push(item);
+  }
+  for (const group of matchingMembers.values()) {
+    group.forEach((item, i) => { item.caption = item.local_name + (group.length > 1 ? " · №" + (i + 1) : ""); });
+  }
+  const directory = el("div", "", "member-directory");
+  const matches = el("div", "", "choices");
+  const search = el("input");
+  search.type = "search";
+  search.placeholder = "Имя или служение";
+  search.setAttribute("aria-label", search.placeholder);
+  const normalized = value => Array.from(value, char => options.fold?.[char] ?? char.toLowerCase())
+    .join("").replaceAll("ё", "е").replace(/[\s\u001c-\u001f\u0085]+/gu, " ").trim()
+    .replaceAll("( ", "(").replaceAll(" )", ")");
+  let source;
+  const selected = el("div", "", "member-selected");
+  function filter() {
+    matches.replaceChildren();
+    for (const item of existing) {
+      if (!normalized([item.local_name, item.service_name, ...item.tasks].join(" ")).includes(normalized(search.value))) continue;
+      const choose = button(item.caption, () => {
+        source = item;
+        selected.replaceChildren(el("b", item.caption), el("p", item.service_name + " · " + item.tasks.join(", "), "sub"),
+          button("Выбрать другого", () => selectMode(true), "link"));
+        selected.hidden = false;
+        short.hidden = roles.hidden = limitField.hidden = false;
+        directory.hidden = true;
+        submitExisting.hidden = false;
+      }, "wide");
+      choose.append(el("small", item.service_name + " · " + item.tasks.join(", ")));
+      matches.append(choose);
+    }
+    if (!matches.childElementCount) matches.append(el("p", "Подходящих участников нет.", "sub"));
+  }
+  search.addEventListener("input", filter);
+  directory.append(search, matches);
+  const name = el("input"), alias = el("input");
+  name.type = alias.type = "text";
+  name.autocomplete = alias.autocomplete = "off";
+  name.maxLength = 80;
+  alias.maxLength = 32;
+  name.placeholder = "Например, Ирина Тихонова";
+  alias.placeholder = "Если отличается от полного";
+  const full = el("label", "Имя и фамилия"), short = el("label", "Имя в служении");
+  full.append(name);
+  short.append(alias);
+  const roles = el("fieldset", "", "member-tasks");
+  roles.append(el("legend", "Задачи в служении"));
+  const items = options.tasks.map(value => {
+    const box = el("input");
+    box.type = "checkbox";
+    box.value = value;
+    box.checked = options.implicit || value === task;
+    box.disabled = options.implicit;
+    const label = el("label");
+    label.append(box, value);
+    roles.append(label);
+    return box;
+  });
+  const limitField = el("label", "Лимит дней в месяц");
+  const limit = el("select");
+  limit.append(new Option("По служению", ""));
+  for (let i = 1; i <= 5; i++) limit.append(new Option(daysLabel(i), String(i)));
+  limitField.append(limit);
+  const alert = el("p", "", "error");
+  alert.setAttribute("role", "alert");
+  alert.hidden = true;
+  function submit(bind) {
+    const payload = {action: "create", tasks: items.filter(item => item.checked).map(item => item.value)};
+    if (options.issue_ids) payload.issue_ids = options.issue_ids.filter((id, i) => items[i].checked);
+    if (source) Object.assign(payload, {source_membership_id: source.membership_id, revision: source.revision});
+    else Object.assign(payload, {name: name.value.trim(), bind});
+    const fullName = source?.local_name || payload.name;
+    if (alias.value.trim()) payload.short_name = alias.value.trim();
+    if (limit.value) payload.month_max = Number(limit.value);
+    const error = !fullName ? "Укажите имя участника." :
+      fullName.length > 32 && !payload.short_name ? "Укажите имя в служении длиной до 32 символов." :
+      !payload.tasks.length ? "Выберите хотя бы одну задачу." : "";
+    if (error) {
+      alert.hidden = false;
+      alert.textContent = error;
+      alert.scrollIntoView({block: "nearest"});
+      return;
+    }
+    alert.hidden = true;
+    const previous = [...modal.childNodes];
+    const back = () => {
+      modal.replaceChildren(...previous);
+      modal.scrollTop = 0;
+    };
+    const sameName = !source && (options.names || []).some(value => normalized(value) === normalized(fullName));
+    const separate = el("input");
+    separate.type = "checkbox";
+    const warning = el("label", "", "warn");
+    warning.append(separate, " В других служениях есть тёзки. Я проверил, это другой человек.");
+    const confirm = button(source ? "Добавить" : "Записать", () => {
+      if (sameName && !separate.checked) return;
+      if (sameName) payload.separate = true;
+      run(payload, (result, signal) => memberCreated(result, bind, day, task, person, signal, afterCreate), "team-api");
+    }, "primary");
+    confirm.disabled = sameName;
+    separate.addEventListener("change", () => { confirm.disabled = !separate.checked; });
+    dialog(source ? "Добавить в служение?" : "Записать нового?", el("h3", source?.caption || fullName),
+      el("p", plan.service.name + " · " + payload.tasks.join(", ")),
+      ...(payload.short_name ? [el("p", "Имя в служении · " + payload.short_name)] : []),
+      el("p", payload.month_max ? "Лимит за месяц · " + daysLabel(payload.month_max) : "Лимит по служению"),
+      ...(sameName ? [warning] : []),
+      el("p", source ? "Запись в служении «" + source.service_name + "» останется без изменений." :
+        bind ? "После записи откроется личный чат бота. Нажмите «Выбрать пользователя» и подтвердите аккаунт. Одноразовая ссылка действует 10 минут только для вас."
+        : "Участник будет записан без Telegram. Привязка доступна позже в «Команде».", "sub"),
+      actions(button("К форме", back), confirm));
+  }
+  const addNew = button("Записать нового", () => selectMode(false));
+  const addExisting = button("Из служения", () => selectMode(true));
+  const submitExisting = button("Проверить", () => submit(false), "wide primary");
+  const prompt = el("p", "Привязать Telegram после записи?", "sub");
+  const decision = actions(button("Привязать Telegram", () => submit(true), "primary"), button("Позже", () => submit(false)));
+  function selectMode(other) {
+    source = null;
+    alias.value = limit.value = "";
+    addNew.setAttribute("aria-pressed", String(!other));
+    addExisting.setAttribute("aria-pressed", String(other));
+    selected.hidden = submitExisting.hidden = alert.hidden = true;
+    full.hidden = short.hidden = roles.hidden = limitField.hidden = prompt.hidden = decision.hidden = other;
+    directory.hidden = !other;
+    if (other) filter();
+  }
+  selectMode(false);
+  dialog("Добавить в служение", el("p", plan.service.name + " · " + date(day) + " · " + task, "sub"),
+    ...(existing.length ? [actions(addNew, addExisting)] : [el("h3", "Записать нового")]),
+    directory, selected, full, short, roles, limitField, alert, prompt, decision, submitExisting);
+}
+
+async function memberCreated(result, bind, day, task, person, signal, afterCreate) {
+  if (bind && openBot(result.telegram?.link)) return;
+  const resume = fresh => {
+    install(fresh);
+    if (afterCreate) return afterCreate(result);
+    const role = plan.tasks.find(item => item.name === task);
+    const row = assignments(plan.slots, day, task);
+    const candidate = plan.people.find(item => item.membership_id != null && item.membership_id === result.membership_id);
+    const target = slotNodes.get(slotKey(day, task, person));
+    if (plan.status !== "draft" || !role || role.enabled === false || !target || !candidate || row.includes(candidate.key)) {
+      dialog("Состав обновлён", el("p", "Участник записан. Проверьте обновлённый график и выберите назначение заново."),
+        button("К графику", closeModal));
+      return;
+    }
+    target.scrollIntoView({block: "center"});
+    edit(target, day, role, person, candidate.key);
+  };
+  dialog("Участник записан", el("p", result.local_name + " · " + plan.service.name),
+    ...(bind ? [el("p", "Не удалось открыть Telegram. Привязку можно повторить в «Команде».", "warn")] : []),
+    button("Вернуться к назначению", () => run({action: "load"}, resume), "primary wide"));
+  if (!bind) {
+    const fresh = await post({action: "load"}, signal);
+    if (active()) resume(fresh);
+  }
+}
+
+function edit(target, day, role, person, candidate, seatNumber) {
   const task = role.name;
   const assigned = assignments(plan.slots, day, task);
   const add = person === undefined;
   const over = add && role.max != null && assigned.length >= role.max;
-  const context = actual(day, task) + " · " + task;
+  const multiple = role.max > 1 || role.needed > 1 || assigned.length > 1;
+  const position = seatNumber ?? (add ? assigned.length + 1 : assigned.indexOf(person) + 1);
+  const context = actual(day, task) + " · " + task + (multiple ? " · " + position : "");
   if (over && role.strict_max) {
     dialog("Лимит задачи", el("p", context + ". Выберите имя для замены. Добавить ещё одного человека нельзя."),
       button("К графику", closeModal));
@@ -513,7 +919,7 @@ function edit(target, day, role, person) {
   search.placeholder = "Поиск по имени";
   field.append(search);
   const choices = el("div", "", "choices");
-  let selectedKey;
+  let selectedKey = candidate;
   const swapLabel = "⇄ Поменять местами";
   const exchange = add ? null : button(swapLabel, () => swap(day, task, person, selectedKey), "wide");
   const confirm = button(add ? "Добавить" : "Заменить", () => {
@@ -531,13 +937,11 @@ function edit(target, day, role, person) {
     choices.replaceChildren();
     confirm.disabled = true;
     const term = search.value.toLocaleLowerCase("ru").trim();
-    const groups = [
-      el("fieldset"), el("fieldset"), el("fieldset"),
-    ];
-    const titles = ["Назначена задача «" + task + "»", "Остальные участники служения", "Вне состава"];
+    const groups = [el("fieldset"), el("fieldset"), el("fieldset")];
+    const titles = [task, "Не «" + task + "»", "Вне состава"];
     groups.forEach((group, i) => group.append(el("legend", titles[i])));
-    for (const user of plan.people) {
-      if (assigned.includes(user.key) || !user.name.toLocaleLowerCase("ru").includes(term)) continue;
+    for (const user of candidates) {
+      if (!user.name.toLocaleLowerCase("ru").includes(term)) continue;
       const label = el("label");
       const option = el("input");
       option.type = "radio";
@@ -547,7 +951,8 @@ function edit(target, day, role, person) {
       option.checked = !option.disabled && user.key === selectedKey;
       if (option.checked) confirm.disabled = false;
       const text = el("span", user.name);
-      text.append(el("small", candidateDetails(user, day, task)));
+      text.append(dateHints(user.key), el("small", (user.key === candidate ? "Добавлен · " : "") +
+        candidateDetails(user, day, task) + (busy.has(user.key) ? " · уже занят" : "")));
       label.append(option, text);
       groups[option.disabled ? 2 : user.tasks.includes(task) ? 0 : 1].append(label);
     }
@@ -561,6 +966,10 @@ function edit(target, day, role, person) {
     choices.scrollTop = 0;
     if (!choices.childElementCount) choices.append(el("p", "Участники не найдены.", "sub"));
   }
+  const busy = new Set(Object.values(plan.slots[day] || {}).flat());
+  const candidates = plan.people.filter(user => !assigned.includes(user.key)).sort((a, b) =>
+    Number(b.key === candidate) - Number(a.key === candidate) ||
+    Number(busy.has(a.key)) - Number(busy.has(b.key)) || a.load - b.load);
   search.addEventListener("input", filter);
   choices.addEventListener("change", event => {
     selectedKey = event.target.value;
@@ -568,7 +977,11 @@ function edit(target, day, role, person) {
     confirm.disabled = false;
   });
   filter();
-  box.append(title, el("h2", add ? "Добавить участника" : nameOf(person)), field, choices, confirm);
+  box.append(title, el("h2", add ? "Выберите участника" : nameOf(person)));
+  if (teamEnabled) {
+    box.append(button("+ Добавить в служение", () => addMember(day, task, person), "wide link"));
+  }
+  box.append(field, choices, confirm);
   if (!add) {
     box.append(el("hr"), exchange,
       button("Снять с задачи", () => dialog("Снять с задачи?", el("p", context + " · " + nameOf(person)),
@@ -585,15 +998,26 @@ function edit(target, day, role, person) {
   }
 }
 
+const slotKey = (day, task, person) => JSON.stringify([day, task, person]);
+
 function renderSheet(draft) {
   const sheet = byId("sheet");
   const dates = byId("dates");
   dates.replaceChildren();
-  sheet.replaceChildren(el("h2", plan.service.name.toLocaleUpperCase("ru")));
+  sheet.replaceChildren();
+  assignmentNodes.clear();
+  slotNodes.clear();
   if (plan.status === "empty") {
-    const text = el("div", "", "pad");
-    text.append(el("h2", "Графика на месяц пока нет"),
-      el("p", "Откройте «График» в боте. Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто». Затем обновите страницу."));
+    const text = el("div", "", "panel pad");
+    text.append(el("h2", "Графика на месяц пока нет"));
+    if (hasMiniApp) {
+      text.append(el("p", plan.poll_open
+        ? "Откройте опрос, чтобы проверить ответы и составить график."
+        : "Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто»."),
+        button("Сформировать график", openFormation, "primary wide"));
+    } else {
+      text.append(el("p", "Составьте график в личном чате с ботом."));
+    }
     sheet.append(text);
     return;
   }
@@ -610,33 +1034,68 @@ function renderSheet(draft) {
     }
   }
   for (const day of plan.dates) {
-    const section = el("section");
-    section.append(el("div", "вс " + date(day), "day"));
+    const section = el("section", "", "panel");
+    const title = el("div", "", "row day");
+    const vacancies = plan.tasks.reduce((n, role) =>
+      n + Math.max(0, role.needed - assignments(plan.slots, day, role.name).length), 0);
+    title.append(el("b", "Вс · " + date(day)),
+      el("span", vacancies ? "Не хватает · " + vacancies : "В сборе", vacancies ? "tag" : "tag ok"));
+    section.append(title);
     dates.append(button(date(day), () => section.scrollIntoView({block: "start"})));
     for (const role of plan.tasks) {
       const task = role.name;
       const keys = assignments(plan.slots, day, task);
-      const row = el("div", "", draft ? "slot" : "slot read");
+      const editable = draft && role.enabled !== false;
+      const row = el("div", "", editable ? "slot" : "slot read");
       const label = el("div", task, "role " + (palette.get(role.color) || ""));
+      const multiple = role.max > 1 || role.needed > 1 || keys.length > 1;
+      if (multiple) {
+        row.classList.add("multiple");
+        label.append(el("small", keys.length + (role.max == null ? "" : " из " + role.max) + " · минимум " + role.needed,
+          keys.length < role.needed ? "tag" : "tag ok"));
+      }
       const when = actual(day, task);
       if (when !== "вс " + date(day)) label.append(el("small", when));
+      if (draft && !editable) label.append(el("small", "Задача выключена или удалена"));
       const fields = el("div");
-      function slot(person) {
+      function slot(person, optional = false) {
+        const number = fields.childElementCount + 1;
         const empty = person === undefined;
-        const text = empty ? "Свободное место" : nameOf(person);
-        const item = draft ? button("", () => edit(item, day, role, person), "person") : el("div", "", "person");
-        const changed = plan.has_approved && !assignments(plan.approved, day, task).includes(person);
-        item.append(el("span", text, empty ? "danger" : changed ? "change" : ""));
-        if (draft) item.append(el("small", "⌄"));
+        const text = empty ? (optional ? "По необход." : "Свободно") : nameOf(person);
+        const item = editable ? button("", () => edit(item, day, role, person, undefined, number), "person") : el("div", "", "person");
+        const changed = draft && plan.has_approved && !assignments(plan.approved, day, task).includes(person);
+        const value = el("span", "", "person-value");
+        if (multiple) item.append(el("span", String(number), "seat-number"));
+        value.append(el("b", text, empty ? optional ? "change" : "danger" : changed ? "change" : ""));
+        if (empty) {
+          if (editable) item.append(el("span", "+", "empty-icon"));
+          item.classList.add("vacancy");
+        } else {
+          value.append(dateHints(person));
+          const actualDay = plan.slot_dates?.[day]?.[task]?.[person] || day;
+          const key = workKey(person, actualDay);
+          if (!assignmentNodes.has(key)) assignmentNodes.set(key, []);
+          assignmentNodes.get(key).push(item);
+          if (!editable) item.tabIndex = -1;
+        }
+        const key = slotKey(day, task, person);
+        if (!slotNodes.has(key)) slotNodes.set(key, item);
+        item.append(value);
+        if (editable) {
+          item.setAttribute("aria-label", when + " · " + task + (multiple ? " · " + number : "") + " · " + text);
+          item.append(el("small", "⌄", "chevron"));
+        }
         fields.append(item);
       }
-      keys.forEach(slot);
+      keys.forEach(key => slot(key));
       for (let i = keys.length; i < role.needed; i++) slot();
-      if (!fields.childElementCount) slot();
+      const capacity = Math.max(1, role.max || 0);
+      while (fields.childElementCount < capacity) slot(undefined, true);
       row.append(label, fields);
-      if (draft) {
+      if (editable) {
         const plus = button("+", () => edit(plus, day, role), "add");
-        plus.setAttribute("aria-label", "Добавить · " + when + " · " + task);
+        plus.setAttribute("aria-label", "Добавить участника · " + task + " · " + when);
+        if (!slotNodes.has(slotKey(day, task))) slotNodes.set(slotKey(day, task), plus);
         row.append(plus);
       }
       section.append(row);
@@ -648,31 +1107,664 @@ function renderSheet(draft) {
     }
     sheet.append(section);
   }
-  sheet.append(note());
 }
 
-function prepare() {
-  const url = plan.publish_url;
-  if (typeof url === "string" && /^https:\/\/t\.me\/[A-Za-z0-9_]+\?start=[A-Za-z0-9_-]+$/.test(url)) {
-    if (tg.openTelegramLink) tg.openTelegramLink(url);
-    else location.assign(url);
-  } else {
-    dialog("Отправка графика", el("p", "Откройте «График → Отправить» в личном чате с ботом."),
-      button("Закрыть", closeModal));
+function botLink(url) {
+  return typeof url === "string" && /^https:\/\/t\.me\/[A-Za-z0-9_]+\?start=[A-Za-z0-9_-]{1,64}$/.test(url);
+}
+
+function openBot(url) {
+  if (!botLink(url) || !tg.openTelegramLink) return false;
+  try {
+    tg.openTelegramLink(url);
+    tg.close?.();
+    return true;
+  } catch {
+    return false;
   }
 }
 
-function publicationButton() {
-  return button("Подготовить отправку в Telegram", prepare, "primary");
+function goToBot(title, url) {
+  const open = () => {
+    if (!openBot(url)) dialog(title, el("p", "Не удалось открыть личный чат. Обновите редактор или перейдите в меню «График» в боте."),
+      button("К параметрам", settings));
+  };
+  if (!operations.length) return open();
+  dialog("Перейти в Telegram?", el("p", title + " · " + plan.service.name + " · " + monthName()),
+    el("p", "При закрытии редактора несохранённые правки будут потеряны. Вернитесь к графику, чтобы сохранить черновик.", "warn"),
+    actions(button("К графику", closeModal), button("Уйти без сохранения", open, "danger")));
 }
 
-function approve() {
-  run({action: "approve", version: plan.version, operations, acknowledged_warnings: plan.warnings}, result => {
-    install(result, [], "График утверждён. В чаты ничего не отправлено.");
+function leavePreference(next) {
+  const dirty = preferenceGuard;
+  preferenceGuard = null;
+  if (dirty?.resume) return dirty.resume();
+  if (!dirty?.()) return next();
+  const original = [...modal.childNodes];
+  const scroll = modal.scrollTop;
+  const resume = () => {
+    modal.replaceChildren(...original);
+    modal.scrollTop = scroll;
+    preferenceGuard = dirty;
+  };
+  dialog("Отменить правки?", el("p", "Изменения в этой форме ещё не сохранены."),
+    actions(button("Продолжить правки", resume), button("Отменить правки", () => {
+      preferenceGuard = null;
+      next();
+    }, "danger")));
+  // Esc and the close icon on the confirmation keep the draft, too.
+  preferenceGuard = {resume};
+}
+
+function preferenceGroup(title, ...fields) {
+  const section = el("details", "", "preference-group");
+  const content = el("div", "", "preference-body");
+  content.append(...fields);
+  section.append(el("summary", title), content);
+  return section;
+}
+
+function preferenceSelect(label, value, options) {
+  const field = el("label", label);
+  const input = el("select");
+  for (const [key, title] of options) input.append(new Option(title, String(key)));
+  input.value = String(value);
+  field.append(input);
+  return {field, input};
+}
+
+function preferenceCheck(title, checked) {
+  const field = el("label", "", "preference-check");
+  const input = el("input");
+  input.type = "checkbox";
+  input.checked = checked;
+  field.append(input, title);
+  return {field, input};
+}
+
+function preferenceIntro(message = "") {
+  const intro = el("div");
+  if (message) {
+    const status = el("p", message, "change");
+    status.setAttribute("role", "status");
+    intro.append(status);
+  }
+  intro.append(el("p", plan.service.name + " · для всех месяцев", "sub"));
+  return intro;
+}
+
+function textPreferences(data, message = "") {
+  const group = (title, items) => preferenceGroup(title, ...items.map(item => {
+    const row = button("", () => editPreferenceText(data, item), "preference-row");
+    row.append(el("span", item.title), el("small", item.value == null ? "Встроенный" : "Свой текст"));
+    return row;
+  }));
+  const common = button("Общее сообщение", template, "wide");
+  const schedule = group("График", data.texts.filter(item => ["pub", "pubupd"].includes(item.kind)));
+  schedule.lastElementChild.append(common);
+  dialog("Тексты служения", preferenceIntro(message),
+    group("Опрос", data.texts.filter(item => ["intro", "q", "rem", "chat", "done"].includes(item.kind))),
+    schedule, group("Короткие фразы", data.texts.filter(item => item.kind.startsWith("ph."))),
+    button("К параметрам", settings, "wide"));
+}
+
+function preferenceForm(title, content, category, read, initial, back, saved, valid = () => true) {
+  const dirty = () => JSON.stringify(initial) !== JSON.stringify(read());
+  const preview = el("div", "", "preference-sample note");
+  preview.setAttribute("role", "status");
+  const payload = suffix => ({action: category + "_" + suffix, version: initialVersion, ...read()});
+  const initialVersion = plan.version;
+  const show = button("Предпросмотр", () => {
+    run(payload("preview"), result => {
+      preview.replaceChildren(el("b", "Предпросмотр"), el("p", result.preview));
+      preview.scrollIntoView({block: "nearest"});
+    });
+  }, "wide");
+  const save = button("Сохранить", () => {
+    if (!dirty() || !valid()) return;
+    run(payload("save"), result => {
+      plan.version = result.version;
+      saved(result);
+    });
+  }, "primary");
+  const update = () => {
+    preview.replaceChildren();
+    show.disabled = !valid();
+    save.disabled = show.disabled || !dirty();
+  };
+  content.addEventListener("input", update);
+  content.addEventListener("change", update);
+  dialog(title, preferenceIntro(), content, show, preview,
+    actions(button("Назад", () => leavePreference(back)), save));
+  preferenceGuard = dirty;
+  update();
+  return update;
+}
+
+function editPreferenceText(data, item) {
+  const content = el("div");
+  const label = el("label", "Текст шаблона");
+  const input = el("textarea");
+  input.value = item.value ?? item.default;
+  label.append(input);
+  const count = el("small");
+  const tokens = el("div", "", "preference-tokens");
+  let builtin = item.value == null;
+  const read = () => ({kind: item.kind, value: builtin ? null : input.value.trim()});
+  const valid = () => {
+    const length = [...input.value].length;
+    count.textContent = (builtin ? "Встроенный" : "Свой текст") + " · " + length + " из " + item.limit;
+    return builtin || (length <= item.limit && input.value.trim().length > 0);
+  };
+  input.addEventListener("input", () => { builtin = false; });
+  for (const name of item.fields) {
+    const token = "{" + name + "}";
+    tokens.append(button(token, () => {
+      input.setRangeText(token, input.selectionStart, input.selectionEnd, "end");
+      input.focus();
+      builtin = false;
+      update();
+    }));
+  }
+  content.append(label, count, tokens, button("Вернуть встроенный", () => {
+    input.value = item.default;
+    builtin = true;
+    update();
+  }, "link"));
+  if (["intro", "q"].includes(item.kind)) {
+    content.append(el("p", "В режиме «Наоборот» проверьте формулировку своего текста.", "sub"));
+  }
+  content.append(el("p", ["pub", "pubupd"].includes(item.kind)
+    ? "Пример для графика на " + monthName() + "." : "Пример для ближайшего опроса.", "sub"));
+  const update = preferenceForm(item.title, content, "text", read, read(), () => textPreferences(data),
+    result => textPreferences(result, "Шаблон сохранён."), valid);
+}
+
+function viewPreferences(data, message = "") {
+  const view = data.view;
+  const content = el("div");
+  const format = preferenceSelect("Формат", view.format, [["text", "Текст"], ["png", "Картинка"]]);
+  const changes = preferenceCheck("Показывать изменения", view.show_changes);
+  const update = preferenceSelect("При обновлении", view.update,
+    [["edit", "Отредактировать сообщение"], ["new", "Отправить новое и удалить старое"]]);
+  const change = preferenceSelect("При смене формата", view.switch,
+    [["replace", "Заменить прежний формат"], ["add", "Оставить оба"]]);
+  if (message) content.append(el("p", message, "change"));
+  content.append(format.field, changes.field, update.field, change.field,
+    el("p", "Сохранение параметров ничего не отправит в чаты.", "sub"));
+  const read = () => ({view: {format: format.input.value, show_changes: changes.input.checked,
+    update: update.input.value, switch: change.input.value}});
+  preferenceForm("Вид отправки", content, "view", read, read(), settings,
+    result => viewPreferences(result, "Вид отправки сохранён."));
+}
+
+function pollPreferences(data) {
+  const poll = data.poll;
+  if (!poll) {
+    dialog("Настройки опроса", el("p", "Обновите редактор, чтобы получить параметры опроса."),
+      button("К параметрам", settings));
+    return;
+  }
+  const enabled = preferenceCheck("Автозапуск каждый месяц", poll.enabled);
+  const time = (title, value) => {
+    const field = el("label", title);
+    const input = el("input");
+    input.type = "time";
+    input.value = value;
+    field.append(input);
+    return {field, input};
+  };
+  const start = time("Начало", poll.start_time);
+  const end = time("Окончание", poll.deadline_time);
+  const range = (low, high, label) => Array.from({length: high - low + 1}, (_, i) => [i + low, label(i + low)]);
+  const days = n => n + (n === 1 ? " день" : n < 5 ? " дня" : " дней");
+  const duration = preferenceSelect("Срок ответа", poll.duration_days, range(1, 6, days));
+  const remind = preferenceSelect("Напомнить не ответившим", poll.remind_days, []);
+  const reminders = value => {
+    const last = Number(duration.input.value) - 1;
+    remind.input.replaceChildren(...range(0, last, n => n ? "За " + days(n) + " до срока" : "Не напоминать")
+      .map(([n, title]) => new Option(title, String(n))));
+    remind.input.value = String(Math.min(value, last));
+  };
+  reminders(poll.remind_days);
+  duration.input.addEventListener("change", () => reminders(Number(remind.input.value)));
+  const missingChat = el("p", "Подключите групповой чат до запуска опроса.", "warn");
+  const timing = preferenceGroup("Запуск и напоминания", enabled.field, missingChat,
+    el("p", "Время бота. Автозапуск в понедельник последней полной недели перед месяцем графика.", "sub"),
+    start.field, duration.field, end.field, remind.field);
+  const day = n => n === 0 ? "Воскресенье" : ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"][(n + 7) % 7]
+    + " · вс " + (n > 0 ? "+" : "−") + Math.abs(n);
+  const from = preferenceSelect("Начало периода", poll.day_from, range(-6, 0, day));
+  const to = preferenceSelect("Конец периода", poll.day_to, range(0, 6, day));
+  const format = preferenceSelect("Варианты ответа", poll.format,
+    [["plain", "Только даты"], ["dates", "Даты + задачи"], ["tasks", "Даты и задачи отдельно"]]);
+  const reverse = preferenceCheck("Наоборот · отмечать недоступные дни", poll.reverse_poll);
+  const periods = el("p", "Опрос автоматически покажет периоды вместо отдельных дат.", "sub");
+  const options = preferenceGroup("Варианты и дни служения", format.field, reverse.field,
+    el("p", "Проверьте свои тексты перед запуском в режиме «Наоборот».", "sub"), from.field, to.field, periods);
+  const limits = range(1, 5, days);
+  const min = preferenceSelect("Минимум на человека", poll.month_min, [[0, "Без минимума"], ...limits]);
+  const max = preferenceSelect("Максимум на человека", poll.month_max,
+    [[null, "Без максимума"], [0, "0 дней"], ...limits]);
+  const priority = preferenceSelect("Приоритет распределения", poll.allocation_priority,
+    [[1, "Равномерная нагрузка"], [2, "Сначала ответившие"]]);
+  const load = preferenceGroup("Нагрузка и приоритет", min.field, max.field, priority.field,
+    el("p", "Личные лимиты можно изменить в карточке участника.", "sub"));
+  const weekdays = [[null, "Как у служения"], ...range(-6, 6, day)];
+  const members = poll.people.map(person => ({key: person.key, ...preferenceSelect(person.name, person.day, weekdays)}));
+  const personal = preferenceGroup("Свой день участника", ...members.map(member => member.field));
+  const number = node => Number(node.input.value);
+  const optional = node => node.input.value === "null" ? null : number(node);
+  const read = () => ({
+    enabled: enabled.input.checked, start_time: start.input.value, deadline_time: end.input.value,
+    duration_days: number(duration), remind_days: number(remind), format: format.input.value,
+    reverse_poll: reverse.input.checked, day_from: number(from), day_to: number(to),
+    month_min: number(min), month_max: optional(max), allocation_priority: number(priority),
+    people: members.map(member => ({key: member.key, day: optional(member)})),
+  });
+  const original = JSON.stringify(read());
+  const dirty = () => original !== JSON.stringify(read());
+  const body = el("div", "", "poll-settings");
+  if (data.running) body.append(el("p", "Текущий опрос сохранит свои варианты и ответы. Приоритет повлияет на следующий расчёт.", "warn"));
+  body.append(timing, options, load);
+  if (members.length) body.append(personal);
+  const dateWarning = el("p", "Изменение дней затронет и текущий график. Проверьте даты перед повторной публикацией.", "warn");
+  const warning = el("p", "", "warn");
+  warning.setAttribute("role", "status");
+  const save = button("Сохранить", () => {
+    if (save.disabled) return;
+    run({action: "poll_save", version: data.version, poll: read()}, async (result, signal) => {
+      // The window and personal dates can affect validation of the pending edits.
+      preferenceGuard = null;
+      const message = "Параметры опроса сохранены. Опрос не запускался.";
+      plan.version = result.version;
+      const pending = operations.slice();
+      const followUp = pending.length
+        ? {action: "preview", version: result.version, operations: pending}
+        : {action: "load"};
+      const apply = next => install(next, pending, message);
+      dialog("Настройки опроса", el("p", message), button("Обновить график", () => run(followUp, apply)));
+      const next = await post(followUp, signal);
+      if (active()) apply(next);
+    });
+  }, "primary");
+  const update = () => {
+    const value = read();
+    periods.hidden = !data.window_options || !(value.day_from || value.day_to);
+    format.field.hidden = !periods.hidden;
+    missingChat.hidden = !value.enabled || data.has_chat;
+    dateWarning.hidden = value.day_from === poll.day_from && value.day_to === poll.day_to
+      && value.people.every((member, index) => member.day === poll.people[index].day);
+    warning.textContent = !value.start_time || !value.deadline_time ? "В разделе «Запуск и напоминания» укажите время."
+      : value.month_max !== null && value.month_min > value.month_max
+      ? "В разделе «Нагрузка и приоритет» минимум превышает максимум." : "";
+    warning.hidden = !warning.textContent;
+    save.disabled = !dirty() || !warning.hidden;
+  };
+  body.addEventListener("input", update);
+  body.addEventListener("change", update);
+  dialog("Настройки опроса", preferenceIntro(), body, dateWarning, warning,
+    actions(button("К параметрам", () => leavePreference(settings)), save));
+  preferenceGuard = dirty;
+  update();
+}
+
+function openReplacements(day) {
+  if (!operations.length) {
+    run({action: "replacement_options", version: plan.version}, result => replacementDates(result, day));
+    return;
+  }
+  dialog("Сохранить правки в черновике?",
+    el("p", "Замены вносятся в действующий график. Чтобы не потерять правки, сначала сохраните черновик. Он не будет утверждён или отправлен в чат."),
+    actions(button("К графику", closeModal), button("Сохранить и продолжить", () => {
+      run({action: "save", version: plan.version, operations}, async (fresh, signal) => {
+        install(fresh, [], "Черновик сохранён.");
+        const result = await post({action: "replacement_options", version: fresh.version}, signal);
+        if (active()) replacementDates(result, day);
+      });
+    }, "primary")));
+}
+
+function replacementDates(data, selected) {
+  const days = [...new Set(data.slots.map(slot => slot.day))].sort();
+  const selectedDay = days.includes(selected) ? selected : days[0];
+  const dates = el("nav", "", "replacement-dates");
+  dates.setAttribute("aria-label", "Дата замены");
+  for (const day of days) {
+    const item = button(date(day), () => replacementDates(data, day));
+    item.setAttribute("aria-pressed", String(selectedDay === day));
+    dates.append(item);
+  }
+  const body = el("div", "", "replacement-list");
+  const slots = data.slots.filter(item => item.day === selectedDay);
+  const numbers = new Map();
+  for (const slot of slots) {
+    const number = (numbers.get(slot.task) || 0) + 1;
+    numbers.set(slot.task, number);
+    const multiple = slots.some(item => item !== slot && item.task === slot.task);
+    const row = button("", () => replacementPeople(data, slot), "replacement-row");
+    row.append(el("small", slot.task + (multiple ? " · " + number : "") + (slot.period ? " · " + slot.period : "")), el("b", slot.name));
+    body.append(row);
+  }
+  dialog("Замены", el("p", plan.service.name + " · " + monthName() + " · действующий график", "sub"),
+    ...(plan.transfers?.length ? [button("Перенести замены в черновик", transfer, "wide")] : []),
+    dates, selectedDay ? el("h3", "Кого заменить · " + date(selectedDay)) :
+      el("p", "В утверждённом графике нет доступных назначений для замены."),
+    body, button("К параметрам", settings, "wide"));
+}
+
+function replacementPeople(data, slot, filter = "") {
+  const search = el("input");
+  search.type = "search";
+  search.value = filter;
+  search.placeholder = "Поиск по имени";
+  search.setAttribute("aria-label", search.placeholder);
+  const list = el("div", "", "replacement-list");
+  const back = () => replacementDates(data, slot.day);
+  const add = button("+ Добавить в служение", () => {
+    run({action: "create_options"}, result => memberForm(result, slot.day, slot.task, undefined, member => {
+      dialog("Состав обновлён", el("p", member.local_name + " · " + plan.service.name),
+        button("К заменам", () => openReplacements(slot.day), "primary wide"));
+    }), "team-api");
+  }, "wide link");
+  const normalize = value => value.toLocaleLowerCase("ru").replaceAll("ё", "е").trim();
+  function draw() {
+    list.replaceChildren();
+    const term = normalize(search.value);
+    for (const person of slot.candidates) {
+      if (!normalize(person.name).includes(term)) continue;
+      const row = button("", () => {
+        run({action: "replacement_preview", version: data.version, slot: slot.key, candidate: person.key},
+          result => replacementReview(result, slot, person, () => replacementPeople(data, slot, search.value)));
+      }, "replacement-row");
+      const info = [daysLabel(person.load) + " за месяц"];
+      if (person.busy) info.push("уже занят в этот день");
+      if (person.at_limit) info.push("достигнут лимит");
+      if (person.dates.length) info.push("даты · " + person.dates.map(date).join(", "));
+      row.append(el("b", person.name), el("small", info.join(" · ")));
+      list.append(row);
+    }
+    if (!list.childElementCount) list.append(el("p", term ? "Участники не найдены." : "Нет доступных кандидатов для этой задачи."));
+  }
+  search.addEventListener("input", draw);
+  draw();
+  dialog("Кем заменить?", el("p", (slot.period || date(slot.day)) + " · " + slot.task + " · " + slot.name),
+    el("p", "Действующий график", "sub"),
+    button("Обмен датами", () => replacementExchange(data, slot, search.value), "wide"),
+    ...(teamEnabled ? [add] : []), search, list, button("К дате", back, "wide"));
+}
+
+function replacementExchange(data, slot, search) {
+  const list = el("div", "", "replacement-list");
+  const days = new Set(slot.candidates.flatMap(person => person.dates));
+  days.delete(slot.day);
+  for (const day of [...days].sort()) {
+    list.append(el("h3", date(day)));
+    for (const person of slot.candidates.filter(item => item.dates.includes(day))) {
+      const row = button(person.name, () => {
+        run({action: "replacement_preview", version: data.version, slot: slot.key, candidate: person.key}, result => {
+          const options = result.options.filter(option => option.swap_date === day);
+          replacementReview({...result, options}, slot, person, () => replacementExchange(data, slot, search));
+        });
+      }, "replacement-row");
+      list.append(row);
+    }
+  }
+  if (!days.size) list.append(el("p", "Нет подходящих назначений для обмена.", "sub"));
+  dialog("Поменять местами", el("p", slot.name + " · " + (slot.period || date(slot.day)) + " · " + slot.task),
+    el("p", "Выберите вторую дату для этой задачи.", "sub"), list,
+    button("Назад", () => replacementPeople(data, slot, search), "wide"));
+}
+
+function replacementReview(data, slot, person, back) {
+  const dates = [...new Set(data.options.map(option => option.swap_date).filter(day => day !== slot.day))]
+    .sort((a, b) => (a || "").localeCompare(b || ""));
+  if (!dates.length) {
+    dialog("Замена недоступна", el("p", "Нет подходящих вариантов. Выберите другого участника."), button("Назад", back));
+    return;
+  }
+  const modes = preferenceSelect("Действие", dates.includes(null) ? null : dates[0],
+    dates.map(day => [day, day ? "Обмен датами · " + (slot.period || date(slot.day)) + " и " + date(day) : "Только замена · " + (slot.period || date(slot.day))]));
+  const body = el("div");
+  const buttons = actions(button("Назад", back));
+  const save = button("Подтвердить замену", () => {
+    if (!selected?.token || selected.error || save.disabled) return;
+    save.disabled = true;
+    dialog("Сохраняем замену", el("p", "Если соединение прервётся, сначала проверьте действующий график."),
+      button("Обновить график", refresh));
+    run({action: "replacement_commit", version: data.version, token: selected.token}, async (result, signal) => {
+      if (!result.saved) throw new Error();
+      const message = "Замены сохранены в действующем графике.";
+      dialog("Замены сохранены", el("p", message), button("Обновить график", refresh));
+      const fresh = await post({action: "load"}, signal);
+      if (!active()) return;
+      install(fresh, [], message);
+      dialog("Замены сохранены", ...replacementChanges(selected),
+        ...(fresh.status === "draft" ? [el("p", "Черновик не изменился. Перед утверждением сравните его с действующим графиком.", "warn")] : []),
+        ...(fresh.transfers?.length ? [button("Сравнить и перенести замены", transfer, "wide")] : []),
+        actions(button("К заменам", () => openReplacements(slot.day)), button("К графику", closeModal, "primary")));
+    });
+  }, "primary");
+  buttons.append(save);
+  let selected;
+  function show(option) {
+    selected = option;
+    body.replaceChildren(...replacementChanges(option));
+    for (const warning of option.warnings) body.append(el("p", warning, "warn"));
+    if (option.error) body.append(el("p", option.error, "error"));
+    save.disabled = !!option.error || !option.token;
+    save.textContent = option.together ? "Назначить с расхождением" : option.outside_team ? "Назначить вне смены"
+      : option.swap_date ? "Подтвердить обмен" : "Подтвердить замену";
+  }
+  const linked = el("div");
+  function selectMode() {
+    const choices = data.options.filter(option => String(option.swap_date) === modes.input.value);
+    linked.replaceChildren();
+    if (choices.length > 1) {
+      const choice = preferenceSelect(choices[0].duty ? "Связанная задача · " + choices[0].duty : "Связанные назначения", 0, choices.map((option, i) =>
+        [i, option.duty_changed ? "Поменять также связанные задачи" : "Оставить как есть"]));
+      choice.input.addEventListener("change", () => show(choices[Number(choice.input.value)]));
+      linked.append(choice.field);
+    }
+    show(choices[0]);
+  }
+  modes.input.addEventListener("change", selectMode);
+  selectMode();
+  dialog("Проверка замены", el("p", plan.service.name + " · действующий график", "sub"),
+    el("p", slot.task + " · " + slot.name + " и " + person.name), modes.field, linked, body,
+    el("p", "После подтверждения бот уведомит участников, администраторов и подключённые чаты служения.", "sub"), buttons);
+}
+
+function replacementChanges(option) {
+  return option.changes.map(change => {
+    const row = el("p", "", "replacement-change");
+    row.append(el("small", (change.period || date(change.day)) + " · " + change.task),
+      el("b", change.new_name), " — вместо: " + change.old_name);
+    return row;
+  });
+}
+
+function openFormation() {
+  if (operations.length) {
+    dialog("Сохраните изменения", el("p", "Перед формированием графика сохраните черновик или отмените правки."),
+      button("К графику", closeModal, "wide"));
+    return;
+  }
+  location.href = "app?" + new URLSearchParams({service, month, page: "form"});
+}
+
+function pollAlert(action) {
+  const box = action ? button("", action, "poll-alert") : el("div", "", "poll-alert");
+  const deadline = plan.poll_deadline?.replace(/ МСК$/, "");
+  box.append(el("b", deadline ? "Опрос идёт до " + deadline + " МСК" : "Опрос идёт"));
+  if (plan.poll_answered != null && plan.poll_total != null) {
+    box.append(el("small", "Ответили " + plan.poll_answered + " из " + plan.poll_total));
+  }
+  if (action) box.append(el("small", "Перейти к опросу ›"));
+  return box;
+}
+
+function settings() {
+  const grid = el("div", "", "settings-grid");
+  const icons = {
+    form: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5",
+    poll: "M4 20V9m8 11V4m8 16v-7M2 20h20",
+    team: "M4 21v-2a6 6 0 0 1 12 0v2M10 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8m8 2a3 3 0 0 1 0 6m0 3q4 1 4 7",
+    history: "M3 11a9 9 0 1 1 3 8M3 5v6h6M12 7v5l3 2",
+    workload: "M4 20V9m5 11V4m5 16v-7m5 7V7M2 20h20",
+    repl: "M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4",
+    picture: "M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM3 17l5-5 4 4 4-6 5 7M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0",
+    texts: "m4 16 12-12q1-1 2 0l2 2q1 1 0 2L8 20l-5 1 1-5ZM14 6l4 4",
+    view: "M2 12q10-15 20 0-10 15-20 0Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    send: "M3 10 21 3l-7 18-3-8-8-3Zm8 3L21 3",
+  };
+  function tile(title, icon, detail, action, enabled = true) {
+    const item = button("", action);
+    const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const path = document.createElementNS(mark.namespaceURI, "path");
+    path.setAttribute("d", icons[icon]);
+    mark.setAttribute("viewBox", "0 0 24 24");
+    mark.setAttribute("aria-hidden", "true");
+    mark.append(path);
+    item.append(mark, el("b", title), el("small", detail));
+    item.disabled = !enabled;
+    grid.append(item);
+  }
+  function botTile(title, detail, key) {
+    const url = plan.links?.[key] || (key === "send" && plan.publish_url);
+    if (botLink(url)) tile(title, key, detail, () => goToBot(title, url));
+  }
+  tile("История", "history", "Кто что менял", journal);
+  tile("Сводка", "workload", "Даты и нагрузка", workload);
+  if (plan.version) {
+    if (hasMiniApp) tile("Сформировать график", "form", "Опрос, авто или файл", openFormation);
+    tile("Замены", "repl", plan.has_approved ? "В действующем графике" : "После утверждения графика",
+      openReplacements, !!plan.has_approved);
+  } else {
+    botTile("Замены", "В действующем графике", "repl");
+  }
+  tile("Картинка", "picture", plan.status === "empty" ? "Графика пока нет" : "Сохранённая версия",
+    () => run({action: "picture", version: plan.version}, picture), plan.status !== "empty");
+  if (plan.version) {
+    const load = show => run({action: "settings", version: plan.version}, result => show(result));
+    tile("Тексты", "texts", "Опрос и график", () => load(textPreferences));
+    tile("Вид", "view", "Формат отправки", () => load(viewPreferences));
+    tile("Опрос", "poll", "Сроки, дни и нагрузка", () => load(pollPreferences));
+    if (teamEnabled) {
+      tile("Команда", "team", "Карточки участников", () => openTeam());
+    }
+  } else {
+    // Older, unversioned schedules cannot use the transactional settings API.
+    botTile("Тексты", "Шаблоны бота", "texts");
+    botTile("Вид", "Формат отправки", "view");
+  }
+  if (plan.version) {
+    const ready = plan.has_approved && !!(plan.publication?.telegram || plan.publication?.max);
+    tile("Публикация", "send", ready ? "Предпросмотр и отправка" :
+      plan.has_approved ? "Подключите чат" : "После утверждения графика", () => publicationForm(), !!ready);
+  } else if (plan.has_approved === false && botLink(plan.links?.view)) {
+    tile("Публикация", "send", "После утверждения графика", null, false);
+  } else {
+    botTile("Публикация", "Предпросмотр в боте", "send");
+  }
+  dialog("Информация и параметры", el("p", plan.service.name + " · " + monthName(), "sub"),
+    grid, button("К графику", closeModal, "wide"));
+}
+
+function publicationForm(extra = "") {
+  if (operations.length) {
+    dialog("Есть несохранённые правки", el("p", "Сохраните черновик или отмените правки перед публикацией. В чат попадёт только утверждённая версия."),
+      button("К графику", closeModal));
+    return;
+  }
+  const box = el("textarea");
+  box.maxLength = 1000;
+  box.rows = 4;
+  box.value = extra;
+  const label = el("label", "Свой текст только для этой отправки");
+  label.append(box);
+  const preview = button("Предпросмотр", () => {
+    const data = {version: plan.version, extra: box.value};
+    run({action: "publication_preview", ...data}, async result => {
+      const blocks = [el("p", result.action || "Утверждённый график", "sub")];
+      if (result.png) {
+        const bytes = Uint8Array.from(atob(result.png), c => c.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([bytes], {type: "image/png"}));
+        try {
+          if (!active()) return;
+          const canvas = el("canvas");
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          canvas.getContext("2d").drawImage(bitmap, 0, 0);
+          const viewport = el("div", "", "picture");
+          viewport.append(canvas);
+          blocks.push(viewport);
+        } finally { bitmap.close(); }
+      }
+      for (const [channel, title] of [["telegram", "Telegram"], ["max", "MAX"]]) {
+        if (channel in result) blocks.push(el("h3", title), el("p", result[channel], "channel-preview"));
+      }
+      const send = button("Подтвердить отправку", () => {
+        send.disabled = true;
+        run({action: "publication_send", ...data, confirmation: result.confirmation}, answer => {
+          const lines = [];
+          if (answer.channels.telegram) lines.push(el("p", "Telegram · " + answer.channels.telegram));
+          if (answer.channels.max) lines.push(el("p", "MAX · " + answer.channels.max));
+          if (answer.pin_failed) lines.push(el("p", "Не удалось закрепить график. Проверьте права бота.", "warn"));
+          if (answer.unsent_notice) lines.push(
+            el("p", "Изменения не дошли в чат. Скопируйте текст и перешлите участникам.", "warn"),
+            el("p", answer.unsent_notice, "channel-preview"));
+          if (answer.attention) lines.push(el("p", "Не удалось удалить прежние сообщения. Проверьте чаты.", "warn"));
+          dialog("Публикация · " + monthName(), ...lines, button("Обновить график", () =>
+            run({action: "load"}, fresh => install(fresh)), "primary"));
+        });
+      }, "primary");
+      dialog("Предпросмотр · " + monthName(), ...blocks,
+        actions(button("Назад", () => publicationForm(data.extra)), send));
+    });
+  }, "primary");
+  dialog("Публикация · " + monthName(), el("p", plan.service.name + " · Только утверждённый график"),
+    publication(), label, actions(button("К параметрам", settings), preview));
+}
+
+function appendPublicationButton(buttons) {
+  if (plan.version && plan.has_approved && (plan.publication?.telegram || plan.publication?.max)) {
+    buttons.append(button("Подготовить отправку", () => publicationForm(), "primary"));
+    return;
+  }
+  const url = plan.links?.send || plan.publish_url;
+  if (botLink(url) && (plan.publication?.telegram || plan.publication?.max)) {
+    buttons.append(button("Подготовить отправку в Telegram", () => goToBot("Публикация", url), "primary"));
+  }
+}
+
+function approve(stopPoll) {
+  const payload = {action: "approve", version: plan.version, operations, acknowledged_warnings: plan.warnings};
+  if (plan.poll_open) {
+    if (typeof stopPoll !== "boolean") {
+      const options = el("div", "", "poll-decision");
+      options.append(
+        button("Утвердить и остановить опрос", () => approve(true), "primary wide"),
+        button("Утвердить и оставить опрос открытым", () => approve(false), "wide"),
+        button("Назад к проверке", review, "link wide"));
+      dialog("Остановить опрос?", el("p", plan.service.name + " · " + monthName(), "sub"), pollAlert(),
+        el("p", "Если остановить опрос, все полученные ответы сохранятся. Если оставить его открытым, новые ответы не изменят утверждённый график."),
+        el("p", "В обоих случаях график будет утверждён без отправки в чат.", "sub"), options);
+      return;
+    }
+    payload.stop_poll = stopPoll;
+  }
+  run(payload, result => {
+    const message = result.poll_stop_failed
+      ? "График утверждён. Бот больше не принимает ответы, но не смог остановить опрос в Telegram."
+      : stopPoll === true ? "Опрос остановлен. Ответы сохранены."
+      : stopPoll === false ? "Опрос остался открытым." : "";
+    install(result, [], "График утверждён без публикации.");
     const buttons = actions(button("Не отправлять", closeModal));
-    if (plan.publication?.telegram || plan.publication?.max) buttons.append(publicationButton());
+    appendPublicationButton(buttons);
     dialog("График утверждён", publication(),
-      el("p", "В чаты ничего не отправлено. Предпросмотр можно открыть и позднее через «График → Отправить» в боте."),
+      ...(message ? [el("p", message, result.poll_stop_failed ? "warn" : "sub")] : []),
+      el("p", "График не отправлен в чаты. Предпросмотр доступен в параметрах графика."),
       buttons);
   });
 }
@@ -680,9 +1772,17 @@ function approve() {
 function review() {
   const buttons = actions(button("Вернуться к правкам", closeModal));
   if (!plan.errors.length) {
-    buttons.append(button(plan.warnings.length ? "Принять предупреждения и утвердить" : "Утвердить", approve, "primary"));
+    const label = plan.poll_open ? (plan.warnings.length ? "Принять и продолжить" : "Продолжить")
+      : plan.warnings.length ? "Принять предупреждения и утвердить" : "Утвердить";
+    buttons.append(button(label, approve, "primary"));
   }
-  dialog("Проверка · " + monthName(), checks(),
+  const poll = [];
+  if (plan.poll_open) {
+    const alert = pollAlert();
+    if (!plan.errors.length) alert.append(el("small", "На следующем шаге выберите, остановить ли опрос."));
+    poll.push(alert);
+  }
+  dialog("Проверка · " + monthName(), ...poll, checks(),
     ...reviewAssignments(), note(),
     el("p", plan.errors.length ? "Пока есть ошибки, можно сохранить черновик и исправить его позже."
       : "График станет действующим для напоминаний. Если включено автообновление, уже отправленные напоминания могут измениться. Публикации и закрепления останутся прежними."),
@@ -695,15 +1795,20 @@ function render(message) {
   byId("loading").hidden = true;
   byId("refresh").hidden = false;
   byId("path").textContent = plan.service.name + "　›　График";
-  byId("service").textContent = "Служение · " + plan.service.name;
   const title = monthName();
   byId("month").textContent = title[0].toLocaleUpperCase("ru") + title.slice(1);
   byId("status").className = draft ? "tag" : "tag ok";
   byId("status").textContent = {draft: "Черновик", approved: "Утверждён", empty: "Нет графика"}[plan.status];
-  byId("source").textContent = {auto: "Авто", excel: "Яндекс Диск", poll: "Опрос"}[plan.source] || "";
+  const source = byId("source");
+  source.textContent = {poll: "Создан через опрос", auto: "Создан автоматически", excel: "Создан из файла"}[plan.source] || "";
+  source.hidden = plan.status === "empty" || !source.textContent;
+  const poll = byId("poll-status");
+  poll.hidden = !plan.poll_open;
+  poll.replaceChildren(...(plan.poll_open ? [pollAlert(hasMiniApp ? openFormation : null)] : []));
   byId("undo").disabled = !operations.length;
-  byId("undo").hidden = !draft;
-  byId("publication").replaceChildren(...publication().children);
+  byId("undo").hidden = !draft || !operations.length;
+  byId("common").textContent = common() || "Не добавлено";
+  byId("channels").replaceChildren(...publication().children);
   const transfers = byId("transfers");
   transfers.replaceChildren();
   if (draft && plan.transfers?.length) {
@@ -728,9 +1833,9 @@ function render(message) {
     save.disabled = !operations.length;
     buttons.append(save, button("Проверить и утвердить", review, "primary"));
   } else if (plan.status === "approved") {
-    buttons.append(button("Создать черновик", () => run({action: "create", version: plan.version},
+    if (!plan.read_only) buttons.append(button("Создать черновик", () => run({action: "create", version: plan.version},
       result => install(result, [], "Черновик создан. Действующий график не изменился."))));
-    if (plan.publication?.telegram || plan.publication?.max) buttons.append(publicationButton());
+    appendPublicationButton(buttons);
   }
   byId("info").textContent = message || (operations.length ? "Есть несохранённые правки"
     : draft ? "Черновик не используется для напоминаний" : "Напоминания используют утверждённый график");
@@ -741,7 +1846,16 @@ function render(message) {
 }
 
 function refresh() {
-  const load = () => run({action: "load"}, result => install(result));
+  const load = () => run({action: "load"}, async (result, signal) => {
+    install(result);
+    const panel = initialPanel;
+    initialPanel = null;
+    if (panel === "settings") settings();
+    if (panel === "poll" && plan.version) {
+      const data = await post({action: "settings", version: plan.version}, signal);
+      if (active()) pollPreferences(data);
+    }
+  });
   if (operations.length) {
     dialog("Обновить график?", el("p", "Несохранённые правки будут потеряны."),
       actions(button("Вернуться", closeModal), button("Обновить", load, "danger")));
@@ -750,7 +1864,7 @@ function refresh() {
   }
 }
 
-for (const [id, handler] of [["refresh", refresh], ["undo", undo], ["template", template]]) {
+for (const [id, handler] of [["refresh", refresh], ["undo", undo], ["template", template], ["settings", settings]]) {
   byId(id).addEventListener("click", () => { if (!request && active()) handler(); });
 }
 drawer.addEventListener("cancel", event => {

@@ -1503,7 +1503,7 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_new_poll_discards_failed_schedule_publication(self):
+    def test_new_poll_preserves_retry_for_the_approved_schedule(self):
         from tests.test_max_api import mock_max
 
         async def run():
@@ -1528,11 +1528,13 @@ class SchedulePlanTest(unittest.TestCase):
                 self.bot, self.registry, self.service(), 2026, 11,
                 datetime(2026, 10, 23, 20, 0, tzinfo=TZ), TZ, LOG, 4096,
             )
-            self.assertIsNone(self.registry.get_schedule_plan("sound", "2026-11")["approved"])
+            self.assertEqual(self.registry.get_schedule_plan("sound", "2026-11")["approved"], published["approved"])
+            self.assertTrue(self.registry.pending_max_messages())
             response.status = 200
             session.request.reset_mock()
             self.assertTrue(await client.deliver(self.registry, LOG))
-            session.request.assert_not_called()
+            session.request.assert_called()
+            self.assertFalse(self.registry.pending_max_messages())
 
         asyncio.run(run())
 
@@ -1987,11 +1989,7 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertNotIn("Изменены дни", third["unsent_notice"])
         self.assertEqual(first["message_ids"], third["message_ids"])
 
-    def test_new_poll_cancels_approval_and_preview_is_not_saved(self):
-        """Решение 28.10: запуск опроса отменяет утверждённый график —
-        прежний откреплён; пока опрос идёт — предварительный график по
-        текущим ответам без записи в базу; новое утверждение — новая
-        публикация, прежняя удаляется."""
+    def test_new_poll_keeps_approval_and_preview_is_not_saved(self):
         self.registry.set_schedule_publication_policy(1001, "sound", "update", "new")
         plan = self.draft()
         approved = asyncio.run(schedule_plan.publish(
@@ -2007,15 +2005,12 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot, self.registry, self.service(), 2026, 11,
             datetime(2026, 10, 30, 20, 0, tzinfo=TZ), TZ, LOG, 4096,
         ))
-        cancelled = self.registry.get_schedule_plan("sound", "2026-11")
-        self.assertIsNone(cancelled["approved"])
-        self.assertIsNone(cancelled["baseline"])
-        self.assertEqual(cancelled["message_ids"], [11])
-        self.bot.unpin_chat_message.assert_awaited_once_with(
-            -1005555, message_id=11,
-        )
-        # Напоминания больше не по отменённому графику.
-        self.assertEqual(schedule_plan.plan_events(cancelled, self.people()), [])
+        kept = self.registry.get_schedule_plan("sound", "2026-11")
+        self.assertEqual(kept["approved"], approved["approved"])
+        self.assertEqual(kept["baseline"], approved["baseline"])
+        self.assertEqual(kept["message_ids"], [11])
+        self.bot.unpin_chat_message.assert_not_awaited()
+        self.assertEqual(schedule_plan.plan_events(kept, self.people()), schedule_plan.plan_events(approved, self.people()))
         # Предварительный: по текущим ответам (их нет — все не ответили),
         # в базе ничего не меняется.
         before = self.registry.get_schedule_plan("sound", "2026-11")
@@ -2045,13 +2040,11 @@ class SchedulePlanTest(unittest.TestCase):
             self.bot, self.registry, self.service(), fresh, 1001, LOG, 4096,
         ))
         self.assertEqual(published["message_ids"], [31])
-        self.assertIn("утверждён", self.bot.send_message.await_args.args[1])
+        self.assertIn("обновлён", self.bot.send_message.await_args.args[1])
         self.bot.edit_message_text.assert_not_awaited()
         self.bot.delete_message.assert_awaited_with(-1005555, 11)
 
-    def test_new_poll_cancels_excel_plan(self):
-        """Загруженный из Excel график после запуска опроса — не итоговый:
-        утвердить его, пока опрос идёт, нельзя."""
+    def test_new_poll_keeps_excel_plan(self):
         events = [event(date(2026, 11, 8), ("звук", "Алексей"))]
         loaded = schedule_plan.excel_plan(self.registry, "sound", 2026, 11, events)
         self.registry.import_excel_plan(
@@ -2070,8 +2063,8 @@ class SchedulePlanTest(unittest.TestCase):
             datetime(2026, 10, 30, 20, 0, tzinfo=TZ), TZ, LOG, 4096,
         ))
         plan = self.registry.get_schedule_plan("sound", "2026-11")
-        self.assertIsNone(plan["approved"])
-        self.assertEqual(plan["source"], "poll")
+        self.assertEqual(plan["approved"], loaded["slots"])
+        self.assertEqual(plan["source"], "excel")
         self.assertIsNone(plan["run_id"])
 
     def test_next_month_poll_keeps_current_month_approved(self):
@@ -6271,6 +6264,21 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertTrue(schedule_plan.excel_filled(events, "sound", 2026, 11))
         self.assertFalse(schedule_plan.excel_filled(events, "sound", 2026, 12))
         self.assertFalse(schedule_plan.excel_filled(events, "kitchen", 2026, 11))
+
+    def test_finish_run_after_early_approval_retries_summary_without_rebuilding(self):
+        plan = self.draft()
+        self.registry.approve_schedule_plan(1001, "sound", "2026-11", plan["slots"],
+                                            chat_id=None, message_id=None)
+        with unittest.mock.patch("bot.schedule_plan.ensure_plan") as build, \
+                unittest.mock.patch("bot.readiness.notify_admins", side_effect=[False, True]) as notify:
+            for delivered in (False, True, True):
+                run = self.registry.get_readiness_run_by_id(self.run["id"])
+                asyncio.run(readiness.finish_run(self.bot, self.registry, run, self.service(), TZ, 1001, LOG, 4096))
+                self.assertEqual(self.registry.get_readiness_run_by_id(run["id"])["result_sent"], delivered)
+            build.assert_not_called()
+            self.assertEqual(notify.await_count, 2)
+            self.assertIn("Ответили", notify.await_args.args[4])
+            self.assertEqual(notify.await_args.kwargs["delivery_key"], f"result-{run['id']}")
 
     def test_finish_run_sends_plan_with_button(self):
         bot = fake_bot()

@@ -4,7 +4,7 @@ const tg = window.Telegram?.WebApp;
 const query = new URLSearchParams(location.search);
 const service = query.get("service"), month = query.get("month");
 const $ = id => document.getElementById(id);
-let members = [], selected, busy = false, changes = [], services = {};
+let members = [], selected, busy = false, changes = [], services = {}, enabled = [];
 let scope = query.get("scope") === "all" ? "" : service;
 const monthLabel = new Date(month + "-01T12:00:00Z").toLocaleDateString("ru-RU", {month:"long",year:"numeric"});
 const make = (tag, text = "", cls = "") => {
@@ -14,10 +14,10 @@ const make = (tag, text = "", cls = "") => {
   return node;
 };
 
-async function api(action, params = {}) {
+async function api(action, params = {}, sid = action === "directory" ? service : selected.id) {
   const response = await fetch("team-api", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({init_data: tg.initData, service: action === "directory" ? service : selected.id, month, payload: {action, ...params}})
+    body: JSON.stringify({init_data: tg.initData, service: sid, month, payload: {action, ...params}})
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || "Обновите карточку.");
@@ -27,42 +27,144 @@ async function api(action, params = {}) {
 async function run(fn) {
   if (busy) return;
   busy = true;
-  $("card").inert = $("directory").inert = $("refresh").disabled = true;
+  $("create").inert = $("card").inert = $("directory").inert = $("refresh").disabled = true;
   $("status").textContent = "Подождите…";
   try {
-    await fn();
-    $("status").textContent = "";
+    $("status").textContent = await fn() || "";
   } catch (e) {
     $("status").textContent = e instanceof TypeError ? "Нет связи. Обновите данные перед повтором." : e.message;
   } finally {
     busy = false;
-    $("card").inert = $("directory").inert = $("refresh").disabled = false;
+    $("create").inert = $("card").inert = $("directory").inert = $("refresh").disabled = false;
     window.scrollTo(0, 0);
   }
 }
 
+let detailed = false;
+const scheduleLabels = {draft: "Черновик", approved: "Утверждён", none: "Графика нет", unknown: "Уточните даты"};
+const initials = name => name.trim().split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]).join("").toUpperCase();
+const dayCount = n => n + (n % 10 === 1 && n !== 11 ? " день" :
+  [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n) ? " дня" : " дней");
+const limitDays = n => n + (n === 1 ? " дня" : " дней");
+const handle = username => username ? "@" + username.replace(/^@/, "") : "";
+const tasksLabel = row => row.tasks?.join(", ") || "Задачи не заданы";
+
+// Work from the complete visible list before filtering so the same choice keeps its caption.
+function distinguish(labels, detail) {
+  const groups = new Map();
+  const result = labels.slice();
+  const normalize = value => value.trim().replace(/\s+/g," ").toLocaleLowerCase("ru");
+  labels.forEach((value, i) => {
+    const key = normalize(value);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(i);
+  });
+  const reserved = new Set(groups.keys());
+  for (const indexes of groups.values()) {
+    if (indexes.length < 2) continue;
+    let number = 1;
+    for (const index of indexes) {
+      if (detail) {
+        const suffix = detail(index);
+        if (suffix) result[index] += " · " + suffix;
+        continue;
+      }
+      let caption;
+      do {
+        caption = labels[index] + " · №" + number++;
+      } while (reserved.has(normalize(caption)));
+      reserved.add(normalize(caption));
+      result[index] = caption;
+    }
+  }
+  return detail ? distinguish(result) : result;
+}
+
+const rosterCaptions = new Map();
+
+function memberFacts(button, row) {
+  const box = make("span", "", "facts");
+  const fact = (name, value) => box.append(make("span", name), make("span", value));
+  if (!scope) fact(services[row.id], scheduleLabels[row.schedule] || "");
+  fact("Задачи", tasksLabel(row));
+  if (row.partner) fact("Вместе", row.partner);
+  const low = row.month_min, high = row.month_max;
+  const limit = high === null ? (low ? "От " + limitDays(low) : "Без лимита") :
+    low === high ? "Ровно " + dayCount(low) : low ? low + "–" + dayCount(high) : "До " + limitDays(high);
+  fact("В месяц", limit + (row.individual ? " · индивидуально" : " · по служению"));
+  fact("Свой день", dayLabel(row.day_offset));
+  fact("Назначения", row.dates === null ? "Уточните даты" :
+    row.dates.map(day => day.slice(5).split("-").reverse().join(".")).join(" · ") || "Нет");
+  fact("Предыдущее служение", row.previous ? row.previous.split("-").reverse().join(".") : "Нет данных");
+  const alerts = make("span", "Личные уведомления", "alerts");
+  const status = row.notifications;
+  alerts.append(make("span", status === true ? "Включены" : status === false ? "Выключены" :
+    status === "unknown" ? "Уточните привязку" : "Нет привязки Telegram",
+    "pill " + (status === true ? "" : status === false ? "off" : "unbound")));
+  button.append(box, alerts);
+}
+
 function showList() {
+  $("add").hidden = scope ? !enabled.includes(scope) : !enabled.length;
   const list = $("list");
   list.replaceChildren();
+  list.className = detailed ? "detailed" : "brief";
   const term = $("search").value.toLowerCase().trim();
-  for (const member of members) {
-    const entries = member.entries.filter(row => !scope || scope === row.id);
-    if (!entries.length || ![member.local_name, ...entries.flatMap(r => [r.local_name, r.short_name])]
+  let count = 0, state;
+  const visible = members.map(member => ({member, entries:member.entries.filter(row => !scope || scope === row.id)}))
+    .filter(({entries}) => entries.length);
+  const labels = distinguish(visible.map(({member, entries:[row]}) =>
+    scope ? row.short_name || row.local_name : member.local_name), index => {
+    const {member, entries:[row]} = visible[index];
+    return [scope && row.short_name && row.short_name !== row.local_name ? row.local_name : "",
+      handle(member.username)].filter(Boolean).join(" · ");
+  });
+  rosterCaptions.clear();
+  for (const [index, {member, entries}] of visible.entries()) {
+    const row = entries[0], alias = row.short_name || row.local_name;
+    const label = labels[index];
+    const disambiguated = label !== (scope ? alias : member.local_name);
+    if (disambiguated) rosterCaptions.set(row.membership_id, {label, username:member.username});
+    if (scope) state = entries[0].schedule;
+    const username = handle(member.username);
+    if (![label, username, ...entries.flatMap(r => [r.local_name, r.short_name])]
         .some(value => value && value.toLowerCase().includes(term))) continue;
-    const label = scope ? entries[0].short_name || entries[0].local_name : member.local_name;
-    const button = make("button");
-    const text = make("span", label);
-    text.append(make("small", entries.map(r => services[r.id]).join(" · ")));
-    button.append(text);
-    button.onclick = () => run(() => openCard(entries[0]));
+    count++;
+    const button = make("button"), line = make("span", "", "person");
+    const avatar = make("span", initials(scope ? alias : member.local_name), "avatar");
+    avatar.setAttribute("aria-hidden", "true");
+    const text = make("span", detailed && !disambiguated && scope && row.local_name !== alias ? row.local_name + " · " + alias : label);
+    if (detailed) {
+      if (username && !disambiguated) text.append(make("small", username));
+    } else {
+      text.append(make("small", scope ? tasksLabel(row) : entries.map(r => services[r.id]).join(" · ")));
+      if (scope && row.partner) text.append(make("small", "Вместе · " + row.partner));
+    }
+    line.append(avatar, text);
+    if (scope && row.dates) line.append(make("small", dayCount(row.dates.length)));
+    button.append(line);
+    if (detailed) entries.forEach(entry => memberFacts(button, entry));
+    button.onclick = () => run(() => openCard(row));
     list.append(button);
   }
-  if (!list.childElementCount) list.append(make("p", "Участники не найдены"));
+  $("count").textContent = "Участники · " + count;
+  $("schedule").textContent = scheduleLabels[state] || "";
+  if (!count) list.append(make("p", term ? "Никого не нашли. Проверьте имя." : "В команде пока нет участников."));
+}
+
+function rosterView(expanded) {
+  detailed = expanded;
+  $("brief").setAttribute("aria-pressed", String(!expanded));
+  $("detailed").setAttribute("aria-pressed", String(expanded));
+  showList();
 }
 
 async function reload() {
   const result = await api("directory");
-  services = result.services;
+  const names = distinguish(Object.values(result.services));
+  services = Object.fromEntries(Object.keys(result.services).map((id, i) => [id, names[i]]));
+  enabled = result.enabled;
+  $("create").hidden = true;
   $("scope").replaceChildren(new Option("Все мои служения", ""));
   for (const [id, name] of Object.entries(services)) $("scope").add(new Option(name, id));
   $("scope").value = scope;
@@ -109,8 +211,8 @@ function telegramControl(info, update) {
   box.replaceChildren();
   if (!info) return;
   const username = info.can_bind && info.username;
-  const status = !info.bound ? "Не привязан" : username ? "@" + username.replace(/^@/, "") : "Привязан";
-  box.append(make("strong", "Telegram · " + status));
+  const status = !info.bound ? "Telegram не привязан" : handle(username) || "Telegram привязан";
+  box.append(make("strong", status, "telegram-name"));
   if (!info.can_bind) {
     box.append(make("p", info.services?.length ? "Сначала уточните запись участника в составе." :
       "Для смены Telegram обратитесь к суперадминистратору."));
@@ -121,7 +223,8 @@ function telegramControl(info, update) {
     box.append(make("p", unavailable));
     return;
   }
-  const button = make("button", info.bound ? "🔄 Сменить аккаунт Telegram" : "➕ Привязать Telegram");
+  const button = make("button", info.bound ? "Сменить" : "Привязать");
+  button.setAttribute("aria-label", button.textContent + " Telegram");
   button.type = "button";
   const hint = make("p");
   hint.setAttribute("role", "status");
@@ -145,9 +248,23 @@ function telegramControl(info, update) {
 function pairEditor(parent, row, update) {
   const box = make("div", "", "pair");
   parent.append(box);
+  if (!row.pair_hidden) {
+    const groups = new Map();
+    for (const peer of row.peers) {
+      if (!groups.has(peer.service_id)) groups.set(peer.service_id, []);
+      groups.get(peer.service_id).push(peer);
+    }
+    for (const peers of groups.values()) {
+      const names = distinguish(peers.map(peer => peer.local_name));
+      peers.forEach((peer, i) => {
+        peer.caption = names[i];
+        peer.group = services[peer.service_id] || peer.service_name;
+      });
+    }
+  }
   let partner = row.peers.find(p => p.membership_id === row.peer_id);
   const title = () => "🤝 Вместе" + (row.pair_hidden ? " · Связь с другим служением" :
-    partner ? " · " + partner.local_name + " — " + partner.service_name : "");
+    partner ? " · " + partner.caption + " — " + partner.group : "");
   function button(label, action, cls = "") {
     const node = make("button", label, cls);
     node.type = "button";
@@ -176,25 +293,38 @@ function pairEditor(parent, row, update) {
   }
   function edit(options) {
     box.replaceChildren(make("strong", title()));
-    const groups = new Map(options.map(p => [p.service_id, p.service_name]));
+    const groups = new Map(options.map(p => [p.service_id, p.group]));
     const group = dropdown(box, "Служение", options[0].service_id, groups);
     const member = dropdown(box, "Участник", "", []);
+    const save = button("Сохранить", () => {
+      const match = options.find(p => p.service_id === group.value && p.membership_id === +member.value);
+      if (match) choose(match);
+    });
+    member.onchange = () => { save.disabled = !member.value; };
     function populate() {
-      member.replaceChildren();
+      member.replaceChildren(new Option("Выберите участника", ""));
+      member.value = "";
+      save.disabled = true;
       for (const p of options) {
-        if (p.service_id === group.value) member.add(new Option(p.local_name, p.membership_id));
+        if (p.service_id === group.value) member.add(new Option(p.caption, p.membership_id));
       }
     }
     group.onchange = populate;
     populate();
     const actions = make("div", "", "row");
-    actions.append(button("Отмена", () => choose(partner)),
-      button("Сохранить", () => choose(options.find(p => p.membership_id === +member.value))));
+    actions.append(button("Отмена", () => choose(partner)), save);
     box.append(actions);
     update();
   }
   show();
   return () => partner?.membership_id ?? null;
+}
+
+function dayLabel(offset) {
+  if (offset === null) return "По задаче";
+  if (offset === 0) return "Воскресенье";
+  const weekday = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"][(offset + 7) % 7];
+  return weekday + " (Вс " + (offset > 0 ? "+" : "−") + Math.abs(offset) + ")";
 }
 
 function section(row, update) {
@@ -210,20 +340,27 @@ function section(row, update) {
   }
   const fields = make("fieldset");
   block.append(fields);
-  const alias = control(fields, "Имя в служении", make("input"));
+  const alias = control(fields, "Имя в графике", make("input"));
   alias.value = row.short_name;
   alias.maxLength = 32;
   alias.placeholder = row.local_name;
+  const taskGrid = make("div", "", "task-grid");
+  fields.append(make("h2", "Задачи"), taskGrid);
+  if (!row.choices.length) taskGrid.append(make("small", tasksLabel({tasks: row.tasks.map(task => task.name)})));
   const assigned = new Set(row.tasks.map(task => task.issue_id));
-  const tasks = row.choices.map(task => [task.issue_id, check(fields, task.name, assigned.has(task.issue_id))]);
+  const taskNames = distinguish(row.choices.map(task => task.name));
+  const tasks = row.choices.map((task, i) => {
+    task.caption = taskNames[i];
+    return [task.issue_id, check(taskGrid, task.caption, assigned.has(task.issue_id))];
+  });
   const offsets = [["", "По задаче"], [0, "Воскресенье"]];
   for (let i = -6; i <= 6; i++) {
-    if (i) offsets.push([i, "Вс " + (i > 0 ? "+" : "−") + Math.abs(i)]);
+    if (i) offsets.push([i, dayLabel(i)]);
   }
   const day = dropdown(fields, "Свой день", row.day_offset, offsets);
   const peer = pairEditor(fields, row, update);
   const limits = make("div", "", "row");
-  fields.append(limits);
+  fields.append(make("h2", "Дней в месяц"), limits);
   const range = Array.from({length: 6}, (_, i) => [i, String(i)]);
   const low = dropdown(limits, "Минимум", row.month_min, [["", "По служению"], ...range]);
   const high = dropdown(limits, "Максимум", row.month_max, [["", "Без лимита"], ...range]);
@@ -259,7 +396,17 @@ function section(row, update) {
 async function openCard(member) {
   selected = member;
   const card = await api("load", {membership_id: member.membership_id});
-  $("name").textContent = member.local_name;
+  const anchor = card.memberships.find(row => row.membership_id === member.membership_id);
+  const caption = rosterCaptions.get(member.membership_id);
+  const canShow = !caption?.username || (card.telegram?.can_bind && card.telegram.username === caption.username);
+  const name = (canShow && caption?.label) || anchor?.local_name || member.local_name;
+  for (const row of [...card.memberships, ...card.additions]) {
+    if (Object.hasOwn(services, row.service_id)) row.name = services[row.service_id];
+  }
+  $("name").textContent = name;
+  $("initials").textContent = initials(name);
+  $("context").textContent = [anchor?.name, monthLabel,
+    member.dates && dayCount(member.dates.length), scheduleLabels[member.schedule]].filter(Boolean).join(" · ");
   const setTelegramEditing = telegramControl(card.telegram, update);
   $("global").replaceChildren();
   $("additions").replaceChildren();
@@ -269,7 +416,8 @@ async function openCard(member) {
     for (const row of card.other_services) $("other").append(make("p", row.name + "\n" + dates(row)));
   }
   $("sections").replaceChildren();
-  const collect = card.memberships.map(row => section(row, update));
+  const ordered = card.memberships.slice().sort((a, b) => Number(b === anchor) - Number(a === anchor));
+  const collect = ordered.map(row => section(row, update));
   if (card.global_revision) {
     const name = control($("global"), "Общее имя", make("input"));
     name.value = card.global_name;
@@ -291,6 +439,7 @@ async function openCard(member) {
     changes = collect.map(read => read()).filter(Boolean);
     const choosingPair = !!$("sections").querySelector(".pair select:enabled");
     $("save").disabled = !changes.length || choosingPair;
+    $("save").textContent = changes.some(change => change.fields?.exclude) ? "Проверить исключение" : "Проверить";
     setTelegramEditing?.(!!changes.length || choosingPair);
   }
   $("card").oninput = update;
@@ -316,16 +465,24 @@ async function openCard(member) {
             sundays.join(", ") + "." : "") +
           (row.paired ? "\nСвязь «Вместе» будет снята." : ""));
       }
+      const f = change.fields;
+      if ("short_name" in f) actions.push(row.name + " · Имя в служении — " + (f.short_name || row.local_name));
+      if ("day_offset" in f) actions.push(row.name + " · Свой день — " + dayLabel(f.day_offset));
+      if ("limit" in f) actions.push(row.name + " · Дней в месяц — " + (f.limit
+        ? "от " + f.limit[0] + (f.limit[1] === null ? ", без максимума" : " до " + f.limit[1]) : "по служению"));
+      if ("issue_ids" in f) actions.push(row.name + " · Задачи — " +
+        (row.choices.filter(t => f.issue_ids.includes(t.issue_id)).map(t => t.caption).join(", ") || "не выбраны"));
       if ("peer_id" in change.fields) {
         const partner = row.peers.find(p => p.membership_id === change.fields.peer_id);
-        actions.push(row.name + " · " + (partner ? "Вместе с " + partner.local_name + " · " + partner.service_name :
+        actions.push(row.name + " · " + (partner ? "Вместе с " + partner.caption + " · " + partner.group :
           "Снять связь «Вместе»"));
       }
     }
     if (!actions.length) return save();
-    $("summary").textContent = member.local_name + "\n" + actions.join("\n") +
-      "\nУтверждённые графики сохранятся. Остальные правки тоже будут применены.";
-    $("confirm").showModal();
+    $("summary").textContent = name + "\n" + actions.join("\n") +
+      "\nУтверждённые графики сохранятся. Изменятся только указанные параметры.";
+    const removing = changes.some(change => change.fields?.exclude);
+    reviewAction(save, removing ? "Подтвердить исключение" : "Сохранить", false, removing);
   };
   update();
   $("directory").hidden = true;
@@ -345,14 +502,194 @@ function save() {
   });
 }
 
+function reviewAction(commit, caption, namesake = false, editing = false) {
+  $("namesake").hidden = !namesake;
+  $("separate").checked = false;
+  $("accept").textContent = caption;
+  $("accept").className = editing ? "danger" : "";
+  $("accept").disabled = namesake;
+  $("separate").onchange = () => { $("accept").disabled = !$("separate").checked; };
+  $("accept").onclick = () => {
+    if (busy || (namesake && !$("separate").checked)) return;
+    $("confirm").close();
+    return commit();
+  };
+  $("confirm").showModal();
+}
+
+function choices(parent, labels, onSelect) {
+  const box = make("div", "", "row choice");
+  parent.append(box);
+  const buttons = labels.map((text, index) => {
+    const button = make("button", text);
+    button.type = "button";
+    button.onclick = () => {
+      buttons.forEach((item, i) => item.setAttribute("aria-pressed", String(i === index)));
+      onSelect(index);
+    };
+    box.append(button);
+    return button;
+  });
+  buttons[0].onclick();
+}
+
+async function createFields() {
+  const sid = $("target").value;
+  const fields = $("create-fields");
+  fields.replaceChildren();
+  $("review").disabled = true;
+  const options = await api("create_options", {}, sid);
+  const normalized = value => Array.from(value, char => options.fold?.[char] ?? char.toLowerCase())
+    .join("").replaceAll("ё", "е").replace(/[\s\u001c-\u001f\u0085]+/gu, " ").trim()
+    .replaceAll("( ", "(").replaceAll(" )", ")");
+  if (!options.tasks.length) {
+    fields.append(make("p", "В служении нет активных задач."));
+    return;
+  }
+  const tabs = make("div"), fresh = make("div"), fromTeam = make("div");
+  fields.append(tabs, fresh, fromTeam);
+  const name = control(fresh, "Имя и фамилия", make("input"));
+  name.maxLength = 80;
+  name.autocomplete = "off";
+  name.placeholder = "Например, Ирина Тихонова";
+  const hint = make("p");
+  let bind, existing;
+  choices(fresh, ["Привязать Telegram", "Позже"], index => {
+    bind = index === 0;
+    hint.textContent = bind
+      ? "После записи в личном чате бота нажмите «Выбрать пользователя» и подтвердите аккаунт. Ссылка действует 10 минут только для вас."
+      : "Участник будет записан без Telegram. Привязка доступна в его карточке.";
+  });
+  fresh.append(hint);
+  const search = control(fromTeam, "Имя или служение", make("input"));
+  search.type = "search";
+  const member = dropdown(fromTeam, "Участник", "", []);
+  const sources = distinguish(options.existing.map(row => [row.local_name, row.service_name, ...row.tasks].join(" · ")));
+  search.oninput = () => {
+    member.replaceChildren(new Option("Выберите участника", ""));
+    for (const [i, row] of options.existing.entries()) {
+      const label = sources[i];
+      if (normalized(label).includes(normalized(search.value))) member.add(new Option(label, row.membership_id));
+    }
+  };
+  search.oninput();
+  if (!options.existing.length) fromTeam.replaceChildren(make("p", "Нет доступных карточек с подтверждённым Telegram."));
+  choices(tabs, ["Записать нового", "Из служения"], index => {
+    existing = index === 1;
+    fresh.hidden = existing;
+    fromTeam.hidden = !existing;
+    $("review").disabled = existing && !options.existing.length;
+  });
+  const alias = control(fields, "Имя в служении", make("input"));
+  alias.maxLength = 32;
+  alias.placeholder = "Если отличается от полного имени";
+  fields.append(make("h2", "Задачи в служении"));
+  const taskNames = distinguish(options.tasks);
+  const tasks = options.tasks.map((task, i) => {
+    const input = check(fields, taskNames[i], options.implicit);
+    input.disabled = options.implicit;
+    return [task, input];
+  });
+  const limit = dropdown(fields, "Лимит дней в месяц", "", [["", "По служению"],
+    ...Array.from({length: 5}, (_, i) => [i + 1, String(i + 1)])]);
+  const warning = make("p");
+  warning.setAttribute("role", "alert");
+  fields.append(warning);
+  $("create").onsubmit = event => {
+    event.preventDefault();
+    if (busy || $("review").disabled || $("target").value !== sid) return;
+    const source = existing && options.existing.find(row => row.membership_id === +member.value);
+    const full = existing ? source?.local_name : name.value.trim();
+    const local = alias.value.trim() || full;
+    const selectedTasks = tasks.filter(([, box]) => box.checked).map(([task]) => task);
+    warning.textContent = !full ? (existing ? "Выберите участника." : "Укажите имя участника.") :
+      local.length > 32 ? "Укажите имя в служении длиной до 32 символов." :
+      !selectedTasks.length ? "Выберите хотя бы одну задачу." : "";
+    if (warning.textContent) return;
+    const namesake = !existing && options.names.some(value => normalized(value) === normalized(full));
+    const payload = existing ? {source_membership_id: source.membership_id, revision: source.revision} : {name: full, bind};
+    if (namesake) payload.separate = true;
+    if (alias.value.trim()) payload.short_name = alias.value.trim();
+    if (limit.value) payload.month_max = +limit.value;
+    payload.tasks = selectedTasks;
+    if (options.issue_ids) payload.issue_ids = options.issue_ids.filter((id, i) => tasks[i][1].checked);
+    $("summary").textContent = [existing ? sources[options.existing.indexOf(source)] : full,
+      services[sid] + " · " + local, taskNames.filter((_, i) => tasks[i][1].checked).join(" · "),
+      limit.value ? "Лимит дней в месяц — " + limit.value : "Лимит по служению",
+      existing ? "Настройки в исходном служении сохранятся." : hint.textContent,
+      namesake ? "В другом служении есть тёзка. Проверьте раздел «Из служения»." : ""].join("\n");
+    reviewAction(() => run(() => createMember(sid, payload)), existing ? "Добавить" : "Создать", namesake);
+  };
+}
+
+async function createMember(sid, payload) {
+  const result = await api("create", payload, sid);
+  $("create").hidden = true;
+  if (payload.bind && result.telegram?.link && tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(result.telegram.link);
+      tg.close();
+      return "Участник записан. Подтвердите аккаунт в личном чате бота.";
+    } catch { /* The new entry is already saved. Offer the card for a retry. */ }
+  }
+  scope = sid;
+  $("search").value = "";
+  try {
+    await reload();
+  } catch {
+    return "Участник записан. Нажмите «Обновить», чтобы открыть список.";
+  }
+  return payload.bind ? "Участник записан без Telegram. Повторите привязку в его карточке."
+    : result.local_name + " теперь в команде.";
+}
+
 $("stay").onclick = () => $("confirm").close();
-$("accept").onclick = () => { $("confirm").close(); save(); };
+$("add").onclick = () => run(async () => {
+  const target = $("target");
+  target.replaceChildren();
+  for (const [id, name] of Object.entries(services)) if (enabled.includes(id)) target.add(new Option(name, id));
+  if (enabled.includes(scope || service)) target.value = scope || service;
+  await createFields();
+  $("directory").hidden = true;
+  $("create").hidden = false;
+});
+$("target").onchange = () => run(createFields);
+$("create-back").onclick = $("create-cancel").onclick = () => {
+  $("create").hidden = true;
+  $("directory").hidden = false;
+};
 $("scope").onchange = () => { scope = $("scope").value; showList(); };
 $("search").oninput = showList;
+$("brief").onclick = () => rosterView(false);
+$("detailed").onclick = () => rosterView(true);
 $("back").onclick = $("cancel").onclick = $("refresh").onclick = () => {
-  if (!changes.length || window.confirm("Выйти без сохранения правок?")) run(reload);
+  if (($("create").hidden && !changes.length) || window.confirm("Выйти без сохранения правок?")) run(reload);
 };
+if (query.get("from") === "editor") {
+  $("to-editor").hidden = false;
+  $("to-editor").onclick = () => {
+    location.href = "editor?" + new URLSearchParams({service, month, team: "1"});
+  };
+}
+async function startTeam() {
+  let target;
+  if (query.get("from") === "editor") {
+    try {
+      const value = window.sessionStorage.getItem("editor:teamMember");
+      window.sessionStorage.removeItem("editor:teamMember");
+      target = JSON.parse(value);
+    } catch { /* The directory is available even when storage is disabled. */ }
+  }
+  await reload();
+  if (target && target.service === service && target.month === month) {
+    const match = members.flatMap(person => person.entries)
+      .find(row => row.id === service && row.membership_id === target.membership_id);
+    if (match) await openCard(match);
+    else return "Участник больше не доступен. Выберите его в списке команды.";
+  }
+}
+
 if (tg?.initData) {
   tg.ready();
-  run(reload);
+  run(startTeam);
 } else $("status").textContent = "Откройте страницу из Telegram.";

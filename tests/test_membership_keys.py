@@ -27,7 +27,7 @@ class MembershipKeysTest(TeamFixture, unittest.TestCase):
         after = read()
         self.assertNotEqual(before["version"], after["version"])
         with self.assertRaises(EditorConflict):
-            read("preview", version=before["version"])
+            read("settings", version=before["version"])
 
     def test_existing_unique_name_index_is_replaced_without_losing_contacts(self):
         with self.db:
@@ -118,6 +118,11 @@ class MembershipKeysTest(TeamFixture, unittest.TestCase):
             )
         people = [p for p in self.registry.readiness_people("sound") if p["name"] == "Мария"]
         self.assertEqual({p["telegram_id"]: p["tasks"] for p in people}, {None: ["A"], 9999: ["D"]})
+        from bot.together_approval import _member_keys
+
+        owner = next(p["key"] for p in people if p["telegram_id"] is None)
+        for ordered in (people, people[::-1]):
+            self.assertEqual(_member_keys(self.registry, "sound", ordered)["Мария"], owner)
         self.assertEqual(len({p["key"] for p in people}), 2)
         with self.assertRaises(ValueError):
             self.registry.remove_service_member(1001, "sound", "Мария")

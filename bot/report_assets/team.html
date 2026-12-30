@@ -5,33 +5,58 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Команда</title>
   <link rel="stylesheet" href="team.css">
+  <link rel="stylesheet" href="nav.css">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
   <script defer src="team.js"></script>
+  <script defer src="nav.js"></script>
 </head>
 <body>
   <header><b>Команда</b><button id="refresh">Обновить</button></header>
   <main>
     <p id="status" role="status">Загружаем состав…</p>
     <section id="directory" hidden>
+      <button id="to-editor" hidden>‹ К графику</button>
       <label>Служение<select id="scope"></select></label>
-      <label>Поиск по имени<input id="search" type="search" autocomplete="off"></label>
+      <input id="search" type="search" autocomplete="off" placeholder="Найти участника" aria-label="Поиск по имени или Telegram">
+      <div class="roster-head"><b id="count"></b><span id="schedule" class="pill"></span></div>
+      <div id="view" role="group" aria-label="Вид списка">
+        <button id="brief" aria-pressed="true">Кратко</button>
+        <button id="detailed" aria-pressed="false">Подробно</button>
+      </div>
+      <button id="add">＋ Добавить в служение</button>
       <div id="list"></div>
     </section>
+    <form id="create" hidden>
+      <button type="button" id="create-back">‹ К команде</button>
+      <h1>Добавить в служение</h1>
+      <label>Служение<select id="target"></select></label>
+      <div id="create-fields"></div>
+      <footer><button type="button" id="create-cancel">Отмена</button><button id="review">Проверить</button></footer>
+    </form>
     <form id="card" hidden>
       <button type="button" id="back">‹ К команде</button>
-      <h1 id="name"></h1>
-      <div id="telegram"></div>
+      <div class="member-head">
+        <span id="initials" class="avatar" aria-hidden="true"></span>
+        <div><h1 id="name"></h1><small id="context"></small></div>
+        <div class="telegram-row">
+          <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="12" fill="#087ba9"/>
+            <path d="M4.6 11.6 18 6.5q1-.3.8 1l-2.1 10q-.1.9-1.1.4l-4.9-3.6 5-4.6q.4-.5-.2-.2l-6.2 4-4.7-1.3q-.5-.2 0-.6" fill="white"/>
+          </svg>
+          <div id="telegram"></div>
+        </div>
+      </div>
+      <div id="sections"></div>
       <div id="global"></div>
       <div id="other"></div>
-      <h2>Мои служения</h2>
-      <div id="sections"></div>
       <div id="additions"></div>
       <p>Настройки действуют во всех месяцах. Снятие задач меняет черновики. Утверждённые графики сохраняются.</p>
-      <footer><button id="cancel" type="button">Отмена</button><button id="save" disabled>Сохранить</button></footer>
+      <footer><button id="cancel" type="button">Отмена</button><button id="save" disabled>Проверить</button></footer>
     </form>
   </main>
   <dialog id="confirm">
     <h2>Подтвердите изменения</h2><p id="summary"></p>
+    <label class="check" id="namesake" hidden><input type="checkbox" id="separate">Я проверил, это другой человек</label>
     <button id="stay">Назад</button><button id="accept">Подтвердить</button>
   </dialog>
 </body>

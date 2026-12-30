@@ -307,6 +307,7 @@ async def finish_replacement(
     logger: logging.Logger,
     report_limit: int,
     expected_together: dict | None = None,
+    expected_approvals: dict | None = None,
     old_telegram_id=NO_REPLACEMENT_PREVIEW,
 ) -> bool:
     """Закрывает опрос и назначает замену (substitute=None — по ответам).
@@ -315,7 +316,8 @@ async def finish_replacement(
     False — итог по сроку уже подведён или замену уже назначили."""
     if expected_together is not None:
         registry.check_together_revision(poll["service_id"], expected_together)
-    guarded = expected_together is not None or old_telegram_id is not NO_REPLACEMENT_PREVIEW
+    guarded = (expected_approvals is not None or expected_together is not None
+               or old_telegram_id is not NO_REPLACEMENT_PREVIEW)
     # A rejected manual confirmation must leave the original poll usable.
     current_poll = registry.get_replacement_poll(poll["poll_id"]) if guarded else None
     was_open = (bool(current_poll and current_poll["status"] == "open")
@@ -393,7 +395,8 @@ async def finish_replacement(
             admin_actor_id=admin_actor_id, logger=logger,
             report_limit=report_limit, request_id=poll["poll_id"],
             old_telegram_id=old_telegram_id,
-            **({"expected_together": expected_together, "claim_request": True,
+            **({"expected_together": expected_together, "expected_approvals": expected_approvals,
+                "claim_request": True,
                 "on_committed": committed_stop} if guarded else {}),
         )
         if not assigned:
@@ -438,6 +441,7 @@ async def assign_replacement(
     expect_current: bool = False,
     request_id: str | None = None,
     expected_together: dict | None = None,
+    expected_approvals: dict | None = None,
     claim_request: bool = False,
     on_committed: Callable[[], Awaitable[None]] | None = None,
     old_telegram_id=NO_REPLACEMENT_PREVIEW,
@@ -464,6 +468,7 @@ async def assign_replacement(
         on_max_error=max_errors.append, on_max_queued=max_messages.append,
         confirm_substitute=True, notices=notices, old_telegram_id=old_telegram_id,
         **({"expected_together": expected_together} if expected_together is not None else {}),
+        **({"expected_approvals": expected_approvals} if expected_approvals is not None else {}),
         **({"claim_request": True} if claim_request else {}),
     ):
         return False
@@ -487,7 +492,8 @@ async def assign_replacement(
 
 async def assign_replacement_batch(
     bot, registry, service, changes, *, actor_id, admin_actor_id, logger, report_limit,
-    expected_together, cancel_replacement_close=None, require_active=False,
+    expected_together, cancel_replacement_close=None, require_active=False, expected_editor=None,
+    expected_approvals=None,
 ) -> bool:
     """Commit first, then announce the exchange once, including all changed dates."""
     service_id = service["id"]
@@ -522,6 +528,7 @@ async def assign_replacement_batch(
         polls = registry.set_replacement_batch(
             service_id, changes, actor_id=actor_id, expected_together=expected_together,
             notices=notices, individual_notices=individual, require_active=require_active,
+            expected_editor=expected_editor, expected_approvals=expected_approvals,
             on_max_error=max_errors.append, on_max_queued=max_messages.append,
         )
     except StaleReplacementRequest:

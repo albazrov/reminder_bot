@@ -148,6 +148,91 @@ def conflicting_approved_contacts(db, service, first, last=None):
     return conflicts
 
 
+def _replacement_contacts(registry, db, service, event_date, *, account=None):
+    """Match final substitutes to same-name contacts or to a specific responding account."""
+    from .member_key_migration import installed
+
+    # list_replacements resolves reapprovals, cross-month weeks and chain order.
+    # An intermediate B in A → B → C cannot authorize a later namesake of B.
+    active = {}
+    for item in registry.list_replacements(service, event_date, connection=db):
+        task = item["task"]
+        active.pop((task, item["old_name"]), None)
+        active[task, item["new_name"]] = item
+    if not active:
+        return
+    if not installed(db):
+        # Before migration only the explicit Telegram ID can verify an alias.
+        if account is not None:
+            for key, item in active.items():
+                yield (*key, account), item["telegram_id"] == account
+        return
+
+    # Names identify candidates for the legacy delivery fallback, never owners.
+    # An external volunteer (even one with no Telegram ID) can have exactly
+    # the same name as the only local contact for the task.
+    rows = db.execute("""
+        SELECT s.task,s.old_name,s.new_name,s.telegram_id AS saved,c.telegram_id AS account,
+               s.issue_id=c.issue_id AND r.issue_id=c.issue_id AS same_issue,
+               r.new_user_id=u.user_id AS same_user, r.review_reason,
+               r.replacement_id IS NULL AND EXISTS (
+                   SELECT 1 FROM identity_pending WHERE source='service_replacements'
+               ) AS pending
+        FROM service_replacements s
+        JOIN responsible_contacts c ON c.service_id=s.service_id AND c.task=s.task
+            AND ((:account IS NULL AND c.name=s.new_name) OR c.telegram_id=:account)
+        LEFT JOIN replacements r ON r.replacement_id=s.replacement_id AND r.revision=s.revision
+            AND r.retired_by IS NULL AND r.historical=0
+        LEFT JOIN user_accounts u ON u.provider='telegram' AND u.valid_to IS NULL
+            AND u.external_id=CAST(c.telegram_id AS TEXT)
+        WHERE s.service_id=:service AND s.event_date=:day
+    """, {"service": service, "day": event_date, "account": account})
+    for row in rows:
+        key = row["task"], row["new_name"]
+        if key not in active or active[key]["old_name"] != row["old_name"]:
+            continue
+        contact = (*key, row["account"])
+        # During automatic confirmation the replacement has been written
+        # under the writer lock but its projection is built only at commit.
+        # The registry already checked the task and contact generation.
+        if row["pending"]:
+            authorized = row["saved"] == row["account"]
+        else:
+            # A pre-migration account can lack history at the time of the
+            # substitution. Still require its explicit ID or an audited change.
+            legacy = "unverified_substitute" in (row["review_reason"] or "")
+            authorized = (row["same_issue"] and (row["same_user"] or legacy)
+                          and row["saved"] in delivery_accounts(db, row["account"]))
+        yield contact, authorized
+
+
+def substitute_name_among(registry, service, event_date, task, names, account, *, connection=None):
+    """A substitute may have used a different spelling in Telegram than in the roster."""
+    if connection is None:
+        with registry._connection(notify=False) as db:
+            db.execute("BEGIN")
+            return substitute_name_among(registry, service, event_date, task, names, account, connection=db)
+    matches = {
+        label for (duty, label, _), authorized in _replacement_contacts(
+            registry, connection, service, event_date, account=account,
+        ) if duty == task and label in names and authorized
+    }
+    return matches.pop() if len(matches) == 1 else None
+
+
+def effective_contact_conflicts(registry, db, service, event_date):
+    """A live substitute supersedes the approved owner only for this account and issue."""
+    conflicts = conflicting_approved_contacts(db, service, event_date)
+    if not registry._has_identity_projection(db):
+        return conflicts
+    for contact, authorized in _replacement_contacts(registry, db, service, event_date):
+        if authorized:
+            conflicts.discard(contact)
+        else:
+            conflicts.add(contact)
+    return conflicts
+
+
 def draft_owner_accounts(db, telegram_id: int) -> tuple[int, ...]:
     return _account_history(db, telegram_id, draft_ownership=True).accounts
 

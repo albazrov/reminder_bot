@@ -1,11 +1,13 @@
 """Monthly schedule editor. Clients send operations, never complete trusted snapshots."""
 from __future__ import annotations
 
-from copy import deepcopy
+import base64
 import json
+from copy import deepcopy
 from datetime import date, timedelta
+from zoneinfo import ZoneInfo
 
-from . import readiness, schedule_plan, together_approval
+from . import editor_settings, readiness, schedule_plan, together_approval
 from .assignment_fields import AssignmentFieldResolutionError
 from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
@@ -16,14 +18,14 @@ class EditorConflict(ValueError):
 
 
 def plan_current(run: dict | None, plan: dict | None) -> bool:
-    """Excel survives unrelated polls. Generated drafts belong to one closed poll or no poll."""
+    """Excel survives unrelated polls. Generated drafts belong to one specific poll or no poll."""
     if plan is None:
         return False
     if plan.get("source") == "excel":
         return True
     if plan["run_id"] is None:
         return run is None or run["status"] == "skipped"
-    return run is not None and run["status"] == "closed" and plan["run_id"] == run["id"]
+    return run is not None and run["status"] in ("open", "closed") and plan["run_id"] == run["id"]
 
 
 def _changes(before, after, before_days=None, after_days=None):
@@ -107,6 +109,8 @@ def _edit(plan, operation, by_key, active_tasks):
     role = next((item for item in plan["tasks"] if item["name"] == task), None)
     if day not in plan["dates"] or not role or (not swap and kind not in ("replace", "remove", "add")):
         raise ValueError("Проверьте выбранное действие, дату и задачу.")
+    if not swap and task not in active_tasks:
+        raise ValueError("Задача выключена или удалена. Откройте редактирование графика заново.")
     current = list(plan["slots"].get(day, {}).get(task, []))
     changes = {task: current}
     old = operation.get("person")
@@ -389,7 +393,17 @@ def _periods(plan, by_key, names, *, frozen):
     return days, person_periods
 
 
-def _validate(registry, db, plan, people, summary, bundles, settings, served, names):
+def _preferred_links(catalog, active_tasks):
+    """Translate current preferred links to the task labels saved in the draft."""
+    links = {item["name"]: item["requires_any"] for item in catalog
+             if item.get("dependency_mode") == "preferred" and item.get("requires_any")}
+    return {
+        task: [anchor for anchor, name in active_tasks.items() if name in links[current]]
+        for task, current in active_tasks.items() if current in links
+    }
+
+
+def _validate(registry, db, plan, people, summary, bundles, settings, served, names, preferred):
     issues = []
     by_key = {person["key"]: person for person in people}
 
@@ -432,6 +446,14 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served, na
                 issue(prefix + "превышен максимум.", day, task, error=bool(role.get("requires_any")))
             if len(set(keys)) != len(keys):
                 issue(prefix + "человек назначен дважды.", day, task, error=True)
+            # Advisory only. Compare the resulting day, regardless of which side was edited.
+            if task in preferred:
+                assigned = plan["slots"].get(day, {})
+                team = {key for anchor in preferred[task] for key in assigned.get(anchor, [])}
+                for key in keys:
+                    if key not in team:
+                        issue(f"⚠️ {date.fromisoformat(day):%d.%m} · {task}. "
+                              f"{names[key]} не входит в смену. Связь желательная.", day, task)
             for key in keys:
                 person = by_key.get(key)
                 name = names[key]
@@ -494,6 +516,90 @@ def _transfers(plan, options):
     return results
 
 
+def _assignment_dates(plan, people, *, frozen):
+    """Use the date of the assignment, keeping its Sunday for navigation."""
+    unique, slots = {}, {}
+    for day, tasks in plan["slots"].items():
+        sunday = date.fromisoformat(day)
+        for task, keys in tasks.items():
+            saved = plan["approved_slot_days"].get(day, {}).get(task, {}) if frozen else {}
+            for key in keys:
+                offset = saved.get(key)
+                if offset is None:
+                    offset = schedule_plan.slot_offset(plan, people.get(key, {"key": key}), day, task)
+                actual = (sunday + timedelta(days=offset or 0)).isoformat()
+                unique.setdefault(key, set()).add(actual)
+                slots.setdefault(day, {}).setdefault(task, {})[key] = actual
+    return {key: sorted(days) for key, days in unique.items()}, slots
+
+
+def _calendar_load(registry, db, service_id, month, people, plan, cards, *, draft):
+    """Count calendar days, including duties shifted across the Sunday month's boundaries."""
+    from .service_registry import ReplacementResolutionError
+    first = date.fromisoformat(month + "-01")
+    previous = (first - timedelta(days=1)).replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    by_key = {person["key"]: person for person in people}
+    dates, slots = _assignment_dates(plan, by_key, frozen=not draft)
+    current = {key: {day for day in days if day.startswith(month)} for key, days in dates.items()}
+    prior = {}
+    if db.projected:
+        # The edited month comes from the live draft, including unsaved edits.
+        # Only verified owners can contribute days from earlier approvals.
+        prev_month = previous.strftime("%Y-%m")
+        snapshot = registry.get_schedule_plan(service_id, prev_month, connection=db)
+        known = snapshot is not None and snapshot["approved"] is not None
+        earlier, _ = schedule_plan.membership_calendar(db, service_id, prev_month)
+        shifted, _ = schedule_plan.membership_calendar(db, service_id, month, exclude_source=month)
+        for card in cards:
+            mid = card.get("membership_id")
+            if mid in earlier:
+                prior[card["key"]] = {day.isoformat() for day in earlier[mid]}
+            if mid in shifted:
+                current.setdefault(card["key"], set()).update(day.isoformat() for day in shifted[mid])
+    else:
+        known = False
+        for start in ((previous - timedelta(days=1)).replace(day=1), previous, first, following):
+            snapshot = registry.get_schedule_plan(service_id, start.strftime("%Y-%m"), connection=db)
+            if not snapshot or snapshot["approved"] is None:
+                continue
+            known |= start == previous
+            # Replacements belong to a Sunday, even if the same task from
+            # two different weeks falls on the same calendar date.
+            for source in snapshot["approved"]:
+                sunday = date.fromisoformat(source)
+                if sunday + timedelta(days=6) < previous or sunday - timedelta(days=6) >= following:
+                    continue
+                if start == first and sunday - timedelta(days=6) >= first:
+                    continue
+                resolved = {}
+                try:
+                    assignments = schedule_plan._effective_plan_assignments(
+                        registry, snapshot, people, keyed=True, connection=db, source_sunday=source,
+                        replacement_people=resolved, overview_warnings={},
+                    )
+                except (ReplacementResolutionError, AssignmentFieldResolutionError):
+                    # An ambiguous legacy week must not prevent editing a different month.
+                    continue
+                for moment, tasks in assignments.items():
+                    if previous <= moment < first:
+                        target = prior
+                    elif first <= moment < following and start != first:
+                        target = current
+                    else:
+                        continue
+                    for keys in tasks.values():
+                        for key in keys:
+                            person = resolved.get(key) or by_key.get(key)
+                            if person and person["key"] in by_key and person.get("in_roster"):
+                                target.setdefault(person["key"], set()).add(moment.isoformat())
+
+    def ordered(mapping):
+        return {key: sorted(days) for key, days in mapping.items() if days}
+
+    return ordered(current), ordered(prior) if known or prior else None, slots
+
+
 def _attach_memberships(db, service_id, cards, by_key):
     if not db.projected:
         return
@@ -521,29 +627,29 @@ def _attach_memberships(db, service_id, cards, by_key):
                 card["membership_id"] = next(iter(candidates))
 
 
-def _execute(registry, db, actor, service_id, month, payload):
-    registry._require_service_editor(db, actor, service_id)
-    registry._require_service(db, service_id)
-    service = registry.editor_service(db, service_id)
-    if not service["enabled"]:
-        raise PermissionError("Служение отключено.")
-    action = payload["action"]
-    operations = payload.get("operations", [])
-    if (not isinstance(operations, list) or len(operations) > 256
-            or any(not isinstance(op, dict) for op in operations)
-            or (operations and action in ("load", "create"))):
-        raise ValueError("Проверьте список правок.")
-    settings = registry.get_readiness_settings(service_id, connection=db)
-    stored = registry.get_schedule_plan(service_id, month, connection=db)
-    people = registry.readiness_people(service_id, connection=db)
-    by_key = {person["key"]: person for person in people}
-    bundles = readiness.week_bundles(registry, service_id, people, connection=db)
-    run = registry.get_readiness_run(service_id, month, connection=db)
-    summary = (readiness.summarize(registry, run, with_plan=False, include_unqualified=True)
-               if run and run["status"] != "skipped" else None)
-    catalog = registry.list_service_tasks(service_id, connection=db)
+class _EditorSnapshot:
+    """Inputs for one editor revision, read under the caller's transaction."""
 
-    def version():
+    def __init__(self, registry, db, actor, service_id, month):
+        registry.require_active_service_editor(actor, service_id, connection=db)
+        self.registry, self.db, self.month = registry, db, month
+        self.service = registry.editor_service(db, service_id)
+        self.settings = registry.get_readiness_settings(service_id, connection=db)
+        self.stored = registry.get_schedule_plan(service_id, month, connection=db)
+        self.people = registry.readiness_people(service_id, connection=db)
+        self.run = registry.get_readiness_run(service_id, month, connection=db)
+        self.summary = (readiness.summarize(registry, self.run, with_plan=False, include_unqualified=True)
+                        if self.run and self.run["status"] != "skipped" else None)
+        self.catalog = registry.list_service_tasks(service_id, connection=db)
+
+    def poll_counts(self):
+        eligible = {person["key"] for person in self.people if person["tasks"]}
+        answers = self.summary.answered if self.summary else ()
+        return len(eligible.intersection(answers)), len(eligible)
+
+    def version(self):
+        registry, db, month = self.registry, self.db, self.month
+        service_id = self.service["id"]
         # A re-created roster entry or task can have the same visible fields.
         # Bind the open editor to the actual catalog owners, including unlinked people.
         owners = []
@@ -554,23 +660,70 @@ def _execute(registry, db, actor, service_id, month, payload):
                 "AND source_table IN ('service_members','responsible_contacts','service_tasks','services') "
                 "ORDER BY source_table,source_key", (service_id,),
             )]
+        # A delivery retry after closing the poll cannot change the approved schedule.
+        poll = {key: value for key, value in self.run.items()
+                if key not in ("poll_stopped", "result_sent", "closed_announced")} if self.run else None
         return registry.schedule_plan_version({
             "owners": owners,
-            "service": service, "month": month, "settings": settings, "plan": stored,
-            "people": people, "catalog": catalog, "poll": run, "answers": summary.answered if summary else {},
+            "service": self.service, "month": month, "settings": self.settings, "plan": self.stored,
+            "people": self.people, "catalog": self.catalog, "poll": poll,
+            "answers": self.summary.answered if self.summary else {},
             "replacements": registry.schedule_replacement_version(service_id, connection=db),
             "together": {key: registry.together_approval_revision(service_id, key, connection=db)
                          for key in together_approval._source_months(month)},
         })
 
-    token = version()
+
+def require_editor_version(registry, actor, service_id, month, expected, *, connection=None):
+    """Check permissions and the same snapshot used for preview, including inside a locked write."""
+    if connection is None:
+        with registry._connection(notify=False) as db:
+            db.execute("BEGIN")
+            return require_editor_version(registry, actor, service_id, month, expected, connection=db)
+    snapshot = _EditorSnapshot(registry, connection, actor, service_id, month)
+    if snapshot.version() != expected:
+        raise EditorConflict("График изменился. Обновите данные и сравните правки.")
+    if connection.projected:
+        from .identity_plans import require_current_tasks
+        plan = snapshot.stored
+        if plan and plan["approved"]:
+            require_current_tasks(connection, service_id, month,
+                                  (task for tasks in plan["approved"].values() for task in tasks))
+
+
+def _execute(registry, db, actor, service_id, month, payload):
+    action = payload["action"]
+    operations = payload.get("operations", [])
+    if (not isinstance(operations, list) or len(operations) > 256
+            or any(not isinstance(op, dict) for op in operations)
+            or (operations and action in ("load", "create", "picture", "history"))):
+        raise ValueError("Проверьте список правок.")
+    if action == "history":
+        from .editor_history import history
+        registry.require_active_service_editor(actor, service_id, connection=db)
+        return history(db, service_id, month, payload.get("before", 0))
+    snapshot = _EditorSnapshot(registry, db, actor, service_id, month)
+    service, settings, stored = snapshot.service, snapshot.settings, snapshot.stored
+    people, run, summary, catalog = snapshot.people, snapshot.run, snapshot.summary, snapshot.catalog
+    token = snapshot.version()
     if action != "load" and payload.get("version") != token:
         raise EditorConflict("График изменился. Обновите данные и сравните правки.")
+    poll_open = bool(run and run["status"] == "open")
+    if "stop_poll" in payload and (action != "approve" or not poll_open):
+        raise ValueError("Остановить опрос можно при утверждении графика с открытым опросом.")
+    if action in editor_settings.READS + editor_settings.WRITES:
+        result = editor_settings.handle(registry, db, actor, service, month, stored, settings, people, payload)
+        if action == "poll_save":
+            # Service windows update draft tasks, and personal days can mark
+            # current approvals for republication in this same transaction.
+            snapshot.stored = registry.get_schedule_plan(service_id, month, connection=db)
+            snapshot.people = registry.readiness_people(service_id, connection=db)
+        return {**result, "version": snapshot.version() if action in editor_settings.WRITES else token}
     if action == "template":
-        settings = registry.set_readiness_settings(
+        settings.update(registry.set_readiness_settings(
             actor, service_id, plan_common_template=payload.get("template"), connection=db,
-        )
-        token = version()
+        ))
+        token = snapshot.version()
 
     result = {
         "version": token, "service": {"id": service_id, "name": service["name"]}, "month": month,
@@ -579,16 +732,32 @@ def _execute(registry, db, actor, service_id, month, payload):
         "approved": {}, "approved_days": {}, "people": [], "errors": [], "warnings": [], "issues": [], "changes": [],
         "transfers": [], "template": settings["plan_common_template"], "source": None,
         "publication": publication_status(registry, service, month, stored, connection=db),
+        "poll_open": poll_open,
     }
-    if not plan_current(run, stored):
+    if poll_open:
+        answered, total = snapshot.poll_counts()
+        result.update(
+            poll_answered=answered, poll_total=total,
+            poll_deadline=readiness.local_text(run["deadline"], ZoneInfo("Europe/Moscow")) if run["deadline"] else None,
+        )
+    read_only = not plan_current(run, stored) and stored is not None and stored["approved"] is not None
+    if read_only and action in ("load", "picture", "template") and not operations:
+        result["read_only"] = True
+    elif not plan_current(run, stored):
         if action in ("load", "template") and not operations:
             return result
         if stored is not None:
             raise EditorConflict("Обновите график после завершения опроса.")
         raise ValueError("Сначала составьте график через бота.")
 
+    if action == "picture":
+        png = schedule_plan.plan_png(registry, stored, working=stored["draft_changed"] and not read_only)
+        return {"png": base64.b64encode(png).decode("ascii")}
+
+    by_key = {person["key"]: person for person in people}
+    bundles = readiness.week_bundles(registry, service_id, people, connection=db)
     approved, unavailable = _approved(registry, db, stored, people)
-    draft = stored["draft_changed"]
+    draft = stored["draft_changed"] and not read_only
     if action == "create":
         if draft or stored["approved"] is None:
             raise ValueError("Создать черновик можно только из действующего графика.")
@@ -631,14 +800,16 @@ def _execute(registry, db, actor, service_id, month, payload):
     for key in sorted(missing):
         cards.append({"key": key, "name": schedule_plan.assignment_name(key), "tasks": [],
                       "in_roster": False, "load": len(served.get(key, ())), "answers": {}})
-    _attach_memberships(db, service_id, cards, by_key)
     names = {card["key"]: card["name"] for card in cards}
     issues, dependencies = _validate(
         registry, db, plan, editor_people, summary, bundles, settings, served, names,
+        _preferred_links(catalog, active_tasks),
     ) if draft else ([], [])
     errors = [item["text"] for item in issues if item["level"] == "error"]
     warnings = [item["text"] for item in issues if item["level"] == "warning"]
     if action == "approve":
+        if poll_open and type(payload.get("stop_poll")) is not bool:
+            raise ValueError("Выберите, остановить опрос или оставить его открытым.")
         if errors:
             raise ValueError(errors[0])
         if warnings != payload.get("acknowledged_warnings", []):
@@ -651,17 +822,24 @@ def _execute(registry, db, actor, service_id, month, payload):
             "changes": _changes(stored["slots"], plan["slots"]),
             "before_days": stored["days"], "after_days": plan["days"],
         })
-        stored = registry.get_schedule_plan(service_id, month, connection=db)
+        snapshot.stored = registry.get_schedule_plan(service_id, month, connection=db)
         if action == "approve":
-            stored = registry.approve_schedule_without_publication(
-                actor, service_id, month, expected_version=registry.schedule_plan_version(stored),
+            snapshot.stored = registry.approve_schedule_without_publication(
+                actor, service_id, month, expected_version=registry.schedule_plan_version(snapshot.stored),
                 acknowledged_warnings=dependencies, connection=db,
-                expected_editor_version=version(), editor_warnings=warnings,
+                expected_editor_version=snapshot.version(), editor_warnings=warnings,
             )
-            approved, draft, unavailable = stored, False, []
+            approved, draft, unavailable = snapshot.stored, False, []
+            if payload.get("stop_poll"):
+                # Explicit approval already shows the result. Only retry closing the poll in chat.
+                if not registry.close_readiness_run(run["id"], connection=db, skip_result=True):
+                    raise EditorConflict("Опрос уже завершён. Обновите данные.")
+                snapshot.run = registry.get_readiness_run(service_id, month, connection=db)
+                result["poll_open"] = False
             issues, warnings = [], []
-        plan = stored
-        result.update(version=version(), publication=publication_status(registry, service, month, stored, connection=db))
+        plan = stored = snapshot.stored
+        result.update(version=snapshot.version(),
+                      publication=publication_status(registry, service, month, stored, connection=db))
 
     roles = schedule_plan.display_tasks(plan)
     approved_days, approved_person_periods = _periods(approved, by_key, names, frozen=True)
@@ -669,7 +847,15 @@ def _execute(registry, db, actor, service_id, month, payload):
     days = approved_days
     if draft:
         days, person_periods = _periods(plan, by_key, names, frozen=False)
+    _attach_memberships(db, service_id, cards, by_key)
+    current_dates, previous_dates, slot_dates = _calendar_load(
+        registry, db, service_id, month, people, plan, cards, draft=draft,
+    )
+    for card in cards:
+        card["load"] = len(current_dates.get(card["key"], ()))
     result.update(
+        current_dates=current_dates, slot_dates=slot_dates,
+        previous_dates=previous_dates,
         status="draft" if draft else "approved", has_approved=stored["approved"] is not None,
         source=schedule_plan.plan_source_mode(plan), people=cards, dates=plan["dates"],
         tasks=[{"name": role["name"], "enabled": role["name"] in active_tasks,
@@ -693,9 +879,10 @@ def execute(registry, actor: int, service_id: str, month: str, payload: dict) ->
         raise ValueError("Проверьте параметры графика.")
     date.fromisoformat(month + "-01")
     action = payload.get("action")
-    if action not in ("load", "create", "preview", "save", "approve", "template"):
+    reads = ("load", "preview", "picture", "history", *editor_settings.READS)
+    if action not in (*reads, "create", "save", "approve", "template", *editor_settings.WRITES):
         raise ValueError("Неизвестное действие редактора.")
-    write = action not in ("load", "preview")
+    write = action not in reads
     with registry._connection(notify=False, actor=actor, origin="web_" + action) as db:
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         result = _execute(registry, db, actor, service_id, month, payload)

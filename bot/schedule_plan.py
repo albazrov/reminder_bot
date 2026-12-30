@@ -421,7 +421,10 @@ async def build_draft(
     if can_save is not None and not can_save():
         return plan
     fields = ("run_id", "dates", "tasks", "slots", "days", "last_served", "note")
-    if existing is not None and all(plan[key] == existing[key] for key in fields):
+    if existing is not None and all(
+        plan[key] == (_roster_history(existing, summary.people) if key == "last_served" else existing[key])
+        for key in fields
+    ):
         current = registry.get_schedule_plan(plan["service_id"], plan["month"])
         if not current or current["updated_at"] != existing["updated_at"]:
             raise StaleDraftRefresh("График изменился во время расчёта.")
@@ -3115,11 +3118,88 @@ def month_overview(
     return "\n".join(lines)
 
 
-def member_month_assignments(registry, service_id: str, month: date, people: list[dict]):
+def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude_source=None):
+    """Use only the current heads and their verified owners, including the last link of a swap."""
+    from .personal_delivery import delivery_chains
+
+    first = date.fromisoformat(month + "-01")
+    last = month_end(first.year, first.month)
+    # A label in last_served_json cannot prove ownership. For migrated data
+    # only a saved assignment or an identified substitute can provide history.
+    dates = {}
+    previous = {}
+    chains = delivery_chains(db)
+    rows = db.execute("""
+        SELECT m.membership_id, IFNULL(r.event_date, a.starts_on) AS moment, h.kind,
+               CASE WHEN r.replacement_id IS NULL THEN a.telegram_id
+                    ELSE json_extract(r.source_json, '$.telegram_id') END,
+               CAST(u.external_id AS INTEGER)
+        FROM plans p JOIN plan_heads h USING(plan_id)
+        JOIN assignments a ON a.service_id=p.service_id AND a.version_id=h.version_id
+        LEFT JOIN replacements r ON r.replacement_id=(
+            SELECT x.replacement_id FROM replacements x
+            WHERE x.service_id=a.service_id AND x.version_id=a.version_id
+              AND x.assignment_id=a.assignment_id AND x.issue_id=a.issue_id
+              AND x.retired_by IS NULL AND x.historical=0 AND x.approval_revision<=x.revision
+            ORDER BY x.revision DESC, x.created_at DESC, x.replacement_id DESC LIMIT 1
+        )
+        JOIN memberships m ON m.service_id=p.service_id AND m.state='active'
+          AND m.user_id=IFNULL(r.new_user_id,a.user_id)
+          AND (r.replacement_id IS NOT NULL OR m.membership_id=a.membership_id)
+        LEFT JOIN user_accounts u ON u.user_id=m.user_id AND u.provider='telegram' AND u.valid_to IS NULL
+        WHERE p.service_id=:service AND a.starts_on<=:last
+          AND (:exclude IS NULL OR p.month<>:exclude)
+          AND (h.kind='approved' OR (:draft AND p.month=:month AND h.kind='draft'))
+          AND ((r.replacement_id IS NULL AND a.resolution='verified')
+               OR (r.replacement_id IS NOT NULL AND r.review_reason IS NULL))
+    """, {"service": service_id, "month": month, "draft": draft, "last": last.isoformat(),
+          "exclude": exclude_source})
+    for membership, raw, kind, saved, current in rows:
+        if saved is not None and saved not in chains.get(current, (current,)):
+            continue
+        day = date.fromisoformat(raw)
+        if first <= day <= last:
+            dates.setdefault(membership, set()).add(day)
+        elif day < first and kind == "approved":
+            previous[membership] = max(previous.get(membership, day), day)
+    return dates, previous
+
+
+def member_month_assignments(registry, service_id: str, month: date, people: list[dict], *, connection=None):
     """Фактические дни и последнее утверждённое служение до месяца."""
+    if connection is None:
+        with registry._connection(notify=False) as db:
+            db.execute("BEGIN")
+            return member_month_assignments(registry, service_id, month, people, connection=db)
     first = month.replace(day=1)
     last = month_end(first.year, first.month)
-    selected = registry.get_schedule_plan(service_id, first.strftime("%Y-%m"))
+    selected = registry.get_schedule_plan(service_id, first.strftime("%Y-%m"), connection=connection)
+    if registry._has_identity_projection(connection):
+        dates, previous = membership_calendar(
+            connection, service_id, first.strftime("%Y-%m"), draft=selected is not None and selected["approved"] is None,
+        )
+        # The Telegram summary still renders planner keys. Resolve those
+        # only for verified current accounts, after computing the calendar.
+        accounts = {p["telegram_id"]: p["key"] for p in people if p["in_roster"] and p["telegram_id"]}
+        keys = {membership: accounts[int(account)] for membership, account in connection.execute(
+            "SELECT membership_id,external_id FROM memberships JOIN user_accounts USING(user_id) "
+            "WHERE service_id=? AND state='active' AND provider='telegram' AND valid_to IS NULL", (service_id,),
+        ) if int(account) in accounts}
+        # A roster member without an account has no account chain. Keep the
+        # verified calendar only for the same active, still unlinked membership.
+        unlinked = {p["membership_id"]: p["key"] for p in people
+                    if p["in_roster"] and not p["telegram_id"] and p.get("membership_id")}
+        if unlinked:
+            for (mid,) in connection.execute(
+                "SELECT membership_id FROM memberships m WHERE service_id=? AND state='active' "
+                "AND NOT EXISTS (SELECT 1 FROM user_accounts a WHERE a.user_id=m.user_id "
+                "AND a.provider='telegram' AND a.valid_to IS NULL)", (service_id,),
+            ):
+                if mid in unlinked:
+                    keys[mid] = unlinked[mid]
+        return selected, {keys[k]: v for k, v in dates.items() if k in keys}, {
+            keys[k]: v for k, v in previous.items() if k in keys
+        }
     history = registry.list_approved_schedule_plans(
         service_id, (last + timedelta(days=7)).strftime("%Y-%m"),
     )
@@ -3134,7 +3214,7 @@ def member_month_assignments(registry, service_id: str, month: date, people: lis
         for sunday in slots:
             for moment, tasks in _effective_plan_assignments(
                 registry, plan, people, draft=draft, keyed=True,
-                source_sunday=sunday,
+                source_sunday=sunday, replacement_people={}, connection=connection,
             ).items():
                 for keys in tasks.values():
                     for key in keys:

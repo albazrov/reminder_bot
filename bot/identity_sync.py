@@ -7,18 +7,19 @@ import sqlite3
 import uuid
 
 from . import identity_catalog, identity_delivery, identity_plans, identity_relations
-from . import delivery_key_migration, member_key_migration, task_key_migration
+from . import reminder_issues, delivery_key_migration, member_key_migration, task_key_migration
 
 
 STAGES = (identity_relations, identity_plans, identity_delivery)
-CORE = {"identity_write_guard", "identity_operations", "identity_pending", "identity_projection"}
+CORE = {"group_reminder_issues", "identity_write_guard", "identity_operations", "identity_pending", "identity_projection"}
 CATALOG_INPUTS = {
     "services", "readiness_settings", "service_tasks", "service_members", "responsible_contacts",
     *identity_catalog._DIRECT_TASK_SOURCES, *(table for table, _, _ in identity_catalog._TASK_SNAPSHOTS),
 }
 INPUTS = CATALOG_INPUTS.union(*(m.SOURCE_TABLES for m in STAGES))
 TABLES = CORE.union(*(m.TABLES for m in STAGES))
-# Released schema and tracking triggers before the assignment and exclusion key migration.
+# Accepted exact schemas before group reminder links and before assignment IDs, respectively.
+PRE_REMINDER_CHECKSUM = "8df6366fc29a59ab5e043472d300a9e4e2ccff8487c21746cdb9b1b202a336fc"
 LABEL_KEY_CHECKSUM = "046f9a260f8e69b109248410ec33c57c1928b1298c2fa9d6c94276866d267472"
 
 
@@ -46,6 +47,7 @@ def _create(db):
                    "BEGIN SELECT RAISE(ABORT, 'Immutable identity operation'); END")
     for module in STAGES:
         module.create_schema(db)
+    reminder_issues.create(db)
 
 
 def _schema(db):
@@ -98,11 +100,15 @@ def _install(db):
         db.execute("INSERT INTO identity_projection VALUES (1,?,?)", (checksum, _stamp()))
     actual = _installed_triggers(db)
     installed = [tuple(r) for r in db.execute("SELECT version,checksum FROM identity_projection")]
-    if not first and installed == [(1, LABEL_KEY_CHECKSUM)]:
-        if _checksum(_schema(db), actual) != LABEL_KEY_CHECKSUM:
+    if not first and installed in ([(1, LABEL_KEY_CHECKSUM)], [(1, PRE_REMINDER_CHECKSUM)]):
+        previous = installed[0][1]
+        if _checksum(_schema(db), actual) != previous:
             raise ProjectionError("Повреждена прежняя схема истории.")
-        identity_plans.migrate_assignment_key(db)
-        identity_relations.migrate_exclusion_key(db)
+        if previous == LABEL_KEY_CHECKSUM:
+            identity_plans.migrate_assignment_key(db)
+            identity_relations.migrate_exclusion_key(db)
+        reminder_issues.create(db)
+        reminder_issues.reconcile(db, writing=True)
         db.execute("UPDATE identity_projection SET checksum=? WHERE version=1", (checksum,))
         installed = [tuple(r) for r in db.execute("SELECT version,checksum FROM identity_projection")]
     if _schema(db) != expected or actual != triggers or installed != [(1, checksum)]:
@@ -139,6 +145,8 @@ def sync(db, *, actor=None, origin=None, baseline=False):
             module is identity_relations and dirty.intersection(CATALOG_INPUTS)
         ):
             module.sync(db, operation, baseline=baseline)
+    if (baseline or "group_reminders" in dirty) and reminder_issues.installed(db):
+        reminder_issues.reconcile(db, writing=True)
     if dirty & delivery_key_migration.TABLES:
         delivery_key_migration.refresh(db, dirty)
     db.execute("DELETE FROM identity_pending")
@@ -147,8 +155,10 @@ def sync(db, *, actor=None, origin=None, baseline=False):
 def prepare(db):
     first = _install(db)
     sync(db, baseline=first, origin="baseline" if first else "reconciliation")
+    reminder_issues.reconcile(db, writing=False)
     task_key_migration.prepare(db)
     delivery_key_migration.prepare(db)
+    delivery_key_migration.index_service_lookups(db)
     task_key_migration.reject_active_reuse(db)
     member_key_migration.prepare(db)
     if _installed_triggers(db) != dict(_triggers()):
