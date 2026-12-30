@@ -24,6 +24,17 @@ async function api(action, params = {}, sid = action === "directory" ? service :
   return result;
 }
 
+let suspendedCard = null, suspendedCreate = false;
+function showForm(id) {
+  $(id).hidden = false;
+  $(id+"-status").textContent = "";
+  $(id+"-sheet").showModal();
+}
+function hideForm(id) {
+  $(id+"-sheet").close();
+  $(id).hidden = true;
+}
+
 async function run(fn) {
   if (busy) return;
   busy = true;
@@ -36,7 +47,12 @@ async function run(fn) {
   } finally {
     busy = false;
     $("create").inert = $("card").inert = $("directory").inert = $("refresh").disabled = false;
-    window.scrollTo(0, 0);
+    const sheet = document.querySelector(".team-sheet[open]");
+    if (sheet) {
+      sheet.querySelector("[role=status]").textContent = $("status").textContent;
+      sheet.scrollTop = 0;
+      $("status").textContent = "";
+    } else window.scrollTo(0, 0);
   }
 }
 
@@ -144,7 +160,18 @@ function showList() {
     if (scope && row.dates) line.append(make("small", dayCount(row.dates.length)));
     button.append(line);
     if (detailed) entries.forEach(entry => memberFacts(button, entry));
-    button.onclick = () => run(() => openCard(row));
+    button.onclick = () => {
+      if (suspendedCreate) {
+        if (!window.confirm("Открыть карточку и отменить добавление участника?")) return;
+        suspendedCreate = false;
+      }
+      if (suspendedCard === row.membership_id) {
+        suspendedCard = null;
+        return showForm("card");
+      }
+      if (suspendedCard !== null && changes.length && !window.confirm("Открыть другого участника и отменить правки карточки?")) return;
+      run(() => openCard(row));
+    };
     list.append(button);
   }
   $("count").textContent = "Участники · " + count;
@@ -164,13 +191,15 @@ async function reload() {
   const names = distinguish(Object.values(result.services));
   services = Object.fromEntries(Object.keys(result.services).map((id, i) => [id, names[i]]));
   enabled = result.enabled;
-  $("create").hidden = true;
+  suspendedCreate = false;
+  suspendedCard = null;
+  hideForm("create");
   $("scope").replaceChildren(new Option("Все мои служения", ""));
   for (const [id, name] of Object.entries(services)) $("scope").add(new Option(name, id));
   $("scope").value = scope;
   members = result.members;
   changes = [];
-  $("card").hidden = true;
+  hideForm("card");
   $("directory").hidden = false;
   showList();
 }
@@ -394,8 +423,9 @@ function section(row, update) {
 }
 
 async function openCard(member) {
+  const card = await api("load", {membership_id: member.membership_id}, member.id);
+  suspendedCard = null;
   selected = member;
-  const card = await api("load", {membership_id: member.membership_id});
   const anchor = card.memberships.find(row => row.membership_id === member.membership_id);
   const caption = rosterCaptions.get(member.membership_id);
   const canShow = !caption?.username || (card.telegram?.can_bind && card.telegram.username === caption.username);
@@ -485,15 +515,14 @@ async function openCard(member) {
     reviewAction(save, removing ? "Подтвердить исключение" : "Сохранить", false, removing);
   };
   update();
-  $("directory").hidden = true;
-  $("card").hidden = false;
+  showForm("card");
 }
 
 function save() {
   return run(async () => {
     await api("save", {membership_id: selected.membership_id, changes});
     changes = [];
-    $("card").hidden = true;
+    hideForm("card");
     try {
       await reload();
     } catch {
@@ -585,8 +614,10 @@ async function createFields() {
   alias.placeholder = "Если отличается от полного имени";
   fields.append(make("h2", "Задачи в служении"));
   const taskNames = distinguish(options.tasks);
+  const taskGrid = make("div", "", "task-grid");
+  fields.append(taskGrid);
   const tasks = options.tasks.map((task, i) => {
-    const input = check(fields, taskNames[i], options.implicit);
+    const input = check(taskGrid, taskNames[i], options.implicit);
     input.disabled = options.implicit;
     return [task, input];
   });
@@ -624,7 +655,7 @@ async function createFields() {
 
 async function createMember(sid, payload) {
   const result = await api("create", payload, sid);
-  $("create").hidden = true;
+  hideForm("create");
   if (payload.bind && result.telegram?.link && tg?.openTelegramLink) {
     try {
       tg.openTelegramLink(result.telegram.link);
@@ -646,29 +677,58 @@ async function createMember(sid, payload) {
 $("stay").onclick = () => $("confirm").close();
 if ($("review-close")) $("review-close").onclick = $("stay").onclick;
 $("add").onclick = () => run(async () => {
+  if (suspendedCard !== null && changes.length) {
+    if (!window.confirm("Добавить участника и отменить правки карточки?")) return;
+    changes.length = 0;
+    suspendedCard = null;
+  }
+  if (suspendedCreate) {
+    suspendedCreate = false;
+    return showForm("create");
+  }
   const target = $("target");
   target.replaceChildren();
   for (const [id, name] of Object.entries(services)) if (enabled.includes(id)) target.add(new Option(name, id));
   if (enabled.includes(scope || service)) target.value = scope || service;
   await createFields();
-  $("directory").hidden = true;
-  $("create").hidden = false;
+  showForm("create");
 });
 $("target").onchange = () => run(createFields);
-$("create-back").onclick = $("create-cancel").onclick = () => {
-  $("create").hidden = true;
-  $("directory").hidden = false;
+function leaveTeamForm(id) {
+  if (busy) return;
+  if (id === "card") suspendedCard = selected.membership_id;
+  else suspendedCreate = true;
+  hideForm(id);
+}
+for (const [id,back,cancel] of [["card","back","cancel"],["create","create-back","create-cancel"]]) {
+  $(back).onclick = $(cancel).onclick = () => leaveTeamForm(id);
+  $(id+"-sheet").addEventListener("cancel", event => {
+    event.preventDefault();
+    leaveTeamForm(id);
+  });
+}
+function discardTeamDrafts() {
+  if ((suspendedCreate || changes.length) && !window.confirm("Выйти без сохранения правок?")) return false;
+  suspendedCreate = false;
+  suspendedCard = null;
+  changes = [];
+  return true;
+}
+$("scope").onchange = () => {
+  if (!discardTeamDrafts()) { $("scope").value = scope; return; }
+  scope = $("scope").value;
+  showList();
 };
-$("scope").onchange = () => { scope = $("scope").value; showList(); };
 $("search").oninput = showList;
 $("brief").onclick = () => rosterView(false);
 $("detailed").onclick = () => rosterView(true);
-$("back").onclick = $("cancel").onclick = $("refresh").onclick = () => {
-  if (($("create").hidden && !changes.length) || window.confirm("Выйти без сохранения правок?")) run(reload);
+$("refresh").onclick = () => {
+  if (($("create").hidden && !suspendedCreate && !changes.length) || window.confirm("Выйти без сохранения правок?")) run(reload);
 };
 if (query.get("from") === "editor") {
   $("to-editor").hidden = false;
   $("to-editor").onclick = () => {
+    if (!discardTeamDrafts()) return;
     location.href = "editor?" + new URLSearchParams({service, month, team: "1"});
   };
 }

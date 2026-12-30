@@ -72,7 +72,10 @@
     const route = ["team","editor"].includes(target) ? target : "app";
     const params = new URLSearchParams({service:sid,month,...extras});
     if (route === "app") params.set("page",target);
-    if (route === "editor") params.set("team","1");
+    if (route === "editor") {
+      params.set("team","1");
+      if (extras.panel && ["form","settings","more"].includes(page)) params.set("from",page);
+    }
     return route + "?" + params;
   };
   const nav = el("nav", null, "mini-nav");
@@ -86,8 +89,8 @@
     nav.append(a);
   }
   function canLeave() {
-    const editing = here === "team" ? changes.length || !document.getElementById("create").hidden :
-      here === "editor" ? operations.length || preferenceGuard : modal?.open;
+    const editing = here === "team" ? changes.length || suspendedCreate || !document.getElementById("create").hidden :
+      here === "editor" ? operations.length || preferenceGuard || formDrafts.size || publicationDraft.version : modal?.open;
     const pending = here === "team" ? window.document.getElementById("refresh").disabled :
       here === "editor" ? request : busy;
     return !pending && (!editing || confirm("Выйти без сохранения изменений?"));
@@ -112,6 +115,10 @@
     reset:"M3 10a9 9 0 1 1 2 8M3 4v6h6",
     kitchen:"M5 3v5q0 4 4 4t4-4V3M9 3v18m10 0V3q-4 3-4 9h4",
     info:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 16v-5m0-3v.1",
+    star:"m12 2 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z",
+    pie:"M12 2v10h10A10 10 0 1 1 12 2Zm3 0q6 1 7 7h-7Z",
+    cloth:"M4 3h16v18H4zM4 8h16M8 3v18",
+    flag:"M5 22V3h14l-3 5 3 5H5",
     poll:"M4 20V10m6 10V4m6 16v-7m5 7H2",
     auto:"M10 4q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8ZM19 2v6m-3-3h6m-3 12v4m-2-2h4",
     cloud:"M8 18H6a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9h-2M12 11v10m-3-3 3 3 3-3",
@@ -197,7 +204,7 @@
       }
     }
     scope.parentElement.prepend(scopeIcon);
-    scope.addEventListener("change",reflectScope);
+    scope.addEventListener("change",()=>queueMicrotask(reflectScope));
     new MutationObserver(reflectScope).observe(scope,{childList:true});
     reflectScope();
     top.append(scope.parentElement,title);
@@ -273,7 +280,12 @@
     const h = el("h2",title); h.id = "mini-title";
     const cross = button("×",back,"mini-close");
     cross.setAttribute("aria-label","Закрыть");
-    modal.replaceChildren(cross,h,...items,button(parent ? "Назад" : "Закрыть",back));
+    const header = el("div",null,"sheet-head");
+    header.append(h,cross);
+    const footer = el("div",null,"sheet-footer");
+    footer.append(button(parent ? "Назад" : "Закрыть",back));
+    for (const item of items) if (item.classList.contains("primary")) footer.append(item);
+    modal.replaceChildren(header,...items.filter(item=>!item.classList.contains("primary")),footer);
     if (!modal.open) modal.showModal();
     else cross.focus({preventScroll:true});
     modal.scrollTop = 0;
@@ -296,19 +308,41 @@
   choose.controlNode.setAttribute("aria-label","Месяц");
   const hero = el("div",null,"hero");
   const heading = el("div",null,"mini-head");
-  const titles = {services:"Мои служения",tasks:"Задачи",reminders:"Напоминания",form:"График",more:"Ещё"};
+  const titles = {settings:"Настройки",system:"О системе",services:"Мои служения",tasks:"Задачи",reminders:"Напоминания",form:"График",more:"Ещё"};
   if (page !== "services") {
-    const parent = el("a","‹  "+(page === "more" ? "Служения" : current.caption),"mini-parent");
-    parent.href = url(page === "more" ? "services" : "more");
-    if (page !== "more") parent.prepend(serviceIcon(sid));
+    const parent = el("a","‹  "+(["more","system"].includes(page) ? "Служения" : current.caption),"mini-parent");
+    parent.href = url(["more","system"].includes(page) ? "services" : "more");
+    if (!["more","system"].includes(page)) parent.prepend(serviceIcon(sid));
     hero.append(parent);
   }
   const title = el("h1",page === "more" ? current.caption : titles[page] || "Ещё");
   if (page === "more") title.prepend(serviceIcon(sid));
-  heading.append(title,choose.controlNode);
+  heading.append(title);
+  if (page==="form") {
+    const gear=el("a",null,"form-gear");
+    gear.href=url("editor",{panel:"settings"});
+    gear.setAttribute("aria-label","Информация и параметры");
+    gear.append(icon("gear"));
+    heading.append(choose.controlNode,gear);
+  }
+  main.dataset.page = page;
   hero.append(heading);
   main.replaceChildren(hero);
   const journal = () => row("Журнал напоминаний","История и ближайшие 7 дней","./?"+new URLSearchParams({service:sid,month}));
+  if (page === "system" && catalog.journal) {
+    const metrics = catalog.system || {};
+    const gib = bytes=>bytes==null ? "Нет данных" : (bytes/2**30).toLocaleString("ru",{maximumFractionDigits:1})+" ГиБ доступно";
+    const seconds = metrics.uptime_seconds;
+    const uptime = seconds==null ? "Нет данных" : Math.floor(seconds/86400)+" д. "+Math.floor(seconds/3600)%24+" ч. "+Math.floor(seconds/60)%60+" мин.";
+    const values = [["Память",gib(metrics.ram_available)],["Диск",gib(metrics.disk_available)],
+      ["Время работы",uptime],["Часовой пояс",metrics.timezone || "Нет данных"]];
+    main.append(group(...values.map(([label,value])=>{
+      const item=el("div",null,"metric");
+      item.append(el("b",label),el("span",value));
+      return item;
+    })),group(journal()),el("p","История обновлений доступна в личном чате с ботом."));
+    return;
+  }
   if (!current.enabled && page !== "services") { main.append(el("p","Служение выключено.")); return; }
   let info;
   if (current.enabled) {
@@ -354,11 +388,7 @@
         ["calendar","Напоминания",reminders,url("reminders")],
         ["stack","Задачи","Назначения и правила",url("tasks")]));
     }
-    if (catalog.journal) main.append(group(journal(),row("О системе","Состояние и обновления",()=>{
-      open("О системе",el("p","Доступных служений · "+catalog.services.length),
-        el("p","Состояние бота и последние обновления доступны в личном чате в разделе «О системе»."),
-        journal());
-    })));
+    if (catalog.journal) main.append(group(journal(),row("О системе","Состояние и обновления",url("system"))));
     return;
   }
   captions(info.tasks, t => t.name);
@@ -388,6 +418,18 @@
       primary("Сохранить",()=>save({action:"dependency",key:t.key,mode:value(mode)||null,
         anchors:value(mode) ? options.filter(([,b])=>b.controlNode.checked).map(([k])=>k) : []})));
   }
+  function fold(title,subtitle,...children) {
+    const details=el("details",null,"task-fold");
+    const header=el("summary",title);
+    header.append(el("small",typeof subtitle==="function"?"":subtitle));
+    if (typeof subtitle === "function") {
+      const refresh=()=>{header.lastChild.textContent=subtitle();};
+      details.addEventListener("change",refresh);
+      refresh();
+    }
+    details.append(header,...children);
+    return details;
+  }
   function editTask(t) {
     const enabled=field("Включена","checkbox",t.enabled);
     const label=field("Обозначать в графике","checkbox",t.show_schedule_label);
@@ -397,26 +439,75 @@
     const difficulty=field("Сложность","select",t.difficulty,range(3));
     const day=field("День задачи","select",t.day_offset,[["","По служению"],
       ...Array.from({length:13},(_,i)=>[i-6,["Вс","Пн","Вт","Ср","Чт","Пт","Сб"][((i+1)%7)]+" · вс "+(i>6?"+":"")+(i-6)])]);
-    openForm("task:"+t.key,t.caption,enabled,label,pair(min,max),day,difficulty,
+    const state=el("span",null,"badge");
+    const status=el("div",null,"mini-head");
+    status.append(state,el("small",t.requires_any.length?"Связанная задача":"Основная задача"));
+    const toggle=button("",()=>{enabled.controlNode.checked=!enabled.controlNode.checked; reflect();});
+    const mark=button("",()=>{label.controlNode.checked=!label.controlNode.checked; reflect();});
+    function reflect(){
+      state.textContent=enabled.controlNode.checked?"Включена":"Выключена";
+      state.className=enabled.controlNode.checked?"badge":"badge off";
+      toggle.textContent=enabled.controlNode.checked?"Выключить":"Включить";
+      mark.textContent=label.controlNode.checked?"Обозначать · да":"Обозначать · нет";
+      mark.setAttribute("aria-pressed",String(label.controlNode.checked));
+    }
+    reflect();
+    openForm("task:"+t.key,t.caption,status,pair(toggle,mark),
+      fold("Команда",()=>value(min)+"–"+value(max)+" мест · назначено "+t.count,pair(min,max),row("Участники",t.caption,url("team"))),
+      fold("День",()=>day.controlNode.selectedOptions[0]?.textContent || "По служению",day),
+      row("Периодичность","Даты задач · "+monthTitle(month),()=>open("Даты задачи",
+        el("h3",t.caption+" · "+monthTitle(month)),
+        el("p","Даты служения в текущем графике. День задачи можно изменить в разделе «День»."),
+        group(...(info.calendar?.length ? info.calendar.map(({day})=>el("p",
+          new Date(day+"T12:00:00Z").toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"}))) :
+          [el("p","На этот месяц пока нет графика.")])))),
+      row("Связь",t.requires_any.join(" или ")||"Без связи",()=>dependency(t)),
+      fold("Сложность",()=>value(difficulty)+" из 3",difficulty),
+      row("Напоминания","Лично исполнителям · "+t.rules.length,()=>personal(t)),
+      fold("Назначено · "+t.count,"Участники задачи",
+        ...(t.assigned||[]).map(name=>el("p",name)),row("Открыть команду",t.caption,url("team"))),
       el("small","Изменение дня влияет на графики текущего и следующих месяцев. Перед переходом в другой раздел сохраните правки."),
       primary("Сохранить",()=>save({action:"task",key:t.key,enabled:enabled.controlNode.checked,
         show_schedule_label:label.controlNode.checked,min:+value(min),max:+value(max),
-        difficulty:+value(difficulty),day_offset:value(day)===""?null:+value(day)})),
-      group(row("Команда","Назначено · "+t.count,url("team")),row("Связь",t.requires_any.join(" или ")||"Без связи",()=>dependency(t)),
-        row("Личные напоминания и тексты","Правил · "+t.rules.length,()=>personal(t))));
+        difficulty:+value(difficulty),day_offset:value(day)===""?null:+value(day)})));
+  }
+  function reminderSample(body,task) {
+    const first = new Date(month+"-01T12:00:00Z");
+    first.setUTCDate(1+(7-first.getUTCDay())%7);
+    const example = task || info.tasks.find(t=>t.enabled)?.caption || "Задача";
+    const assignments = example+" · Анна";
+    const fields = new Map(Object.entries({
+      service_name:current.caption, sunday_date:first.toLocaleDateString("ru-RU",{timeZone:"UTC"}),
+      task:example, task_responsibles:"Анна",task_assignments:assignments,week_task_assignments:assignments,
+      event_notes:"", informational_notes:"",
+    }));
+    return (body||info.default||info.builtin||"").replace(/\{\{|\}\}|\{(\w+)\}/g,
+      (token,key)=>key ? fields.get(key) ?? token : token[0]);
   }
   function editGroup(r) {
     const active=field("Включено","checkbox",r?.enabled??true);
-    const task=field("Для кого","select","",[["","Всё служение"],...info.tasks.filter(t=>t.enabled).map(t=>[t.key,t.caption])]);
-    const days=field("За сколько дней","select",r?.reminder_days??1,Array.from({length:7},(_,i)=>[i,i||"В день служения"]));
-    const time=field("Время","time",r?.reminder_time||"19:00");
-    const ttl=field("Срок в часах · 1–47","number",r?.ttl_hours);
+    const task=field("В общий чат · о чём напомнить","select","",[["","Всё служение"],...info.tasks.filter(t=>t.enabled).map(t=>[t.key,t.caption])]);
+    const days=field("Когда","select",r?.reminder_days??1,Array.from({length:7},(_,i)=>[i,i ? "За "+i+" "+(i===1?"день":i<5?"дня":"дней") : "В день служения"]));
+    const time=field("Время, МСК","time",r?.reminder_time||"19:30");
+    const ttl=field("Срок жизни","select",r?.ttl_hours??"",[["","По служению"+(info.ttl?" · "+info.ttl+" ч":"")],
+      ...Array.from({length:47},(_,i)=>[i+1,(i+1)+" ч"])]);
+    const previewText=el("pre",null,"template-sample");
     const text=field("Свой текст","textarea",r?.body);
-    openForm("group:"+(r?.id??"new"),r?.task||"В общий чат",r ? active : task,pair(days,time),ttl,text,
+    const source=field("Источник текста","select",r?.body?"own":"default",[["default","По умолчанию"],["own","Свой текст"]]);
+    const sample=el("pre",null,"template-sample");
+    function renderText(){
+      text.hidden=value(source)!=="own";
+      previewText.textContent=text.hidden ? info.default || info.builtin : value(text);
+      sample.textContent=reminderSample(previewText.textContent,r?.task || info.tasks.find(t=>t.key===value(task))?.caption);
+    }
+    task.controlNode.onchange=source.controlNode.onchange=text.controlNode.oninput=renderText;
+    renderText();
+    openForm("group:"+(r?.id??"new"),r?.task||(r?"В общий чат":"Новое напоминание в чат"),active,...(r ? [] : [task]),pair(days,time),ttl,source,text,previewText,
+      el("b","Предпросмотр · "+monthTitle(month)),el("small","Пример на условных данных"),sample,
       el("small","Оставьте поля срока и текста пустыми для настроек по умолчанию."),
-      primary(r?"Сохранить":"Добавить и включить",()=>save({action:"group",id:r?.id??null,
+      primary("Сохранить",()=>save({action:"group",id:r?.id??null,
         key:r?null:value(task)||null,enabled:active.controlNode.checked,days:+value(days),time:value(time),
-        ttl:value(ttl)?+value(ttl):null,body:value(text).trim()||null})));
+        ttl:value(ttl)?+value(ttl):null,body:text.hidden?null:value(text).trim()||null})));
   }
   function archiveHistory() {
     const entries = archive.map(entry => row(entry.caption, entry.reason + " · " + (entry.actor || "Автор неизвестен"),
@@ -442,52 +533,139 @@
       location.assign(url(destination[kind] || "form"));
     }));
   }
-  if(page==="tasks"){
-    main.append(el("h2","Задачи команды"),el("p","Выберите задачу, чтобы настроить команду и правила."),group(...info.tasks.map(t=>row(t.caption,"Мест · "+t.people_needed+(t.people_max!==t.people_needed?"–"+t.people_max:"")+" · назначено "+t.count,()=>editTask(t),t.enabled))));
+  if(page==="settings"){
+    main.append(el("h2",current.caption),el("p","Включено · Москва, UTC+3"),group(
+      row("Групповые чаты",info.channels.join(" · ") || "Не подключены",()=>
+        open("Групповые чаты",el("p","Настройте подключение в Telegram через карточку служения → Настройки → Групповой чат."))),
+      row("Напоминания",reminders,url("reminders")),
+      row("Тексты","Опрос и публикация графика",url("editor",{panel:"texts"})),
+      row("Вид отправки","Текст или картинка",url("editor",{panel:"view"})),
+      row("Параметры опроса","Время, сроки и нагрузка",url("editor",{panel:"poll"}))));
+    if(catalog.super_admin) {
+      const admins = el("section",null,"info-panel");
+      admins.append(el("b","Администраторы"),el("small",(info.admins||[]).join(" · ") || "Не назначены"));
+      main.append(admins);
+    }
+  } else if(page==="tasks"){
+    const taskIcon = name => /старш/i.test(name) ? "star" : /пирог/i.test(name) ? "pie" :
+      /скатерт/i.test(name) ? "cloth" : /стаж/i.test(name) ? "flag" : "users";
+    main.append(el("h2","Задачи команды"),el("p","Выберите задачу, чтобы настроить команду и правила."),
+      group(...info.tasks.map(t=>{
+        const item=row(t.caption,"Мест · "+t.people_needed+(t.people_max!==t.people_needed?"–"+t.people_max:"")+" · назначено "+t.count,()=>editTask(t));
+        const name=item.querySelector("b");
+        name.prepend(icon(taskIcon(t.name)));
+        name.append(el("span",t.enabled?"✓ Включена":"Ⅱ Выключена",t.enabled?"badge":"badge off"));
+        return item;
+      })));
   } else if(page==="reminders"){
-    main.append(el("h2","В общий чат"),el("p",info.channels.join(" и ")||"Чат не привязан"),
-      group(...info.reminders.map(r=>row(r.task||"Всё служение",(r.reminder_days?"За "+r.reminder_days+" дн.":"В день служения")+" · "+r.reminder_time+
-        (r.body?" · свой текст":" · по шаблону"),()=>editGroup(r),r.enabled)), row("+ Добавить напоминание","",()=>editGroup(null))),
-      row("Шаблон служения",info.default?"Свой текст":"Встроенный",()=>{
-        const body=field("Свой текст","textarea",info.default);
-        openForm("default","Шаблон служения",body,el("small","Встроенный шаблон"),el("pre",info.builtin),
-          primary("Сохранить",()=>save({action:"default",body:value(body).trim()||null})));
-      }),el("h2","Личные по задачам"),group(...info.tasks.map(t=>row(t.caption,"Правил · "+t.rules.length,()=>personal(t)))));
+    const template = report=>{
+      const key=report?"report":"default";
+      const body=field("Свой текст","textarea",info[key]);
+      openForm(key,report?"Отчёт админам":"Шаблон служения",body,el("small","Встроенный шаблон"),
+        el("pre",report?info.report_builtin:info.builtin),primary("Сохранить",()=>save({action:key,body:value(body).trim()||null})));
+    };
+    const forecast = el("div");
+    const rules = info.reminders.map(r=>{
+      const item=row(r.task||"Всё служение",(r.reminder_days?"За "+r.reminder_days+" дн.":"В день служения")+" · "+r.reminder_time+
+        (r.body?" · свой текст":" · по шаблону"),()=>editGroup(r));
+      item.classList.add("reminder-rule");
+      item.querySelector("b").append(el("span",r.enabled?"✓ Включено":"Ⅱ Выключено",r.enabled?"badge":"badge off"));
+      return item;
+    });
+    if (catalog.journal && info.reminders.some(r=>r.enabled)) {
+      fetchData("api/forecast?"+new URLSearchParams({service:sid})).then(data=>{
+        const next=data.cards.find(card=>!card.warning);
+        if (!next) return;
+        const stamp = new Date(next.planned_at).toLocaleString("ru-RU",{
+          day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow",
+        });
+        const matches=info.reminders.filter(rule=>rule.enabled && (rule.task||null)===(next.task||null));
+        if (matches.length===1) {
+          rules[info.reminders.indexOf(matches[0])].querySelector("b").after(el("small","Ближайшая отправка · "+stamp,"next-send"));
+        } else {
+          forecast.append(row("Ближайшая отправка · "+stamp,next.task||"Всё служение",journal().href));
+        }
+      }).catch(()=>{ /* The journal remains available if the forecast cannot load. */ });
+    }
+    main.append(el("h2","В общий чат"),el("p",current.caption+" · "+(info.channels.join(" и ")||"Чат не привязан")+" · время МСК"),
+      group(forecast,...rules, row("+ Добавить напоминание","Отправка в общий чат",()=>editGroup(null))),
+      group(row("Напоминания по задачам","Лично исполнителям в Telegram",()=>open("Напоминания по задачам",
+        group(...info.tasks.map(t=>row(t.caption,"Правил · "+t.rules.length,()=>personal(t))))))),
+      el("h2","Шаблоны служения"),group(row("Шаблон по умолчанию",info.default?"Свой текст":"Встроенный · для общего чата",()=>template(false)),
+        row("Отчёт админам",info.report?"Свой текст":"Встроенный · для администраторов",()=>template(true))),
+      button("Предпросмотр для служения",()=>open("Предпросмотр для служения",
+        el("h3",current.caption+" · "+monthTitle(month)),el("small","Пример на условных данных"),
+        el("pre",reminderSample(info.default),"template-sample")),"wide"));
   } else if(page==="form"){
     const poll=info.poll;
-    main.append(el("h2","Как составить график?"),el("p",state+" · участников "+info.count));
+    main.append(group(row("Даты задач",monthTitle(month),url("editor",{panel:"dates"}))));
+    const summary = row(info.draft?"Черновик":state,"Участников · "+info.count,url("editor"));
+    const dates = el("div",null,"formation-days");
+    for (const {day,count,missing} of info.calendar || []) {
+      const cell=el("span",day.slice(8)+"."+day.slice(5,7),missing?"vacant":"");
+      cell.append(el("small",missing?"−"+missing:count+" чел."));
+      dates.append(cell);
+    }
+    main.append(group(summary,dates),el("h2","Как составить график?"));
     if(poll?.open) main.append(el("p","Опрос идёт до "+new Date(poll.deadline).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК · ответили "+poll.answered+" из "+info.count,"warn"));
-    main.append(group(row("Настройки опроса","Продолжительность · "+info.duration+" дн.",url("editor",{panel:"poll"})),
-      row("Тексты и вид отправки","Общие настройки служения",url("editor",{panel:"settings"}))));
-    const source = (image,label,detail,action) => {
-      const item = row(label,detail,()=>preview(action));
+    const methods = el("div",null,"formation-methods");
+    const picker=el("details",null,"method-picker");
+    const selection=el("summary");
+    picker.append(selection,methods);
+    const detail = el("div",null,"formation-detail");
+    const submit = primary("",()=>preview(submit.dataset.action));
+    const footer = el("div",null,"formation-submit");
+    footer.append(submit);
+    main.append(picker,detail,footer);
+    const addMethod = (image,label,detail,action) => {
+      const item = row(label,detail,()=>selectMethod(item,label,action));
       item.classList.add("service-row");
       item.prepend(icon(image));
-      return item;
+      methods.append(item);
+      if (methods.childElementCount===1) selectMethod(item,label,action);
+      else item.setAttribute("aria-pressed","false");
     };
-    if(poll?.open) main.append(source("poll","Остановить опрос","Проверить ответы","close"));
-    if(info.can_launch && month===catalog.months[1]) main.append(source("poll","Запустить сейчас","Опрос в Telegram · "+info.duration+" дн.","launch"));
-    main.append(source("auto",poll?"Предварительный график по ответам":"Авто · рассчитать график","Проверить расчёт перед сохранением","calculate"),
-      source("cloud","Загрузить с Яндекс Диска","Проверить файл Excel","excel"));
+    function selectMethod(item,label,action) {
+      selection.replaceChildren(item.querySelector("svg").cloneNode(true),item.querySelector("span").cloneNode(true));
+      picker.open=false;
+      for (const method of methods.children) method.setAttribute("aria-pressed",String(method===item));
+      const survey = action === "launch" || action === "close";
+      const description = el("div",null,"method-description");
+      description.append(el("h2",survey?"Опрос готовности":label),
+        el("small",current.caption+" · "+monthTitle(month)+" · участников "+info.count));
+      if (survey) description.append(el("b",poll?.open?"Идёт опрос":"Ручной запуск"),
+        el("small","Продолжительность · "+info.duration+" дн."));
+      detail.replaceChildren(group(description,
+        row("Настройки опроса","Продолжительность · "+info.duration+" дн.",url("editor",{panel:"poll"})),
+        row("Тексты и вид отправки","Общие настройки служения",url("editor",{panel:"settings"}))));
+      submit.dataset.action = action;
+      submit.textContent = {launch:"Предпросмотр опроса",close:"Проверить ответы",calculate:"Предпросмотр графика",excel:"Проверить файл Excel"}[action];
+    }
+    if(poll?.open) addMethod("poll","Остановить опрос","Проверить ответы","close");
+    if(info.can_launch && month===catalog.months[1]) addMethod("poll","Запустить сейчас","Опрос в Telegram · "+info.duration+" дн.","launch");
+    addMethod("auto",poll?"Предварительный график по ответам":"Авто · рассчитать график","Проверить расчёт перед сохранением","calculate");
+    addMethod("cloud","Загрузить с Яндекс Диска","Проверить файл Excel","excel");
   } else {
     main.append(tiles(
       ["stack","Задачи","Назначения и связи",url("tasks")],
       ["send","Напоминания",reminders,url("reminders")],
-      ["gear","Настройки","Чаты и шаблоны",()=>open("Настройки",contextLine(),
-        group(row("Групповые чаты",info.channels.join(" · ") || "Не подключены",()=>
-          open("Групповые чаты",el("p","Настройте подключение в Telegram через карточку служения → Настройки → Групповой чат."))),
-          row("Напоминания",reminders,url("reminders")),row("Тексты и вид отправки","Опрос и публикация",url("editor",{panel:"settings"}))))],
-      ["info","Справка","Как работать с графиком",()=>open("Справка",
-        el("p","Выберите месяц в «Графике». Сформируйте график по опросу, автоматически или из файла."),
-        el("p","Чтобы изменить назначения, создайте черновик. Для напоминаний используется утверждённая версия."),
-        el("p","После проверки утвердите график. Для публикации отдельно подтвердите отправку."),
-        row("К графику",monthTitle(month),url("editor")))]),
+      ["gear","Настройки","Чаты и шаблоны",url("settings")],
+      ["info","Справка","Как работать с графиком",()=>open("Как подготовить график",
+        ...[["Выберите месяц","Нажмите на месяц в графике и выберите нужный период."],
+          ["Подготовьте черновик","По опросу, автоматически, из файла или вручную на основе утверждённого графика."],
+          ["Проверьте назначения","Откройте место для замены. Проверьте свободные места, даты и нагрузку."],
+          ["Утвердите и решите, что публиковать","Утверждение и отправка в чаты подтверждаются отдельно."]].map(([title,hint],i)=>{
+            const step=el("section",null,"info-panel");
+            step.append(el("b",(i+1)+". "+title),el("small",hint));
+            return step;
+          }),primary("К графику",()=>location.assign(url("editor"))))]),
       el("h2","Планирование"),el("p",monthTitle(month)+" · "+state),
       group(row("Сформировать график","Опрос, авто или Яндекс Диск",url("form")),
         row("Информация и параметры","История, сводка, тексты и публикация",url("editor",{panel:"settings"}))));
     const actions = [row("Архив черновиков", "Версий за месяц · " + archive.length, archiveHistory)];
     if (info.draft) actions.push(row("Архивировать черновик","Убрать из работы и сохранить в архиве",()=>preview("archive")));
     main.append(group(...actions));
+    if (info.draft && query.get("panel")==="archive") actions[1].click();
   }
   if(catalog.journal) main.append(journal());
 })();

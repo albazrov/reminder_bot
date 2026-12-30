@@ -733,9 +733,14 @@ def _execute(registry, db, actor, service_id, month, payload):
         "approved": {}, "approved_days": {}, "people": [], "errors": [], "warnings": [], "issues": [], "changes": [],
         "transfers": [], "template": settings["plan_common_template"], "source": None,
         "publication_format": service["schedule_publication_format"],
+        "publication_view": {k: service["schedule_publication_" + k] for k in ("format", "update", "switch")},
         "publication": publication_status(registry, service, month, stored, connection=db),
         "poll_open": poll_open,
     }
+    result["publication_view"]["show_changes"] = bool(service["schedule_publication_show_changes"])
+    result["publication_heading"] = (
+        "updated" if schedule_plan.publication_is_update(registry, service, stored, connection=db) else "initial"
+    )
     if poll_open:
         answered, total = snapshot.poll_counts()
         result.update(

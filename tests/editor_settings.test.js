@@ -266,7 +266,11 @@ test("publication previews both channels and sends only the confirmed approved m
   press(modal, "Публикация");
   find(modal, "textarea").value = "Разово";
   press(modal, "Предпросмотр");
-  assert.match(text(modal), /Текст TG.*Текст MAX/);
+  assert.match(text(modal), /Текст TG/);
+  assert.doesNotMatch(text(modal), /Текст MAX/);
+  press(modal, "MAX");
+  assert.match(text(modal), /Текст MAX/);
+  assert.doesNotMatch(text(modal), /Текст TG/);
   assert.deepEqual(calls, [{action:"publication_preview", version:"v1", extra:"Разово"}]);
   press(modal, "Подтвердить отправку");
   assert.deepEqual(calls[1], {action:"publication_send", version:"v1", extra:"Разово", confirmation:"one-time"});

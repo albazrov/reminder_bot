@@ -9,7 +9,7 @@ from aiohttp import web
 
 from . import draft_archive, editor_bridge, readiness, schedule_plan
 from .notifier import TELEGRAM_TEXT_LIMIT
-from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE
+from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE, DEFAULT_ADMIN_REPORT_TEMPLATE
 from .ui import plain_text
 from .schedule_editor import _EditorSnapshot
 
@@ -32,7 +32,11 @@ def directory(registry, actor, owner, tz):
         if not rows:
             raise PermissionError
         super_admin = db.execute("SELECT 1 FROM super_admins WHERE telegram_id=?", (actor,)).fetchone()
-        return {"services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
+        system = None
+        if actor == owner:
+            from .system_info import local_resources
+            system = {**local_resources(Path(__file__).parent), "timezone": str(tz)}
+        return {"system": system, "services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
                 "super_admin": bool(super_admin)}
 
 
@@ -48,7 +52,8 @@ def configuration(registry, actor, sid, month, payload):
         personal = registry.list_service_user_reminder_schedules(actor, sid, connection=db)
         for task in tasks:
             name = task["name"]
-            task["count"] = sum(name in p["tasks"] for p in people)
+            task["assigned"] = [p["name"] for p in people if name in p["tasks"]]
+            task["count"] = len(task["assigned"])
             task["template"] = service["personal_templates"].get(name)
             task["rules"] = [
                 {"days": r["reminder_days"], "time": r["reminder_time"],
@@ -67,8 +72,25 @@ def configuration(registry, actor, sid, month, payload):
         if run and run["status"] != "skipped":
             poll = {"open": run["status"] == "open", "deadline": run["deadline"],
                     "answered": answered}
-        return {"version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
+        admins = []
+        if db.execute("SELECT 1 FROM super_admins WHERE telegram_id=?", (actor,)).fetchone():
+            admins = [r[0] or "Администратор" for r in db.execute(
+                "SELECT display_name FROM service_admins WHERE service_id=? ORDER BY display_name", (sid,)
+            )]
+        calendar = []
+        if plan:
+            for day in plan["dates"]:
+                slots = plan["slots"].get(day, {})
+                assigned = {person for keys in slots.values() for person in keys}
+                missing = sum(
+                    max(0, task.get("needed", 1) - len(slots.get(task["name"], ())))
+                    for task in plan["tasks"] if not task.get("requires_any")
+                )
+                calendar.append({"day": day, "count": len(assigned), "missing": missing})
+        return {"calendar": calendar, "admins": admins, "version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
                 "tasks": tasks, "reminders": service["group_reminders"],
+                "report": service.get("admin_report_template"), "report_builtin": DEFAULT_ADMIN_REPORT_TEMPLATE,
+                "ttl": service.get("group_reminder_ttl_hours"),
                 "default": service["group_template"], "builtin": DEFAULT_GROUP_TEMPLATE,
                 "channels": [label for label, key in (("Telegram", "group_chat_id"), ("MAX", "max_chat_id"))
                              if service.get(key)], "poll": poll, "duration": settings["duration_days"],
@@ -83,14 +105,18 @@ def _save(registry, db, actor, service, tasks, data):
     task = by_id[data["key"]]["name"] if data.get("key") is not None else None
     if action == "default":
         registry.set_service_default_template(actor, sid, data["body"], connection=db)
+    elif action == "report":
+        registry.set_admin_report_template(actor, sid, data["body"], connection=db)
     elif action == "group":
         if data["id"] is None:
-            if data.get("enabled", True) is not True:
-                raise ValueError("Новое напоминание включается при добавлении.")
+            if type(data.get("enabled", True)) is not bool:
+                raise ValueError("Проверьте статус.")
             rid = registry.add_group_reminder(
                 actor, sid, data["days"], data["time"], data["body"], task=task,
                 issue_id=int(data["key"]) if task is not None else None, connection=db,
             )
+            if not data.get("enabled", True):
+                registry.update_group_reminder(actor, rid, enabled=False, connection=db)
         else:
             rid = data["id"]
             if type(rid) is not int or not any(r["id"] == rid for r in service["group_reminders"]):

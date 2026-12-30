@@ -17,7 +17,7 @@ class Option {
   constructor(text, value) { this.textContent = text; this.value = String(value); }
 }
 const element = tag => ({
-  tag, children: [],
+  tag, children: [], addEventListener() {},
   append(...items) { this.children.push(...items); },
   prepend(...items) { this.children.unshift(...items); },
   replaceChildren(...items) { this.children = items; },
