@@ -4085,7 +4085,7 @@ def max_schedule_version(
 
 def _max_publication(
     registry, service, plan, *, approved_only, same_approval, people, settings, modes, png_data, title,
-    extra_text="", title_signature="", previewed=False, notes_by_day=None, extra_after=False,
+    extra_text="", title_signature="", previewed=False, notes_by_day=None, extra_after=False, png_title=None,
 ):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
@@ -4140,7 +4140,7 @@ def _max_publication(
     if signature != previous_signature and "png" in modes:
         from .max_api import message_parts
 
-        captions = message_parts(title)
+        captions = message_parts(png_title if png_title is not None else title)
         if "text" not in modes and previous and service.get("schedule_publication_show_changes", True):
             changes = plan_changes(
                 previous["assignments"], assignments, registry.service_display_names(service_id),
@@ -4399,14 +4399,18 @@ async def publish(
     update = publication_is_update(registry, service, plan) if approved_only else plan["approved"] is not None
     title = publication_title(service, plan["month"], update and show_changes, settings,
                               extra_text="" if extra_after else extra_text)
+    png_title = title
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
+        if extra_after:
+            png_title = publication_title(service, plan["month"], update and show_changes, settings, extra_text=extra_text)
+
         if len(png_data) > 50_000_000:
             raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
-        if expected_png_title is not None and title != expected_png_title:
+        if expected_png_title is not None and png_title != expected_png_title:
             raise ValueError("Заголовок изменился. Откройте предпросмотр заново.")
-        caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
+        caption, *rest = screen_text_chunks(plain_text(png_title), limit=1024)
         continuation = "\n".join(rest)
         media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
         media = media_type(
@@ -4472,6 +4476,7 @@ async def publish(
                 registry, service, plan, approved_only=approved_only, same_approval=same_approval,
                 people=people,
                 settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
+                png_title=plain_text(png_title),
                 extra_text=extra_text, extra_after=extra_after, title_signature=title_signature,
                 previewed=expected_text is not None,
                 notes_by_day=published_notes,

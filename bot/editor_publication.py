@@ -31,7 +31,10 @@ def _render(registry, actor, sid, month, version, extra, extra_after):
     if changes and all(plans.publication_edit_source(service, plan, item) for item in modes):
         notice = plans.approved_update_notice(registry, service, plan)
     png = None
+    png_title = title
     if "png" in modes:
+        if extra_after:
+            png_title = plans.publication_title(service, month, update, settings, extra_text=extra)
         png = plans.plan_png(registry, plan, working=False,
                              schedule_source_key=getattr(registry, "schedule_source_key", None))
     preview = {"format": list(modes), "action": plans.publication_preview_action(service, plan, modes)}
@@ -39,13 +42,13 @@ def _render(registry, actor, sid, month, version, extra, extra_after):
         preview["png"] = base64.b64encode(png).decode("ascii")
     if service["group_chat_id"] is not None:
         preview["telegram"] = "\n\n".join(
-            [plain_text(text if item == "text" else title) for item in modes]
+            [plain_text(text if item == "text" else png_title) for item in modes]
             + ([plain_text(notice)] if notice else []))
     if service["max_chat_id"] is not None:
         delivery = plans._max_publication(
             registry, service, plan, approved_only=True, same_approval=True,
             people=registry.readiness_people(sid), settings=settings, modes=modes, png_data=png,
-            title=plain_text(title), extra_text=extra, extra_after=extra_after, previewed=True,
+            title=plain_text(title), png_title=plain_text(png_title), extra_text=extra, extra_after=extra_after, previewed=True,
             title_signature=plans._publication_title_signature(service, month, settings, extra, extra_after=extra_after),
             notes_by_day=plans._saved_schedule_notes(registry, sid),
         )
@@ -54,7 +57,7 @@ def _render(registry, actor, sid, month, version, extra, extra_after):
     target = [service.get(k) for k in ("group_chat_id", "group_thread_id", "max_chat_id")]
     digest = hashlib.sha256(json.dumps([target, preview, text, title, notice]).encode()).digest()
     kwargs = dict(approved_only=True, mode=mode, expected_text=text, extra_text=extra, extra_after=extra_after,
-                  expected_notice=notice, png_data=png, expected_png_title=title if png else None)
+                  expected_notice=notice, png_data=png, expected_png_title=png_title if png else None)
     return digest, preview, service, plan, kwargs
 
 

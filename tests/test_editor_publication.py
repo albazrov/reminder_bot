@@ -153,6 +153,21 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(publish.await_args.kwargs["extra_after"])
             self.assertTrue(publish.await_args.kwargs["expected_text"].endswith(data["extra"]))
 
+    async def test_footer_keeps_caption_when_refreshing_a_retained_image(self):
+        registry = self.case.r
+        registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")
+        self.case.publish()
+        data = dict(version=self.case.call()["version"], extra="После графика", extra_after=True)
+        with (patch("bot.schedule_plan.publication_modes", return_value=("text", "png")),
+              patch("bot.schedule_plan.plan_png", return_value=b"image"),
+              patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value={}) as publish):
+            preview = await self.call(action="publication_preview", **data)
+            for channel in ("telegram", "max"):
+                self.assertEqual(preview[channel].count(data["extra"]), 2, preview[channel])
+            await self.call(action="publication_send", confirmation=preview["confirmation"], **data)
+            self.assertIn(data["extra"], publish.await_args.kwargs["expected_png_title"])
+            self.assertTrue(publish.await_args.kwargs["expected_text"].endswith(data["extra"]))
+
     async def test_invalid_position_or_image_rejects_footer(self):
         self.case.publish()
         data = dict(action="publication_preview", extra="Заметка")
