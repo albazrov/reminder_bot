@@ -204,7 +204,7 @@ async function run(payload, accept, endpoint = "editor-api") {
       area.querySelector("[role=alert]")?.remove();
       const alert = el("p", message, "error");
       alert.setAttribute("role", "alert");
-      if (area === byId("dock") && mobile.matches) {
+      if (area === byId("dock") && (mobile.matches || area.hidden)) {
         dialog("Не удалось применить изменения", alert, button("Вернуться", closeModal));
       } else {
         area.prepend(alert);

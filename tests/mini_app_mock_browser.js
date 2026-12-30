@@ -32,6 +32,18 @@ function checkNavigation() {
     navigate(page);
     check((page === 3 || !$("stage").textContent.includes("Кухня")) && !$("stage").textContent.includes("undefined"), "order page " + page);
   }
+  for (const source of [1, 2, 0]) {
+    sourceId = source;
+    if (source === 0) {
+      plan().poll = {state:"open", members:activeMembers(), responses:{}};
+      demoAnswers(plan().poll, 3);
+      pollPreview();
+    } else preview();
+    check(title() === ["Предварительный график", "Проверка расчёта", "Проверка файла"][source], "order preview");
+    check(generate().every(row => row.length === 4 && row[0] != null), "order seats");
+    closeSheet();
+  }
+  delete plan().poll;
   custom.common = "Орг. команда";
   click(switchButton());
   check(serviceIcon === "kitchen" && model() === beforeSwitch, "restore kitchen");

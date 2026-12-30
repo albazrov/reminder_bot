@@ -662,7 +662,7 @@ const sources=[
   ['Яндекс Диск','cloud','Взять готовый график из Excel']
 ];
 let roles=['Старший','В смене','Пироги','Скатерти','Стажёр'];
-const kitchenDemo={name:'Кухня',icon:'kitchen'}, orderDemo={name:'Орг. команда',icon:'order'};
+const kitchenDemo={name:'Кухня',icon:'kitchen',fileSeats:6}, orderDemo={name:'Орг. команда',icon:'order',fileSeats:4};
 let serviceName=kitchenDemo.name, serviceIcon=kitchenDemo.icon, otherService=orderDemo;
 const groupTitle=()=>serviceIcon==='kitchen'?'Церковная кухня':serviceName;
 
@@ -1707,10 +1707,11 @@ function generate(){
     const row=Array(seatRole.length).fill(null);
     row.omitted=roles.map((_,i)=>i).filter(i=>dates[i]&&!dates[i].includes(n));
     if(sourceId===2){
-      baseRows[d].forEach((id,t)=>{if(taskRules[seatRole[t]].enabled&&!row.omitted.includes(seatRole[t]))row[t]=id});
+      const template=serviceIcon===orderDemo.icon?orderDemo:kitchenDemo;
+      baseRows[d].slice(0,template.fileSeats).forEach((id,t)=>{if(taskRules[seatRole[t]].enabled&&!row.omitted.includes(seatRole[t]))row[t]=id});
       return row;
     }
-    const order=[0,2,1,3,4].filter(i=>taskRules[i].enabled&&!row.omitted.includes(i)).sort((a,b)=>Number(a===duty)-Number(b===duty));
+    const order=[0,2,1,3,4].filter(i=>taskRules[i]?.enabled&&!row.omitted.includes(i)).sort((a,b)=>Number(a===duty)-Number(b===duty));
     for(const seat of order.flatMap(i=>places[i].slice(0,minimum[i]))){
       const candidates=candidatesFor(d).filter(i=>people[i].tasks.includes(seatRole[seat])&&!row.includes(i)&&counts[i]<Math.min(memberMax(people[i]),settings.cap));
       candidates.sort((a,b)=>(poll?.priority?Number(!poll.responses[a])-Number(!poll.responses[b]):0)||counts[a]-counts[b]||a-b);
