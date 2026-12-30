@@ -31,7 +31,9 @@ def directory(registry, actor, owner, tz):
         ).fetchall()
         if not rows:
             raise PermissionError
-        return {"services": [dict(row) for row in rows], "months": months, "journal": actor == owner}
+        super_admin = db.execute("SELECT 1 FROM super_admins WHERE telegram_id=?", (actor,)).fetchone()
+        return {"services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
+                "super_admin": bool(super_admin)}
 
 
 def configuration(registry, actor, sid, month, payload):

@@ -234,17 +234,17 @@ function monthLabel(offset) {
   return value[0].toLocaleUpperCase("ru") + value.slice(1);
 }
 
-function datesFor(key, previous = false) {
-  const source = previous ? plan.previous_dates : plan.current_dates;
+function datesFor(key, previous = false, snapshot = plan) {
+  const source = previous ? snapshot.previous_dates : snapshot.current_dates;
   const list = source && Object.hasOwn(source, key) ? source[key] : [];
   return [...new Set(list)].sort();
 }
 
-function dateHints(key) {
-  const previous = datesFor(key, true).map(date).join(", ");
-  const current = datesFor(key).map(date).join(", ");
+function dateHints(key, snapshot = plan) {
+  const previous = datesFor(key, true, snapshot).map(date).join(", ");
+  const current = datesFor(key, false, snapshot).map(date).join(", ");
   const hints = el("span", "", "hints");
-  hints.append(el("small", "Ранее: " + (plan.previous_dates == null ? "Нет данных" : previous || "—")),
+  hints.append(el("small", "Ранее: " + (snapshot.previous_dates == null ? "Нет данных" : previous || "—")),
     el("small", "В " + shortMonths[Number(month.slice(5)) - 1] + ": " + (current || "—")));
   return hints;
 }
@@ -1081,23 +1081,25 @@ function edit(target, day, role, person, candidate, seatNumber) {
 
 const slotKey = (day, task, person) => JSON.stringify([day, task, person]);
 
-function renderSheet(draft) {
-  const context = JSON.stringify([service, plan.month, plan.status, draft]);
+function renderSheet(draft, snapshot = plan) {
+  const labels = new Map(snapshot.people.map(person => [person.key,person.name]));
+  const context = JSON.stringify([service, snapshot.month, snapshot.status, draft]);
   if (context !== hintsContext) {
     shownDateHints.clear();
     hintsContext = context;
   }
   const sheet = byId("sheet");
   const dates = byId("dates");
+  byId("formation").replaceChildren();
   dates.replaceChildren();
   sheet.replaceChildren();
   assignmentNodes.clear();
   slotNodes.clear();
-  if (plan.status === "empty") {
+  if (snapshot.status === "empty") {
     const text = el("div", "", "panel pad");
     text.append(el("h2", "Графика на месяц пока нет"));
     if (hasMiniApp) {
-      text.append(el("p", plan.poll_open
+      text.append(el("p", snapshot.poll_open
         ? "Откройте опрос, чтобы проверить ответы и составить график."
         : "Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто»."),
         button("Сформировать график", openFormation, "primary wide"));
@@ -1107,23 +1109,27 @@ function renderSheet(draft) {
     sheet.append(text);
     return;
   }
-  for (const role of plan.tasks) {
+  if (hasMiniApp && !snapshot.read_only) {
+    const form = button("Сформировать график", openFormation, "mini-form");
+    byId("formation").append(form);
+  }
+  for (const role of snapshot.tasks) {
     // Limit sheet accents to validated colours. No markup or inline styles.
     if (/^#[0-9a-f]{6}$/i.test(role.color)) {
       const color = role.color;
       const style = document.querySelector("link[rel=stylesheet]").sheet;
       if (style && !palette.has(color)) {
         const className = "accent-" + color.slice(1);
-        style.insertRule("." + className + " { box-shadow: inset 5px 0 " + color + " }");
+        style.insertRule("." + className + " { --task-color: " + color + "; box-shadow: inset 5px 0 " + color + " }");
         palette.set(color, className);
       }
     }
   }
-  for (const day of plan.dates) {
+  for (const day of snapshot.dates) {
     const section = el("section", "", "panel");
     const title = el("div", "", "row day");
-    const vacancies = plan.tasks.reduce((n, role) =>
-      n + Math.max(0, role.needed - assignments(plan.slots, day, role.name).length), 0);
+    const vacancies = snapshot.tasks.reduce((n, role) =>
+      n + Math.max(0, role.needed - assignments(snapshot.slots, day, role.name).length), 0);
     const hints = [];
     const toggle = button("Даты", () => {
       if (shownDateHints.has(day)) shownDateHints.delete(day);
@@ -1136,43 +1142,50 @@ function renderSheet(draft) {
       toggle.setAttribute("aria-pressed", String(!hidden));
       for (const hint of hints) hint.hidden = hidden;
     }
-    title.append(el("b", "Вс · " + date(day)), toggle,
+    const heading = el("b",hasMiniApp ? new Date(day+"T12:00:00Z").toLocaleDateString("ru-RU", {
+      day:"numeric",month:"long",timeZone:"UTC",
+    }) : "Вс · " + date(day));
+    if (hasMiniApp) heading.append(el("small"," Вс"));
+    title.append(heading, toggle,
       el("span", vacancies ? "Не хватает · " + vacancies : "В сборе", vacancies ? "tag" : "tag ok"));
     section.append(title);
-    dates.append(button(date(day), () => section.scrollIntoView({block: "start"})));
-    for (const role of plan.tasks) {
+    dates.append(button(date(day), () => section.scrollIntoView({block: "start"}),
+      vacancies ? "gap-day" : ""));
+    for (const role of snapshot.tasks) {
       const task = role.name;
-      const keys = assignments(plan.slots, day, task);
+      const keys = assignments(snapshot.slots, day, task);
       const editable = draft && role.enabled !== false;
       const row = el("div", "", editable ? "slot" : "slot read");
       const label = el("div", task, "role " + (palette.get(role.color) || ""));
       const multiple = role.max > 1 || role.needed > 1 || keys.length > 1;
+      if (!multiple && task.length > 9) row.classList.add("long-role");
       if (multiple) {
         row.classList.add("multiple");
         label.append(el("small", keys.length + (role.max == null ? "" : " из " + role.max) + " · минимум " + role.needed,
           keys.length < role.needed ? "tag" : "tag ok"));
       }
-      const when = actual(day, task);
+      const when = actual(day, task, snapshot);
       if (when !== "вс " + date(day)) label.append(el("small", when));
       if (draft && !editable) label.append(el("small", "Задача выключена или удалена"));
       const fields = el("div");
       function slot(person, optional = false) {
         const number = fields.childElementCount + 1;
         const empty = person === undefined;
-        const text = empty ? (optional ? "По необход." : "Свободно") : nameOf(person);
+        const text = empty ? (optional ? "По необход." : "Свободно") : labels.get(person) || "Участник вне состава";
         const item = editable ? button("", () => edit(item, day, role, person, undefined, number), "person") : el("div", "", "person");
-        const changed = draft && plan.has_approved && !assignments(plan.approved, day, task).includes(person);
+        const changed = draft && snapshot.has_approved && !assignments(snapshot.approved, day, task).includes(person);
         const value = el("span", "", "person-value");
         if (multiple) item.append(el("span", String(number), "seat-number"));
         value.append(el("b", text, empty ? optional ? "change" : "danger" : changed ? "change" : ""));
         if (empty) {
           if (editable) item.append(el("span", "+", "empty-icon"));
           item.classList.add("vacancy");
+          if (!optional) item.classList.add("required-seat");
         } else {
-          const hint = dateHints(person);
+          const hint = dateHints(person, snapshot);
           hints.push(hint);
           value.append(hint);
-          const actualDay = plan.slot_dates?.[day]?.[task]?.[person] || day;
+          const actualDay = snapshot.slot_dates?.[day]?.[task]?.[person] || day;
           const key = workKey(person, actualDay);
           if (!assignmentNodes.has(key)) assignmentNodes.set(key, []);
           assignmentNodes.get(key).push(item);
@@ -1199,7 +1212,7 @@ function renderSheet(draft) {
         row.append(plus);
       }
       section.append(row);
-      for (const issue of plan.issues || []) {
+      for (const issue of snapshot.issues || []) {
         if (issue.day === day && issue.task === task) {
           section.append(el("p", issue.text, issue.level === "error" ? "error" : "warn"));
         }
@@ -1960,7 +1973,42 @@ function review() {
     buttons);
 }
 
+function versionSelector(draft) {
+  const host = byId("versions");
+  host.replaceChildren();
+  host.hidden = !hasMiniApp || !draft || !plan.has_approved;
+  byId("status").hidden = !host.hidden;
+  if (host.hidden) return;
+  const hiddenWhileReading = ["publication","transfers","changes","dock","undo","settings","buttons","poll-status"];
+  const choose = (approved, snapshot) => {
+    clearSelection();
+    for (const id of hiddenWhileReading) {
+      byId(id).hidden = approved || previous[id];
+    }
+    byId("info").textContent = approved ? "Для напоминаний используется эта версия. Черновик сохранён в форме." : message;
+    approvedButton.setAttribute("aria-pressed",String(approved));
+    draftButton.setAttribute("aria-pressed",String(!approved));
+    renderSheet(!approved,snapshot);
+  };
+  const message = byId("info").textContent;
+  const previous = Object.fromEntries(hiddenWhileReading.map(id=>[id, byId(id).hidden]));
+  const approvedButton = button("Утверждён", () => {
+    if (approvedButton.getAttribute("aria-pressed") === "true") return;
+    run({action:"load", approved_view:true, version:plan.version}, result => {
+      if (result.version !== plan.version || result.status !== "approved") return conflict(result);
+      choose(true,result);
+    });
+  });
+  const draftButton = button("Черновик", () => {
+    if (draftButton.getAttribute("aria-pressed") !== "true") choose(false,plan);
+  });
+  approvedButton.setAttribute("aria-pressed","false");
+  draftButton.setAttribute("aria-pressed","true");
+  host.append(approvedButton,draftButton);
+}
+
 function render(message) {
+  for (const id of ["publication","transfers","settings","buttons"]) byId(id).hidden = false;
   const draft = plan.status === "draft";
   byId("workspace").hidden = false;
   byId("loading").hidden = true;
@@ -2002,7 +2050,19 @@ function render(message) {
     const save = button("Сохранить черновик", () => run({action: "save", version: plan.version, operations},
       result => install(result, [], "Черновик сохранён. В чаты ничего не отправлено.")));
     save.disabled = !operations.length;
-    buttons.append(save, button("Проверить и утвердить", review, "primary"));
+    if (!hasMiniApp || operations.length) buttons.append(save);
+    if (hasMiniApp) {
+      const selector = "#sheet button.required-seat";
+      const vacancies = document.querySelectorAll(selector).length;
+      if (vacancies) buttons.append(button("Заполнить места · " + vacancies + " →", () => {
+        const seat = document.querySelector(selector);
+        if (!seat) return;
+        seat.scrollIntoView({block:"center"});
+        seat.focus();
+        seat.click();
+      }, "link fill-seats"));
+    }
+    buttons.append(button("Проверить и утвердить", review, "primary"));
   } else if (plan.status === "approved") {
     if (!plan.read_only) buttons.append(button("Создать черновик", () => run({action: "create", version: plan.version},
       result => install(result, [], "Черновик создан. Действующий график не изменился."))));
@@ -2010,6 +2070,7 @@ function render(message) {
   }
   byId("info").textContent = message || (operations.length ? "Есть несохранённые правки"
     : draft ? "Черновик не используется для напоминаний" : "Напоминания используют утверждённый график");
+  versionSelector(draft);
   if (tg.isVersionAtLeast?.("6.2")) {
     if (operations.length) tg.enableClosingConfirmation?.();
     else tg.disableClosingConfirmation?.();
@@ -2047,7 +2108,7 @@ modal.addEventListener("cancel", event => {
   if (!request && active()) dismissDialog();
 });
 mobile.addEventListener("change", () => {
-  if (active() && plan) clearSelection();
+  if (active() && plan && !byId("dock").hidden) clearSelection();
 });
 window.addEventListener("pageshow", active);
 document.addEventListener("visibilitychange", active);

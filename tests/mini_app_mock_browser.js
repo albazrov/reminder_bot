@@ -23,6 +23,28 @@ function checkNavigation() {
   }
   const go = action => click(find('[data-go="' + action + '"]:not([data-return])'));
   const model = () => JSON.stringify([plans, people, taskRules, draftMode, delivery, custom, notifications, pollConfig]);
+  navigate(3);
+  const switchButton = () => document.querySelector('[data-go="switchService"]');
+  const beforeSwitch = model();
+  click(switchButton());
+  check(serviceIcon === "order" && roles.length === 2 && !draftMode, "order service");
+  for (const page of [0, 1, 2, 4, 5, 6, 7, 8, 9, 3]) {
+    navigate(page);
+    check((page === 3 || !$("stage").textContent.includes("Кухня")) && !$("stage").textContent.includes("undefined"), "order page " + page);
+  }
+  custom.common = "Орг. команда";
+  click(switchButton());
+  check(serviceIcon === "kitchen" && model() === beforeSwitch, "restore kitchen");
+  click(switchButton());
+  check(custom.common === "Орг. команда", "restore order");
+  function pickRole(id) {
+    handleAction(document.querySelector('[data-go="roleMenu"]'));
+    go("pickRole:" + id);
+  }
+  pickRole(0);
+  check(serviceIcon === "kitchen" && !switchButton(), "admin only sees kitchen");
+  pickRole(1);
+  check(switchButton(), "superadmin sees both services");
   for (const method of ["cross", "back", "cancel"]) {
     function back(expected) {
       const cross = find(".sheetTitle button"), button = find(".sheetActions [data-return]");
