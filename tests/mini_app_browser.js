@@ -22,6 +22,11 @@ async function smoke() {
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
   function fixture(endpoint, request) {
+    if (endpoint === "posters?action=read") return {
+      config:{freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
+        sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
+      log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
+      prepare:"07.01.2027 · 18:00 мск",paths:["/График/Служение/Собрание.png"]};
     if (endpoint === "directory") return {services, months, journal:false};
     const {service, month, payload} = JSON.parse(request.body);
     const {action} = payload;
@@ -214,7 +219,16 @@ async function smoke() {
     await press("main .linkrow", "Добавить напоминание");
     check(one("dialog textarea").value === "Черновик" && one("dialog select").selectedIndex === 2, "lost reminder");
     check(one("dialog pre:last-of-type").textContent === "Черновик", "reminder example");
+    one("dialog textarea").setSelectionRange(0,8);
+    await press("dialog button","Вставить ссылку");
+    one('dialog input[type="url"]').value="https://example.org/?a=1&b=2#x";
+    await press("dialog button","Применить");
+    check(one("dialog .notice-link")?.textContent==="Черновик","missing link in custom preview");
+    await press("dialog .notice-link","Черновик");
+    check(one('dialog input[type="url"]').value.endsWith("&b=2#x"),"lost URL parameters");
+    await press("dialog button","Отмена");
     await navigate(() => click("dialog .primary", "Сохранить"));
+    check(last("group").body.startsWith("[[nbc-link:"),"missing saved link");
     check(last("group").enabled === false && last("group").key === "202", "wrong reminder target");
     await more("Сформировать график");
     await go("main .linkrow","Даты задач");
@@ -341,6 +355,15 @@ async function smoke() {
     check(one("#modal textarea").value==="Оставить","lost suspended publication");
     compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
+    services.push({id:"assembly",enabled:true,name:"Собрание"});
+    await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
+    await go("main .linkrow","Афиша");
+    const poster=one("#mini-main > div:last-child").shadowRoot;
+    check(poster.getElementById("interval").textContent.includes("пятницам"),"poster weekly schedule");
+    poster.getElementById("approve").click();
+    check(poster.getElementById("confirm").open && poster.getElementById("reviewFiles").textContent.includes("Служение"),"poster confirmation");
+    poster.getElementById("cancel").click();
+    services.pop();
   }
 }
 
@@ -357,7 +380,7 @@ async function run() {
       "https://telegram.org/js/telegram-web-app.js", "/fixture.js");
     pages.set("/reports/" + name, ["text/html", page]);
   }
-  for (const name of ["nav", "team", "editor"]) {
+  for (const name of ["nav", "team", "editor", "poster"]) {
     for (const ext of ["js", "css"]) {
       const file = name + "." + ext;
       pages.set("/reports/" + file, [ext === "js" ? "application/javascript" : "text/css", readFileSync(join(root, file))]);

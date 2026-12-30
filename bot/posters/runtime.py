@@ -1,0 +1,196 @@
+"""One publisher per bot instance. State and templates live outside the release."""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import aiohttp
+from aiogram.types import BufferedInputFile
+
+from . import Release, schedule
+from .render import MONTHS, load_templates
+from .weekly import Disk, MOSCOW, render_png
+
+DEFAULT = dict(freq=0, count=5, day=4, time="18:00", lead=24, owner=0, mode=0, paused=True,
+               tg=False, cid="", sendAs=0, caption="Расписание собраний · {период}",
+               disk=True, formats=0, folder="Служение", file="Собрание_{начало}_{формат}.png")
+FORMATS = (("16x9",), ("16x9", "1x1"), ("1x1",))
+LOG = logging.getLogger("reminder_bot.debug.posters")
+
+
+def validate(c):
+    if not isinstance(c, dict) or c.keys() != DEFAULT.keys() or any(
+        type(c[k]) is not type(v) for k, v in DEFAULT.items()
+    ):
+        raise ValueError("Проверьте параметры выпуска")
+    for key, limit in dict(freq=3, day=7, owner=2, mode=2, sendAs=2, formats=3).items():
+        if not 0 <= c[key] < limit:
+            raise ValueError("Проверьте параметры выпуска")
+    if not 1 <= c["count"] <= 5 or c["lead"] not in (1, 6, 24, 48):
+        raise ValueError("Проверьте количество воскресений и срок подготовки")
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", c["time"]):
+        raise ValueError("Проверьте время публикации")
+    if c["tg"] and not re.fullmatch(r"-100[0-9]{6,16}", c["cid"]):
+        raise ValueError("Укажите ID канала Telegram")
+    if not c["tg"] and not c["disk"]:
+        raise ValueError("Выберите получателя")
+    if not re.fullmatch(r"[^/\\{}\x00-\x1f]{1,120}", c["folder"]) or len(c["file"]) > 180:
+        raise ValueError("Проверьте имя папки и файла")
+    if len(c["caption"].encode("utf-16-le")) > 1800 or c["caption"].count("{период}") > 1:
+        raise ValueError("Сократите подпись")
+
+
+def occurrence(c, now, anchor):
+    validate(c)
+    if c["freq"] == 2:
+        pub = anchor
+    else:
+        hours, minutes = map(int, c["time"].split(":"))
+        pub = anchor.replace(hour=hours, minute=minutes, second=0, microsecond=0)
+        pub += timedelta(days=(c["day"] - anchor.weekday()) % 7)
+        interval = timedelta(weeks=1+c["freq"])
+        if pub < anchor:
+            pub += interval
+        if now >= pub:
+            pub += ((now - pub) // interval) * interval
+        if now >= max(pub + timedelta(hours=1), (pub + timedelta(days=6-pub.weekday())).replace(hour=12, minute=0)):
+            pub += interval
+    return Release(pub, c["count"], c["lead"])
+
+
+def atomic(path, data):
+    with NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+
+
+def build(root, registry, c, now, anchor):
+    release = occurrence(c, now, anchor)
+    paths = release.disk_paths(c["folder"], c["file"], FORMATS[c["formats"]])
+    rows = schedule(registry, release.start, release.count)
+    template = root / "templates/nbc-layers.json"
+    templates = load_templates(template)
+    images = {k: render_png(root, rows, templates, k) for k in ("slide", "tg")}
+    digest = hashlib.sha256(json.dumps([c, release.publish_at.isoformat()], sort_keys=True).encode())
+    for image in images.values():
+        digest.update(hashlib.sha256(image).digest())
+    dates = [f"{d.day} {MONTHS[d.month-1]}" for d in sorted(rows)]
+    period = " — ".join([dates[0], dates[-1]]) if len(dates)>1 else dates[0]
+    return release, paths, images, digest.hexdigest(), period
+
+
+class Publisher:
+    def __init__(self, root, registry, bot):
+        self.root, self.registry, self.bot = root, registry, bot
+        self.path = root / "release.json"
+        self.lock = asyncio.Lock()
+
+    def read(self):
+        return json.loads(self.path.read_text()) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
+
+    def store(self, state, message):
+        state["revision"] += 1
+        state["log"] = [message, *state["log"]][:30]
+        atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+
+    async def channel(self, cid, actor):
+        chat = await self.bot.get_chat(int(cid))
+        if chat.type != "channel":
+            raise ValueError("Выберите канал Telegram")
+        for user in (actor, self.bot.id):
+            member = await self.bot.get_chat_member(chat.id, user)
+            if member.status != "creator" and not getattr(member, "can_post_messages", False):
+                raise ValueError("Проверьте права публикации администратора и бота")
+        return chat.title
+
+    async def tick(self, now):
+        async with self.lock:
+            state = self.read()
+            c = state["config"]
+            if c["paused"]:
+                return
+            actor = state["actor"]
+            self.registry.require_active_service_editor(actor, "assembly")
+            anchor = datetime.fromisoformat(state["anchor"])
+            release = occurrence(c, now, anchor)
+            if now < release.prepare_at or (c["freq"] == 2 and now.date() > release.start):
+                return
+            if state.get("checked"):
+                checked = datetime.fromisoformat(state["checked"])
+                if now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now:
+                    return
+            release, paths, images, fingerprint, period = await asyncio.to_thread(
+                build, self.root, self.registry, c, now, anchor)
+            key = release.start.isoformat()
+            if state.get("preview") != fingerprint and state.get("published") != key:
+                recipients = [actor]
+                if c["owner"]:
+                    recipients = self.registry.list_service_admins("assembly")
+                from aiogram.exceptions import TelegramAPIError
+
+                failed = False
+                for uid in recipients or [actor]:
+                    try:
+                        self.registry.require_active_service_editor(uid, "assembly")
+                        for kind, png in images.items():
+                            await self.bot.send_photo(uid, BufferedInputFile(png, filename=kind+".png"),
+                                                      caption="Предпросмотр · "+period, parse_mode=None)
+                    except (TelegramAPIError, PermissionError, TimeoutError):
+                        failed = True
+                state["preview"] = fingerprint
+                self.store(state, ("Не всем доставлен предпросмотр · " if failed
+                                   else "Предпросмотр отправлен · ") + period)
+            self.registry.require_active_service_editor(actor, "assembly")
+            if now < release.publish_at:
+                state["checked"] = now.isoformat()
+                atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+                return
+            approved = c["mode"] or state.get("approved") == fingerprint
+            if c["disk"] and state.get("disk") != fingerprint and (approved or state.get("published") == key):
+                try:
+                    credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
+                        disk = Disk(client, credential.read_text().strip())
+                        base = await disk.destination(release, True, c["folder"])
+                        for fmt, path in paths.items():
+                            png = images["slide" if fmt == "16x9" else "tg"]
+                            await disk.publish(base.rsplit("/", 1)[0]+"/"+path.rsplit("/", 1)[1], png, True)
+                except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError) as exc:
+                    LOG.warning("Яндекс Диск: %s", type(exc).__name__)
+                    if state.get("failed") != fingerprint:
+                        state["failed"] = fingerprint
+                        self.store(state, "Яндекс Диск · ошибка, повтор через 15 минут · "+period)
+                else:
+                    state.update(disk=fingerprint, published=key, failed=None)
+                    self.store(state, "Яндекс Диск · проверено · "+period)
+            if approved and c["tg"] and key not in state.get("sent", {}):
+                await self.channel(c["cid"], actor)
+                state.setdefault("sent", {})[key] = "pending"
+                self.store(state, "Telegram · отправка · "+period)
+                args = dict(chat_id=int(c["cid"]), caption=c["caption"].replace("{период}", period),
+                            parse_mode=None)
+                file = BufferedInputFile(images["tg"], filename=f"Собрание_{key}_1x1.png")
+                if c["sendAs"]:
+                    await self.bot.send_document(document=file, **args)
+                else:
+                    await self.bot.send_photo(photo=file, **args)
+                state["sent"][key] = "sent"
+                self.store(state, "Telegram · отправлено · "+period)
+
+            state["checked"] = now.isoformat()
+            atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+
+    async def run(self):
+        while True:
+            try:
+                await self.tick(datetime.now(MOSCOW))
+            except Exception as exc:
+                LOG.error("Афиша: %s", type(exc).__name__)
+            await asyncio.sleep(60)

@@ -355,3 +355,10 @@ body:has(dialog[open]){overflow:hidden}
 .mini-schedule #modal .date-list .calendar-choice .tag.ok{background:var(--wash);color:var(--accent);padding:4px 9px;border-radius:20px}
 .mini #mini-detail .linkrow[aria-pressed]:after{content:none}
 .mini #mini-detail .note{background:var(--wash);color:var(--accent);border-radius:16px;padding:14px;font-size:14px}
+.notice-tools:not([hidden]) {display:grid;gap:8px}
+.notice-tools button {border:0;border-radius:12px;padding:10px;background:#e1f3eb;color:#116451;font-weight:600}
+.notice-tools button:not([hidden]) {min-height:44px}
+.notice-tools small:empty {display:none}
+.template-sample button {background:transparent;border:0;padding:0}
+.template-sample .notice-link {min-height:0;color:#116451;text-decoration:underline;font:inherit}
+.notice-tokens {display:flex;flex-wrap:wrap;gap:6px}.notice-tokens button {max-width:100%;overflow-wrap:anywhere;font-size:14px}

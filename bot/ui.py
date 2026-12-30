@@ -21,6 +21,7 @@ _RICH_MARKER = re.compile(
     r"\x00(?:CODE:(?P<code>[A-Za-z0-9_-]*)"
     r"|ITALIC:(?P<italic>[A-Za-z0-9_-]*)"
     r"|LINK:(?P<user_id>\d+):(?P<label>[A-Za-z0-9_-]*)"
+    r"|WEB:(?P<web_address>[A-Za-z0-9_-]*):(?P<web>[A-Za-z0-9_-]*)"
     r"|URL:(?P<url>[A-Za-z0-9_-]*):(?P<url_label>[A-Za-z0-9_-]*))\x00"
 )
 _STATUS_PREFIX = re.compile(r"^(?:✅|❌|⚠️|ℹ️|⏳)\s*")
@@ -82,6 +83,14 @@ def escape_rich_text(text: str) -> str:
                 f'<a href="tg://user?id={match.group("user_id")}">'
                 f"{html.escape(value)}</a>"
             )
+        elif kind == "web":
+            from .reminder_links import valid_address
+            try:
+                address = _decode_marker_value(match.group("web_address"))
+            except ValueError:
+                address = ""
+            label = html.escape(value)
+            pieces.append(f'<a href="{html.escape(address)}">{label}</a>' if valid_address(address) else label)
         elif kind == "url":
             try:
                 url = _decode_marker_value(match.group("url"))
@@ -99,10 +108,11 @@ def escape_rich_text(text: str) -> str:
 
 
 
-def plain_text(text: str, *, keep_italic: bool = False) -> str:
+def plain_text(text: str, *, keep_italic: bool = False, keep_web: bool = False) -> str:
     """Replace rich-text markers with their visible text for parse_mode=None."""
     return _RICH_MARKER.sub(
-        lambda match: match.group(0) if keep_italic and match.group("italic") is not None
+        lambda match: match.group(0) if (keep_italic and match.group("italic") is not None)
+        or (keep_web and match.group("web") is not None)
         else _decode_marker(match)[1], text,
     )
 

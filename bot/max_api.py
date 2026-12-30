@@ -65,7 +65,7 @@ def schedule_message_parts(text: str) -> list[str]:
 
 def reminder_message_parts(text: str) -> list[str]:
     # Use the same boundaries when rendering a correction and leave room for its heading.
-    return screen_text_chunks(plain_text(text), limit=MAX_REMINDER_PART_UNITS)
+    return screen_text_chunks(plain_text(text, keep_web=True), limit=MAX_REMINDER_PART_UNITS)
 
 
 class MaxClient:
@@ -151,13 +151,18 @@ class MaxClient:
             return False
         # MAX принимает до двух сообщений в секунду в один чат.
         self._next_send[chat_id] = loop.time() + 0.51
+        if not html and "\x00WEB:" in text:
+            text = escape_rich_text(plain_text(text, keep_web=True))
+            html = True
         body = {"text": text}
         if html:
             body["format"] = "html"
         if image_token:
             body["attachments"] = [{"type": "image", "payload": {"token": image_token}}]
         result = await self.request(
-            "POST", "/messages", params={"chat_id": str(chat_id)}, json=body,
+            "POST", "/messages",
+            params={"chat_id": str(chat_id), "disable_link_preview": "true"},
+            json=body,
         )
         if not isinstance(result.get("message"), dict):
             raise MaxAPIError("MAX не подтвердил отправку сообщения")

@@ -224,6 +224,8 @@ def validate_notification_template(
 ) -> None:
     from .assignment_fields import assignment_reference
 
+    from .reminder_links import compile_links
+    compile_links(template)
     allowed = ", ".join(sorted(f"{{{field}}}" for field in allowed_fields))
     if "\x00" in template:
         raise ValueError(f"{label}: текст содержит недопустимые символы.")
