@@ -31,7 +31,7 @@ const press = (item, title) => {
   b.onclick();
 };
 
-function setup() {
+function setup(mini = true) {
   const ids = {}, calls = [];
   const get = id => ids[id] ??= node(id);
   const data = {
@@ -47,7 +47,7 @@ function setup() {
   const ctx = vm.createContext({
     window: {...node("window"), Telegram: {WebApp: {initData: "auth_date=" + Math.floor(Date.now() / 1000),
       ready() {}, expand() {}}}},
-    document: {...node("document"), getElementById: get, querySelector: get,
+    document: {...node("document"), getElementById: get, querySelector: selector => !mini && selector === "script[data-mini-app]" ? null : get(selector),
       createElement: node, createElementNS: (_, tag) => node(tag)},
     location: {search: "?service=kitchen&month=2027-01&team=1"}, URLSearchParams, data,
     matchMedia: () => node("mobile"), setTimeout() {}, clearTimeout() {},
@@ -346,4 +346,20 @@ test("unsaved settings can be resumed from the previous menu without a write", (
   press(modal, "Вопрос");
   assert.equal(find(modal, "textarea").value, "Черновой вопрос");
   assert.deepEqual(calls.map(c => c.action), ["settings"]);
+});
+
+test("date-only changes suppress the unchanged message in standalone and Mini App reviews", () => {
+  for (const mini of [false, true]) {
+    const {evaluate} = setup(mini);
+    evaluate(`Object.assign(plan, {has_approved:true, dates:["2027-01-03"], changes:[],
+      tasks:[{name:"Смена", skip_dates:["2027-01-03"], approved_skip_dates:[]}]})`);
+    const log = () => text(evaluate("reviewAssignments()[1]"));
+    assert.match(log(), /Смена — Нет/);
+    assert.doesNotMatch(log(), /без изменений/);
+    evaluate("plan.tasks[0].approved_skip_dates = plan.dates");
+    assert.match(log(), /без изменений/);
+    evaluate("plan.tasks[0].skip_dates = []");
+    assert.match(log(), /Нужен ответственный/);
+    assert.doesNotMatch(log(), /без изменений/);
+  }
 });

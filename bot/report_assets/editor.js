@@ -473,7 +473,7 @@ function reviewAssignments() {
         addLine(day,el("p",date(day)+" · "+role.name+(omitted?" — Нет":" — Нужен ответственный")));
     }
   }
-  if (!plan.changes.length && !groups.size) log.append(el("p", "Назначения без изменений.", "sub"));
+  if (!plan.changes.length && !log.children.length) log.append(el("p", "Назначения без изменений.", "sub"));
   for (const {day, task, before, after, before_period: from, after_period: to} of plan.changes) {
     const added = after.filter(key => !before.includes(key));
     const removed = before.filter(key => !after.includes(key));
