@@ -121,12 +121,40 @@
   };
   const value = box => box.controlNode.value;
   const pair = (a,b) => {const node=el("div",null,"pair");node.append(a,b);return node;};
+  // Only form controls are reusable. A preview's one-use nonce never enters this cache.
+  const drafts = new Map();
+  let back;
+  modal.addEventListener("cancel", event => {
+    event.preventDefault();
+    if (!busy) back();
+  });
   const open = (title,...items) => {
+    const parent = modal.open ? [...modal.childNodes] : null;
+    const previous = back, offset = modal.scrollTop, focus = document.activeElement;
+    back = () => {
+      if (!parent) {
+        modal.close();
+        modal.replaceChildren();
+        back = null;
+        return;
+      }
+      modal.replaceChildren(...parent);
+      back = previous;
+      focus?.focus({preventScroll:true});
+      modal.scrollTop = offset;
+    };
     const h = el("h2",title); h.id = "mini-title";
-    modal.replaceChildren(h,...items,button("Закрыть",()=>modal.close()));
+    const cross = button("×",back,"mini-close");
+    cross.setAttribute("aria-label","Закрыть");
+    modal.replaceChildren(cross,h,...items,button(parent ? "Назад" : "Закрыть",back));
     if (!modal.open) modal.showModal();
+    else cross.focus({preventScroll:true});
     modal.scrollTop = 0;
   };
+  function openForm(key,title,...items) {
+    if (!drafts.has(key)) drafts.set(key,items);
+    open(title,...drafts.get(key));
+  }
   const months = catalog.months.map(m=>[m,new Date(m+"-01T12:00:00Z").toLocaleDateString("ru-RU",{month:"long",year:"numeric"})]);
   const choose = field("Месяц","select",month,months);
   choose.controlNode.onchange = () => location.assign(url(page,{month:value(choose)}));
@@ -155,7 +183,7 @@
   function personal(t) {
     const body=field("Личный шаблон задачи","textarea",t.template);
     captions(t.rules, r => r.name || "Нет привязки");
-    open(t.caption,el("p","Личные напоминания получают назначенные участники с включёнными уведомлениями."),
+    openForm("personal:"+t.key,t.caption,el("p","Личные напоминания получают назначенные участники с включёнными уведомлениями."),
       ...t.rules.map(r=>el("p",r.caption+" · за "+r.days+" дн. · "+r.time+" · "+
         (r.enabled && r.notifications ? "Включено" : "Выключено"))),
       body,el("small","Пустое поле возвращает встроенный текст. Личные настройки участников сохраняются."),
@@ -165,7 +193,7 @@
     const mode = field("Тип связи","select",t.requires_any.length ? t.dependency_mode || "required" : "",
       [["","Без связи"],["preferred","Желательная"],["required","Обязательная"]]);
     const options = info.tasks.filter(a=>a.key!==t.key).map(a=>[a.key,field(a.caption,"checkbox",t.requires_any.includes(a.name))]);
-    open("Связь · "+t.caption,mode,el("p","Основные задачи"),...options.map(([,box])=>box),
+    openForm("dependency:"+t.key,"Связь · "+t.caption,mode,el("p","Основные задачи"),...options.map(([,box])=>box),
       primary("Сохранить",()=>save({action:"dependency",key:t.key,mode:value(mode)||null,
         anchors:value(mode) ? options.filter(([,b])=>b.controlNode.checked).map(([k])=>k) : []})));
   }
@@ -178,7 +206,7 @@
     const difficulty=field("Сложность","select",t.difficulty,range(3));
     const day=field("День задачи","select",t.day_offset,[["","По служению"],
       ...Array.from({length:13},(_,i)=>[i-6,["Вс","Пн","Вт","Ср","Чт","Пт","Сб"][((i+1)%7)]+" · вс "+(i>6?"+":"")+(i-6)])]);
-    open(t.caption,enabled,label,pair(min,max),day,difficulty,
+    openForm("task:"+t.key,t.caption,enabled,label,pair(min,max),day,difficulty,
       el("small","Изменение дня влияет на графики текущего и следующих месяцев. Перед переходом в другой раздел сохраните правки."),
       primary("Сохранить",()=>save({action:"task",key:t.key,enabled:enabled.controlNode.checked,
         show_schedule_label:label.controlNode.checked,min:+value(min),max:+value(max),
@@ -193,7 +221,7 @@
     const time=field("Время","time",r?.reminder_time||"19:00");
     const ttl=field("Срок в часах · 1–47","number",r?.ttl_hours);
     const text=field("Свой текст","textarea",r?.body);
-    open(r?.task||"В общий чат",r ? active : task,pair(days,time),ttl,text,
+    openForm("group:"+(r?.id??"new"),r?.task||"В общий чат",r ? active : task,pair(days,time),ttl,text,
       el("small","Оставьте поля срока и текста пустыми для настроек по умолчанию."),
       primary(r?"Сохранить":"Добавить и включить",()=>save({action:"group",id:r?.id??null,
         key:r?null:value(task)||null,enabled:active.controlNode.checked,days:+value(days),time:value(time),
@@ -221,7 +249,7 @@
     open("Предпросмотр",...items,primary(labels[kind],async()=>{
       await api({action:"commit",nonce:result.nonce});
       location.assign(url(destination[kind] || "form"));
-    }), ...(entry ? [button("К архиву",archiveHistory)] : []));
+    }));
   }
   if(page==="tasks"){
     main.append(group(...info.tasks.map(t=>row(t.caption,"Мест · "+t.people_needed+(t.people_max!==t.people_needed?"–"+t.people_max:"")+" · назначено "+t.count,()=>editTask(t),t.enabled))));
@@ -231,7 +259,7 @@
         (r.body?" · свой текст":" · по шаблону"),()=>editGroup(r),r.enabled)), row("+ Добавить напоминание","",()=>editGroup(null))),
       row("Шаблон служения",info.default?"Свой текст":"Встроенный",()=>{
         const body=field("Свой текст","textarea",info.default);
-        open("Шаблон служения",body,el("small","Встроенный шаблон"),el("pre",info.builtin),
+        openForm("default","Шаблон служения",body,el("small","Встроенный шаблон"),el("pre",info.builtin),
           primary("Сохранить",()=>save({action:"default",body:value(body).trim()||null})));
       }),el("h2","Личные по задачам"),group(...info.tasks.map(t=>row(t.caption,"Правил · "+t.rules.length,()=>personal(t)))));
   } else if(page==="form"){

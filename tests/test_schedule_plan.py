@@ -773,6 +773,43 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_manual_footer_reaches_both_channels_and_position_changes_signature(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            plan = self.import_max_excel_schedule("Алексей")
+            service = self.service()
+            note = "Зал <А> & встреча в 9"
+            for after in (True, False, True):
+                session.request.reset_mock()
+                options = dict(extra_text=note, extra_after=after)
+                preview = schedule_plan.approved_publication_preview(self.registry, service, plan, **options)
+                plan = await schedule_plan.publish(
+                    self.bot, self.registry, service, plan, 1001, LOG, 4096,
+                    approved_only=True, expected_text=preview, **options,
+                )
+                session.request.assert_called_once()
+                delivered = session.request.call_args.kwargs["json"]["text"]
+                self.assertEqual(delivered.count(note), 1)
+                self.assertEqual(delivered.endswith(note), after)
+                call = self.bot.edit_message_text.await_args or self.bot.send_message.await_args
+                telegram = call.args[0] if self.bot.edit_message_text.await_args else call.args[1]
+                self.assertEqual(telegram.endswith("Зал &lt;А&gt; &amp; встреча в 9"), after)
+            session.request.reset_mock()
+            repeated = await schedule_plan.publish(
+                self.bot, self.registry, service, plan, 1001, LOG, 4096, approved_only=True, **options,
+            )
+            self.assertTrue(repeated["max_unchanged"])
+            session.request.assert_not_called()
+
+        asyncio.run(run())
+
     def test_manual_png_note_is_checked_and_retries_only_the_failed_channel(self):
         self.check_png_retry("new")
 

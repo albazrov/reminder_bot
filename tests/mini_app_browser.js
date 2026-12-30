@@ -35,11 +35,11 @@ async function smoke() {
       if (action === "save") return {saved:true};
     }
     if (endpoint === "editor-api") {
-      if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true,
+      if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true, publication_format:"text",
         source:"auto", people:[], dates:[], tasks:[], errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
       if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
       if (action === "publication_send") return {channels:{telegram:"Отправлено"}};
-      if (action === "settings") return {version:"v1", has_chat:true, poll:{start_time:"10:00", deadline_time:"20:00",
+      if (action === "settings") return {version:"v1", has_chat:true, view:{format:"text",show_changes:true,update:"edit",switch:"replace"}, texts:[{kind:"pub",title:"Заголовок графика",value:null,default:"График",fields:[],limit:80}], poll:{start_time:"10:00", deadline_time:"20:00",
         duration_days:3, remind_days:1, day_from:0, day_to:0, format:"tasks", month_min:0, month_max:null,
         allocation_priority:1, people:[]}};
     }
@@ -109,7 +109,7 @@ async function smoke() {
   const go = (selector, label, index) => navigate(() => click(selector, label, index));
   const tab = label => go(".mini-nav a", label);
   const more = async label => { await tab("Ещё"); await go("main .linkrow", label); };
-  for (const width of [320, 390, 1280]) {
+  for (const width of [319, 320, 390, 395, 1280]) {
     frame.width = width;
     poll = null;
     draft = true;
@@ -143,17 +143,28 @@ async function smoke() {
     await press("#save", "Проверить");
     check(count("save") === 0, "saved before confirmation");
     check(one("#summary").innerText.includes("Смена · №2"), "ambiguous task in confirmation");
+    await press("#review-close", "×");
+    check(count("save") === 0 && !one("#card").hidden, "lost member edits");
+    await press("#save", "Проверить");
     await press("#accept", "Сохранить");
     const saved = last("save");
     check(saved.membership_id === 72 && saved.changes[0].membership_id === 72 &&
       String(saved.changes[0].fields.issue_ids) === "202", "wrong membership or task");
     await more("Задачи");
     await press("main .linkrow", "Смена", 1);
+    one("dialog select").value = "2";
+    await press("dialog .linkrow", "Связь");
+    await press("dialog .mini-close", "×");
+    check(one("dialog select").value === "2" && count("task") === 0, "task form not restored");
     await navigate(() => click("dialog .primary", "Сохранить"));
     check(last("task").key === "202", "wrong task key");
     await more("Напоминания");
     await press("main .linkrow", "Добавить напоминание");
     one("dialog select").selectedIndex = 2;
+    one("dialog textarea").value = "Черновик";
+    await press("dialog .mini-close", "×");
+    await press("main .linkrow", "Добавить напоминание");
+    check(one("dialog textarea").value === "Черновик" && one("dialog select").selectedIndex === 2, "lost reminder");
     await navigate(() => click("dialog .primary", "Добавить"));
     check(last("group").key === "202", "wrong reminder target");
     await more("Сформировать график");
@@ -174,13 +185,23 @@ async function smoke() {
     await go("main .linkrow", "Настройки опроса");
     check(one("dialog[open] .poll-settings"), "poll settings not opened");
     await press("#modal .close", "×");
+    if (one("#modal[open]")) await press("#modal .close", "×");
     await press("footer button", "Подготовить отправку");
+    one("#modal textarea").value = "После";
+    one("#modal select").value = "after";
+    await press("#modal button", "Формат и обновление публикации");
+    await press("#modal .close", "×");
+    await press("#modal button", "Заголовок и общее сообщение");
+    await press("#modal button", "Заголовок графика");
+    await press("#modal .close", "×");
+    await press("#modal .close", "×");
     await press("#modal .primary", "Предпросмотр");
-    await press("#modal button", "Назад");
+    await press("#modal .close", "×");
+    check(one("#modal textarea").value === "После" && one("#modal select").value === "after", "lost note");
     await press("#modal .primary", "Предпросмотр");
     check(count("publication_send") === 0, "published without confirmation");
     await press("#modal .primary", "Подтвердить отправку");
-    check(count("publication_send") === 1 && last("publication_send").confirmation === "confirm-" + serial,
+    check(count("publication_send") === 1 && last("publication_send").extra_after && last("publication_send").confirmation === "confirm-" + serial,
       "publication confirmation mismatch");
     await press("#modal .close", "×");
     await tab("Ещё");
@@ -200,7 +221,7 @@ async function smoke() {
     check(versions.length === 2 && versions[0].innerText !== versions[1].innerText, "ambiguous archive");
     check(!one("dialog").innerText.includes("1955"), "archive ID exposed");
     await press("dialog .linkrow", "Архивирован вручную");
-    await press("dialog button", "К архиву");
+    await press("dialog .mini-close", "×");
     await press("dialog .linkrow", "Архивирован вручную", 1);
     check(last("prepare").kind === "restore" && last("prepare").archive_id === 19552, "wrong archive selection");
     check(count("commit") === 2, "restored without confirmation");
@@ -260,7 +281,7 @@ async function run() {
     timeout = setTimeout(() => finish({error:"Browser test timed out"}), 30000);
     const result = await completed;
     if (result.error) throw Error(result.error);
-    console.log("Mini App navigation, identity, archive and confirmations passed at 320, 390 and 1280 px.");
+    console.log("Mini App navigation, identity, archive and confirmations passed at 319, 320, 390, 395 and 1280 px.");
   } finally {
     clearTimeout(timeout);
     if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {

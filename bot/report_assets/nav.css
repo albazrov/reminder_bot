@@ -37,3 +37,6 @@
 .mini .pair>*{flex:1;min-width:0}
 .mini [role=alert]{color:#a72424;margin:6px 0}
 .mini :focus-visible,.mini-nav :focus-visible{outline:3px solid #2773bc;outline-offset:-3px}
+
+.mini dialog .mini-close{float:right;width:44px;height:44px;margin:0 0 6px 6px;padding:0;background:transparent;font-size:26px}
+.mini dialog .mini-close ~ :nth-child(3){clear:both}

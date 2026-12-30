@@ -132,3 +132,33 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EditorConflict):
             await self.call(action="publication_send", version=version, confirmation=preview["confirmation"])
         self.assertFalse(self.bot.mock_calls)
+
+    async def test_note_position_is_confirmed_and_shared_by_both_channels(self):
+        registry = self.case.r
+        registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")
+        self.case.publish()
+        data = dict(version=self.case.call()["version"], extra="После графика <тест>")
+        before = await self.call(action="publication_preview", **data)
+        after = await self.call(action="publication_preview", extra_after=True, **data)
+        for channel in ("telegram", "max"):
+            self.assertFalse(before[channel].endswith(data["extra"]))
+            self.assertTrue(after[channel].endswith(data["extra"]), after[channel])
+            self.assertEqual(after[channel].count(data["extra"]), 1)
+        send = dict(action="publication_send", confirmation=after["confirmation"], **data)
+        with self.assertRaises(ValueError):
+            await self.call(**send)
+        self.assertFalse(self.bot.mock_calls)
+        with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value={}) as publish:
+            await self.call(**send, extra_after=True)
+            self.assertTrue(publish.await_args.kwargs["extra_after"])
+            self.assertTrue(publish.await_args.kwargs["expected_text"].endswith(data["extra"]))
+
+    async def test_invalid_position_or_image_rejects_footer(self):
+        self.case.publish()
+        data = dict(action="publication_preview", extra="Заметка")
+        with self.assertRaises(ValueError):
+            await self.call(**data, version=self.case.call()["version"], extra_after="true")
+        self.case.r.set_schedule_publication_format(fixture.ADMIN, "sound", "png")
+        with self.assertRaises(ValueError):
+            await self.call(**data, version=self.case.call()["version"], extra_after=True)
+        self.assertFalse(self.bot.mock_calls)

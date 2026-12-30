@@ -644,6 +644,7 @@ async function createMember(sid, payload) {
 }
 
 $("stay").onclick = () => $("confirm").close();
+if ($("review-close")) $("review-close").onclick = $("stay").onclick;
 $("add").onclick = () => run(async () => {
   const target = $("target");
   target.replaceChildren();
