@@ -51,7 +51,7 @@ async function smoke() {
       if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
       if (action === "publication_send") return {channels:{telegram:"Отправлено"}};
       if (action === "view_preview") return payload.view.format==="png"
-        ? {source:"Пример PNG",png:document.createElement("canvas").toDataURL().split(",")[1]}
+        ? {source:"Пример PNG",caption:"Подпись графика",png:document.createElement("canvas").toDataURL().split(",")[1]}
         : {source:"Пример текста",sample:marker};
       if (action === "settings") return {version:"v1", has_chat:true, view:{format:"text",show_changes:true,update:"edit",switch:"replace"}, texts:[{kind:"pub",title:"Заголовок графика",value:null,default:"График",fields:[],limit:80}], poll:{start_time:"10:00", deadline_time:"20:00",
         duration_days:3, remind_days:1, day_from:0, day_to:0, format:"tasks", month_min:0, month_max:null,
@@ -269,6 +269,7 @@ async function smoke() {
     await press("#modal button","Пример");
     for (let i=0;i<50 && !one("#modal canvas");i++) await settle();
     check(one("#modal canvas")?.width===300,"missing sample PNG");
+    check(one("#modal .note").textContent==="Подпись графика","missing caption");
     await press("#modal .close","×");
     check(one("#modal select").value==="png","lost image choice");
     await press("#modal button","Текст");

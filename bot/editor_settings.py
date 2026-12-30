@@ -114,6 +114,9 @@ def _example(registry, service, month, stored, settings, people, view):
 
     proposed = {**service, **{"schedule_publication_" + k: v for k, v in view.items()}}
     result = {"preview": _view_preview(service, stored, view)}
+    working = bool(stored and (stored["draft_changed"] or stored["approved"] is None))
+    update = (stored["approved"] is not None and view["show_changes"] if working
+              else schedule_plan.publication_is_update(registry, proposed, stored))
     if not stored:
         title = f"{service['name']} · {month} · Пример"
         day = datetime.fromisoformat(sundays(month)[0]).strftime("%d.%m")
@@ -123,18 +126,18 @@ def _example(registry, service, month, stored, settings, people, view):
         else:
             result["sample"] = f"{title}\n{day}\nЗадача · Анна"
     else:
-        working = stored["draft_changed"] or stored["approved"] is None
         result["source"] = "Сохранённый черновик" if working else "Утверждённый график"
         if view["format"] == "png":
             png = schedule_plan.plan_png(registry, stored, working=working)
-        elif not working and service.get("group_chat_id"):
+        elif not working and (service.get("group_chat_id") or service.get("max_chat_id")):
             result["sample"] = plain_text(schedule_plan.approved_publication_preview(
                 registry, proposed, stored, people=people))
         else:
             visible = schedule_plan.visible_schedule(registry, stored)
             result["sample"] = plain_text(schedule_plan.publication_text(
-                proposed, visible, people, (settings["day_from"], settings["day_to"]), settings))
+                proposed, visible, people, (settings["day_from"], settings["day_to"]), settings, update=update))
     if view["format"] == "png":
+        result["caption"] = plain_text(schedule_plan.publication_title(proposed, month, update, settings))
         result["png"] = base64.b64encode(png).decode("ascii")
     return result
 

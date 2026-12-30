@@ -6324,6 +6324,7 @@ class ServiceRegistry:
                 service_id, assignments, names,
                 schedule_labels=plan["schedule_labels"], empty=phrase(settings, "empty"),
                 notes_by_day=plan.get("schedule_notes"), source_days=plan["approved"],
+                source_tasks=plan.get("approved_tasks") or (),
             )
         signature = max_text_signature(signature, text)
         return self._record_max_schedule(

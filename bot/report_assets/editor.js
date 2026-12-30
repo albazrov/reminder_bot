@@ -354,7 +354,7 @@ function journal() {
   page(0);
 }
 
-async function picture({png, source}, resume = null) {
+async function picture({png, source, caption}, resume = null) {
   const bytes = Uint8Array.from(atob(png), char => char.charCodeAt(0));
   const blob = new Blob([bytes], {type: "image/png"});
   const bitmap = await createImageBitmap(blob);
@@ -371,7 +371,7 @@ async function picture({png, source}, resume = null) {
       zoom.textContent = canvas.classList.toggle("zoomed") ? "Уместить" : "Увеличить";
     });
     if (typeof resume === "function") {
-      dialog("Пример отправки", el("p", source, "sub"), viewport,
+      dialog("Пример отправки", el("p", source, "sub"), viewport, el("p", caption, "note"),
         actions(backButton("К настройкам", resume), zoom));
       return;
     }

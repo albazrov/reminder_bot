@@ -201,3 +201,26 @@ class CalendarTest(TeamFixture, unittest.TestCase):
             asyncio.run(readiness.send_free_days_reminder(
                 Mock(), self.registry, run, {"id":"kitchen"}, logging.getLogger()))
             claim.assert_not_called()
+
+    def test_omissions_keep_notes_and_export_without_fake_assignments(self):
+        day = DAYS[0]
+        task = {"name": "A", "skip_dates": [day], "needed": 1}
+        slots = {day: {"A": []}}
+        plan = {"service_id": "kitchen", "month": MONTH, "dates": [day], "tasks": [task], "days": {},
+                "slots": slots, "approved": None, "schedule_notes": {day: [("NOTE", "VALUE")]}}
+        exported = schedule_plan.excel_rows(self.registry, plan, [])
+        self.assertIn("Нет", [cell for row in exported for cell in row])
+        self.assertIn("A — Нет", schedule_plan.excel_text(
+            self.registry, self.registry.get_service("kitchen"), plan, []))
+        emitted = set()
+        lines = schedule_plan.plan_day_lines(plan, day, {}, {}, (0, 0), lambda *_: "", emitted_note_days=emitted)
+        self.assertIn("NOTE — VALUE", schedule_plan.plain_text(" ".join(lines)))
+        ranged = [{**task, "window": [-4, 0]}]
+        entry, = schedule_plan._range_overview_entries(self.registry, plan, [], ranged, draft=True)
+        self.assertIn("NOTE — VALUE", schedule_plan.plain_text(" ".join(entry.lines)))
+        snapshot = {DAYS[1]: {"B": ["p"]}}
+        body = schedule_plan.max_assignment_body(
+            "kitchen", snapshot, {}, source_days=slots, source_tasks=[task], notes_by_day=plan["schedule_notes"])
+        self.assertIn("Нет", body)
+        self.assertIn("NOTE — VALUE", schedule_plan.plain_text(body))
+        self.assertNotIn(day, snapshot)

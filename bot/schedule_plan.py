@@ -996,7 +996,8 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         return label
 
     if len(plan["tasks"]) == 1 and day in plan["tasks"][0].get("skip_dates", ()):
-        return [f"🗓 {_short(day)}", "  " + plan["tasks"][0]["name"] + " · Нет"]
+        return [f"🗓 {_short(day)}", "  " + plan["tasks"][0]["name"] + " · Нет",
+                *_note_lines(plan.get("schedule_notes"), day, emitted=emitted_note_days)]
     if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
         return [
             line for _, block in _cleaning_day_blocks(
@@ -2805,7 +2806,10 @@ def _range_overview_entries(
         source_day = date.fromisoformat(sunday)
         if sunday in shown_tasks[0].get("skip_dates", ()):
             if bounds is None or bounds[0] <= source_day <= bounds[1]:
-                yield _RangeEntry(source_day, source_day, [f"🗓 {_short(sunday)}", "Нет"])
+                yield _RangeEntry(source_day, source_day, [
+                    f"🗓 {_short(sunday)}", "Нет",
+                    *_note_lines(plan.get("schedule_notes"), sunday, emitted=emitted_note_days),
+                ])
             continue
         start, end = (
             source_day + timedelta(days=window[0]),
@@ -3350,6 +3354,10 @@ def excel_rows(registry, plan: dict, people: list[dict]) -> list[list]:
         for task in display_tasks(plan):
             index = own.get(normalized_name(task["name"]), main)
             pairs = columns[index].layout == "pairs"
+            if day in task.get("skip_dates", ()):
+                cells = blocks.setdefault(date.fromisoformat(day), [[] for _ in columns])
+                cells[index].append([task["name"], "Нет"] if pairs else ["Нет"])
+                continue
             # Задача на дату может разойтись по дням (разовый день
             # человека): название задачи — у первого в каждом блоке.
             labelled: set[date] = set()
@@ -3655,6 +3663,9 @@ def excel_text(registry, service: dict, plan: dict, people: list[dict]) -> str:
         # скобках у имени.
         parts = []
         for task in display_tasks(plan):
+            if day in task.get("skip_dates", ()):
+                parts.append("Нет" if implicit_plan(plan) else f"{task['name']} — Нет")
+                continue
             moments = task_moments(plan, by_key, day, task["name"])
             usual = date.fromisoformat(day) + timedelta(
                 days=own_days.get(task["name"], 0)
@@ -3995,16 +4006,22 @@ def _telegram_note_days(registry, plan, people, modes, *, draft):
 
 
 def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—",
-                        notes_by_day=None, source_days=()):
-    # Keep note-only dates out of the assignment snapshot and its delivery signature.
+                        notes_by_day=None, source_days=(), source_tasks=()):
+    # Notes and omitted tasks belong to the message, never to assignment events.
     note_days = set(source_days) & (notes_by_day or {}).keys()
-    days = [(date.fromisoformat(day), assignments.get(day, {})) for day in sorted(assignments.keys() | note_days)]
+    omitted = {}
+    for task in source_tasks:
+        for day in task.get("skip_dates", ()):
+            if day in source_days:
+                omitted.setdefault(day, {})[task["name"]] = []
+    days = [(date.fromisoformat(day), {**omitted.get(day, {}), **assignments.get(day, {})})
+            for day in sorted(assignments.keys() | note_days | omitted.keys())]
     sunday_only = all(day.weekday() == 6 for day, _ in days)
     return "\n\n".join(
         "\n".join(actual_date_lines(
             service_id, day, day, tasks, lambda _, name: names.get(name) or name,
             labels=schedule_labels, sunday_only=sunday_only, empty=empty,
-            notes_by_day=notes_by_day,
+            notes_by_day=notes_by_day, omitted=omitted.get(day.isoformat(), ()),
         ))
         for day, tasks in days
     )
@@ -4037,12 +4054,15 @@ def max_publication_payload(
     names = registry.service_display_names(service_id)
     if text is None:
         notes_by_day = _saved_schedule_notes(registry, service_id)
-        plan = registry.get_schedule_plan(service_id, month) if notes_by_day else None
+        plan = registry.get_schedule_plan(service_id, month)
+        if plan:
+            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
         text = max_assignment_body(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),
             empty=phrase(settings, "empty"),
             notes_by_day=notes_by_day, source_days=(plan or {}).get("approved") or (),
+            source_tasks=(plan or {}).get("approved_tasks") or (),
         )
     if service.get("schedule_publication_show_changes", True):
         changes = (
@@ -4174,6 +4194,7 @@ def _max_publication(
                 schedule_labels=display_plan["schedule_labels"], empty=phrase(settings, "empty"),
                 notes_by_day=display_plan.get("schedule_notes"),
                 source_days=display_plan["approved"] if use_approved else display_plan["slots"],
+                source_tasks=(display_plan.get("approved_tasks") or ()) if use_approved else display_plan["tasks"],
             )
         signature = max_text_signature(signature, text)
         if signature != previous_signature:
