@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import secrets
+import sqlite3
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -23,6 +24,36 @@ def preview_url():
     except ValueError:
         pass
     return None
+
+
+async def upgrade_test_buttons(bot, registry, app_url, logger):
+    """Replace only the configured TEST prototype after the live route starts."""
+    old = preview_url()
+    if not old or not app_url.startswith("https://") or old == app_url:
+        return
+
+    async def replace_buttons():
+        for uid in (None, *registry.list_admin_ids()):
+            try:
+                button = await bot.get_chat_menu_button(chat_id=uid)
+                if not isinstance(button, MenuButtonWebApp) or button.web_app.url != old:
+                    continue
+                if uid is not None and uid not in registry.list_admin_ids():
+                    continue
+                saved = await bot.set_chat_menu_button(
+                    chat_id=uid, menu_button=MenuButtonWebApp(
+                        text=button.text, web_app=WebAppInfo(url=app_url),
+                    ),
+                )
+                if not saved:
+                    logger.warning("Telegram не подтвердил замену кнопки TEST.")
+            except TelegramAPIError:
+                logger.warning("Не удалось обновить кнопку TEST в Telegram.")
+
+    try:
+        await asyncio.wait_for(replace_buttons(), timeout=15)
+    except (asyncio.TimeoutError, sqlite3.Error):
+        logger.warning("Проверка кнопок TEST прервана. Повтор при следующем запуске.")
 
 
 def admin_names(registry):

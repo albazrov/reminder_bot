@@ -20,6 +20,21 @@ install({version: "a", service: {name: "Кухня"}, month: "2027-01", status: 
            {key:"b", name:"Вера",tasks:["В смене"],load:1,in_roster:true}],
   dates:[sunday], slots:{[sunday]:{"Старший":["a"],"В смене":["b"]}}, warnings:[],errors:[]});
 const sheet = byId("sheet"), plus = [...sheet.querySelectorAll(".add")];
+function checkHistory() {
+  const historyToggle = sheet.querySelector(".date-toggle");
+  const hints = [...sheet.querySelectorAll(".hints")];
+  if (historyToggle.getAttribute("aria-pressed") !== "false" || hints.some(node => node.getClientRects().length)) return false;
+  historyToggle.focus();
+  historyToggle.click();
+  const expanded = hints.every(node => node.getClientRects().length) && historyToggle.getAttribute("aria-pressed") === "true";
+  historyToggle.click();
+  const compactOK = hints.length === 2 && hints.every(node => !node.getClientRects().length)
+    && historyToggle.getAttribute("aria-pressed") === "false" && document.activeElement === historyToggle;
+  return compactOK && expanded
+    && historyToggle.offsetWidth >= 44 && historyToggle.offsetHeight >= 44
+    && historyToggle.parentElement.offsetHeight <= 60;
+}
+const historyOK = checkHistory();
 const positions = [...sheet.querySelectorAll(".seat-number")].map(node => node.textContent);
 const sheetOK = plus.length === 2 && plus.every(node => node.offsetWidth >= 44 && node.offsetHeight >= 44)
   && positions.join() === "1,2,3,4" && sheet.scrollWidth <= sheet.clientWidth &&
@@ -77,25 +92,34 @@ for(const index of [0,1]){
 const swapOK = modal.querySelectorAll(".replacement-change").length === 3 &&
   modal.querySelector(".primary").textContent === "Подтвердить обмен" &&
   modal.scrollWidth <= modal.clientWidth;
-if (pollOK && swapOK && sheetOK && pickerOK && approvalOK) {
-  document.body.setAttribute("data-smoke", "passed");
-}
+closeModal();
+plan.status = "approved";
+people.get("a").name = "Александра Константиновна Преображенская-Соловьёва";
+renderSheet(false);
+const approvedOK = checkHistory() && sheet.scrollWidth <= sheet.clientWidth &&
+  sheet.querySelectorAll("button").length === 1;
+parent.document.body.dataset.width = innerWidth;
+const layoutChecks235 = {approvedOK, historyOK, pollOK, swapOK, sheetOK, pickerOK, approvalOK};
+parent.document.body.dataset.failed = Object.keys(layoutChecks235).filter(key => !layoutChecks235[key]).join(", ");
 `;
 try {
   const page = join(dir, "editor.html");
   const html = asset("html").replace(/<script.*<\/script>/g, "")
     .replace(/<link.*>/, () => "<style>" + asset("css") + "</style>")
     .replace("</body>", () => "<script>window.Telegram={WebApp:{ready(){},expand(){},initData:'auth_date='+Math.floor(Date.now()/1000)}};" +
-      asset("js").replace(/refresh\(\);\s*$/, "") + check + "</script></body>");
-  writeFileSync(page, html);
-  for (const width of [320, 390, 1280]) {
+      asset("js").replace("location.search", "parent.location.search").replace(/refresh\(\);\s*$/, "") + check + "</script></body>");
+  // Headless Chrome clamps the outer window to at least 500px. Use an exact CSS viewport.
+  const source = html.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+  for (const width of [320, 390, 395, 1280]) {
+    writeFileSync(page, '<body><iframe width="' + width + '" height="864" srcdoc="' + source + '"></iframe></body>');
     const result = spawnSync(chrome, ["--headless", "--disable-gpu", "--disable-background-networking",
       "--no-default-browser-check", "--no-first-run", "--user-data-dir=" + join(dir, "profile"),
-      "--window-size=" + width + ",760", "--dump-dom", pathToFileURL(page).href + "?service=kitchen&month=2027-01"],
+      "--window-size=" + width + ",864", "--dump-dom", pathToFileURL(page).href + "?service=kitchen&month=2027-01"],
     {encoding: "utf8", timeout: 20000});
     assert.equal(result.status, 0, String(result.error || result.stderr));
-    assert.ok(result.stdout.includes('<body data-smoke="passed">'), "Layout failed at " + width +
-      " · " + (result.stdout.match(/<dialog id="modal"[^>]*>(.*?)<\/dialog>/s)?.[1]?.slice(-650) || "empty dialog"));
+    assert.equal(Number(result.stdout.match(/data-width="(\d+)"/)?.[1]), width);
+    const failed = result.stdout.match(/data-failed="([^"]*)"/)?.[1];
+    assert.equal(failed, "", "Layout failed at " + width + " · " + failed);
     console.log("Schedule, picker, poll settings and approved exchanges OK at", width);
   }
 } finally {

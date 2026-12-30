@@ -109,3 +109,5 @@ dialog::backdrop { background:#172a2966 }
   .facts { font-size:13px; gap:6px 9px }
   .task-grid .check { font-size:13px; gap:6px }
 }
+
+#review-close {float:right; min-width:44px; min-height:44px; padding:0; font-size:26px; background:transparent; color:inherit}

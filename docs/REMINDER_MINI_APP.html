@@ -539,7 +539,26 @@ input[type="checkbox"]:disabled{opacity:.55}
 .pollAlert .choice .grow{font-weight:700}
 .pollAlert .choice small{font-weight:500}
 </style>
-</head>
+<style>
+.dateRow{scroll-margin-top:60px;padding:5px 8px;gap:4px;flex-wrap:wrap}
+.dateRow .dateToggle{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:44px;min-width:72px;padding:0 6px;border-radius:12px;background:white;color:#105e4d;border:1px solid #105e4d;font:bold 13px system-ui}
+.dateToggle[aria-pressed=true]{background:#105e4d;color:white}
+.dateToggle:focus-visible{outline:3px solid #853300;outline-offset:1px}
+.dateToggle:before{content:'＋'}
+.dateToggle[aria-pressed=true]:before{content:'✓'}
+.dateRow:has(.dateToggle[aria-pressed=false]) ~ .seatGroup .dateHints{display:none}
+.seatGroup .personInfo b{white-space:normal;overflow-wrap:anywhere;display:block;max-height:none}
+.seatGroup .dateHints,.seatGroup .dateHints .now{color:#37526c}
+
+@media(max-width:360px){
+ .dateRow{padding:3px 6px;gap:3px}
+ .dateRow .dateToggle{min-width:44px;padding:0 3px;border:0;font-size:12px;background:transparent;text-decoration:underline;text-underline-offset:3px}
+ .dateRow .dateToggle[aria-pressed=true]{background:linear-gradient(#105e4d,#105e4d) center / 100% 28px no-repeat;text-decoration:none}
+ .dateRow .dateToggle:before{content:none}
+ .dateRow .pill{padding-inline:5px;font-size:11px}
+}
+.reviewWarning + .reviewWarning{margin-top:10px}
+</style></head>
 <body>
 <main id="app" class="gallery">
   <div id="brand"><div class="logo"></div><div><strong>Служения</strong><small>Макет · без отправки</small></div><button id="demoRole" data-go="roleMenu"></button><button data-go="reset" aria-label="Сбросить демоданные"></button></div><header id="mast">
@@ -691,6 +710,7 @@ wide.addEventListener('change',()=>{const el=$('sheet');if(el.open){el.close();w
 const compact=matchMedia('(max-width:999px)');
 let rosterDetailed=false,rosterQuery='';
 function defaults(){
+  formDrafts.clear();
   rosterDetailed=false;rosterQuery='';
   binding=null;sourceExpanded=true;custom={};delivery={format:0,changes:true,update:0,switch:0};
   pollConfig={start:'10:00',end:'20:00',auto:false,remind:1,format:0,window:0,min:0,max:0,priority:0};
@@ -784,7 +804,10 @@ function exchange(d,t,approved,onlySame=false){
     }).join('');
     $('exchangeOptions').innerHTML=options||hint(same&&!approved?'В другие дни по этой задаче нет подходящих назначений. Снимите отметку, чтобы увидеть другие задачи.':'Нет подходящих назначений.');
   }
-  if(!approved)$('onlySameTask').addEventListener('change',refresh);
+  if(!approved){
+    $('onlySameTask').addEventListener('change',refresh);
+    retainForm(['exchange',monthId,d,t].join(':'),refresh);
+  }
   refresh();
 }
 function exchangeCheck(d,t,j,k,approved,save=false){
@@ -991,9 +1014,22 @@ function dayTasks(d,highlight=-1,focus){
     return '<div class="seatGroup'+(role===highlight?' emphasis':'')+'" data-role="'+role+'">'+indicator+'<div>'+seats+'</div>'+plus+'</div>';
   }).join('');
 }
+let shownDateHints=new Set(), dateHintsContext='';
+function dateToggle(d){
+ const ctx=[monthId,draftMode].join('/');
+ if(ctx!==dateHintsContext){shownDateHints.clear();dateHintsContext=ctx}
+ return '<button type="button" class="dateToggle" data-day="'+d+'" aria-label="Даты назначений за '+longDate(d)+'" aria-pressed="'+shownDateHints.has(d)+'">Даты</button>';
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('.dateToggle');if(!b)return;
+ e.stopImmediatePropagation();
+ const d=Number(b.dataset.day);
+ if(shownDateHints.has(d))shownDateHints.delete(d);else shownDateHints.add(d);
+ b.setAttribute('aria-pressed',String(shownDateHints.has(d)));
+},true);
 function dayHead(d){
   const free=vacant(rows()[d]).length;
-  return '<div class="dateRow"><div class="flex tight"><b>'+longDate(d)+'</b><small>Вс</small></div>'+(free?pill('Не хватает · '+free,'warn'):pill(icon('check')+'В сборе'))+'</div>';
+  return '<div class="dateRow"><div class="flex tight"><b>'+longDate(d)+'</b><small>Вс</small></div>'+dateToggle(d)+(free?pill('Не хватает · '+free,'warn'):pill(icon('check')+'В сборе'))+'</div>';
 }
 const daily=(d,highlight,focus)=>panel(dayHead(d)+dayTasks(d,highlight,focus),'flush');
 const dayStrip=(selected,action,highlight=()=>false)=>'<div class="days">'+month().days.map((n,d)=>btn(action+':'+d,'<small class="block">Вс</small>'+pad(n),'day '+(selected===d?'on':highlight(d)?'unset':''),pressed(selected===d))).join('')+'</div>';
@@ -1201,17 +1237,76 @@ function toast(text){
   clearTimeout(toast.timer);
   toast.timer=setTimeout(()=>$('toast').textContent='',3600);
 }
+// Drafts live only in this demo tab. Restore fields only to the same form and model.
+const formDrafts=new Map();
+function retainForm(key,refresh,extra){
+  const body=$('sheet').querySelector('.sheetBody');
+  const fields=()=>[...body.querySelectorAll('input,textarea,select')];
+  const values=()=>fields().map(el=>el.type==='checkbox'||el.type==='radio'?el.checked:el.value);
+  const initial=JSON.stringify([values(),fields().map(el=>[el.id,el.name,el.type,el.type==='checkbox'?el.value:null])]);
+  const draft=formDrafts.get(key);
+  formDrafts.delete(key);
+  if(draft?.initial===initial){
+    fields().forEach((el,i)=>{
+      if(el.type==='checkbox'||el.type==='radio')el.checked=draft.values[i];
+      else el.value=draft.values[i];
+      if(el.id==='pollLength')el.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    refresh?.();
+    body.querySelectorAll('details').forEach((el,i)=>el.open=!!draft.open[i]);
+    body.scrollTop=draft.scroll;
+  }
+  body.keepDraft=()=>{
+    formDrafts.set(key,{initial,values:values(),open:[...body.querySelectorAll('details')].map(el=>el.open),scroll:body.scrollTop});
+    extra?.();
+  };
+}
+let sheetBack=null;
+let publicationOrigin=null;
+// Preserve the actual invoking controls, including edits, scroll and keyboard focus.
+function captureSheet(trigger){
+  const dialog=$('sheet');
+  if(!dialog.open||!dialog.contains(trigger))return null;
+  const nodes=[...dialog.childNodes], previous=sheetBack;
+  const body=dialog.querySelector('.sheetBody');
+  const top=body.scrollTop, offset=dialog.scrollTop;
+  return ()=>{
+    dialog.replaceChildren(...nodes);
+    sheetBack=previous;
+    trigger.focus({preventScroll:true});
+    body.scrollTop=top;
+    dialog.scrollTop=offset;
+  };
+}
+function returnFromPublication(){
+  const origin=publicationOrigin;
+  publicationOrigin=null;
+  sheetBack=null;
+  if(origin)origin();else closeSheet();
+}
+function dismissSheet(){
+  if(binding)return finishBinding();
+  if(returnToReplacement())return;
+  if(returnSummary)return resumeWorkload();
+  closeSheet();
+}
 function sheet(title,body,actions=''){
+  sheetBack=null;
   const dialog=$('sheet');
   dialog.className='v'+(activeMode+1);
   dialog.innerHTML='<div class="sheetTitle"><h2 id="modalHeading">'+title+'</h2>'+iconBtn('close','x','Закрыть')+'</div><div class="sheetBody">'+body+'</div>'+(actions?'<div class="sheetActions">'+actions+'</div>':'');
+  // One return command for the header, footer, Escape and backdrop.
+  const back=dialog.querySelector('[data-return]');
+  const cross=dialog.querySelector('.sheetTitle button');
+  cross.dataset.go=back?.dataset.go||'close';
+  cross.dataset.return='';
   if(!dialog.open){if(wide.matches)dialog.show();else dialog.showModal();}
   else dialog.querySelector('button').focus({preventScroll:true});
   dialog.scrollTop=0;
 }
-const closeSheet=()=>{if(!returnToReplacement())$('sheet').close()};
+const closeSheet=()=>{if(!returnToReplacement()){sheetBack=null;publicationOrigin=null;$('sheet').close()}};
 $('sheet').addEventListener('close',()=>{if(!$('sheet').open)document.querySelectorAll('[data-roster] .picked').forEach(el=>el.classList.remove('picked'))});
-const backBtn=(text='Отмена',action='close')=>btn(action,text,'secondary');
+const backBtn=(text='Отмена',action='close')=>btn(action,text,'secondary','data-return');
 function showMonth(){
   sheet('Месяц графика',panel(monthData.map((m,i)=>btn('setMonth:'+i,'<div class="grow">'+m.name+' '+m.year+small(plans[i].draft?(plans[i].approved?'Утверждён и есть черновик':'Есть черновик'):plans[i].approved?'Утверждён':'Пока нет графика')+'</div>'+(monthId===i?icon('check'):''),'choice',pressed(i===monthId))).join(''),'flush'));
 }
@@ -1323,6 +1418,11 @@ function memberTelegram(id){
     '<div id="telegramDetails" hidden>'+small(esc(profileName(id))+' · демонстрационный аккаунт')+'</div></div>';
 }
 function showMember(id,p=people[id]){
+  const key='member:'+id;
+  if(p===people[id]&&formDrafts.has(key)){
+    const state=formDrafts.get(key);formDrafts.delete(key);
+    return restoreMember(id,state);
+  }
   const other=id>=initialNames.length?[]:month().days.filter((_,d)=>(d+id)%3===1);
   const external=id>=initialNames.length?'<div class="readonly column tight">'+line('<b>Другие служения</b>',pill(icon('lock')+'Только просмотр'))+small(p.directoryId==null?'Нет других служений':directory[p.directoryId].service+' · нет назначений за месяц')+'</div>':'<div class="readonly column tight">'+line('<b>Другие служения</b>',pill(icon('lock')+'Только просмотр'))+
     small(monthTitle()+' · действующий график')+line('<span>Оргкоманда</span>','<b>'+daysLabel(other.length)+'</b>')+
@@ -1335,7 +1435,8 @@ function showMember(id,p=people[id]){
     (dependency&&p.tasks.includes(duty)?small('Связь · '+roles[duty]+' · '+(anchorsFor(id).map(j=>roles[j]).join(' или ')||'без связи')):'')+
     picker('Свой день','memberDay',dayOptions,p.weekday??'')+pairFields(id,p)+
     '<section class="limits"><b>Дней в месяц</b><div class="limitGrid">'+picker('Минимум','minLimit',[['','По служению'],...rangeOptions],p.min??0)+picker('Максимум','maxLimit',[['','Без лимита'],...rangeOptions],p.limit??'')+'</div></section>'+
-    '</fieldset>'+external+'<div class="excludeBox">'+checkbox('Исключить из служения','excludeMember',false)+'</div><p class="empty" role="alert" id="memberError"></p></div>',backBtn('Отмена')+btn('memberCheck:'+id,'Проверить','primary','id="memberNext"'));
+    '</fieldset>'+external+'<div class="excludeBox">'+checkbox('Исключить из служения','excludeMember',false)+'</div><p class="empty" role="alert" id="memberError"></p></div>',backBtn('Назад')+btn('memberCheck:'+id,'Проверить','primary','id="memberNext"'));
+  $('sheet').querySelector('.sheetBody').keepDraft=()=>formDrafts.set(key,stashMember(id));
   const box=$('memberFields');
   box.onchange=box.oninput=()=>updateMember(id);
   updateMember(id);
@@ -1468,6 +1569,15 @@ function showRows(data,onlyDiff=false){
     return entries?panel('<b>'+longDate(d)+'</b>'+small('В смене · '+shiftStatus(row))+entries,'column'):'';
   }).join('')||small('Назначения совпадают с утверждённой версией.');
 }
+function reviewWarning(text){
+  const dated=/^\d{2}\.\d{2} · /.test(text);
+  const start=dated?'00.00 · '.length:0;
+  let end=text.indexOf(' · ',start);
+  const assigned=text.indexOf(' назначен на ',start);
+  if(assigned>=0)end=assigned;
+  if(end<0)end=start;
+  return '<div class="reviewWarning"><strong>'+text.slice(0,end)+'</strong>'+text.slice(end)+'</div>';
+}
 function review(){
   const warnings=people.flatMap((p,i)=>p.excluded?[]:[
     ...(load(i)<memberMin(p)?[personName(i)+' · меньше минимального числа дней']:[]),
@@ -1478,7 +1588,7 @@ function review(){
   if(plan().draftOrigin===0&&plan().poll){
     warnings.push(...pollConflicts(rows()));
   }
-  warnings.push(...rows().map((row,d)=>linkNote(row,d)).filter(Boolean));
+  warnings.push(...rows().flatMap((row,d)=>linkNotes(row,d)));
   rows().forEach((row,d)=>roles.forEach((role,i)=>{
     if(countRole(row,i)>capacity[i])warnings.push(date(d)+' · '+role+' · сверх лимита ('+countRole(row,i)+' из '+capacity[i]+')');
   }));
@@ -1494,8 +1604,8 @@ function review(){
       'Можно утвердить график и заполнить места позже.</div>':'')+
     (accept?small('Предупреждения видны только администратору. В общий чат они не попадут.'):'')+
     showRows(rows(),true)+
-    (warnings.length?'<div class="panel warn">'+warnings.join('<br>')+'</div>':'')+
-    hint('Для напоминаний будет использоваться эта версия. Утверждение ничего не отправит в чат.'),backBtn('К правкам')+btn('approve',pollOpen()?(accept?'Принять и продолжить':'Продолжить'):accept?'Принять и утвердить':'Утвердить','primary'));
+    (warnings.length?'<div class="panel warn">'+warnings.map(reviewWarning).join('')+'</div>':'')+
+    hint('Для напоминаний будет использоваться эта версия. Утверждение ничего не отправит в чат.'),backBtn('К правкам')+btn('approve',pollOpen()?(accept?'Принять и продолжить':'Продолжить'):'К утверждению','primary'));
 }
 function stopPoll(reason){
   if(!pollOpen())return;
@@ -1508,9 +1618,9 @@ function approvalChoice(){
     panel('<b>'+responseCount(p)+'</b>'+fill(Object.keys(p.responses).length,p.members.length)+
       small('Приём ответов до '+p.deadline+' МСК'),'column pollAlert')+
     '<p>Если остановить опрос, все полученные ответы сохранятся. Если оставить его открытым, новые ответы не изменят утверждённый график.</p>'+
-    small('В обоих случаях график будет утверждён без отправки в чат.'),
+    small('В обоих случаях черновик станет действующим графиком. Отдельного черновика не останется. В чат ничего не отправится.'),
     '<div class="column">'+btn('approveStop','Утвердить и остановить опрос','primary full')+
-      btn('approveKeep','Утвердить и оставить опрос открытым','secondary full')+btn('review','Назад к проверке','link full')+'</div>');
+      btn('approveKeep','Утвердить и оставить опрос открытым','secondary full')+btn('review','Назад к проверке','link full','data-return')+'</div>');
 }
 function approveSchedule(stop=false){
   const p=plan();
@@ -1575,7 +1685,9 @@ function invalid(message){
 }
 let addition;
 function startAdd(d,t,swap=false){
-  addition={d,t,swap,bind:1,kind:0,name:'',alias:'',tasks:[seatRole[t]??(taskId<0?1:taskId)],person:null,limit:3};
+  const key=['add',monthId,d,t,swap].join(':');
+  addition=formDrafts.get(key)||{key,d,t,swap,bind:1,kind:0,name:'',alias:'',tasks:[seatRole[t]??(taskId<0?1:taskId)],person:null,limit:3};
+  formDrafts.delete(key);
   addForm();
 }
 function existingChoices(search=''){
@@ -1592,15 +1704,17 @@ function avatarFor(name,id){
   return '<span class="avatar" '+tone(id)+' aria-hidden="true">'+esc(letters)+'</span>';
 }
 function addForm(){
+  const keep=()=>{readAdd();formDrafts.set(addition.key,addition)};
   const a=addition, other=directory[a.person],isSlot=a.d!==undefined;
   const context=isSlot?longDate(a.d)+' · '+seatTitle(a.t)+(seatRole[a.t]===1?' · '+seatNumber((a.swap?plan().approved:rows())[a.d],a.t):''):'Команда служения';
-  const back=backBtn(isSlot?'К назначению':'Отмена',isSlot?(a.swap?'swapSeat:':'slot:')+a.d+':'+a.t:'close');
+  const back=backBtn(isSlot?'К назначению':'Назад',isSlot?(a.swap?'swapSeat:':'slot:')+a.d+':'+a.t:'close');
   let body=heading('Кухня',context)+segment(['Записать нового','Выбрать существующего'],a.kind,'addKind');
   if(a.kind===1&&!other){
     body+=small('Для выбора доступны «Звук» и «Трансляция». У тёзок проверьте служение и задачу.')+
       '<label class="search">'+icon('search')+'<input type="search" data-directory aria-label="Найти в доступных служениях" placeholder="Имя или служение"></label>'+
       '<div class="panel flush" id="existing">'+existingChoices()+'</div>';
-    sheet('Добавить в служение',body,back);return;
+    sheet('Добавить в служение',body,back);
+    retainForm(a.key+':search',()=>$('sheet').querySelector('[data-directory]').dispatchEvent(new Event('input',{bubbles:true})),keep);return;
   }
   body+=other?panel('<div class="flex">'+avatarFor(other.name,a.person+2)+'<div class="grow"><b>'+esc(other.name)+'</b>'+small(other.service+' · '+other.role)+'</div>'+btn('pickAgain','Другой','link')+'</div>'):
     inputText('Имя и фамилия','newFull',a.name,'Например, Ирина Тихонова')+
@@ -1610,17 +1724,19 @@ function addForm(){
     '<div><b>Задачи в «Кухне»</b>'+roles.map((name,t)=>'<label class="check"><input name="newTask" type="checkbox" value="'+t+'" '+(a.tasks.includes(t)?'checked ':'')+(seatRole[a.t]===t?'disabled':'')+'>'+name+(seatRole[a.t]===t?small('Это назначение'):'')+'</label>').join('')+'</div>'+
     picker('Лимит дней в месяц','newLimit',[1,2,3,4,5].map(i=>[i,daysLabel(i)]),a.limit)+errorBlock;
   sheet('Добавить в служение',body,back+btn('addCheck','Проверить','primary'));
+  $('sheet').querySelector('.sheetBody').keepDraft=keep;
 }
 function readAdd(){
   const a=addition;
   if(!$('newAlias'))return;
-  if($('newFull'))a.name=$('newFull').value.trim();
-  a.alias=$('newAlias').value.trim();
+  if($('newFull'))a.name=$('newFull').value;
+  a.alias=$('newAlias').value;
   a.limit=Number($('newLimit').value);
   a.tasks=[...document.querySelectorAll('[name=newTask]:checked')].map(el=>Number(el.value));
 }
 function checkAdd(){
   readAdd();
+  addition.alias=addition.alias.trim();addition.name=addition.name.trim();
   const a=addition, other=directory[a.person], full=other?.name||a.name, local=a.alias||full;
   if(!full||!a.tasks.length)return invalid('Укажите имя и хотя бы одну задачу.');
   if(local.length>32)return invalid('Укажите короткое имя в «Кухне» до 32 символов.');
@@ -1690,7 +1806,7 @@ function bindingChat(){
 }
 function bindingPicker(){
   sheet('Выбрать пользователя',heading('Telegram','Системный выбор · вымышленные профили')+
-    panel(telegramProfiles.map((p,i)=>btn('bindReview:'+i,avatarFor(p.name,i)+'<div class="grow">'+esc(p.name)+small('Демо ID · '+p.id+(taken(i)?' · уже привязан':''))+'</div>'+icon(taken(i)?'lock':'right'),'choice',taken(i)?'disabled':'')).join(''),'flush'),backBtn('Позже','bindLater'));
+    panel(telegramProfiles.map((p,i)=>btn('bindReview:'+i,avatarFor(p.name,i)+'<div class="grow">'+esc(p.name)+small('Демо ID · '+p.id+(taken(i)?' · уже привязан':''))+'</div>'+icon(taken(i)?'lock':'right'),'choice',taken(i)?'disabled':'')).join(''),'flush'),backBtn('Назад','bindLater'));
 }
 function bindingReview(i){
   if(taken(i))return bindingPicker();
@@ -1751,24 +1867,31 @@ const substitute=key=>fillText(textOf(key));
 const paragraph=text=>'<div class="preline">'+esc(text)+'</div>';
 function templateList(origin='close'){
   returnTo=origin;
-  const group=keys=>panel(keys.map(key=>actionRow('template:'+key,templates[key][0],custom[key]!==undefined?'Свой текст':key==='common'?'Не задано':'Встроенный')).join(''),'flush');
+  const group=keys=>panel(keys.map(key=>actionRow('template:'+key,templates[key][0],origin==='pubBack'&&publicationSession.texts.has(key)?'Черновик':custom[key]!==undefined?'Свой текст':key==='common'?'Не задано':'Встроенный')).join(''),'flush');
   if(origin==='pubBack'){
     sheet('Тексты публикации',small('Кухня · для всех месяцев')+group(['pub','pubupd','common'])+
-      disclosure('Короткие фразы',group(['changes','empty','nobody','usual_day','days_changed'])),backBtn('К публикации',origin));return;
+      disclosure('Короткие фразы',group(['changes','empty','nobody','usual_day','days_changed'])),backBtn('К публикации',origin));
+    sheetBack=publication;
+    if(publicationSession.shortOpen)$('sheet').querySelector('details').open=true;
+    return;
   }
   sheet('Тексты служения',small('Кухня · общие настройки для всех месяцев')+'<h3>Опрос</h3>'+group(['intro','q','rem','chat','done'])+
     '<h3>График</h3>'+group(['pub','pubupd','common'])+disclosure('Короткие фразы · 9',group(Object.keys(templates).slice(8))),backBtn('Назад',origin));
 }
 function templateForm(key){
   editingKey=key;
+  const fromPublication=returnTo==='pubBack';
+  const draft=fromPublication?publicationSession.texts.get(key):undefined;
   const [title,,fields,limit=1500]=templates[key];
   const buttons=fields?'<div class="flex wrap tight">'+fields.split(' ').map(field=>btn('insert:'+field,'{'+field+'}','token')).join('')+'</div>':'';
   const details=key==='common'?'Текст после заголовка для всех месяцев. Сброс убирает общее сообщение.':custom[key]===undefined?'Сейчас используется встроенный текст.':'Сейчас используется свой текст.';
-  sheet(title,small(details)+memo('templateValue',textOf(key),limit,'Текст · до '+limit+' символов')+buttons+
+  sheet(title,small(details)+(fromPublication?small('Крестик сохранит черновик. Для применения нажмите «Сохранить».'):'')+memo('templateValue',draft??textOf(key),limit,'Текст · до '+limit+' символов')+buttons+
     (['intro','q'].includes(key)?small('Свой текст не меняется автоматически в режиме «Наоборот».'):'')+
     '<div class="readonly column tight"><b>Предпросмотр · '+monthTitle()+'</b><div class="preline" id="templateSample"></div></div>'+
     btn('revert',icon('reset')+(key==='common'?'Убрать общее сообщение':'Вернуть встроенный'),'link')+errorBlock,
     backBtn('К текстам','texts:'+returnTo)+btn('templateSave','Сохранить','primary'));
+  if(fromPublication)sheetBack=rememberTemplate;
+  else retainForm('template:'+key,updateSample);
   updateSample();
 }
 function updateSample(){
@@ -1785,6 +1908,7 @@ function saveTemplate(reset=false){
     if(key==='q'&&fillText(value).length>300)return invalid('После подстановки вопрос длиннее 300 символов.');
   }
   if(reset||!value)delete custom[key];else custom[key]=value;
+  if(returnTo==='pubBack')publicationSession.texts.delete(key);
   render();templateList(returnTo);
 }
 // Локальный календарь опроса повторяет правило последней полной недели.
@@ -1834,7 +1958,8 @@ function pollSettings(){
     (plan().poll?hint('Изменения применятся к следующему запуску. Текущий опрос сохранит прежние условия.'):'')+
     disclosure('Запуск и напоминания',timing)+disclosure('Варианты и дни служения',options)+
     disclosure('Нагрузка и приоритет',limitsBlock+'<small id="pollError" role="alert"></small>')+disclosure('Свой день участника',personal)+errorBlock,
-    backBtn()+btn('pollSave','Сохранить','primary'));
+    backBtn('Назад')+btn('pollSave','Сохранить','primary'));
+  retainForm('pollSettings');
 }
 function savePoll(){
   const number=id=>Number($(id).value);
@@ -1991,16 +2116,44 @@ const formatNames=['Текст','Картинка'];
 function destinations(detail){
   return '<div>'+heading('Кухня · '+monthTitle(),detail)+'<div class="destinations">'+pill('Telegram · Кухня')+pill('MAX · Кухня')+'</div></div>';
 }
+// Keep unfinished work separate from the shared delivery settings and templates.
+const publicationDrafts=new WeakMap();
+let publicationSession;
+function leavePublication(){
+  saveComposer();
+
+  if(JSON.stringify(composer)===publicationSession.initial && !publicationSession.texts.size){
+    publicationDrafts.delete(plan());return returnFromPublication();
+  }
+  sheet('Закрыть подготовку?',heading('Кухня · '+monthTitle())+
+    '<p>Текст и настройки останутся в этом месяце до перезагрузки макета. Ничего не отправится.</p>',
+    backBtn('Продолжить','pubBack')+btn('pubExit','Сохранить и выйти','primary'));
+  sheetBack=publication;
+}
+function rememberTemplate(){
+  const value=$('templateValue').value;
+  if(value===textOf(editingKey))publicationSession.texts.delete(editingKey);
+  else publicationSession.texts.set(editingKey,value);
+  templateList('pubBack');
+}
 function startPublication(){
   if(!plan().approved){
     sheet('Публикация',hint('Отправить можно только утверждённый график. Проверьте черновик и утвердите его.'),backBtn('К параметрам','actions'));return;
   }
-  composer={...delivery,note:'',updated:Boolean(plan().published)};publication();
+  publicationSession=publicationDrafts.get(plan());
+  if(!publicationSession){
+    const settings={...delivery,note:'',after:false,updated:Boolean(plan().published)};
+    publicationSession={settings,initial:JSON.stringify(settings),texts:new Map()};
+    publicationDrafts.set(plan(),publicationSession);
+  }
+  composer=publicationSession.settings;
+  publication();
 }
 function showView(){
   sheet('Вид отправки',destinations('Общие настройки публикаций')+
     segment(formatNames,composer.format,'viewFormat')+policyControls(composer)+
     hint('Настройки применятся при следующей публикации. Сообщения в чатах не изменятся.'),backBtn('Назад','actions')+btn('viewSample','Пример','secondary')+btn('viewSave','Сохранить','primary'));
+  $('sheet').querySelector('.sheetBody').keepDraft=()=>{saveComposer();formDrafts.set('view',{...composer})};
 }
 function policyControls(c){
   return checkbox('Показывать изменения','showChanges',c.changes)+
@@ -2018,10 +2171,16 @@ function publication(){
     '<div class="column tight"><b>Статус в заголовке</b>'+segment(['Подготовлен','Обновлён'],Number(c.updated),'pubStatus')+'</div>'+
     panel(actionRow('pubTexts','Заголовок и общее сообщение',esc(substitute(c.updated?'pubupd':'pub'))),'flush')+
     memo('extraText',c.note,800,'Свой текст на одну отправку','Например, встречаемся в 10 утра')+
-    btn('clearNote','Убрать разовый текст','link'),backBtn('Назад','actions')+btn('pubPreview',icon('eye')+'Предпросмотр','primary'));
+    (!c.format?'<div class="column tight"><b>Разовый текст</b>'+segment(['До графика','После графика'],Number(!!c.after),'notePosition')+'</div>':'')+
+    btn('clearNote','Убрать разовый текст','link'),backBtn('Назад','pubLeave')+btn('pubPreview',icon('eye')+'Предпросмотр','primary'));
+  sheetBack=()=>leavePublication();
+  if(publicationSession.expanded)$('sheet').querySelector('details').open=true;
 }
 function saveComposer(){
-  if($('extraText'))composer.note=$('extraText').value.trim();
+  if($('extraText')){
+    composer.note=$('extraText').value;
+    publicationSession.expanded=$('sheet').querySelector('details').open;
+  }
   composer.changes=$('showChanges').checked;
   composer.update=Number($('updatePolicy').value);
   composer.switch=Number($('switchPolicy').value);
@@ -2075,17 +2234,21 @@ function publicationPreview(channel=0){
     delta.push(date(d)+' · '+seatTitle(t)+' · '+detail);
   }));
   const title=substitute(c.updated?'pubupd':'pub');
-  const lines=paragraph([title,substitute('common'),c.note].filter(Boolean).join('\n\n'));
+  const tail=!c.format&&c.after&&c.note;
+  const lines=paragraph([title,substitute('common'),tail?'':c.note].filter(Boolean).join('\n\n'));
   const list=data.map((row,d)=>'<div><b>'+longDate(d)+'</b>'+publicEntries(row).map(([task,name])=>'<div>'+esc((task?task+' · ':'')+name)+'</div>').join('')+'</div>').join('');
   const caption=delta.length?'<div><b>'+esc(textOf('changes'))+'</b><br>'+delta.join('<br>')+'</div>':'';
   const effect=!old?'Новая публикация':old.formats.includes(c.format)?(c.update?'Новое сообщение с удалением прежнего':'Редактирование сообщения'):c.switch?'Оба формата останутся в чате':'Замена прежнего формата';
   sheet('Предпросмотр отправки',destinations(formatNames[c.format]+' · '+effect)+
     hint('Демонстрация публикации полного месяца. Реальной отправки не будет.')+
-    segment(['Telegram','MAX'],channel,'channel')+'<div class="message column '+(channel?'max':'tg')+'">'+small(channel?'MAX · Кухня':'Telegram · Кухня')+(c.format?imagePreview(data):'')+lines+caption+(c.format?'':list)+'</div>',
+    segment(['Telegram','MAX'],channel,'channel')+'<div class="message column '+(channel?'max':'tg')+'">'+small(channel?'MAX · Кухня':'Telegram · Кухня')+(c.format?imagePreview(data):'')+lines+caption+(c.format?'':list)+(tail?paragraph(tail):'')+'</div>',
     backBtn('К настройкам','pubBack')+btn('pubConfirm','Подтвердить в демо','primary'));
+  sheetBack=publication;
 }
 function sendDemo(){
-  const {note,updated,...policy}=composer;
+  publicationOrigin=null;
+  publicationDrafts.delete(plan());
+  const {note,after,updated,...policy}=composer;
   delivery=policy;
   const previous=plan().published?.formats||[];
   const formats=previous.includes(policy.format)||policy.switch?[...new Set([...previous,policy.format])]:[policy.format];
@@ -2127,8 +2290,9 @@ function outsideShift(row){
   if(!dependency||!taskRules[duty].enabled)return [];
   return places[duty].map(t=>row[t]).filter(id=>id!=null&&anchorsFor(id).length&&!matchesLink(row,id));
 }
-function linkNote(row,d,previous=[]){
-  return outsideShift(row).filter(id=>!previous.includes(id)).map(id=>date(d)+' · '+personName(id)+' назначен на «'+roles[duty]+'», но не выполняет основную задачу ('+anchorsFor(id).map(j=>roles[j]).join(' или ')+'). Связь '+(dependency===1?'желательная.':'обязательная.')).join(' ');
+function linkNote(row,d,previous=[]){return linkNotes(row,d,previous).join(' ')}
+function linkNotes(row,d,previous=[]){
+  return outsideShift(row).filter(id=>!previous.includes(id)).map(id=>date(d)+' · '+personName(id)+' назначен на «'+roles[duty]+'», но не выполняет основную задачу ('+anchorsFor(id).map(j=>roles[j]).join(' или ')+'). Связь '+(dependency===1?'желательная.':'обязательная.'));
 }
 function linkedChange(before,after,d){
   return linkNote(after,d,outsideShift(before));
@@ -2190,7 +2354,9 @@ function editDays(i=-1,base=''){
       const dates=grid.flatMap((row,d)=>neededOn(row,j)?[date(d)]:[]);
       return taskRules[j].enabled?actionRow('editDays:'+j+':'+base,name,dates.length===grid.length?'Каждый день служения':dates.join(', ')||'Нет весь месяц'):'';
     }).join(''),'flush'),backBtn());
-  dateEdit={i,base,grid,owner:plan(),days:grid.map(row=>neededOn(row,i))};
+  const key=['days',monthId,base,i].join(':');
+  const draft=formDrafts.get(key);formDrafts.delete(key);
+  dateEdit={i,base,grid,owner:plan(),key,days:draft?.grid===grid?draft.days:grid.map(row=>neededOn(row,i))};
   renderDays();
 }
 function renderDays(){
@@ -2204,7 +2370,8 @@ function renderDays(){
     }).join(''),'flush')+
     line(btn('allDates:1','Все даты','link'),btn('allDates:0','Снять все','link'))+
     hint((base==='draft'?'Изменится только черновик.':'Будет создан черновик. Прежний график действует до утверждения.')+' Другие задачи сохранятся.'),
-    backBtn('Отмена')+btn('checkDays','Проверить изменения','primary',days.some((on,d)=>on!==neededOn(grid[d],i))?'':'disabled'));
+    backBtn('Назад')+btn('checkDays','Проверить изменения','primary',days.some((on,d)=>on!==neededOn(grid[d],i))?'':'disabled'));
+  $('sheet').querySelector('.sheetBody').keepDraft=()=>formDrafts.set(dateEdit.key,{grid,days:days.slice()});
 }
 function checkDays(save=false){
   if(pollOpen())return periodList();
@@ -2270,7 +2437,10 @@ function periodList(){
     panel(selectiveTasks().map(i=>actionRow('periodDates:'+i,roles[i],periodLabel(i))).join(''),'flush')+
     small('Остальные включённые задачи нужны каждый день служения.'),backBtn('К подготовке'));
 }
-function periodDates(i,days=calendarDays(i)||[],confirmNone=false){
+function periodDates(i,days,confirmNone=false){
+  const key=['period',monthId,pollOpen()?plan().poll.start:'',i].join(':');
+  days??=formDrafts.get(key)??calendarDays(i)??[];
+  formDrafts.delete(key);
   const n=days.length;
   sheet('Даты задачи',heading(roles[i]+' · '+monthTitle(),'Отметьте дни, когда нужен ответственный.')+
     panel(month().days.map((day,d)=>btn('periodDay:'+i+':'+day,
@@ -2283,6 +2453,7 @@ function periodDates(i,days=calendarDays(i)||[],confirmNone=false){
       (plan().draft?'Текущий черновик останется без изменений.':'Черновик не создаётся.'):'Сохранение дат не меняет готовый график и текущий опрос.'),
     backBtn('Назад',confirmNone?'periodNone:'+i:'periodList')+btn((confirmNone?'periodOff:':'periodSave:')+i,confirmNone?'Не нужна весь месяц':pollOpen()?'Сохранить для расчёта':'Сохранить даты','primary'));
   periodDates.days=days;
+  if(!confirmNone)$('sheet').querySelector('.sheetBody').keepDraft=()=>formDrafts.set(key,days.slice());
 }
 function preparedDates(){
   return Object.fromEntries(selectiveTasks().map(i=>[i,plan().datesByTask?.[i]]));
@@ -2377,6 +2548,7 @@ function taskEdit(i,key){
     $('linkScope').onchange=$('linkMode').onchange=refreshDependencyPanel;
     refreshDependencyPanel();
   }
+  if(save)retainForm('task:'+i+':'+key,key==='link'?refreshDependencyPanel:null);
   if(key==='size'&&!save){$('taskMin').disabled=true;$('taskMax').disabled=true}
 }
 function taskSave(i,key){
@@ -2556,6 +2728,7 @@ function noticeEditor(scope,kind,index){
   $('noticeMode').onchange=()=>{if(own()&&!input.value)input.value=base();refresh()};
   if($('notifyTask'))$('notifyTask').onchange=refresh;
   refresh();
+  retainForm(['notice',scope,kind,index].join(':'),refresh);
   $('sheet').querySelector('[data-go="noticeCommit"]').onclick=e=>{
     e.stopPropagation();
     const text=own()?input.value.trim():null;
@@ -2605,11 +2778,40 @@ function navigate(target){
     destination?.scrollIntoView({block:'nearest'});
   }
 }
+// Only forward navigation may retain the parent. Never go back across a commit.
+const nestedSheets=new Set([
+  'view','viewSample','picture','history','recoverDraft','workload','archiveAsk',
+  'pollSettings','pollDraft','startNow','finish','restart','approve','previewReminder',
+  'preview','template','texts','revert','helpDemo','channels','memberCheck','addCheck',
+  'taskEdit','personalTask','personalList','noticeText','notice','periodList','periodDates',
+  'editDays','checkDays','swapSeat','swapReview','swapAdd','exchange','approvedExchange',
+  'exchangeCheck','transfer','remove','assign','add','bindPick','bindReview','slot','skip'
+]);
+const sameSheet=new Set(['viewFormat','eventSort','loadSort','toggleDate','allDates',
+  'periodDay','periodAll','periodNone','bindChoice','addKind','pickExisting','pickAgain']);
 function interact(element){
+  const [action,arg,option]=element.dataset.go.split(':');
+  if(element.hasAttribute('data-return')){
+    $('sheet').querySelector('.sheetBody').keepDraft?.();
+    if(sheetBack)return sheetBack();
+    return handleAction(element);
+  }
+  const parent=captureSheet(element);
+  const previous=sheetBack;
+  const title=$('modalHeading');
+  handleAction(element);
+  if(!parent||!$('sheet').open||title===$('modalHeading')||sheetBack)return;
+  if(sameSheet.has(action)||(action==='swaps'&&arg))sheetBack=previous;
+  else if(nestedSheets.has(action)||(action==='periodMode'&&!option)||
+    (action==='swaps'&&!arg)||(action==='periodSave'&&!periodDates.days.length)||
+    (action==='apply'&&pollOpen()))sheetBack=parent;
+  else if(returnTo==='actions'&&['templateSave','revertYes'].includes(action))sheetBack=actionsMenu;
+}
+function handleAction(element){
   const [action,...args]=element.dataset.go.split(':');
   const [a,b,c]=args.map(Number);
   const target=element.closest('.frame');
-  if((binding||replacementMember)&&!element.closest('dialog')&&$('sheet').open)return;
+  if((binding||replacementMember||sheetBack)&&!element.closest('dialog')&&$('sheet').open)return;
   if(target)activeMode=Number(target.dataset.v);
   else if(!element.closest('dialog'))activeMode=mode;
   switch(action){
@@ -2661,7 +2863,7 @@ function interact(element){
     case 'channels':sheet('Групповые чаты',panel(heading('Telegram · Церковная кухня','Общая тема')+heading('MAX · Кухня','Общий чат'),'column')+hint('Для смены привязки подтвердите нужный чат в самом мессенджере.'),backBtn('Закрыть'));return;
     case 'helpDemo':sheet('Как подготовить график',panel(heading('1. Выберите месяц','В графике нажмите на месяц и выберите нужный период.')+heading('2. Подготовьте черновик','Опрос, автоматический расчёт или импорт из Яндекс Диска.')+heading('3. Проверьте назначения','Нажмите на имя для правки. Связи и ограничения проверяются перед утверждением.')+heading('4. Утвердите и решите, публиковать ли','Публикация в Telegram и MAX доступна отдельно через шестерёнку.'),'column'),backBtn('Закрыть')+btn('page:0','К графику','primary'));return;
 
-    case 'close':if(binding){finishBinding();return}if(returnToReplacement())return;if(returnSummary){resumeWorkload();return}closeSheet();return;
+    case 'close':return dismissSheet();
     case 'actions':actionsMenu();return;
     case 'picture':picture();return;
     case 'download':{
@@ -2679,9 +2881,9 @@ function interact(element){
     case 'swapReview':swapReview(a,b,c);return;
     case 'swapSave':swapSave(a,b,c);return;
     case 'swapAdd':startAdd(a,b,true);return;
-    case 'view':composer={...delivery};showView();return;
+    case 'view':composer={...(formDrafts.get('view')||delivery)};formDrafts.delete('view');showView();return;
     case 'viewFormat':saveComposer();composer.format=a;showView();return;
-    case 'viewSample':saveComposer();sheet('Предпросмотр вида',heading('Кухня · '+monthTitle(),formatNames[composer.format])+(plan().approved?(composer.format?imagePreview(plan().approved):panel(plan().approved.map((row,i)=>'<b>'+longDate(i)+'</b>'+row.map((id,j)=>id===null?'':'<p>'+seatTitle(j)+' · '+personName(id)+'</p>').join('')).join('<br>'))):hint('В этом месяце пока нет утверждённого графика.')),backBtn('К настройкам','viewBack')+btn('viewApply','Сохранить','primary'));return;
+    case 'viewSample':saveComposer();sheet('Предпросмотр вида',heading('Кухня · '+monthTitle(),formatNames[composer.format]+(plan().approved?' · Утверждённая версия':''))+(plan().approved?(composer.format?imagePreview(plan().approved):panel(plan().approved.map((row,i)=>'<b>'+longDate(i)+'</b>'+row.map((id,j)=>id===null?'':'<p>'+seatTitle(j)+' · '+personName(id)+'</p>').join('')).join('<br>'))):hint('В этом месяце пока нет утверждённого графика.')),backBtn('К настройкам','viewBack')+btn('viewApply','Сохранить','primary'));return;
     case 'viewBack':showView();return;
     case 'viewApply':delivery={...composer};actionsMenu();return;
     case 'viewSave':saveComposer();delivery={...composer};actionsMenu();return;
@@ -2765,7 +2967,10 @@ function interact(element){
       });return;
     case 'force':assign(a,b,c);return;
     case 'review':review();return;
-    case 'approve':return pollOpen()?approvalChoice():approveSchedule();
+    case 'approve':return pollOpen()?approvalChoice():sheet('Утвердить график?',heading('Кухня · '+monthTitle())+
+      '<p>Черновик станет действующим графиком для напоминаний. Отдельного черновика не останется. В чат ничего не отправится.</p>',
+      backBtn('К правкам')+btn('approveFinal','Утвердить','primary'));
+    case 'approveFinal':return approveSchedule();
     case 'approveStop':return approveSchedule(true);
     case 'approveKeep':return approveSchedule(false);
     case 'add':startAdd(a,b);return;
@@ -2785,15 +2990,20 @@ function interact(element){
     case 'addBack':addForm();return;
     case 'addSave':saveAdd();return;
     case 'texts':templateList(args[0]);return;
-    case 'template':templateForm(args[0]);return;
+    case 'template':
+      if(returnTo==='pubBack'&&$('sheet').querySelector('details'))publicationSession.shortOpen=$('sheet').querySelector('details').open;
+      templateForm(args[0]);return;
     case 'insert':{
       const input=$('templateValue');
       input.setRangeText('{'+args[0]+'}',input.selectionStart,input.selectionEnd,'end');input.focus();updateSample();return;
     }
     case 'templateSave':saveTemplate();return;
     case 'revert':
+      if(returnTo==='pubBack')publicationSession.texts.set(editingKey,$('templateValue').value);
       sheet('Сбросить текст?',heading(templates[editingKey][0],'Изменение коснётся следующих отправок во всех месяцах.')+paragraph(builtIn(editingKey)),
-        backBtn('Отмена','template:'+editingKey)+btn('revertYes','Сбросить','primary'));return;
+        backBtn('Отмена','template:'+editingKey)+btn('revertYes','Сбросить','primary'));
+      if(returnTo==='pubBack')sheetBack=()=>templateForm(editingKey);
+      return;
     case 'revertYes':saveTemplate(true);return;
     case 'pollSettings':pollSettings();return;
     case 'pollSave':savePoll();return;
@@ -2818,11 +3028,14 @@ function interact(element){
       p.end=end.getTime();p.deadline=showDate(end)+' в '+p.deadline.split(' в ')[1];
       render();managePoll();return;
     }
-    case 'publication':startPublication();return;
+    case 'publication':publicationOrigin=captureSheet(element);startPublication();return;
+    case 'notePosition':saveComposer();composer.after=Boolean(a);publication();return;
     case 'pubStatus':saveComposer();composer.updated=Boolean(a);publication();return;
     case 'pubFormat':saveComposer();composer.format=a;publication();return;
     case 'pubTexts':saveComposer();templateList('pubBack');return;
     case 'pubBack':publication();return;
+    case 'pubLeave':leavePublication();return;
+    case 'pubExit':returnFromPublication();return;
     case 'clearNote':$('extraText').value='';composer.note='';return;
     case 'channel':publicationPreview(a);return;
     case 'pubPreview':publicationPreview();return;
@@ -2856,9 +3069,8 @@ function applyCalculation(){
   closeSheet();navigate(0);toast('Черновик подготовлен. Проверьте назначения.');
 }
 $('sheet').addEventListener('cancel',event=>{
-  if(binding){event.preventDefault();finishBinding();return}
-  if(replacementMember){event.preventDefault();returnToReplacement();return}
-  if(returnSummary){event.preventDefault();resumeWorkload()}
+  event.preventDefault();
+  $('sheet').querySelector('.sheetTitle button').click();
 });
 document.addEventListener('click',event=>{
   const button=event.target.closest('button[data-go]');
@@ -2866,7 +3078,7 @@ document.addEventListener('click',event=>{
   if(event.target===$('sheet')){
     const box=$('sheet').getBoundingClientRect();
     if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom){
-      if(binding)finishBinding();else if(replacementMember)returnToReplacement();else if(returnSummary)resumeWorkload();else closeSheet();
+      $('sheet').querySelector('.sheetTitle button').click();
     }
   }
 });
@@ -2929,7 +3141,7 @@ function readHash(){
     if(!plan().poll){previewPoll(true);startPoll();if(!plan().poll)return;demoAnswers(plan().poll,8);render()}
     managePoll();return;
   }
-  if(location.hash==='#publication'){monthId=1;draftMode=false;navigate(0);startPublication();return}
+  if(location.hash==='#publication'){monthId=1;navigate(0);startPublication();return}
   if(location.hash==='#edit-dates'){draftMode=false;navigate(0);editDays(2);return}
   if(location.hash==='#vacancies'){navigate(0);review();return}
   if(location.hash==='#periodicity'){navigate(2);periodDates(2);return}

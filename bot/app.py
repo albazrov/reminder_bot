@@ -4865,6 +4865,9 @@ async def _run_locked(args: CliArgs) -> None:
             service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
+            if team_enabled and report_url and backup_manager.environment == "test":
+                from .preview_menu import upgrade_test_buttons
+                await upgrade_test_buttons(bot, service_registry, report_url + "app", debug_logger)
             await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;

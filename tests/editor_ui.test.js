@@ -121,7 +121,8 @@ test("vacancies, full shifts and missing prior history are distinct", () => {
   evaluate("renderSheet(false)");
   assert.match(text(get("sheet")), /3 из 3 · минимум 2/);
   assert.doesNotMatch(text(get("sheet")), /По необход\.|Свободно/);
-  assert.equal(find(get("sheet"), "button"), undefined);
+  const buttons = descendants(get("sheet")).filter(item => item.tag === "button");
+  assert.deepEqual(buttons.map(item => item.className), ["date-toggle"]);
 });
 
 test("numbered positions show people before all free seats and keep one add control per task", () => {
@@ -259,6 +260,12 @@ test("an open poll requires a separate stop or keep decision, while a closed pol
       click(modal, "Принять и продолжить");
       click(modal, stop ? "Утвердить и остановить" : "Утвердить и оставить");
     } else {
+      click(modal, "К утверждению");
+      assert.equal(calls.length, 0);
+      click(modal, "×");
+      assert.match(text(modal), /Проверка/);
+      assert.equal(calls.length, 0);
+      click(modal, "К утверждению");
       click(modal, "Принять предупреждения и утвердить");
     }
     assert.equal(calls.length, 1);
@@ -426,4 +433,44 @@ test("server case folding applies to the editor confirmation", () => {
   descendants(modal).find(item => item.type === "text").value = "Anna Groß";
   click(modal, "Позже");
   assert.ok(find(modal, "button", "Записать").disabled);
+});
+
+test("date hints toggle only one day and reset on schedule changes without requests", () => {
+  const {evaluate, get, record, calls} = editor();
+  record.dates.push("2027-01-10");
+  record.slots["2027-01-10"] = {"Старший": ["a"]};
+  const before = JSON.stringify(record);
+  const sheet = get("sheet");
+  const controls = () => descendants(sheet).filter(node => node.className === "date-toggle");
+  const hidden = () => descendants(sheet).filter(node => node.className === "hints").map(node => node.hidden);
+  evaluate("renderSheet(true)");
+  assert.deepEqual(hidden(), [true, true, true, true]);
+  assert.match(controls()[0]["aria-label"], /03\.01/);
+  controls()[0].onclick();
+  assert.equal(controls()[0]["aria-pressed"], "true");
+  assert.deepEqual(hidden(), [false, false, false, true]);
+  evaluate("renderSheet(true)");
+  assert.deepEqual(hidden(), [false, false, false, true]);
+  controls()[0].onclick();
+  assert.equal(controls()[0]["aria-pressed"], "false");
+  assert.deepEqual(hidden(), [true, true, true, true]);
+  assert.equal(JSON.stringify(record), before);
+  controls()[1].onclick();
+  evaluate('plan.status = "approved"; renderSheet(false)');
+  assert.deepEqual(hidden(), [true, true, true, true]);
+  controls()[1].onclick();
+  assert.deepEqual(hidden(), [true, true, true, false]);
+  evaluate('plan.month = "2027-02"; renderSheet(false)');
+  assert.deepEqual(hidden(), [true, true, true, true]);
+  assert.deepEqual(calls, []);
+});
+
+test("approval highlights dates and names without changing warning text", () => {
+  const {evaluate, record, modal} = editor();
+  const warning = "⚠️ 03.01 · Скатерти. Анна Белова не входит в смену. Связь желательная.";
+  record.warnings = [warning, "2027-01-03 · Смена: у «Тест <1>» нет допуска к задаче."];
+  evaluate("review()");
+  assert.equal(text(find(modal, "strong")), "⚠️ 03.01 · Скатерти. Анна Белова");
+  assert.ok(text(modal).includes(warning));
+  assert.equal(text(find(modal, "strong", "Тест")), "2027-01-03 · Смена: у «Тест <1>»");
 });

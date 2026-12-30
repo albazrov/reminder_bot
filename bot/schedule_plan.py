@@ -1445,7 +1445,7 @@ def publication_title(service: dict, month: str, update: bool,
     return _with_publication_notes(title, common_message(service, month, settings), extra_text)
 
 
-def _publication_title_signature(service, month, settings, extra_text):
+def _publication_title_signature(service, month, settings, extra_text, *, extra_after=False):
     # A retry can switch from the initial heading to the update heading.
     # Keep the pre-note signature (no suffix or a pair of rendered headings)
     # when retrying a publication that already reached Telegram.
@@ -1458,6 +1458,8 @@ def _publication_title_signature(service, month, settings, extra_text):
     ]
     if extra_text:
         values.append(extra_text)
+        if extra_after:
+            values.append("after")
     return ":title:" + hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -3968,7 +3970,7 @@ def max_text_signature(version, text):
 
 def max_publication_payload(
     registry, service, month, assignments, previous, *,
-    settings, text=None, fallback_changes=(), updated=False, extra_text="", preview_title=None,
+    settings, text=None, fallback_changes=(), updated=False, extra_text="", preview_title=None, footer="",
 ):
     from .max_api import schedule_message_parts
 
@@ -4004,6 +4006,8 @@ def max_publication_payload(
         )
         if changes:
             text += "\n\n" + phrase(settings, "changes") + "\n" + "\n".join(changes)
+    if footer:
+        text += "\n\n" + footer
     return schedule_message_parts(title + "\n\n" + text.strip())
 
 
@@ -4081,7 +4085,7 @@ def max_schedule_version(
 
 def _max_publication(
     registry, service, plan, *, approved_only, same_approval, people, settings, modes, png_data, title,
-    extra_text="", title_signature="", previewed=False, notes_by_day=None,
+    extra_text="", title_signature="", previewed=False, notes_by_day=None, extra_after=False, png_title=None,
 ):
     service_id, month = service["id"], plan["month"]
     previous = registry.max_schedule_publication(service_id, month)
@@ -4129,13 +4133,14 @@ def _max_publication(
         if signature != previous_signature:
             parts = max_publication_payload(
                 registry, service, month, assignments, previous,
-                text=text, settings=settings, updated=bool(plan.get("message_ids")), extra_text=extra_text,
-                preview_title=title if previewed else None,
+                text=text, settings=settings, updated=bool(plan.get("message_ids")),
+                extra_text="" if extra_after else extra_text,
+                preview_title=title if previewed else None, footer=extra_text if extra_after else "",
             )
     if signature != previous_signature and "png" in modes:
         from .max_api import message_parts
 
-        captions = message_parts(title)
+        captions = message_parts(png_title if png_title is not None else title)
         if "text" not in modes and previous and service.get("schedule_publication_show_changes", True):
             changes = plan_changes(
                 previous["assignments"], assignments, registry.service_display_names(service_id),
@@ -4157,6 +4162,7 @@ def _max_publication(
 
 def approved_publication_preview(
     registry, service: dict, plan: dict | None, *, extra_text: str = "", people=None, notes_by_day=None,
+    extra_after: bool = False,
 ) -> str:
     """Render the approved month without applying the working copy."""
     if plan is None or not plan.get("approved"):
@@ -4190,12 +4196,14 @@ def approved_publication_preview(
         people = [{**person, "day_offset": None} for person in people]
     people, baseline = _publication_view(plan, people, published_baseline(plan))
     snapshot["baseline"] = baseline
-    return publication_text(
+    text = publication_text(
         service, visible_schedule(registry, snapshot, notes_by_day=notes_by_day),
         people, window_of(registry, service["id"]),
         registry.get_readiness_settings(service["id"]),
-        update=publication_is_update(registry, service, plan), display_days=display_days, extra_text=extra_text,
+        update=publication_is_update(registry, service, plan), display_days=display_days,
+        extra_text="" if extra_after else extra_text,
     )
+    return text + "\n\n" + extra_text.strip() if extra_after and extra_text.strip() else text
 
 
 # Last resort when both SQLite and Telegram are unavailable. A retry in
@@ -4314,6 +4322,7 @@ async def publish(
     acknowledged_warnings: list[str] | None = None,
     approved_only: bool = False,
     extra_text: str = "",
+    extra_after: bool = False,
     expected_text: str | None = None,
     png_data: bytes | None = None,
     expected_png_title: str | None = None,
@@ -4379,6 +4388,8 @@ async def publish(
     max_client = getattr(registry, "max_client", None) if max_chat_id else None
     mode = mode or ("png" if png_data is not None else "text")
     modes = publication_modes(service, plan, mode, approved_only=approved_only)
+    if extra_after and (not approved_only or mode != "text"):
+        raise ValueError("Разовый текст после графика доступен для утверждённого графика в текстовом формате.")
     if "png" in modes and png_data is None:
         raise ValueError("Картинка графика изменилась. Откройте предпросмотр заново.")
     media = None
@@ -4386,15 +4397,20 @@ async def publish(
     settings = registry.get_readiness_settings(service["id"])
     _, switch, show_changes = publication_policy(service)
     update = publication_is_update(registry, service, plan) if approved_only else plan["approved"] is not None
-    title = publication_title(service, plan["month"], update and show_changes, settings, extra_text=extra_text)
+    title = publication_title(service, plan["month"], update and show_changes, settings,
+                              extra_text="" if extra_after else extra_text)
+    png_title = title
     if png_data is not None:
         from .schedule_png import fits_telegram_photo
 
+        if extra_after:
+            png_title = publication_title(service, plan["month"], update and show_changes, settings, extra_text=extra_text)
+
         if len(png_data) > 50_000_000:
             raise ValueError("PNG превышает лимит Telegram в 50 МБ. Выберите отправку текстом.")
-        if expected_png_title is not None and title != expected_png_title:
+        if expected_png_title is not None and png_title != expected_png_title:
             raise ValueError("Заголовок изменился. Откройте предпросмотр заново.")
-        caption, *rest = screen_text_chunks(plain_text(title), limit=1024)
+        caption, *rest = screen_text_chunks(plain_text(png_title), limit=1024)
         continuation = "\n".join(rest)
         media_type = InputMediaPhoto if fits_telegram_photo(png_data) else InputMediaDocument
         media = media_type(
@@ -4407,7 +4423,7 @@ async def publish(
     published_notes = _saved_schedule_notes(registry, service["id"])
     if approved_only:
         text = approved_publication_preview(
-            registry, service, plan, extra_text=extra_text, people=people, notes_by_day=published_notes,
+            registry, service, plan, extra_text=extra_text, extra_after=extra_after, people=people, notes_by_day=published_notes,
         )
     else:
         warnings = registry.validate_task_assignments(
@@ -4452,13 +4468,17 @@ async def publish(
     max_publication = None
     max_failed = False
     if max_chat_id:
-        title_signature = _publication_title_signature(service, plan["month"], settings, extra_text)
+        title_signature = _publication_title_signature(
+            service, plan["month"], settings, extra_text, extra_after=extra_after,
+        )
         try:
             max_publication = _max_publication(
                 registry, service, plan, approved_only=approved_only, same_approval=same_approval,
                 people=people,
                 settings=settings, modes=modes, png_data=png_data, title=plain_text(title),
-                extra_text=extra_text, title_signature=title_signature, previewed=expected_text is not None,
+                png_title=plain_text(png_title),
+                extra_text=extra_text, extra_after=extra_after, title_signature=title_signature,
+                previewed=expected_text is not None,
                 notes_by_day=published_notes,
             )
         except Exception:
