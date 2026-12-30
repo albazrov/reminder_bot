@@ -183,6 +183,16 @@ class TeamChangesTest(TeamFixture, unittest.TestCase):
     def addition(option, **fields):
         return {"add_service_id": option["service_id"], "revision": option["revision"], "fields": fields}
 
+    def test_migrated_addition_with_personal_day_only(self):
+        from bot import identity_sync
+
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            identity_sync.prepare(self.db)
+        option, = self.full_card()["additions"]
+        self.save(self.addition(option, day_offset=2))
+        self.assertEqual(self.read()["assembly"]["day_offset"], 2)
+
     def test_add_and_pair_share_account_and_commit_with_other_edits(self):
         self.allow("assembly", "sound")
         option, = self.full_card(2001)["additions"]

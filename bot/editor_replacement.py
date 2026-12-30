@@ -23,6 +23,31 @@ def _today(registry):
     return datetime.now(tz).date()
 
 
+def _workload(registry, db, sid, people, selected, hidden):
+    """Count distinct approved days in each candidate slot's actual calendar month."""
+    months = {day.replace(day=1) for day in selected}
+    sources = {day.strftime("%Y-%m") for first in months
+               for day in (first - timedelta(days=1), first, first + timedelta(days=32))}
+    days = set()
+    for source in sorted(sources):
+        plan = registry.get_schedule_plan(sid, source, connection=db)
+        if plan and plan["approved"]:
+            days.update(event.event_date for event in schedule_plan.plan_events(plan, people)
+                        if event.event_date.replace(day=1) in months)
+    dates = defaultdict(set)
+    for day in sorted(days):
+        # Resolve all overlapping Sunday blocks together. Replay replacements
+        # before aliases, with distinct keys for external substitutes.
+        actual = registry.effective_assignments(
+            sid, day.isoformat(), keyed=True, connection=db, replacement_people={},
+        )
+        for task, keys in actual.items():
+            if normalized_name(task) not in hidden:
+                for key in keys:
+                    dates[day.replace(day=1), key].add(day)
+    return dates
+
+
 def _choices(registry, sid, month):
     today = _today(registry)
     with registry._connection(notify=False) as db:
@@ -54,7 +79,7 @@ def _choices(registry, sid, month):
                 for task, names in tasks.items():
                     if normalized_name(task) not in hidden:
                         selected[day].extend((task, name) for name in names if name)
-        dates = defaultdict(set)
+        dates = _workload(registry, db, sid, people, selected, hidden)
         duties = defaultdict(set)
         slots, events = [], []
         for day in sorted(selected):
@@ -69,7 +94,6 @@ def _choices(registry, sid, month):
                                                      assigned=assigned, displayed=displayed)
                 if len(keys) != 1:
                     continue
-                dates[keys[0]].add(iso)
                 if day < today:
                     continue
                 duties[keys[0], task].add(iso)
@@ -88,10 +112,10 @@ def _choices(registry, sid, month):
             if (task not in person["tasks"] or person["key"] in taken or person["name"] in shown
                     or qualified[person["name"], task] != 1):
                 continue
-            load = dates[person["key"]]
+            load = dates[day.replace(day=1), person["key"]]
             limit = person["month_limit"][1] if person["month_limit"] else settings["month_max"]
             choices.append({"key": key, "name": person["name"], "load": len(load),
-                            "busy": day.isoformat() in load, "at_limit": limit is not None and len(load) >= limit,
+                            "busy": day in load, "at_limit": limit is not None and len(load) >= limit,
                             "dates": sorted(duties[person["key"], task])})
         choices.sort(key=lambda item: (item["busy"], item["load"], item["name"]))
         slot = {"day": day.isoformat(), "task": task, "name": name}

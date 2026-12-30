@@ -107,6 +107,26 @@ test("text form retains changes on cancelled close and explicitly clears a custo
   assert.deepEqual(calls.at(-1), {action: "text_save", version: "v1", kind: "q", value: null});
 });
 
+test("failed preview after poll save retries pending operations at the committed version", async () => {
+  const {modal, calls, evaluate} = setup();
+  press(modal, "Сроки, дни и нагрузка");
+  const body = find(modal, "div", "Запуск и напоминания");
+  find(find(body, "label", "Минимум"), "select").value = "1";
+  body.onchange();
+  evaluate(`
+    const savedRun = run;
+    let saving;
+    run = (payload, accept) => savedRun(payload, result => {saving = accept(result);});
+    post = async () => {throw Error("offline");};
+  `);
+  press(modal, "Сохранить");
+  await assert.rejects(evaluate("saving"), /offline/);
+  assert.equal(evaluate("plan.version"), "v2");
+  press(modal, "Обновить график");
+  assert.deepEqual(calls.at(-1), {action: "preview", version: "v2", operations: [{op: "remove"}]});
+  assert.equal(evaluate("operations.length"), 1);
+});
+
 test("poll sections keep controls when toggled, clamp reminders, validate limits and replay unsaved edits", async () => {
   const {modal, calls, evaluate} = setup();
   press(modal, "Сроки, дни и нагрузка");

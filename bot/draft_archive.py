@@ -103,6 +103,26 @@ def _current_people(db, sid, people):
     return result
 
 
+def pin_unassigned_history(db, sid, month, people, slots, history):
+    """Pin calculated dates while the draft's roster is known, before a name can be reused."""
+    assigned = {key for tasks in slots.values() for keys in tasks.values() for key in keys}
+    result = dict(history)
+    # The planner may have read a legacy spelling. Only an approved event
+    # for the same membership and date can turn that into durable history.
+    dates, previous = schedule_plan.membership_calendar(db, sid, month, exclude_source=month)
+    for (member, _), person in _current_people(db, sid, people).items():
+        if not person or person["key"] in assigned or person["key"] not in result:
+            continue
+        served = result[person["key"]]
+        verified = {day.isoformat() for day in dates.get(member, ())}
+        if member in previous:
+            verified.add(previous[member].isoformat())
+        if served in verified:
+            parked = schedule_plan._unlinked_one_off(person)
+            result[parked] = max(result.get(parked, ""), result.pop(person["key"]))
+    return result
+
+
 def _parked_history(history, people):
     """Keep the original account key even when the owner has no remaining slot."""
     served = {}

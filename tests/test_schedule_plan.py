@@ -6265,6 +6265,21 @@ class SchedulePlanTest(unittest.TestCase):
         self.assertFalse(schedule_plan.excel_filled(events, "sound", 2026, 12))
         self.assertFalse(schedule_plan.excel_filled(events, "kitchen", 2026, 11))
 
+    def test_finish_run_after_early_approval_retries_summary_without_rebuilding(self):
+        plan = self.draft()
+        self.registry.approve_schedule_plan(1001, "sound", "2026-11", plan["slots"],
+                                            chat_id=None, message_id=None)
+        with unittest.mock.patch("bot.schedule_plan.ensure_plan") as build, \
+                unittest.mock.patch("bot.readiness.notify_admins", side_effect=[False, True]) as notify:
+            for delivered in (False, True, True):
+                run = self.registry.get_readiness_run_by_id(self.run["id"])
+                asyncio.run(readiness.finish_run(self.bot, self.registry, run, self.service(), TZ, 1001, LOG, 4096))
+                self.assertEqual(self.registry.get_readiness_run_by_id(run["id"])["result_sent"], delivered)
+            build.assert_not_called()
+            self.assertEqual(notify.await_count, 2)
+            self.assertIn("Ответили", notify.await_args.args[4])
+            self.assertEqual(notify.await_args.kwargs["delivery_key"], f"result-{run['id']}")
+
     def test_finish_run_sends_plan_with_button(self):
         bot = fake_bot()
         run = self.registry.get_readiness_run_by_id(self.run["id"])

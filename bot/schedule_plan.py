@@ -421,7 +421,10 @@ async def build_draft(
     if can_save is not None and not can_save():
         return plan
     fields = ("run_id", "dates", "tasks", "slots", "days", "last_served", "note")
-    if existing is not None and all(plan[key] == existing[key] for key in fields):
+    if existing is not None and all(
+        plan[key] == (_roster_history(existing, summary.people) if key == "last_served" else existing[key])
+        for key in fields
+    ):
         current = registry.get_schedule_plan(plan["service_id"], plan["month"])
         if not current or current["updated_at"] != existing["updated_at"]:
             raise StaleDraftRefresh("График изменился во время расчёта.")
@@ -3182,6 +3185,18 @@ def member_month_assignments(registry, service_id: str, month: date, people: lis
             "SELECT membership_id,external_id FROM memberships JOIN user_accounts USING(user_id) "
             "WHERE service_id=? AND state='active' AND provider='telegram' AND valid_to IS NULL", (service_id,),
         ) if int(account) in accounts}
+        # A roster member without an account has no account chain. Keep the
+        # verified calendar only for the same active, still unlinked membership.
+        unlinked = {p["membership_id"]: p["key"] for p in people
+                    if p["in_roster"] and not p["telegram_id"] and p.get("membership_id")}
+        if unlinked:
+            for (mid,) in connection.execute(
+                "SELECT membership_id FROM memberships m WHERE service_id=? AND state='active' "
+                "AND NOT EXISTS (SELECT 1 FROM user_accounts a WHERE a.user_id=m.user_id "
+                "AND a.provider='telegram' AND a.valid_to IS NULL)", (service_id,),
+            ):
+                if mid in unlinked:
+                    keys[mid] = unlinked[mid]
         return selected, {keys[k]: v for k, v in dates.items() if k in keys}, {
             keys[k]: v for k, v in previous.items() if k in keys
         }

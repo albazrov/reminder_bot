@@ -53,17 +53,29 @@ const tasksLabel = row => row.tasks?.join(", ") || "Задачи не задан
 function distinguish(labels, detail) {
   const groups = new Map();
   const result = labels.slice();
+  const normalize = value => value.trim().replace(/\s+/g," ").toLocaleLowerCase("ru");
   labels.forEach((value, i) => {
-    const key = value.trim().replace(/\s+/g," ").toLocaleLowerCase("ru");
+    const key = normalize(value);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(i);
   });
+  const reserved = new Set(groups.keys());
   for (const indexes of groups.values()) {
     if (indexes.length < 2) continue;
-    indexes.forEach((index, i) => {
-      const suffix = detail ? detail(index) : "№" + (i + 1);
-      if (suffix) result[index] += " · " + suffix;
-    });
+    let number = 1;
+    for (const index of indexes) {
+      if (detail) {
+        const suffix = detail(index);
+        if (suffix) result[index] += " · " + suffix;
+        continue;
+      }
+      let caption;
+      do {
+        caption = labels[index] + " · №" + number++;
+      } while (reserved.has(normalize(caption)));
+      reserved.add(normalize(caption));
+      result[index] = caption;
+    }
   }
   return detail ? distinguish(result) : result;
 }

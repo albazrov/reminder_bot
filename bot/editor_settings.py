@@ -38,7 +38,8 @@ def _poll_people(db, sid):
                 continue
             key, owner = str(mid), mid
         else:
-            key, owner = f"row:{rowid}", account or rowid
+            key = f"row:{rowid}"
+            owner = ("telegram", account) if account else ("row", rowid)
         person = roster.setdefault(owner, {"key": key, "name": name, "day": day})
         if person["day"] is None:
             person["day"] = day
