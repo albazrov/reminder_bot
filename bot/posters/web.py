@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 
 from aiohttp import web
 
-from .runtime import MOSCOW, Publisher, build, load_templates, occurrence, render_png, validate
+from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
 
 
 def install(app, registry, bot, token):
@@ -77,7 +77,7 @@ def install(app, registry, bot, token):
             registry.require_active_service_editor(actor, "assembly")
             if not registry.is_super_admin(actor):
                 raise PermissionError
-            state.update(config={**state["config"], "paused": True}, approved=None, checked=None, published=None)
+            state.update(config={**state["config"], "paused": True}, approved=None, approvals={}, checked=None, published=None)
             publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.")
             os.replace(path, target)
             return web.json_response({"saved": True})
@@ -119,7 +119,7 @@ def install(app, registry, bot, token):
                             raise ValueError("Откройте свежий предпросмотр ручного выпуска")
                         anchor = preview.astimezone(MOSCOW)
                 if action == "save" and c["paused"]:
-                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=None, checked=None, published=None)
+                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=None, approvals={}, checked=None, published=None)
                     publisher.store(state, "Выпуск приостановлен")
                     return web.json_response({"saved": True})
                 result = dict(config=c, revision=state["revision"], log=state["log"])
@@ -149,13 +149,19 @@ def install(app, registry, bot, token):
                     # A long lead may overlap the previous Sunday's Disk refresh window.
                     delivery = occurrence(c, now, anchor, delivery=True)
                     preserve = c == state["config"] and delivery.start != release.start
-                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=fingerprint,
-                                 channel=result.get("channel"), rejected=None,
+                    approvals = {release.start.isoformat(): fingerprint}
+                    previous = approved_for(state, delivery)
+                    if preserve and previous:
+                        approvals[delivery.start.isoformat()] = previous
+                    state.pop("approved", None)
+                    rejected = state.get("rejected") if preserve and state.get("rejected") != fingerprint else None
+                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approvals=approvals,
+                                 channel=result.get("channel"), rejected=rejected,
                                  checked=None, published=state.get("published") if preserve else None)
                     publisher.store(state, "Выпуск одобрен · "+period)
                     return web.json_response({"saved": True})
                 return web.json_response(dict(result, period=period, start=release.start.isoformat(), anchor=anchor.isoformat(),
-                    fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=state.get("approved")==fingerprint and state.get("rejected")!=fingerprint,
+                    fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=approved_for(state, release)==fingerprint and state.get("rejected")!=fingerprint,
                     publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
                     prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
                     paths=list(paths.values()), images={k:base64.b64encode(v).decode() for k,v in images.items()}))

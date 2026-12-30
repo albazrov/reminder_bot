@@ -90,6 +90,11 @@ def build(root, registry, c, now, anchor, *, delivery=False):
     return release, paths, images, digest.hexdigest(), period
 
 
+def approved_for(state, release):
+    # Older local previews stored one fingerprint, itself bound to the publication date.
+    return state.get("approvals", {}).get(release.start.isoformat(), state.get("approved"))
+
+
 class Publisher:
     def __init__(self, root, registry, bot):
         self.root, self.registry, self.bot = root, registry, bot
@@ -163,7 +168,7 @@ class Publisher:
                 state["checked"] = now.isoformat()
                 atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
                 return
-            approved = c["mode"] or state.get("approved") == fingerprint
+            approved = c["mode"] or approved_for(state, release) == fingerprint
             if c["disk"] and state.get("disk") != fingerprint and (approved or state.get("published") == key):
                 try:
                     credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"

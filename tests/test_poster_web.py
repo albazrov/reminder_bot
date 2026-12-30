@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -96,5 +96,23 @@ class PosterWeb(unittest.IsolatedAsyncioTestCase):
                     "revision":1, "config":config, "fingerprint":"next"
                 })
                 self.assertEqual(response.status,200)
-                self.assertEqual(store.read()["approved"],"next")
+                self.assertEqual(store.read()["approvals"], {"2027-01-10":"previous", "2027-01-17":"next"})
                 self.assertEqual(store.read()["published"],"2027-01-10")
+                # A failed first upload must still retry under the original approval.
+                state = store.read()
+                state.update(published=None, failed="previous", preview="next")
+                store.store(state, "Сбой первой загрузки")
+                (Path(folder)/"yandex").write_text("mock")
+                disk = AsyncMock()
+                disk.destination.return_value = "/Служение/file.png"
+                delivery = occurrence(config,now,anchor,delivery=True)
+                def prepare(*args, **kwargs):
+                    if kwargs.get("delivery"):
+                        return delivery, {"16x9":"/file.png"}, {"slide":b"slide"}, "previous", "Текущий"
+                    return occurrence(config,now,anchor), {}, {}, "next", "Следующий"
+                with patch.dict(os.environ, CREDENTIALS_DIRECTORY=folder), patch(
+                    "bot.posters.runtime.Disk", return_value=disk
+                ), patch("bot.posters.runtime.build", side_effect=prepare):
+                    await store.tick(now)
+                disk.publish.assert_awaited_once_with("/Служение/file.png", b"slide", True)
+                self.assertEqual(store.read()["approvals"]["2027-01-17"], "next")
