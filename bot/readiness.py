@@ -493,6 +493,8 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
         # У служения без задач — одна задача с его названием.
         if catalog is None:
             catalog = registry.plan_tasks(run["service_id"])
+        from . import task_calendar
+        catalog = task_calendar.apply(registry, run["service_id"], run["month"], catalog)
         summary.implicit = any(task["implicit"] for task in catalog)
         week_dates = frozenset(date.fromisoformat(day) for day in run["dates"])
         free = {}
@@ -579,7 +581,9 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
                     for duty in dependencies:
                         for key in assignments.get(duty, []):
                             last_duty[key] = max(last_duty.get(key, date.min), day)
+        skipped = frozenset((date.fromisoformat(d), t["name"]) for t in catalog for d in t.get("skip_dates", ()))
         summary.plan_input = PlanInput(
+            skipped=skipped,
             dates=tuple(sorted(week_dates)),
             needed={task["name"]: task["needed"] for task in catalog},
             extra={
@@ -786,7 +790,8 @@ def poll_options(registry, service_id: str, year: int, month: int,
                  *, validate_limit: bool = True) -> list[dict]:
     """Доступность по фактическим датам, с задачами или без них."""
     settings = registry.get_readiness_settings(service_id)
-    tasks = registry.plan_tasks(service_id)
+    from . import task_calendar
+    tasks = task_calendar.apply(registry, service_id, month_key(year, month), registry.plan_tasks(service_id), launching=True)
     people = registry.readiness_people(service_id)
     window = (settings["day_from"], settings["day_to"])
     if uses_window_options(tasks, settings):
@@ -795,6 +800,8 @@ def poll_options(registry, service_id: str, year: int, month: int,
         items = []
         if any(task in person["tasks"] for person in people):
             for sunday in month_sundays(year, month):
+                if sunday.isoformat() in tasks[0].get("skip_dates", ()):
+                    continue
                 start = sunday + timedelta(days=window[0])
                 end = sunday + timedelta(days=window[1])
                 items.append({
@@ -816,6 +823,8 @@ def poll_options(registry, service_id: str, year: int, month: int,
     by_day_task: dict[tuple[date, str], dict] = {}
     for sunday in month_sundays(year, month):
         for task in tasks:
+            if sunday.isoformat() in task.get("skip_dates", ()):
+                continue
             eligible = [
                 person for person in people if task["name"] in person["tasks"]
             ]
@@ -1945,6 +1954,7 @@ async def _tick_service(
                         service["id"], key, "preview"
                     )
         elif start <= now < deadline:
+            from . import task_calendar
             # Автозапуск — одна попытка: после сбоя (нет прав на опрос,
             # чат недоступен) бот не повторяет вступление каждую минуту,
             # админ запускает вручную.
@@ -1955,6 +1965,11 @@ async def _tick_service(
                     bot, registry, service, year, month, deadline, tz,
                     logger, text_limit,
                 )
+            except task_calendar.CalendarError as exc:
+                registry.release_readiness_notice(service["id"], key, "launch")
+                if registry.claim_readiness_notice(service["id"], key, "calendar"):
+                    if not await tell(f"⚠️ {service['name']} · {month_title(year, month)}. {exc}", "calendar", key):
+                        registry.release_readiness_notice(service["id"], key, "calendar")
             except ValueError as exc:
                 await tell(
                     f"⚠️ Опрос готовности {service['name']} на "

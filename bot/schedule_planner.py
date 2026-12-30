@@ -88,6 +88,7 @@ class PlanInput:
     personal_limits: frozenset[str] = frozenset()
     # Без явного режима действует прежнее правило назначения только внутри смены.
     dependency_modes: Mapping[str, str] = field(default_factory=dict)
+    skipped: frozenset[tuple[date, str]] = frozenset()
     # Результаты дорогих проверок (вход неизменяем, значения стабильны);
     # replace() даёт новому входу пустой кэш.
     _cache: dict = field(
@@ -102,6 +103,7 @@ class Plan:
     needed: Mapping[str, int]
     slot_dates: Mapping[tuple[date, str, str], date] = field(default_factory=dict)
     together_slots: frozenset[tuple[date, str, str]] = frozenset()
+    skipped: frozenset[tuple[date, str]] = frozenset()
 
     def load(self) -> dict[str, int]:
         """Количество фактических дней служения у каждого человека."""
@@ -118,7 +120,7 @@ class Plan:
         return sum(len(people) for people in self.slots.values())
 
     def required(self) -> int:
-        return sum(self.needed[task] for _, task in self.slots)
+        return sum(self.needed[task] for day, task in self.slots if (day, task) not in self.skipped)
 
     def covered_required(self) -> int:
         """Закрытые обязательные места (минимум задачи)."""
@@ -132,7 +134,7 @@ class Plan:
         return [
             (event_date, task, self.needed[task] - len(people))
             for (event_date, task), people in sorted(self.slots.items())
-            if len(people) < self.needed[task]
+            if (event_date, task) not in self.skipped and len(people) < self.needed[task]
         ]
 
 
@@ -289,7 +291,8 @@ def _serves_directly(data: PlanInput, person: str, event_date: date,
                      task: str) -> bool:
     """Человек отметил именно этот день задачи (без запасной связки)."""
     if (
-        event_date not in data.free.get(person, ())
+        (event_date, task) in data.skipped
+        or event_date not in data.free.get(person, ())
         or task not in data.tasks.get(person, ())
     ):
         return False
@@ -370,7 +373,8 @@ def _alternate_covers_uncached(data: PlanInput, person: str,
 
 def _can_serve(data: PlanInput, person: str, event_date: date, task: str) -> bool:
     if (
-        event_date not in data.free.get(person, ())
+        (event_date, task) in data.skipped
+        or event_date not in data.free.get(person, ())
         or task not in data.tasks.get(person, ())
     ):
         return False
@@ -386,6 +390,7 @@ def _can_serve(data: PlanInput, person: str, event_date: date, task: str) -> boo
     bundle = data.bundles.get(person, frozenset())
     has_linked_date = any(
         linked_task != task
+        and (event_date, linked_task) not in data.skipped
         and data.slot_dates.get(
             (event_date, linked_task, person), event_date
         ) > service_date
@@ -915,6 +920,9 @@ def _bundled_plan(data: PlanInput) -> Plan:
     })
     inner = _build_plan(replace(
         data,
+        skipped=data.skipped | frozenset(
+            (week, name) for week, task in data.skipped for name, members in virtual.items() if task in members
+        ),
         needed={
             task: count for task, count in needed.items()
             if count > 0 or data.extra.get(task, 0) > 0
@@ -931,7 +939,7 @@ def _bundled_plan(data: PlanInput) -> Plan:
             for event_date in data.dates
             for task in data.needed
         },
-        needed=data.needed,
+        needed=data.needed, skipped=data.skipped,
         slot_dates=data.slot_dates,
     )
     for (event_date, task), people in inner.slots.items():
@@ -1081,7 +1089,7 @@ def _fill_optional(plan: Plan, data: PlanInput) -> None:
     for event_date in sorted(set(data.dates)):
         seats = [
             task
-            for task, extra in data.extra.items() if task in data.needed
+            for task, extra in data.extra.items() if task in data.needed and (event_date, task) not in data.skipped
             for _ in range(max(
                 0,
                 data.needed[task] + extra
@@ -1163,7 +1171,7 @@ def fill_preferred_duties(plan: Plan, data: PlanInput) -> None:
                 if task == duty:
                     duty_counts[person] = duty_counts.get(person, 0) + 1
         for week in sorted(set(data.dates)):
-            if plan.slots[week, duty]:
+            if (week, duty) in data.skipped or plan.slots[week, duty]:
                 continue
             team = {
                 person for anchor in anchors for person in plan.slots[week, anchor]
@@ -1202,7 +1210,7 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
             for event_date in data.dates
             for task in data.needed
         },
-        needed=data.needed,
+        needed=data.needed, skipped=data.skipped,
         slot_dates=data.slot_dates,
     )
     load: dict[str, int] = {}
@@ -1215,6 +1223,7 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
     duty_choices: dict[date, str] = {}
 
     def assign_week(event_date: date, seats: list[str], *, required_pass: bool):
+        seats = [task for task in seats if (event_date, task) not in data.skipped]
         if not seats:
             return
         people = sorted(
@@ -1483,8 +1492,9 @@ def repair_gaps(
 
     fixed = fixed or {}
     seats = sorted(
-        key for key in plan.slots if key[1] not in data.dependencies
-        or (include_preferred and data.dependency_modes.get(key[1]) == "preferred")
+        key for key in plan.slots if key not in data.skipped and (
+            key[1] not in data.dependencies or (include_preferred and data.dependency_modes.get(key[1]) == "preferred")
+        )
     )
     total = sum(plan.needed[key[1]] - len(fixed.get(key, ())) for key in seats)
     fixed_days: dict[str, set[date]] = {}

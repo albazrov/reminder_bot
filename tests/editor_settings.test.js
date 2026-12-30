@@ -79,7 +79,7 @@ test("view preview and save preserve pending schedule edits and advance version"
   const format = find(modal, "select");
   format.value = "png";
   modal.children[2].onchange();
-  press(modal, "Предпросмотр");
+  press(modal, "Пример");
   assert.match(text(modal), /<пример>/);
   press(modal, "Сохранить");
   assert.deepEqual(calls.map(c => c.action), ["view_preview", "view_save"]);

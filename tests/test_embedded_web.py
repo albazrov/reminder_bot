@@ -88,7 +88,7 @@ class EmbeddedWebTest(unittest.IsolatedAsyncioTestCase):
                         async with client.post(self.url + "editor-api", json={**data, **fields}) as r:
                             return r.status
                     self.assertEqual(await post(), 200)
-                    self.assertEqual(await post(init_data=signed(age=901)), 403)
+                    self.assertEqual(await post(init_data=signed(age=3601)), 403)
                     self.assertEqual(await post(service="kitchen"), 403)
                     async with readiness.service_lock("sound"):
                         self.assertEqual(await post(payload={"action": "save"}), 409)
