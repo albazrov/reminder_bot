@@ -406,7 +406,7 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
               assume_free: bool = False, catalog: list[dict] | None = None,
               settings: dict | None = None, with_together: bool = True,
               input_revision: str | None = None, input_revision_checked: bool = False,
-              include_unqualified: bool = False) -> Summary:
+              include_unqualified: bool = False, frozen_tasks: list[dict] | None = None) -> Summary:
     """last_served — последнее служение человека (ключ) в прошлом
     месяце: для интервала между служениями. assume_free — график без
     опроса: все из состава с задачами свободны во все даты.
@@ -494,7 +494,11 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
         if catalog is None:
             catalog = registry.plan_tasks(run["service_id"])
         from . import task_calendar
-        catalog = task_calendar.apply(registry, run["service_id"], run["month"], catalog)
+        if frozen_tasks is None:
+            catalog = task_calendar.apply(registry, run["service_id"], run["month"], catalog)
+        else:
+            omissions = {t["name"]: t.get("skip_dates", ()) for t in frozen_tasks}
+            catalog = [{**t, "skip_dates": omissions.get(t["name"], run["dates"])} for t in catalog]
         summary.implicit = any(task["implicit"] for task in catalog)
         week_dates = frozenset(date.fromisoformat(day) for day in run["dates"])
         free = {}
@@ -581,9 +585,8 @@ def summarize(registry, run: dict, *, with_plan: bool = True,
                     for duty in dependencies:
                         for key in assignments.get(duty, []):
                             last_duty[key] = max(last_duty.get(key, date.min), day)
-        skipped = frozenset((date.fromisoformat(d), t["name"]) for t in catalog for d in t.get("skip_dates", ()))
         summary.plan_input = PlanInput(
-            skipped=skipped,
+            skipped=_skipped_slots(catalog),
             dates=tuple(sorted(week_dates)),
             needed={task["name"]: task["needed"] for task in catalog},
             extra={
@@ -1476,9 +1479,14 @@ def _choose_window_dates(slot_dates, slot_windows, availability, unavailable):
     return dates, available
 
 
+def _skipped_slots(catalog):
+    return frozenset((date.fromisoformat(d), t["name"]) for t in catalog for d in t.get("skip_dates", ()))
+
+
 def free_days(registry, run: dict, summary: Summary) -> list[str]:
     """Даты недель, где ответившие не закрывают минимум задач."""
-    catalog = registry.plan_tasks(run["service_id"])
+    from . import task_calendar
+    catalog = task_calendar.apply(registry, run["service_id"], run.get("month"), registry.plan_tasks(run["service_id"]))
     settings = registry.get_readiness_settings(run["service_id"])
     people = {person["key"]: person for person in summary.people}
     weeks = tuple(date.fromisoformat(day) for day in run["dates"])
@@ -1527,7 +1535,7 @@ def free_days(registry, run: dict, summary: Summary) -> list[str]:
         slot_dates, slot_windows, availability, unavailable,
     )
     plan = build_plan(PlanInput(
-        dates=weeks,
+        dates=weeks, skipped=_skipped_slots(catalog),
         needed={task["name"]: task["needed"] for task in catalog},
         free=free,
         tasks={
@@ -1587,7 +1595,12 @@ async def send_free_days_reminder(
     share, of = FREE_DAYS_SHARE
     if not voters or len(summary.answered) * of < voters * share:
         return
-    days = free_days(registry, run, summary)
+    from . import task_calendar
+    try:
+        days = free_days(registry, run, summary)
+    except task_calendar.CalendarError:
+        # Keep the notice available until the administrator completes the calendar.
+        return
     if not days or not registry.claim_readiness_notice(
         service["id"], run["month"], kind
     ):

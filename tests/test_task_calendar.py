@@ -117,6 +117,12 @@ class CalendarTest(TeamFixture, unittest.TestCase):
         })
         self.assertIn("A · Нет", preview["sample"])
         self.assertEqual(preview["source"], "Сохранённый черновик")
+        changes = schedule_editor.execute(self.registry, 2001, "kitchen", MONTH, {
+            "action": "view_preview", "version": editor["version"],
+            "view": {"format": "text", "show_changes": True, "update": "edit", "switch": "replace"},
+        })
+        self.assertNotEqual(changes["sample"], preview["sample"])
+        self.assertIn("Изменения", changes["sample"])
         self.save(DAYS, draft=True)
         recovered = self.registry.get_schedule_plan("kitchen", MONTH)
         self.assertFalse(recovered["slots"][DAYS[0]].get("A"))
@@ -143,3 +149,55 @@ class CalendarTest(TeamFixture, unittest.TestCase):
         self.assertFalse(stored["approved"][DAYS[0]].get("A"))
         self.save([], confirm_empty=True)
         self.assertFalse(self.registry.get_schedule_plan("kitchen", MONTH)["draft_changed"])
+
+    def test_calendar_keeps_anchor_validation_and_reservations(self):
+        from bot.member_together import _reserved_plan
+        from bot.task_rules import assignment_issues
+
+        roles = [{"name": "A"}, {"name": "B"}, {"name": "C", "requires_any": ["A", "B"], "skip_dates": DAYS}]
+        errors, warnings = assignment_issues(
+            roles, {DAYS[0]: {"A": ["p"], "B": ["p"]}}, {}, complete=True)
+        self.assertTrue(any("разными людьми" in error for error in errors))
+        self.assertFalse(warnings)
+        day = date.fromisoformat(DAYS[0])
+        data = schedule_planner.PlanInput(
+            dates=(day,), needed={"A": 1, "B": 1}, free={"p": frozenset({day})},
+            tasks={"p": frozenset("AB")}, skipped=frozenset({(day, "A")}))
+        plan = _reserved_plan(data, schedule_planner.build_plan(data), {"p": [(day, "B")]})
+        self.assertEqual(plan.required(), 1)
+        self.assertFalse(plan.gaps())
+
+    def test_skipped_date_has_no_shifted_vacancy_and_no_spillover(self):
+        task = {"name": "A", "needed": 1, "day": -4, "skip_dates": DAYS[:1]}
+        slots = {DAYS[0]: {"A": []}}
+        self.registry.save_schedule_draft("kitchen", MONTH, run_id=None, dates=DAYS[:1],
+                                          tasks=[task], slots=slots, last_served={})
+        plan = self.registry.get_schedule_plan("kitchen", MONTH)
+        self.assertEqual(schedule_plan.covered(plan), (0, 0))
+        self.assertFalse(schedule_plan.gaps(plan))
+        current = schedule_plan._effective_plan_assignments(
+            self.registry, plan, [], draft=True, source_sunday=DAYS[0])
+        self.assertFalse(any("A" in tasks for tasks in current.values()))
+        overview = schedule_plan.month_overview(self.registry, 2001, "kitchen", date(2027, 1, 1))
+        self.assertIn("Нет", overview)
+        self.assertNotIn("никого", overview)
+        ranged = [{**task, "window": [-4, 0]}]
+        self.assertFalse(list(schedule_plan._range_overview_entries(
+            self.registry, plan, [], ranged, draft=True, bounds=(date(2026, 12, 1), date(2026, 12, 31)))))
+        self.assertEqual(len(list(schedule_plan._range_overview_entries(
+            self.registry, plan, [], ranged, draft=True))), 1)
+
+    def test_free_days_use_month_choices_and_wait_for_unset_dates(self):
+        from unittest.mock import Mock, patch
+
+        run = schedule_plan.free_run("kitchen", 2027, 1)
+        self.save(DAYS[1:])
+        summary = readiness.Summary(people=[], answered={"x": []})
+        with patch.object(self.registry, "plan_tasks", return_value=[{"name":"A", "needed":1, "day":0}]):
+            self.assertEqual(readiness.free_days(self.registry, run, summary), DAYS[1:])
+        run.update(month="2027-02", chat_id=1, id=1)
+        with patch.object(readiness, "summarize", return_value=summary), \
+                patch.object(self.registry, "claim_readiness_notice") as claim:
+            asyncio.run(readiness.send_free_days_reminder(
+                Mock(), self.registry, run, {"id":"kitchen"}, logging.getLogger()))
+            claim.assert_not_called()

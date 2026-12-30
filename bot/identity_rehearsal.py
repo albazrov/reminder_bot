@@ -150,7 +150,10 @@ def _migration_state(db):
         history = tuple(tuple(row) for row in db.execute(
             "SELECT version,checksum FROM identity_migrations ORDER BY version"
         ))
-    return _projection_checksum(db), history
+    calendar = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='task_calendar_revisions' AND type='table'"
+    ).fetchone()
+    return _projection_checksum(db), history, bool(calendar)
 
 
 @contextmanager
@@ -159,16 +162,14 @@ def _control_copy(registry, db, revision, *, environment="test"):
     from .identity_sync import LABEL_KEY_CHECKSUM, PRE_REMINDER_CHECKSUM
 
     previous = _migration_state(db)
-    projection, history = previous
-    calendar_upgrade = projection is not None and not db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name='task_calendar_revisions' AND type='table'"
-    ).fetchone()
+    projection, history, calendar = previous
+    calendar_upgrade = projection is not None and not calendar
     if revision is None or (not calendar_upgrade and projection not in (None, LABEL_KEY_CHECKSUM, PRE_REMINDER_CHECKSUM)
                             and history != (_PREVIOUS_CATALOG,)):
         yield
         return
     # Keep a separate recovery point for each upgrade, preserving the first install.
-    source = registry.path.name + (repr(previous) if projection or history else "")
+    source = registry.path.name + (repr((projection, history)) if projection or history else "")
     if calendar_upgrade:
         source += ":task_calendar_revisions"
     key = hashlib.sha256(source.encode()).hexdigest()[:16]

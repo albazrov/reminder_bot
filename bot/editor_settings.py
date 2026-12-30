@@ -131,8 +131,9 @@ def _example(registry, service, month, stored, settings, people, view):
             result["sample"] = plain_text(schedule_plan.approved_publication_preview(
                 registry, proposed, stored, people=people))
         else:
+            visible = schedule_plan.visible_schedule(registry, stored)
             result["sample"] = plain_text(schedule_plan.publication_text(
-                proposed, stored, people, (settings["day_from"], settings["day_to"]), settings, update=False))
+                proposed, visible, people, (settings["day_from"], settings["day_to"]), settings))
     if view["format"] == "png":
         result["png"] = base64.b64encode(png).decode("ascii")
     return result

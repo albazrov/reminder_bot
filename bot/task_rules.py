@@ -79,12 +79,11 @@ def assignment_issues(
             if assigned.get(name):
                 errors.append(f"{day} · {name}: задача не нужна.")
         for task, anchors in rules.items():
-            if task in omitted:
-                continue
-            people = assigned.get(task, [])
+            # Even without the duty, active anchors must stay distinct.
+            people = [] if task in omitted else assigned.get(task, [])
             if len(people) > 1 or len(people) != len(set(people)):
                 errors.append(f"{day} · {task}: нужен ровно один ответственный.")
-            if complete and not people:
+            if complete and task not in omitted and not people:
                 warnings.append(f"{day} · {task}: ответственный не назначен.")
             team = {
                 person for anchor in anchors for person in assigned.get(anchor, [])
