@@ -1417,7 +1417,7 @@ def _with_publication_notes(title: str, common: str, extra_text: str) -> str:
     return "\n\n".join(part for part in (title, common, extra_text.strip()) if part)
 
 
-def publication_is_update(registry, service: dict, plan: dict | None) -> bool:
+def publication_is_update(registry, service: dict, plan: dict | None, *, connection=None) -> bool:
     """Use the same manual publication heading for preview, Telegram and MAX."""
     if not plan or not service.get("schedule_publication_show_changes", True):
         return False
@@ -1425,7 +1425,7 @@ def publication_is_update(registry, service: dict, plan: dict | None) -> bool:
         return True
     if not service.get("max_chat_id"):
         return False
-    previous = registry.max_schedule_publication(service["id"], plan["month"])
+    previous = registry.max_schedule_publication(service["id"], plan["month"], connection=connection)
     return bool(previous and previous["queued"])
 
 
@@ -1434,6 +1434,8 @@ def publication_title(service: dict, month: str, update: bool,
     """Заголовок графика в чате служения: при первой публикации или при
     обновлении (шаблоны «📝 Тексты»)."""
     year, month_number = map(int, month.split("-"))
+    if "_publication_heading" in service:
+        update = service["_publication_heading"] == "updated"
     template = (settings or {}).get(
         "plan_update_template" if update else "plan_title_template"
     ) or (DEFAULT_PLAN_UPDATE_TITLE if update else DEFAULT_PLAN_TITLE)
@@ -1449,7 +1451,7 @@ def _publication_title_signature(service, month, settings, extra_text, *, extra_
     # A retry can switch from the initial heading to the update heading.
     # Keep the pre-note signature (no suffix or a pair of rendered headings)
     # when retrying a publication that already reached Telegram.
-    if not (extra_text or settings.get("plan_title_template") or settings.get("plan_update_template")):
+    if not (service.get("_publication_heading") or extra_text or settings.get("plan_title_template") or settings.get("plan_update_template")):
         return ""
     values = [
         publication_title(service, month, False, settings),

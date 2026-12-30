@@ -44,10 +44,10 @@ async function smoke() {
           has_approved:true, read_only:approved, tasks:roles.map(name => ({name, max:1, needed:1})),
           dates:[day], slots:{[day]:{[roles[0]]:[key]}}, approved:{[day]:{}},
           people:[{key:"1",name:"Сергей",tasks:roles},{key:"2",name:"Денис",tasks:roles}], errors:[], warnings:[],
-          changes:[], publication:{}, previous_dates:{}, current_dates:{[key]:[day]}};
+          changes:[], publication:{telegram:"Ещё не отправляли"}, previous_dates:{}, current_dates:{[key]:[day]}};
       }
-      if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true, publication_format:"text",
-        source:"auto", people:[], dates:[], tasks:[], errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
+      if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true, publication_format:"text", publication_heading:"initial",publication_view:{format:"text",show_changes:true,update:"edit",switch:"replace"},
+        source:"auto", people:[], dates:[month+"-03"], tasks:[{name:"Смена",needed:1,max:1}], slots:{}, errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
       if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
       if (action === "publication_send") return {channels:{telegram:"Отправлено"}};
       if (action === "settings") return {version:"v1", has_chat:true, view:{format:"text",show_changes:true,update:"edit",switch:"replace"}, texts:[{kind:"pub",title:"Заголовок графика",value:null,default:"График",fields:[],limit:80}], poll:{start_time:"10:00", deadline_time:"20:00",
@@ -55,7 +55,7 @@ async function smoke() {
         allocation_priority:1, people:[]}};
     }
     if (endpoint === "app-api") {
-      if (action === "info") return {version:"v1", tasks, channels:["Telegram"], reminders:[], duration:3, draft, archive, count:2, poll, can_launch:!poll};
+      if (action === "info") return {version:"v1", tasks, task_builtin:"Задача {task}", default:"Общий", channels:["Telegram"], reminders:[{id:7,task:"Музыка",enabled:false}], duration:3, draft, archive, count:2, poll, can_launch:!poll};
       if (action === "prepare") {
         pending = payload.kind;
         return {preview:marker, nonce:"preview-" + ++serial};
@@ -128,11 +128,6 @@ async function smoke() {
     archive = [];
     calls.length = 0;
     await navigate(() => { frame.src = "/reports/app?page=services"; });
-    await navigate(() => {
-      const select = one(".hero select");
-      select.value = months[1];
-      select.dispatchEvent(new Event("change"));
-    });
     check(one(".service-card") && all(".mini-hub .linkrow").length === 4, "missing service shortcuts");
     check(calls.every(c => c.action === "info" && c.service === "left"), "service overview must be read only");
     calls.length = 0;
@@ -141,8 +136,19 @@ async function smoke() {
     await go("main .service-row", "Кухня");
     check(one(".service-card").innerText.includes("№2") && !count("load"), "wrong service context");
     await go(".mini-hub .linkrow", "График");
+    check(one(".month-picker").value === months[0], "initial month");
+    calls.length = 0;
+    await navigate(() => {
+      const select = one(".month-picker");
+      select.value = months[1];
+      select.dispatchEvent(new Event("change"));
+    });
     check(last("load")?.service === "right" && last("load").month === months[1], "wrong service or month");
     check(one("#formation .mini-form") && one(".month-picker").value === months[1], "schedule header");
+    await press("#sheet button.add","+");
+    check(one("dialog[open]").innerText.includes("Создать черновик"), "missing draft confirmation");
+    await press("#modal .close","×");
+    check(!one("dialog[open]") && !count("create"), "close must not create a draft");
     await tab("Команда");
     check(one("#scope").value === "right", "wrong team");
     const names = all("#list button");
@@ -155,6 +161,10 @@ async function smoke() {
     check(choices.length === 2, "duplicate task labels collapsed");
     check(choices[0].parentNode.innerText !== choices[1].parentNode.innerText, "indistinguishable task labels");
     choices[1].click();
+    check(one("#card-sheet").open,"member must open as a sheet");
+    await press("#back","×");
+    await press("#list button","Анна",1);
+    check(one("#card-sheet").open && choices[1].isConnected && choices[1].checked, "member edits lost");
     const leave = new MouseEvent("click", {bubbles:true, cancelable:true});
     one(".mini-nav a").dispatchEvent(leave);
     check(leave.defaultPrevented, "navigation discarded the pending selection");
@@ -170,43 +180,70 @@ async function smoke() {
       String(saved.changes[0].fields.issue_ids) === "202", "wrong membership or task");
     await more("Задачи");
     await press("main .linkrow", "Смена", 1);
+    await press("dialog button","Выключить");
+    await press("dialog button","Обозначать");
     one("dialog select").value = "2";
     await press("dialog .linkrow", "Связь");
     await press("dialog .mini-close", "×");
     check(one("dialog select").value === "2" && count("task") === 0, "task form not restored");
     await navigate(() => click("dialog .primary", "Сохранить"));
-    check(last("task").key === "202", "wrong task key");
+    check(!last("task").enabled && last("task").key === "202", "wrong task key");
     await more("Напоминания");
+    await press("main .linkrow","Музыка");
+    check(one("dialog pre:last-of-type").textContent==="Задача Музыка","wrong existing task preview");
+    await press("dialog .mini-close","×");
     await press("main .linkrow", "Добавить напоминание");
+    check(one("dialog pre").textContent==="Общий","service template");
     one("dialog select").selectedIndex = 2;
+    one("dialog select").dispatchEvent(new Event("change"));
+    check(one("dialog pre").textContent==="Задача {task}", "wrong default for new task reminder");
+    one("dialog input[type=checkbox]").click();
+    const source = all("dialog select").at(-1);
+    source.value="own";
+    source.dispatchEvent(new Event("change"));
+    check(one("dialog textarea").offsetWidth,"custom reminder text hidden");
     one("dialog textarea").value = "Черновик";
+    one("dialog textarea").dispatchEvent(new Event("input"));
     await press("dialog .mini-close", "×");
     await press("main .linkrow", "Добавить напоминание");
     check(one("dialog textarea").value === "Черновик" && one("dialog select").selectedIndex === 2, "lost reminder");
-    await navigate(() => click("dialog .primary", "Добавить"));
-    check(last("group").key === "202", "wrong reminder target");
+    check(one("dialog pre:last-of-type").textContent === "Черновик", "reminder example");
+    await navigate(() => click("dialog .primary", "Сохранить"));
+    check(last("group").enabled === false && last("group").key === "202", "wrong reminder target");
     await more("Сформировать график");
     for (const [label, kind] of [["Авто", "calculate"], ["Загрузить", "excel"], ["Запустить", "launch"]]) {
+      await press(".method-picker summary","");
       await press("main button", label);
+      await press(".formation-submit button","");
       check(last("prepare").kind === kind && one("dialog pre").textContent === marker, "missing " + kind + " preview");
       await press("dialog button", "Закрыть");
       check(count("commit") === 0, "committed cancelled preview");
     }
+    await press(".method-picker summary","");
     await press("main button", "Запустить");
+    await press(".formation-submit button","Предпросмотр");
     check(count("commit") === 0, "launched without confirmation");
     const nonce = "preview-" + serial;
     await navigate(() => click("dialog .primary", "Отправить"));
     check(count("commit") === 1 && last("commit").nonce === nonce && one(".warn"), "wrong launch confirmation");
+    await press(".method-picker summary","");
     await press("main button", "Остановить");
+    await press(".formation-submit button","Проверить");
     await press("dialog button", "Закрыть");
     check(count("commit") === 1, "closed without confirmation");
     await go("main .linkrow", "Настройки опроса");
     check(one("dialog[open] .poll-settings"), "poll settings not opened");
-    await press("#modal .close", "×");
-    if (one("#modal[open]")) await press("#modal .close", "×");
+    await go("#modal .close", "×");
+    check(one(".formation-submit"),"poll close did not return to formation");
+    await tab("График");
     await press("footer button", "Подготовить отправку");
     one("#modal textarea").value = "После";
-    one("#modal select").value = "after";
+    all("#modal select").at(-1).value = "after";
+    await press("#modal button","Обновлён");
+    await press("#modal summary", "Как обновлять публикацию");
+    const policy = one("#modal select");
+    policy.value = "new";
+    policy.dispatchEvent(new Event("change"));
     await press("#modal button", "Формат и обновление публикации");
     await press("#modal .close", "×");
     await press("#modal button", "Заголовок и общее сообщение");
@@ -215,11 +252,11 @@ async function smoke() {
     await press("#modal .close", "×");
     await press("#modal .primary", "Предпросмотр");
     await press("#modal .close", "×");
-    check(one("#modal textarea").value === "После" && one("#modal select").value === "after", "lost note");
+    check(one("#modal textarea").value === "После" && all("#modal select").at(-1).value === "after" && one("#modal select").value === "new", "lost note");
     await press("#modal .primary", "Предпросмотр");
     check(count("publication_send") === 0, "published without confirmation");
     await press("#modal .primary", "Подтвердить отправку");
-    check(count("publication_send") === 1 && last("publication_send").extra_after && last("publication_send").confirmation === "confirm-" + serial,
+    check(count("publication_send") === 1 && last("publication_send").extra_after && last("publication_send").heading==="updated" && last("publication_send").view.update==="new" && last("publication_send").confirmation === "confirm-" + serial,
       "publication confirmation mismatch");
     await press("#modal .close", "×");
     await tab("Ещё");
@@ -264,6 +301,16 @@ async function smoke() {
     await press(".date-toggle", "Даты");
     check(one(".hints").innerText.includes("03.01") && one("#dates").innerText.includes("03.01"), "draft dates");
     check(!one("#buttons").hidden && one("#sheet .add") && one("#sheet").innerText.includes("Сергей"), "restore draft");
+    await press("#settings","");
+    await press("#modal button","Публикация");
+    one("#modal textarea").value="Оставить";
+    await press("#modal .close","×");
+    await press("#modal button","Сохранить и выйти");
+    const prepared=count("prepare");
+    await press("#modal button","Архивировать черновик");
+    check(count("prepare")===prepared && one("#modal .settings-grid"),"archive lost suspended settings");
+    await press("#modal button","Публикация");
+    check(one("#modal textarea").value==="Оставить","lost suspended publication");
     compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
   }

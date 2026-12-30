@@ -13,6 +13,8 @@ const target = {service: "sound", membership_id: 17, month: "2027-01"};
 async function directory(stored) {
   const calls = [], ids = {};
   const element = tag => ({
+    addEventListener(event, fn) { this["on" + event] = fn; },
+    showModal() { this.open = true; }, close() { this.open = false; },
     tag, children: [], value: "",
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
@@ -35,7 +37,7 @@ async function directory(stored) {
     }},
     URLSearchParams, location: {search: "?service=sound&month=2027-01&from=editor"},
     Option: class {constructor(text, value) {this.textContent = text; this.value = String(value);}},
-    document: {createElement: element, getElementById: get},
+    document: {createElement: element, getElementById: get, querySelector() { return null; }},
     fetch: async (_, request) => {
       const {payload} = JSON.parse(request.body);
       calls.push(payload);

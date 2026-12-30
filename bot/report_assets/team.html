@@ -26,15 +26,23 @@
       <button id="add">＋ Добавить в служение</button>
       <div id="list"></div>
     </section>
-    <form id="create" hidden>
-      <button type="button" id="create-back">‹ К команде</button>
-      <h1>Добавить в служение</h1>
+    <dialog id="create-sheet" aria-labelledby="create-title" class="team-sheet">
+      <div class="sheet-head"><h2 id="create-title">Добавить в служение</h2>
+        <button id="create-back" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p role="status" id="create-status"></p>
+      <form id="create" hidden>
       <label>Служение<select id="target"></select></label>
       <div id="create-fields"></div>
-      <footer><button type="button" id="create-cancel">Отмена</button><button id="review">Проверить</button></footer>
-    </form>
-    <form id="card" hidden>
-      <button type="button" id="back">‹ К команде</button>
+      <footer><button type="button" id="create-cancel">Назад</button><button id="review">Проверить</button></footer>
+      </form>
+    </dialog>
+    <dialog id="card-sheet" aria-labelledby="card-title" class="team-sheet">
+      <div class="sheet-head"><h2 id="card-title">Участник команды</h2>
+        <button id="back" type="button" aria-label="Закрыть">×</button>
+      </div>
+      <p role="status" id="card-status"></p>
+      <form id="card" hidden>
       <div class="member-head">
         <span id="initials" class="avatar" aria-hidden="true"></span>
         <div><h1 id="name"></h1><small id="context"></small></div>
@@ -51,8 +59,9 @@
       <div id="other"></div>
       <div id="additions"></div>
       <p>Настройки действуют во всех месяцах. Снятие задач меняет черновики. Утверждённые графики сохраняются.</p>
-      <footer><button id="cancel" type="button">Отмена</button><button id="save" disabled>Проверить</button></footer>
-    </form>
+      <footer><button id="cancel" type="button">Назад</button><button id="save" disabled>Проверить</button></footer>
+      </form>
+    </dialog>
   </main>
   <dialog id="confirm">
     <button id="review-close" type="button" aria-label="Закрыть">×</button>

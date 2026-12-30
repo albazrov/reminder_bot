@@ -11,6 +11,8 @@ const script = readFileSync(join(__dirname, "../bot/report_assets/team.js"), "ut
 function page() {
   const calls = [], ids = {};
   const element = tag => ({
+    addEventListener(event, fn) { this["on" + event] = fn; },
+    showModal() { this.open = true; }, close() { this.open = false; },
     tag, children: [],
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
@@ -25,7 +27,7 @@ function page() {
   const card = {memberships: [], other_services: [], additions: [], global_name: "Анна", global_revision: "v1"};
   const context = {
     window: {Telegram: {WebApp: tg}}, URLSearchParams, location: {search: "?month=2027-01"},
-    document: {createElement: element, getElementById: get},
+    document: {createElement: element, getElementById: get, querySelector() { return null; }},
     fetch: async (_, request) => {
       assert.equal(JSON.parse(request.body).payload.action, "load");
       return {ok: true, json: async () => card};

@@ -4799,7 +4799,7 @@ class ServiceRegistry:
         return service.get("group_template") or DEFAULT_GROUP_TEMPLATE
 
     def set_admin_report_template(
-        self, actor_id: int, service_id: str, template: str | None
+        self, actor_id: int, service_id: str, template: str | None, *, connection=None
     ) -> None:
         """Шаблон отчёта админам служения; None — встроенный."""
         _validate_positive_id(actor_id, "actor_id")
@@ -4809,7 +4809,7 @@ class ServiceRegistry:
             validate_notification_template(
                 template, ADMIN_REPORT_FIELDS, "Шаблон отчёта админам"
             )
-        with self._connection() as connection:
+        with nullcontext(connection) if connection is not None else self._connection() as connection:
             self._require_service(connection, service_id)
             self._require_service_editor(connection, actor_id, service_id)
             connection.execute(
