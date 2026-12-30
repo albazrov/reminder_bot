@@ -19,7 +19,7 @@ async function smoke() {
     {membership_id, id:"right", local_name:"Анна", tasks:["Смена"], schedule:"approved", dates:[],
       day_offset:null, month_min:0, month_max:2, notifications:true},
   ]}));
-  let poll = null, serial = 0, pending, draft, archive;
+  let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
   function fixture(endpoint, request) {
     if (endpoint === "directory") return {services, months, journal:false};
@@ -35,6 +35,17 @@ async function smoke() {
       if (action === "save") return {saved:true};
     }
     if (endpoint === "editor-api") {
+      if (action === "load" && compareVersions) {
+        const approved = payload.approved_view === true;
+        const day = month + (approved ? "-10" : "-03");
+        const key = approved ? "2" : "1";
+        const roles = ["Проповедь", "Ответственный по ХКЦ"];
+        return {service:{name:"Кухня"}, month, version:"v1", status:approved ? "approved" : "draft",
+          has_approved:true, read_only:approved, tasks:roles.map(name => ({name, max:1, needed:1})),
+          dates:[day], slots:{[day]:{[roles[0]]:[key]}}, approved:{[day]:{}},
+          people:[{key:"1",name:"Сергей",tasks:roles},{key:"2",name:"Денис",tasks:roles}], errors:[], warnings:[],
+          changes:[], publication:{}, previous_dates:{}, current_dates:{[key]:[day]}};
+      }
       if (action === "load") return {service:{name:"Кухня"}, month, version:"v1", status:"approved", has_approved:true, publication_format:"text",
         source:"auto", people:[], dates:[], tasks:[], errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
       if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
@@ -64,6 +75,7 @@ async function smoke() {
     throw Error("Unexpected request " + endpoint + " " + action);
   }
   window.mockFetch = async (endpoint, request) => {
+    if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
     const data = fixture(endpoint, request);
     return {ok:true, status:200, json:async () => structuredClone(data)};
   };
@@ -121,10 +133,16 @@ async function smoke() {
       select.value = months[1];
       select.dispatchEvent(new Event("change"));
     });
-    const rows = all("main .linkrow");
-    check(rows[0].innerText !== rows[1].innerText, "service labels look identical");
-    await go("main .linkrow", "Кухня", 1);
+    check(one(".service-card") && all(".mini-hub .linkrow").length === 4, "missing service shortcuts");
+    check(calls.every(c => c.action === "info" && c.service === "left"), "service overview must be read only");
+    calls.length = 0;
+    const rows = all("main .service-row");
+    check(rows.length === 1 && rows[0].innerText.includes("№2"), "service labels look identical");
+    await go("main .service-row", "Кухня");
+    check(one(".service-card").innerText.includes("№2") && !count("load"), "wrong service context");
+    await go(".mini-hub .linkrow", "График");
     check(last("load")?.service === "right" && last("load").month === months[1], "wrong service or month");
+    check(one("#formation .mini-form") && one(".month-picker").value === months[1], "schedule header");
     await tab("Команда");
     check(one("#scope").value === "right", "wrong team");
     const names = all("#list button");
@@ -228,6 +246,25 @@ async function smoke() {
     await navigate(() => click("dialog .primary", "Восстановить черновик"));
     check(count("commit") === 3 && last("commit").nonce === "preview-" + serial &&
       frame.contentWindow.location.pathname.endsWith("/editor"), "wrong restore confirmation");
+    compareVersions = true;
+    await tab("График");
+    check(one(".fill-seats") && one(".long-role") && one("#sheet").innerText.includes("Сергей"), "draft layout");
+    await press("#versions button", "Утверждён");
+    check(last("load").approved_view && last("load").version === "v1" && one("#buttons").hidden &&
+      !one("#sheet .add") && one("#sheet").innerText.includes("Денис"), "approved read-only snapshot");
+    await press(".date-toggle", "Даты");
+    check(one(".hints").innerText.includes("10.01") && one("#dates").innerText.includes("10.01"), "approved dates");
+    failRefresh = true;
+    click(".mini-refresh", "");
+    await settle();
+    failRefresh = false;
+    check(one("#dock").hidden && one("#modal[open] [role=alert]")?.offsetWidth, "refresh failure is visible");
+    await press("#modal button", "Вернуться");
+    await press("#versions button", "Черновик");
+    await press(".date-toggle", "Даты");
+    check(one(".hints").innerText.includes("03.01") && one("#dates").innerText.includes("03.01"), "draft dates");
+    check(!one("#buttons").hidden && one("#sheet .add") && one("#sheet").innerText.includes("Сергей"), "restore draft");
+    compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
   }
 }

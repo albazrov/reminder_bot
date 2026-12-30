@@ -706,7 +706,8 @@ def _execute(registry, db, actor, service_id, month, payload):
     service, settings, stored = snapshot.service, snapshot.settings, snapshot.stored
     people, run, summary, catalog = snapshot.people, snapshot.run, snapshot.summary, snapshot.catalog
     token = snapshot.version()
-    if action != "load" and payload.get("version") != token:
+    approved_view = action == "load" and payload.get("approved_view") is True
+    if (action != "load" or approved_view) and payload.get("version") != token:
         raise EditorConflict("График изменился. Обновите данные и сравните правки.")
     poll_open = bool(run and run["status"] == "open")
     if "stop_poll" in payload and (action != "approve" or not poll_open):
@@ -742,6 +743,10 @@ def _execute(registry, db, actor, service_id, month, payload):
             poll_deadline=readiness.local_text(run["deadline"], ZoneInfo("Europe/Moscow")) if run["deadline"] else None,
         )
     read_only = not plan_current(run, stored) and stored is not None and stored["approved"] is not None
+    if approved_view:
+        if not stored or stored["approved"] is None:
+            raise EditorConflict("Утверждённый график изменился. Обновите данные.")
+        read_only = True
     if read_only and action in ("load", "picture", "template") and not operations:
         result["read_only"] = True
     elif not plan_current(run, stored):

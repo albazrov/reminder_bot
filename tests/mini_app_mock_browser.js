@@ -23,6 +23,40 @@ function checkNavigation() {
   }
   const go = action => click(find('[data-go="' + action + '"]:not([data-return])'));
   const model = () => JSON.stringify([plans, people, taskRules, draftMode, delivery, custom, notifications, pollConfig]);
+  navigate(3);
+  const switchButton = () => document.querySelector('[data-go="switchService"]');
+  const beforeSwitch = model();
+  click(switchButton());
+  check(serviceIcon === "order" && roles.length === 2 && !draftMode, "order service");
+  for (const page of [0, 1, 2, 4, 5, 6, 7, 8, 9, 3]) {
+    navigate(page);
+    check((page === 3 || !$("stage").textContent.includes("Кухня")) && !$("stage").textContent.includes("undefined"), "order page " + page);
+  }
+  for (const source of [1, 2, 0]) {
+    sourceId = source;
+    if (source === 0) {
+      plan().poll = {state:"open", members:activeMembers(), responses:{}};
+      demoAnswers(plan().poll, 3);
+      pollPreview();
+    } else preview();
+    check(title() === ["Предварительный график", "Проверка расчёта", "Проверка файла"][source], "order preview");
+    check(generate().every(row => row.length === 4 && row[0] != null), "order seats");
+    closeSheet();
+  }
+  delete plan().poll;
+  custom.common = "Орг. команда";
+  click(switchButton());
+  check(serviceIcon === "kitchen" && model() === beforeSwitch, "restore kitchen");
+  click(switchButton());
+  check(custom.common === "Орг. команда", "restore order");
+  function pickRole(id) {
+    handleAction(document.querySelector('[data-go="roleMenu"]'));
+    go("pickRole:" + id);
+  }
+  pickRole(0);
+  check(serviceIcon === "kitchen" && !switchButton(), "admin only sees kitchen");
+  pickRole(1);
+  check(switchButton(), "superadmin sees both services");
   for (const method of ["cross", "back", "cancel"]) {
     function back(expected) {
       const cross = find(".sheetTitle button"), button = find(".sheetActions [data-return]");

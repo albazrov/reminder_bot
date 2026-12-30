@@ -558,6 +558,25 @@ input[type="checkbox"]:disabled{opacity:.55}
  .dateRow .pill{padding-inline:5px;font-size:11px}
 }
 .reviewWarning + .reviewWarning{margin-top:10px}
+@media(max-width:365px){
+ .hub button{padding-inline:8px}
+ .hub button b{font-size:13px;letter-spacing:-.25px}
+ #app .hero{padding:16px}
+ .hero .between:last-child{flex-wrap:wrap;gap:4px 10px}
+}
+#app .serviceChoice{display:flex;align-items:center;text-align:left;width:100%;padding:14px;gap:12px;background:var(--paper);border:1px solid var(--line);border-radius:16px}
+.serviceChoice .serviceIcon{display:grid;place-items:center;width:40px;height:40px;border-radius:12px;background:var(--wash);color:var(--accent)}
+.serviceChoice small{display:block;margin-top:3px}
+.serviceChoice:hover{border-color:var(--accent)!important}
+.hero .flex svg,.serviceIcon svg{width:22px;height:22px}
+.seatGroup .slot:has(.taskLabel){grid-template-columns:max-content minmax(0,1fr) 15px;column-gap:10px}
+.seatGroup .slot .taskLabel{min-width:76px;white-space:nowrap;hyphens:none}
+.seatGroup .slot.longRole{grid-template-columns:minmax(0,1fr) 15px;row-gap:3px}
+.seatGroup .slot.longRole .taskLabel{grid-column:1/-1;white-space:normal;word-break:normal;overflow-wrap:break-word}
+@media(max-width:365px){
+ .seatGroup .slot:has(.taskLabel){grid-template-columns:minmax(0,1fr) 12px;row-gap:3px}
+ .seatGroup .slot .taskLabel{grid-column:1/-1}
+}
 </style></head>
 <body>
 <main id="app" class="gallery">
@@ -600,6 +619,7 @@ const paths={
   flag:'M5 21V4q4-3 8 0t7 0v10q-3 3-7 0t-8 0',
   compare:'M3 4h7v16H3zM14 4h7v16h-7z',
   reset:'M3 10a9 9 0 1 1 2 8M3 4v6h6',
+  order:'M9 4H6q-2 0-2 2v14q0 2 2 2h12q2 0 2-2V6q0-2-2-2h-3M9 2h6v5H9ZM8 14l3 3 5-6',
   kitchen:'M5 3v5q0 4 4 4t4-4V3M9 3v18m10 0V3q-4 3-4 9h4',
   right:'m9 6 6 6-6 6',left:'m15 6-6 6 6 6',down:'m6 9 6 6 6-6',
   up:'m6 15 6-6 6 6',x:'M6 6l12 12M6 18 18 6',check:'m4 12 5 5L20 6',
@@ -641,12 +661,57 @@ const sources=[
   ['Авто','auto','Распределить задачи без опроса'],
   ['Яндекс Диск','cloud','Взять готовый график из Excel']
 ];
-const roles=['Старший','В смене','Пироги','Скатерти','Стажёр'];
+let roles=['Старший','В смене','Пироги','Скатерти','Стажёр'];
+const kitchenDemo={name:'Кухня',icon:'kitchen',fileSeats:6}, orderDemo={name:'Орг. команда',icon:'order',fileSeats:4};
+let serviceName=kitchenDemo.name, serviceIcon=kitchenDemo.icon, otherService=orderDemo;
+const groupTitle=()=>serviceIcon==='kitchen'?'Церковная кухня':serviceName;
+
+function switchService(){
+  const target=otherService;
+  otherService=serviceIcon==='kitchen'?kitchenDemo:orderDemo;
+  otherService.state={people,plans,monthId,draftMode,dayId,taskId,personId,sourceId,queueAll,showSummary,step,settings,reviewPerson,
+    sourceExpanded,rosterDetailed,rosterQuery,newestFirst,loadDescending,custom,delivery,composer,pollConfig,
+    taskRules,duty,anchors,linkScope,personalLinks,dependency,notifications,upcoming,historyDemo,
+    roles,places,seatRole,minimum,capacity,formDrafts,shownDateHints,dateHintsContext};
+  serviceName=target.name;
+  serviceIcon=target.icon;
+  if(target.state){
+    ({people,plans,monthId,draftMode,dayId,taskId,personId,sourceId,queueAll,showSummary,step,settings,reviewPerson,
+    sourceExpanded,rosterDetailed,rosterQuery,newestFirst,loadDescending,custom,delivery,composer,pollConfig,
+    taskRules,duty,anchors,linkScope,personalLinks,dependency,notifications,upcoming,historyDemo,
+    roles,places,seatRole,minimum,capacity,formDrafts,shownDateHints,dateHintsContext}=target.state);
+    delete target.state;
+    return;
+  }
+  // Второй пример использует собственные назначения, настройки и черновики форм.
+  roles=['Старший','В смене'];
+  places=[[0],[1,2,3]];
+  seatRole=[0,1,1,1];
+  minimum=[1,2];capacity=[1,3];
+  formDrafts=new Map();shownDateHints=new Set();dateHintsContext='';
+  demoReset();defaults();
+  composer=null;reviewPerson=null;
+  dependency=0;personalLinks={};duty=1;anchors=[0];
+  notifications.reminders.length=1;
+  notifications.schedules=notifications.schedules.filter(r=>r.task<2);
+  historyDemo=[];
+  for(const person of people)person.tasks=person.tasks.filter(t=>t<2);
+  for(const entry of plans){
+    for(const key of ['approved','draft']){
+      if(entry[key])entry[key]=entry[key].map(row=>row.slice(0,4));
+    }
+    entry.events=[];
+    delete entry.datesByTask;
+    delete entry.published;
+  }
+  plans[1].draft=null;
+  draftMode=false;
+}
 const roleIcons=['star','users','pie','cloth','flag'];
 // У задачи «В смене» три независимых места. Индекс места сохраняется при замене.
-const seatRole=[0,1,1,1,2,3,4];
-const places=[[0],[1,2,3],[4],[5],[6]],minimum=[1,2,1,1,1];
-const capacity=places.map(group=>group.length);
+let seatRole=[0,1,1,1,2,3,4];
+let places=[[0],[1,2,3],[4],[5],[6]],minimum=[1,2,1,1,1];
+let capacity=places.map(group=>group.length);
 // Only the display order changes. Keep the original indices for edits and comparisons.
 function visibleSeats(row,role){
   const seats=places[role], occupied=seats.filter(t=>row[t]!=null);
@@ -755,7 +820,7 @@ function dateHints(id){
 }
 function actionsMenu(){
   const item=(key,svg,name,note)=>btn(key,icon(svg)+'<div>'+name+small(note)+'</div>'+(key==='publication'?icon('right'):''));
-  sheet('Информация и параметры',heading('Кухня · '+monthTitle(),rows()?(draftMode?'Черновик':'Утверждённый график'):'Пока нет графика')+
+  sheet('Информация и параметры',heading(serviceName+' · '+monthTitle(),rows()?(draftMode?'Черновик':'Утверждённый график'):'Пока нет графика')+
     '<div class="menuList">'+item('history','history','История','Кто что менял')+item('workload','bars','Сводка','Даты и нагрузка')+
     (plan().draft?item('archiveAsk','history','Архивировать черновик','Убрать из работы и сохранить в истории'):'')+
     ((rows()||pollOpen())?item('editDays','schedule','Даты задач',pollOpen()?'Для расчёта по текущему опросу':'Когда нужен ответственный в этом месяце'):'')+
@@ -766,13 +831,13 @@ function actionsMenu(){
 }
 function picture(){
   if(!rows())return sheet('Картинка',hint('Для этого месяца ещё нет графика.'),backBtn('К параметрам','actions'));
-  sheet('Картинка',heading('Кухня · '+monthTitle(),draftMode?'Черновик · только для проверки':'Утверждённый график')+
+  sheet('Картинка',heading(serviceName+' · '+monthTitle(),draftMode?'Черновик · только для проверки':'Утверждённый график')+
     imagePreview(rows(),draftMode),backBtn('К параметрам','actions')+btn('download','Скачать PNG','primary'));
 }
 function replacements(d=dayId){
   const approved=plan().approved;
   if(!approved)return sheet('Замены',hint('В этом месяце пока нет утверждённого графика. В черновике нажмите на имя для правки.'),backBtn('К параметрам','actions'));
-  sheet('Замены',heading('Кухня · '+monthTitle(),'Действующий график')+(pendingSwaps().length?btn('transfer','Перенести замены в черновик','secondary full'):'')+dayStrip(d,'swaps')+
+  sheet('Замены',heading(serviceName+' · '+monthTitle(),'Действующий график')+(pendingSwaps().length?btn('transfer','Перенести замены в черновик','secondary full'):'')+dayStrip(d,'swaps')+
     heading('Кого заменить?',longDate(d))+panel(orderedSeats(approved[d]).map(t=>approved[d][t]==null?'':personRow(approved[d][t],seatTitle(t)+(seatRole[t]===1?' · '+seatNumber(approved[d],t):''),'swapSeat:'+d+':'+t)).join(''),'flush'),backBtn('К параметрам','actions'));
 }
 const approvedLoad=id=>new Set(duties(id,plan().approved).map(([d])=>d)).size;
@@ -823,7 +888,7 @@ function exchangeCheck(d,t,j,k,approved,save=false){
     recordEvent(approved?'Обмен после утверждения':'Обмен в черновике',changes.map(([i,u,old,n])=>date(i)+' · '+seatTitle(u)+' · '+people[n].name+' вместо '+people[old].name).join('. '),'swap');
     draftMode=!approved;closeSheet();render();toast('Обмен сохранён в макете');return;
   }
-  sheet('Подтвердить обмен?',heading('Кухня · '+monthTitle(),approved?'Утверждённый график':'Черновик')+changes.map(([i,u,old,n])=>panel(small(longDate(i)+' · '+seatTitle(u))+'<b>'+personName(n)+'</b> вместо '+personName(old))).join('')+
+  sheet('Подтвердить обмен?',heading(serviceName+' · '+monthTitle(),approved?'Утверждённый график':'Черновик')+changes.map(([i,u,old,n])=>panel(small(longDate(i)+' · '+seatTitle(u))+'<b>'+personName(n)+'</b> вместо '+personName(old))).join('')+
   alerts.map(hint).join('')+(blocked?hint('Обязательная связь. Для исключения используйте черновик.'):'')+
   (changes.some(([,u,,n])=>!people[n].tasks.includes(seatRole[u]))?hint('У одного из участников нет допуска к новой задаче. Обмен не меняет постоянные допуски.'):'')+
   small(approved?'Оба участника и администраторы получат уведомления. В демо отправки нет.':'Изменения вступят в силу после утверждения.'),backBtn('Назад',(approved?'approvedExchange:':'exchange:')+d+':'+t+($('onlySameTask')?.checked?':1':''))+ (blocked?'':btn('exchangeSave:'+ [d,t,j,k,approved].join(':'),'Подтвердить обмен','primary')));
@@ -832,7 +897,7 @@ function swapReview(d,t,id){
   const row=plan().approved[d];
   const notes=[row.includes(id)&&'У участника уже есть задача на этот день.',!row.includes(id)&&approvedLoad(id)>=memberMax(people[id])&&'Достигнут лимит дней в месяце.',
     linkedChange(row,row.map((v,i)=>i===t?id:v),d),plan().draft&&'Черновик сохранится без изменений. Проверьте его перед утверждением.'].filter(Boolean);
-  sheet('Подтвердить замену?',heading(longDate(d)+' · '+seatTitle(t),'Утверждённый график · Кухня')+
+  sheet('Подтвердить замену?',heading(longDate(d)+' · '+seatTitle(t),'Утверждённый график · '+serviceName)+
     panel('<div class="flex">'+avatar(id)+'<div class="grow"><b>'+personName(id)+'</b>'+small('вместо '+personName(row[t]))+'</div></div>')+
     (notes.length?hint(notes.join(' ')):'')+(linkedSeat(row,t)!=null&&anchorsFor(id).includes(seatRole[t])&&people[id].tasks.includes(duty)&&!places[duty].some(k=>row[k]===id)?checkbox('Передать также задачу «'+roles[duty]+'»','alsoLinked',false):'')+small('Уведомления получат оба участника и администраторы. В демо сообщения не отправляются.'),
     backBtn('Назад','swapSeat:'+d+':'+t)+btn('swapSave:'+d+':'+t+':'+id,'Подтвердить замену','primary'));
@@ -870,13 +935,13 @@ let newestFirst,loadDescending,returnSummary;
 function resetJournal(){
   newestFirst=true;loadDescending=true;returnSummary=null;
   plans[0].events=[
-    ['23.11.2026 · 10:00','Система','Опрос запущен','По расписанию · Telegram, чат «Кухня».','poll'],
+    ['23.11.2026 · 10:00','Система','Опрос запущен','По расписанию · Telegram, чат «'+serviceName+'».','poll'],
     ['26.11.2026 · 20:00','Система','Создан черновик','По итогам автоматического опроса.','auto'],
     ['27.11.2026 · 09:14','Ирина Мельникова','Правка до утверждения','20.12 · Старший · Анна Белова вместо Игоря Волкова.','pencil'],
     ['27.11.2026 · 10:40','Ирина Мельникова','График утверждён','21 назначение на 4 дня.','check']
   ];
   plans[1].events=[
-    ['21.12.2026 · 10:00','Система','Опрос запущен','По расписанию · Telegram, чат «Кухня».','poll'],
+    ['21.12.2026 · 10:00','Система','Опрос запущен','По расписанию · Telegram, чат «'+serviceName+'».','poll'],
     ['24.12.2026 · 20:00','Система','Создан черновик','По итогам автоматического опроса. 27 назначений на 5 дней.','auto'],
     ['25.12.2026 · 09:15','Ирина Мельникова','Правка до утверждения','03.01 · Старший · Анна Белова вместо Глеба Левина.','pencil'],
     ['25.12.2026 · 10:40','Олег Миронов','График утверждён','Версия 1 стала действующей для напоминаний.','check'],
@@ -917,7 +982,7 @@ function archiveDraft(reason='Архивирован при замене чер�
 }
 function archiveAsk(){
   if(!plan().draft)return;
-  sheet('Архивировать черновик?',heading('Кухня · '+monthTitle(),'Черновик можно вернуть из истории.')+
+  sheet('Архивировать черновик?',heading(serviceName+' · '+monthTitle(),'Черновик можно вернуть из истории.')+
     hint((plan().approved?'Утверждённый график и напоминания сохранятся.':'Активного графика на этот месяц пока нет.')+
       (plan().poll?.state==='open'?' Опрос продолжится.':'')),backBtn('Отмена','actions')+btn('archiveNow','Архивировать','primary'));
 }
@@ -936,7 +1001,7 @@ function showHistory(){
     '<li><span class="marker '+(kind==='check'?'published':'')+'">'+icon(kind)+'</span><h3>'+esc(title)+'</h3>'+
     '<div class="meta"><span class="actor">'+esc(actor)+'</span><time>'+esc(stamp)+'</time></div>'+
     '<p>'+esc(detail)+'</p></li>').join('');
-  sheet('История графика',heading('Кухня · '+monthTitle(),'Все версии · московское время')+
+  sheet('История графика',heading(serviceName+' · '+monthTitle(),'Все версии · московское время')+
     (plan().archives.length?'<h3>Архив черновиков</h3>'+panel(plan().archives.map((entry,i)=>
       actionRow('recoverDraft:'+i,'Вернуть черновик · '+entry.stamp,entry.reason+' · '+entry.at+' · '+entry.actor)).join(''),'flush'):'')+
     (timeline?segment(['Сначала новые','Сначала ранние'],newestFirst?0:1,'eventSort')+'<ol class="audit">'+timeline+'</ol>':
@@ -966,7 +1031,7 @@ function workloadRow(id){
 function showWorkload(focusPerson){
   const ids=people.map((_,id)=>id).sort((a,b)=>(loadDescending?load(b)-load(a):load(a)-load(b))||people[a].name.localeCompare(people[b].name,'ru'));
   const state=rows()?(draftMode?'черновик':'утверждён'):'графика пока нет';
-  sheet('Сводка по команде',heading('Кухня · '+monthTitle(),state[0].toUpperCase()+state.slice(1)+' · по числу дней в выбранном месяце')+
+  sheet('Сводка по команде',heading(serviceName+' · '+monthTitle(),state[0].toUpperCase()+state.slice(1)+' · по числу дней в выбранном месяце')+
     segment(['Сначала больше','Сначала меньше'],loadDescending?0:1,'loadSort')+
     small('Нажмите дату, чтобы изменить назначение. Интервалы показывают перерывы между днями служения за два месяца.'+(monthId===0?' Ноябрь доступен только для просмотра.':''))+
     '<div class="loadList">'+ids.map(workloadRow).join('')+'</div>',backBtn('К параметрам','actions'));
@@ -1001,7 +1066,7 @@ function slot(d,t,focus){
   const emptyLabel=optional?'По необход.':'Свободно';
   const detail=id===null?'<span class="flex">'+avatar(id,'mini')+emptyLabel+'</span>':'<span class="personInfo"><b>'+personName(id)+'</b>'+dateHints(id)+'</span>';
   const accessible=longDate(d)+', '+roles[role]+(shift?', '+seatNumber(row,t):'')+', '+(id===null?emptyLabel:people[id].name);
-  return btn('slot:'+d+':'+t,label+detail+icon('right'),'slot '+(id===null?(optional?'optional':'empty'):'busySlot')+(focus===id?' selected':''),'aria-label="'+esc(accessible)+'"');
+  return btn('slot:'+d+':'+t,label+detail+icon('right'),'slot '+(!shift&&roles[role].length>9?'longRole ':'')+(id===null?(optional?'optional':'empty'):'busySlot')+(focus===id?' selected':''),'aria-label="'+esc(accessible)+'"');
 }
 function dayTasks(d,highlight=-1,focus){
   const row=rows()[d];
@@ -1158,10 +1223,10 @@ function sourceFields(){
   if(sourceId===1)return heading('Автоматический расчёт','Без опроса вся команда считается свободной. Равномерно распределяем нагрузку с учётом задач и личных лимитов.')+
     field('Дней на человека в месяц','cap',[[1,'Не больше одного'],[2,'Не больше двух'],[3,'Не больше трёх'],[5,'До пяти дней']]);
   return heading('График из Excel','Файл на Яндекс Диске')+
-    '<div class="flex">'+icon('file')+'<div><b>Кухня.xlsx</b>'+small('Лист «'+sheetName()+'»')+'</div></div>'+
+    '<div class="flex">'+icon('file')+'<div><b>'+serviceName+'.xlsx</b>'+small('Лист «'+sheetName()+'»')+'</div></div>'+
     hint('Проверьте назначения перед загрузкой. Исходная книга останется без изменений.');
 }
-const sourceSummary=()=>sourceId===0?'Чат «Кухня» · '+pollWindow():sourceId===1?'Без опроса · до '+settings.cap+' '+(settings.cap===1?'дня':'дней'):'Кухня.xlsx · '+sheetName();
+const sourceSummary=()=>sourceId===0?'Чат «'+serviceName+'» · '+pollWindow():sourceId===1?'Без опроса · до '+settings.cap+' '+(settings.cap===1?'дня':'дней'):serviceName+'.xlsx · '+sheetName();
 const sourceTabs=()=>segment(['Опрос','Авто','Яндекс Диск'],sourceId,'source');
 const sourcePicker=()=>'<div class="sources">'+sources.map((_,i)=>sourceChoice(i)).join('')+'</div>';
 function scheduleSummary(){
@@ -1186,7 +1251,7 @@ function formation(v){
     (step===0?heading('Выберите способ')+sourcePicker():step===1?heading(sources[sourceId][0],sources[sourceId][2])+config:heading('Проверка параметров')+panel('<b>'+sources[sourceId][0]+'</b>'+small(sourceSummary())+small(sourceId===0?pollQuestion():'Следующий шаг покажет назначения по датам.'),'column'))+
     (step?btn('stepBack',icon('left')+'На шаг назад','link'):'');
   if(v===3)return '<div class="tiles" style="grid-template-columns:repeat(3,minmax(0,1fr))">'+sources.map(([name],i)=>btn('source:'+i,sourceIcon(i)+name,'tile panel',pressed(sourceId===i))).join('')+'</div>'+config+base+
-    panel(heading('Кого затронет график','Служение «Кухня»')+'<div class="flex wrap tight">'+people.map((_,i)=>btn('member:'+i,avatar(i),'','aria-label="'+esc(people[i].name)+'"')).join('')+'</div>','column');
+    panel(heading('Кого затронет график','Служение «'+serviceName+'»')+'<div class="flex wrap tight">'+people.map((_,i)=>btn('member:'+i,avatar(i),'','aria-label="'+esc(people[i].name)+'"')).join('')+'</div>','column');
   const gaps=issues().length;
   return '<div class="hero column">'+small(status)+'<h3>'+(gaps?'Осталось мест · '+gaps:'Составить график')+'</h3>'+small('Проверьте способ и параметры. Действующий график сохранится до утверждения.')+'</div>'+
     sourcePicker()+config+base;
@@ -1204,7 +1269,7 @@ function frame(v,s){
   const footer=s===0?scheduleFooter():s===1?btn('add',icon('add')+'Добавить в служение','primary full'):formationFooter(v);
   return '<section class="frame v'+(v+1)+'" data-v="'+v+'" data-s="'+s+'" aria-label="'+modes[v][0]+', '+screens[s]+'">'+
     (compare?'<div class="overviewHead">'+btn('mode:'+v,icon(modes[v][1])+modes[v][0]+icon('right'),'accent')+'</div>':'')+
-    '<div class="phone"><header><div class="context">'+icon('kitchen')+'Кухня'+(s===2?' / Формирование':'')+'</div><div class="mobileHead between"><h2>'+headingText+'</h2><div class="headerTools">'+monthButton()+gear+'</div></div>'+(note?'<span class="originNote">'+note+'</span>':'')+'</header>'+
+    '<div class="phone"><header><div class="context">'+icon(serviceIcon)+serviceName+(s===2?' / Формирование':'')+'</div><div class="mobileHead between"><h2>'+headingText+'</h2><div class="headerTools">'+monthButton()+gear+'</div></div>'+(note?'<span class="originNote">'+note+'</span>':'')+'</header>'+
     '<div class="viewport"><div class="content">'+body+'</div></div><footer>'+footer+'</footer></div></section>';
 }
 function setZoom(){
@@ -1238,7 +1303,7 @@ function toast(text){
   toast.timer=setTimeout(()=>$('toast').textContent='',3600);
 }
 // Drafts live only in this demo tab. Restore fields only to the same form and model.
-const formDrafts=new Map();
+let formDrafts=new Map();
 function retainForm(key,refresh,extra){
   const body=$('sheet').querySelector('.sheetBody');
   const fields=()=>[...body.querySelectorAll('input,textarea,select')];
@@ -1320,7 +1385,7 @@ const limitText=p=>p.min===''?'По служению':p.limit==null?'От '+days
 const partnerLabel=key=>{
   if(!key)return 'Без связи';
   const [type,i]=key.split(':');
-  return type==='local'?people[i].name+' · Кухня':directory[i].name+' · '+directory[i].service;
+  return type==='local'?people[i].name+' · '+serviceName:directory[i].name+' · '+directory[i].service;
 };
 // Keep the selected service for display, but reserve both representations of one person.
 function partnerIndex(key){
@@ -1339,7 +1404,7 @@ function availablePartners(id){
     }
     options.push([key,name,service]);
   }
-  people.forEach((p,i)=>{if(!p.excluded)offer('local:'+i,p.name,'Кухня')});
+  people.forEach((p,i)=>{if(!p.excluded)offer('local:'+i,p.name,serviceName)});
   directory.forEach((p,i)=>offer('other:'+i,p.name,p.service));
   return options;
 }
@@ -1429,8 +1494,8 @@ function showMember(id,p=people[id]){
     small(other.map(n=>pad(n)+'.'+pad(month().month)).join(' · ')||'Нет назначений')+'</div>';
   const tasks=roles.map((name,t)=>'<label class="check"><input type="checkbox" name="task" value="'+t+'" '+(p.tasks.includes(t)?'checked':'')+'>'+name+'</label>').join('');
   sheet('Участник команды','<div id="memberFields" data-id="'+id+'">'+
-    '<div class="memberHead">'+avatar(id,'big')+'<div class="grow"><h3>'+personName(id)+'</h3>'+small('Кухня · '+monthTitle()+' · '+daysLabel(load(id)))+'</div>'+memberTelegram(id)+'</div>'+
-    '<fieldset id="profileFields">'+inputText('Имя в графике','memberName',p.name,'Имя в Кухне',32)+
+    '<div class="memberHead">'+avatar(id,'big')+'<div class="grow"><h3>'+personName(id)+'</h3>'+small(serviceName+' · '+monthTitle()+' · '+daysLabel(load(id)))+'</div>'+memberTelegram(id)+'</div>'+
+    '<fieldset id="profileFields">'+inputText('Имя в графике','memberName',p.name,'Имя в служении',32)+
     '<div><b>Задачи</b><div class="profileTasks">'+tasks+'</div></div>'+
     (dependency&&p.tasks.includes(duty)?small('Связь · '+roles[duty]+' · '+(anchorsFor(id).map(j=>roles[j]).join(' или ')||'без связи')):'')+
     picker('Свой день','memberDay',dayOptions,p.weekday??'')+pairFields(id,p)+
@@ -1447,7 +1512,7 @@ function checkMember(id){
   if($('excludeMember').checked){
     exclusionDraft=stashMember(id);
     const dates=plans.flatMap((plan,m)=>(plan.draft||[]).flatMap((row,d)=>row.includes(id)?[pad(monthData[m].days[d])+'.'+pad(monthData[m].month)]:[]));
-    sheet('Исключить из служения?',heading(personName(id),'Кухня')+
+    sheet('Исключить из служения?',heading(personName(id),serviceName)+
       (dates.length?hint('Из черновиков удалятся назначения за '+dates.join(', ')+'.'):'')+
       (people[id].peer?hint('Связь «Вместе» будет снята.'):'')+
       small('Утверждённые графики, история и другие служения сохранятся. Остальные правки в карточке не применятся.'),
@@ -1466,7 +1531,7 @@ function checkMember(id){
   if(p.peer&&!availablePartners(id).some(x=>x[0]===p.peer))return error('Проверьте выбранного участника.','peerId');
   reviewPerson=p;
   const before=people[id], changed=(title,old,value)=>old===value?'':panel(small(title)+'<b>'+esc(value)+'</b>'+small('Было · '+esc(old)));
-  sheet('Сохранить изменения?',heading(esc(p.name),'Кухня')+
+  sheet('Сохранить изменения?',heading(esc(p.name),serviceName)+
     changed('Имя',before.name,p.name)+changed('Задачи',humanTasks(id),p.tasks.map(t=>roles[t]).join(' · '))+
     changed('Свой день',dayText(before.weekday),dayText(p.weekday))+
     changed('Вместе',partnerLabel(before.peer),partnerLabel(p.peer))+
@@ -1480,7 +1545,7 @@ function excludeMember(id){
   plans.forEach(p=>{if(p.draft)p.draft=p.draft.map(row=>copyRow(row,row.map(i=>i===id?null:i)))});
   render();
   if(!returnToReplacement(true))closeSheet();
-  toast('Участник исключён из «Кухни».');
+  toast('Участник исключён из служения.');
 }
 function saveMember(id){
   const old=people[id].peer, next=reviewPerson.peer;
@@ -1614,7 +1679,7 @@ function stopPoll(reason){
 }
 function approvalChoice(){
   const p=plan().poll;
-  sheet('Остановить опрос?',heading('Кухня · '+monthTitle())+
+  sheet('Остановить опрос?',heading(serviceName+' · '+monthTitle())+
     panel('<b>'+responseCount(p)+'</b>'+fill(Object.keys(p.responses).length,p.members.length)+
       small('Приём ответов до '+p.deadline+' МСК'),'column pollAlert')+
     '<p>Если остановить опрос, все полученные ответы сохранятся. Если оставить его открытым, новые ответы не изменят утверждённый график.</p>'+
@@ -1629,7 +1694,7 @@ function approveSchedule(stop=false){
   if(open&&stop)stopPoll('Остановлен при утверждении графика.');
   recordEvent(p.approved?'Утверждены изменения':'График утверждён','Утверждено назначений · '+assignedCount(rows())+'. Публикация отдельно.','check');
   p.swaps=[];p.origin=p.draftOrigin;p.approved=p.draft;p.draft=null;draftMode=false;render(true);
-  sheet('График утверждён',heading('Кухня · '+monthTitle(),'Демонстрация · в чат ничего не отправлено.')+
+  sheet('График утверждён',heading(serviceName+' · '+monthTitle(),'Демонстрация · в чат ничего не отправлено.')+
     (open?(stop?pill('Опрос остановлен · ответы сохранены'):panel(pollStatus(p.poll),'pollAlert')):'')+
     '<p>Теперь эту версию можно подготовить к публикации.</p>',backBtn('Закрыть')+btn('publication','Подготовить отправку','primary'));
 }
@@ -1642,10 +1707,11 @@ function generate(){
     const row=Array(seatRole.length).fill(null);
     row.omitted=roles.map((_,i)=>i).filter(i=>dates[i]&&!dates[i].includes(n));
     if(sourceId===2){
-      baseRows[d].forEach((id,t)=>{if(taskRules[seatRole[t]].enabled&&!row.omitted.includes(seatRole[t]))row[t]=id});
+      const template=serviceIcon===orderDemo.icon?orderDemo:kitchenDemo;
+      baseRows[d].slice(0,template.fileSeats).forEach((id,t)=>{if(taskRules[seatRole[t]].enabled&&!row.omitted.includes(seatRole[t]))row[t]=id});
       return row;
     }
-    const order=[0,2,1,3,4].filter(i=>taskRules[i].enabled&&!row.omitted.includes(i)).sort((a,b)=>Number(a===duty)-Number(b===duty));
+    const order=[0,2,1,3,4].filter(i=>taskRules[i]?.enabled&&!row.omitted.includes(i)).sort((a,b)=>Number(a===duty)-Number(b===duty));
     for(const seat of order.flatMap(i=>places[i].slice(0,minimum[i]))){
       const candidates=candidatesFor(d).filter(i=>people[i].tasks.includes(seatRole[seat])&&!row.includes(i)&&counts[i]<Math.min(memberMax(people[i]),settings.cap));
       candidates.sort((a,b)=>(poll?.priority?Number(!poll.responses[a])-Number(!poll.responses[b]):0)||counts[a]-counts[b]||a-b);
@@ -1694,7 +1760,7 @@ function existingChoices(search=''){
   const filtered=directory.map((p,id)=>{
     if(!normalize(p.name+' '+p.service+' '+p.role).includes(normalize(search)))return '';
     const included=people.some(member=>!member.excluded&&member.directoryId===id);
-    const reason=included?'Уже в «Кухне»':!p.bound?'Сначала подтвердите привязку в боте':'';
+    const reason=included?'Уже в этом служении':!p.bound?'Сначала подтвердите привязку в боте':'';
     return btn('pickExisting:'+id,avatarFor(p.name,id+2)+'<div class="grow">'+esc(p.name)+small(p.service+' · '+p.role)+(reason?small(reason):'')+'</div>'+icon(reason?'lock':'right'),'choice',reason?'disabled':'');
   }).join('');
   return filtered||'<p class="row">Совпадений в доступных служениях нет. Проверьте имя или создайте человека.</p>';
@@ -1708,7 +1774,7 @@ function addForm(){
   const a=addition, other=directory[a.person],isSlot=a.d!==undefined;
   const context=isSlot?longDate(a.d)+' · '+seatTitle(a.t)+(seatRole[a.t]===1?' · '+seatNumber((a.swap?plan().approved:rows())[a.d],a.t):''):'Команда служения';
   const back=backBtn(isSlot?'К назначению':'Назад',isSlot?(a.swap?'swapSeat:':'slot:')+a.d+':'+a.t:'close');
-  let body=heading('Кухня',context)+segment(['Записать нового','Выбрать существующего'],a.kind,'addKind');
+  let body=heading(serviceName,context)+segment(['Записать нового','Выбрать существующего'],a.kind,'addKind');
   if(a.kind===1&&!other){
     body+=small('Для выбора доступны «Звук» и «Трансляция». У тёзок проверьте служение и задачу.')+
       '<label class="search">'+icon('search')+'<input type="search" data-directory aria-label="Найти в доступных служениях" placeholder="Имя или служение"></label>'+
@@ -1720,8 +1786,8 @@ function addForm(){
     inputText('Имя и фамилия','newFull',a.name,'Например, Ирина Тихонова')+
     '<div class="telegramInfo"><div class="binding">'+segment(['Привязать Telegram','Позже'],a.bind,'bindChoice')+'</div>'+
     small(a.bind?'Участник будет записан без Telegram. Привязка доступна в его карточке.':'После записи откройте личный чат бота, выберите пользователя и подтвердите аккаунт.')+'</div>';
-  body+=inputText('Имя в «Кухне»','newAlias',a.alias,'Если отличается от полного имени',32)+
-    '<div><b>Задачи в «Кухне»</b>'+roles.map((name,t)=>'<label class="check"><input name="newTask" type="checkbox" value="'+t+'" '+(a.tasks.includes(t)?'checked ':'')+(seatRole[a.t]===t?'disabled':'')+'>'+name+(seatRole[a.t]===t?small('Это назначение'):'')+'</label>').join('')+'</div>'+
+  body+=inputText('Имя в этом служении','newAlias',a.alias,'Если отличается от полного имени',32)+
+    '<div><b>Задачи в этом служении</b>'+roles.map((name,t)=>'<label class="check"><input name="newTask" type="checkbox" value="'+t+'" '+(a.tasks.includes(t)?'checked ':'')+(seatRole[a.t]===t?'disabled':'')+'>'+name+(seatRole[a.t]===t?small('Это назначение'):'')+'</label>').join('')+'</div>'+
     picker('Лимит дней в месяц','newLimit',[1,2,3,4,5].map(i=>[i,daysLabel(i)]),a.limit)+errorBlock;
   sheet('Добавить в служение',body,back+btn('addCheck','Проверить','primary'));
   $('sheet').querySelector('.sheetBody').keepDraft=keep;
@@ -1739,22 +1805,22 @@ function checkAdd(){
   addition.alias=addition.alias.trim();addition.name=addition.name.trim();
   const a=addition, other=directory[a.person], full=other?.name||a.name, local=a.alias||full;
   if(!full||!a.tasks.length)return invalid('Укажите имя и хотя бы одну задачу.');
-  if(local.length>32)return invalid('Укажите короткое имя в «Кухне» до 32 символов.');
+  if(local.length>32)return invalid('Укажите короткое имя в этом служении до 32 символов.');
   const conflict=people.some(p=>!p.excluded&&normalize(p.name)===normalize(local));
   const matches=directory.filter(p=>normalize(p.name)===normalize(full));
   const similar=people.filter(p=>!p.excluded&&normalize(p.full||p.name)===normalize(full));
   if(conflict){
     const same=people.findIndex(p=>!p.excluded&&normalize(p.name)===normalize(local));
-    return sheet('Совпадает имя',heading(personName(same),'Кухня · '+humanTasks(same))+small('Проверьте карточку. Если это другой человек, укажите отличимое имя в «Кухне».')+btn('member:'+same,'Открыть карточку','secondary full'),backBtn('Назад','addBack')+btn('otherHuman','Это другой человек','primary'));
+    return sheet('Совпадает имя',heading(personName(same),serviceName+' · '+humanTasks(same))+small('Проверьте карточку. Если это другой человек, укажите отличимое имя в этом служении.')+btn('member:'+same,'Открыть карточку','secondary full'),backBtn('Назад','addBack')+btn('otherHuman','Это другой человек','primary'));
   }
   const doubt=!other&&(matches.length||similar.length);
-  const warning=doubt?'<div class="panel warn column"><b>Нашлись тёзки</b>'+[...similar.map(p=>esc(p.name)+' · Кухня'),...matches.map(p=>esc(p.name)+' · '+p.service+' · '+p.role)].join('<br>')+
+  const warning=doubt?'<div class="panel warn column"><b>Нашлись тёзки</b>'+[...similar.map(p=>esc(p.name)+' · '+serviceName),...matches.map(p=>esc(p.name)+' · '+p.service+' · '+p.role)].join('<br>')+
     (matches.length?btn('addKind:1','Выбрать существующего','secondary full'):'')+
     '<label class="check"><input id="separate" type="checkbox">Я проверил, это другой человек</label></div>':'';
-  const info=other?'Добавится только участие в «Кухне». Карточка в служении «'+other.service+'» не изменится.':
+  const info=other?'Добавится только участие в этом служении. Карточка в служении «'+other.service+'» не изменится.':
     a.bind?'Будет создана карточка без Telegram. Привязать аккаунт можно позже.':'Сначала сохраним карточку. Затем вы сможете выбрать аккаунт в личном чате бота.';
   sheet(other?'Включить в команду?':'Создать человека?',heading(esc(full),other?other.service+' · '+other.role:'Новый участник')+warning+
-    panel(heading('Кухня · '+esc(local),a.tasks.map(t=>roles[t]).join(' · ')+' · до '+a.limit+' '+(a.limit===1?'дня':'дней')))+hint(info+(a.d!==undefined?' Затем выберите участника для назначения.':''))+errorBlock,
+    panel(heading(serviceName+' · '+esc(local),a.tasks.map(t=>roles[t]).join(' · ')+' · до '+a.limit+' '+(a.limit===1?'дня':'дней')))+hint(info+(a.d!==undefined?' Затем выберите участника для назначения.':''))+errorBlock,
     backBtn('К форме','addBack')+btn('addSave',other?'Добавить':'Создать','primary'));
 }
 function saveAdd(){
@@ -1776,7 +1842,7 @@ function afterAddition(id,a){
     if(a.swap)swapSeat(a.d,a.t,id);else editSlot(a.d,a.t,id);
     return;
   }
-  closeSheet();toast(people[id].name+' теперь в «Кухне».');
+  closeSheet();toast(people[id].name+' теперь в этом служении.');
 }
 // Локальная имитация Telegram. Идентификатор приходит только из системного выбора.
 const telegramProfiles=[
@@ -1799,7 +1865,7 @@ function bindingChat(){
   }
   binding.opened=true;
   sheet('Личный чат бота',pill('Telegram · демонстрация')+
-    '<div class="message column">'+heading('Кухня · '+personName(binding.id),people[binding.id].bound?'Смена аккаунта Telegram':'Привязка Telegram')+
+    '<div class="message column">'+heading(serviceName+' · '+personName(binding.id),people[binding.id].bound?'Смена аккаунта Telegram':'Привязка Telegram')+
     (people[binding.id].bound?small('Сейчас · '+esc(profileName(binding.id))):'')+
     '<p>Выберите пользователя с помощью системной кнопки Telegram. Затем сверьте аккаунт и подтвердите привязку.</p></div>'+
     btn('bindPick',icon('users')+'Выбрать пользователя','primary full')+small('Одноразовый переход действует 10 минут. Это имитация личного чата с ботом.'),backBtn('Позже','bindLater'));
@@ -1812,7 +1878,7 @@ function bindingReview(i){
   if(taken(i))return bindingPicker();
   const p=telegramProfiles[i];
   const change=people[binding.id].bound;
-  sheet(change?'Сменить аккаунт?':'Привязать аккаунт?',heading('Кухня · '+personName(binding.id),'Участник служения')+
+  sheet(change?'Сменить аккаунт?':'Привязать аккаунт?',heading(serviceName+' · '+personName(binding.id),'Участник служения')+
     (change?panel(small('Прежний Telegram')+esc(profileName(binding.id))):'')+
     panel(small('Новый Telegram')+'<div class="flex">'+avatarFor(p.name,i)+'<div class="grow"><b>'+esc(p.name)+'</b>'+small('Telegram · демо ID '+p.id)+'</div></div>')+
     hint(change?'Прежний аккаунт перестанет получать напоминания. История и назначения сохранятся во всех служениях.':'Сверьте аккаунт. Привязка сохранится только в макете.'),backBtn('Другой','bindPick')+btn('bindConfirm:'+i,'Подтвердить','primary'));
@@ -1859,7 +1925,7 @@ let custom,editingKey,returnTo,delivery,composer,pollConfig;
 const builtIn=key=>settings.reverse&&['intro','q'].includes(key)?templates[key][1].replace('можешь','НЕ можешь'):templates[key][1];
 const textOf=key=>custom[key]??builtIn(key);
 function fillText(text,deadline=pollDates().deadline){
-  const values={month:monthTitle().toLowerCase(),month_in:['декабре','январе','феврале'][monthId],service_name:'Кухня',
+  const values={month:monthTitle().toLowerCase(),month_in:['декабре','январе','феврале'][monthId],service_name:serviceName,
     deadline,people:people.filter(p=>!p.excluded).map(p=>p.name).join(', '),days:month().days.slice(0,2).map((_,d)=>date(d)).join(', ')};
   return text.replace(/\{(\w+)\}/g,(_,name)=>values[name]??'');
 }
@@ -1869,13 +1935,13 @@ function templateList(origin='close'){
   returnTo=origin;
   const group=keys=>panel(keys.map(key=>actionRow('template:'+key,templates[key][0],origin==='pubBack'&&publicationSession.texts.has(key)?'Черновик':custom[key]!==undefined?'Свой текст':key==='common'?'Не задано':'Встроенный')).join(''),'flush');
   if(origin==='pubBack'){
-    sheet('Тексты публикации',small('Кухня · для всех месяцев')+group(['pub','pubupd','common'])+
+    sheet('Тексты публикации',small(serviceName+' · для всех месяцев')+group(['pub','pubupd','common'])+
       disclosure('Короткие фразы',group(['changes','empty','nobody','usual_day','days_changed'])),backBtn('К публикации',origin));
     sheetBack=publication;
     if(publicationSession.shortOpen)$('sheet').querySelector('details').open=true;
     return;
   }
-  sheet('Тексты служения',small('Кухня · общие настройки для всех месяцев')+'<h3>Опрос</h3>'+group(['intro','q','rem','chat','done'])+
+  sheet('Тексты служения',small(serviceName+' · общие настройки для всех месяцев')+'<h3>Опрос</h3>'+group(['intro','q','rem','chat','done'])+
     '<h3>График</h3>'+group(['pub','pubupd','common'])+disclosure('Короткие фразы · 9',group(Object.keys(templates).slice(8))),backBtn('Назад',origin));
 }
 function templateForm(key){
@@ -1954,7 +2020,7 @@ function pollSettings(){
     picker('Приоритет распределения','allocation',toChoices(['Меньше участий у каждого','Сначала ответившие']),cfg.priority)+
     small('Личные лимиты настраиваются в карточке участника. «Авто» всегда распределяет по всей команде.');
   const personal=activeMembers().map(id=>picker(esc(people[id].name),'weekday'+id,dayOptions,people[id].weekday??'')).join('');
-  sheet('Настройки опроса',heading('Кухня · '+monthTitle(),'Telegram · чат «Кухня» · '+activeMembers().length+' участников')+
+  sheet('Настройки опроса',heading(serviceName+' · '+monthTitle(),'Telegram · чат «'+serviceName+'» · '+activeMembers().length+' участников')+
     (plan().poll?hint('Изменения применятся к следующему запуску. Текущий опрос сохранит прежние условия.'):'')+
     disclosure('Запуск и напоминания',timing)+disclosure('Варианты и дни служения',options)+
     disclosure('Нагрузка и приоритет',limitsBlock+'<small id="pollError" role="alert"></small>')+disclosure('Свой день участника',personal)+errorBlock,
@@ -1980,7 +2046,7 @@ function pollFields(){
   const label=p?pollStatus(p):plan().skipped?'Опрос пропущен':pollConfig.auto?'Автозапуск · '+pollDates().start:'Ручной запуск';
   const controls=p?btn('pollManage',p.state==='open'?'Текущий опрос':'Итог и перезапуск','secondary full'):
     (plan().skipped?'':btn('startNow','Запустить сейчас','primary full'))+btn('skip',plan().skipped?'Вернуть опрос':'Пропустить месяц','link');
-  return heading('Опрос готовности','Telegram · чат «Кухня» · '+activeMembers().length+' участников')+
+  return heading('Опрос готовности','Telegram · чат «'+serviceName+'» · '+activeMembers().length+' участников')+
     '<div class="column tight">'+pill(label,pollOpen()?'pollAlert':'')+small(p?responseCount(p)+' · '+p.mode:pollWindow())+(p?'':small(formats[pollConfig.format]+(settings.reverse?' · наоборот':'')))+'</div>'+
     (!p&&pollConfig.auto&&!plan().skipped?btn('demoAuto','Демо · запуск по расписанию','secondary full'):'')+
     panel(actionRow('pollSettings','Настройки опроса','Срок, дни, ответы и нагрузка')+actionRow('texts:close','Тексты и фразы','Вопрос, напоминания, график'),'flush')+controls;
@@ -2000,7 +2066,7 @@ function previewPoll(now=false,automatic=false){
   const blocked=error||plan().skipped||plan().poll;
   if(!blocked&&(now||automatic))previewPoll.pending={owner:plan(),snapshot,automatic};
   if(automatic&&!blocked)return startPoll();
-  sheet('Предпросмотр опроса',heading('Кухня · '+monthTitle(),'Telegram · чат «Кухня» · '+details)+
+  sheet('Предпросмотр опроса',heading(serviceName+' · '+monthTitle(),'Telegram · чат «'+serviceName+'» · '+details)+
     (error?'<div class="panel warn">'+esc(error)+'</div>':'')+paragraph(intro)+
     panel('<b>'+esc(question)+'</b>'+options.map(s=>'<div class="muted">○　'+esc(s)+'</div>').join(''),'column')+
     small(pollConfig.remind?'Напоминание за '+daysLabel(pollConfig.remind)+' до срока.':'Без напоминания.')+
@@ -2054,7 +2120,7 @@ function managePoll(){
     const dates=p.responses[id];
     return line(personName(id),small(!dates?'Нет ответа':dates.length?dates.map(date).join(', '):'Не сможет'));
   }).join('');
-  sheet(open?'Опрос идёт':'Опрос завершён',heading('Кухня · '+monthTitle(),'Telegram · '+p.mode)+
+  sheet(open?'Опрос идёт':'Опрос завершён',heading(serviceName+' · '+monthTitle(),'Telegram · '+p.mode)+
     panel(line('<b>'+responseCount(p)+'</b>',pill(open?'Идёт':'Завершён',open?'pollAlert':''))+fill(count,p.members.length)+
       small((p.automatic?'Автозапуск · ':'Ручной запуск · ')+p.start+' МСК')+small((open?'Приём ответов до ':'Плановый срок · ')+p.deadline+' МСК'),'column')+
     (p.archived?btn('history','Архив черновиков · История','secondary full'):'')+
@@ -2076,7 +2142,7 @@ function confirmPollDraft(){
   const missing=selectiveTasks().find(i=>!calendarDays(i));
   if(missing!==undefined)return periodDates(missing);
   const answered=Object.keys(p.responses).length;
-  sheet('Опрос ещё идёт',heading('Кухня · '+monthTitle())+
+  sheet('Опрос ещё идёт',heading(serviceName+' · '+monthTitle())+
     panel('<b>'+responseCount(p)+'</b>'+fill(answered,p.members.length)+small('Приём ответов до '+p.deadline+' МСК'),'column pollAlert')+
     '<div>Черновик будет рассчитан по текущим ответам и настройкам задач и участников.</div>'+
     (answered===0?'<b>Ответов пока нет. Все участники считаются свободными.</b>':answered<p.members.length?small('Кто ещё не ответил, считается свободным во все дни.'):'')+
@@ -2114,7 +2180,7 @@ function deliveryStatus(){
 }
 const formatNames=['Текст','Картинка'];
 function destinations(detail){
-  return '<div>'+heading('Кухня · '+monthTitle(),detail)+'<div class="destinations">'+pill('Telegram · Кухня')+pill('MAX · Кухня')+'</div></div>';
+  return '<div>'+heading(serviceName+' · '+monthTitle(),detail)+'<div class="destinations">'+pill('Telegram · '+serviceName)+pill('MAX · '+serviceName)+'</div></div>';
 }
 // Keep unfinished work separate from the shared delivery settings and templates.
 const publicationDrafts=new WeakMap();
@@ -2125,7 +2191,7 @@ function leavePublication(){
   if(JSON.stringify(composer)===publicationSession.initial && !publicationSession.texts.size){
     publicationDrafts.delete(plan());return returnFromPublication();
   }
-  sheet('Закрыть подготовку?',heading('Кухня · '+monthTitle())+
+  sheet('Закрыть подготовку?',heading(serviceName+' · '+monthTitle())+
     '<p>Текст и настройки останутся в этом месяце до перезагрузки макета. Ничего не отправится.</p>',
     backBtn('Продолжить','pubBack')+btn('pubExit','Сохранить и выйти','primary'));
   sheetBack=publication;
@@ -2208,7 +2274,7 @@ function imagePreview(data,draft=false){
     ctx.fillText(text,x,y+height/2,max);
   }
   stripe(headingHeight,'#dcecd9');
-  print('Кухня · '+monthTitle()+(draft?' · Черновик':''),width/2,headingHeight,39,width-40);
+  print(serviceName+' · '+monthTitle()+(draft?' · Черновик':''),width/2,headingHeight,39,width-40);
   y+=headingHeight;
   const alternative=[];
   data.forEach((row,d)=>{
@@ -2241,7 +2307,7 @@ function publicationPreview(channel=0){
   const effect=!old?'Новая публикация':old.formats.includes(c.format)?(c.update?'Новое сообщение с удалением прежнего':'Редактирование сообщения'):c.switch?'Оба формата останутся в чате':'Замена прежнего формата';
   sheet('Предпросмотр отправки',destinations(formatNames[c.format]+' · '+effect)+
     hint('Демонстрация публикации полного месяца. Реальной отправки не будет.')+
-    segment(['Telegram','MAX'],channel,'channel')+'<div class="message column '+(channel?'max':'tg')+'">'+small(channel?'MAX · Кухня':'Telegram · Кухня')+(c.format?imagePreview(data):'')+lines+caption+(c.format?'':list)+(tail?paragraph(tail):'')+'</div>',
+    segment(['Telegram','MAX'],channel,'channel')+'<div class="message column '+(channel?'max':'tg')+'">'+small(channel?'MAX · '+serviceName:'Telegram · '+serviceName)+(c.format?imagePreview(data):'')+lines+caption+(c.format?'':list)+(tail?paragraph(tail):'')+'</div>',
     backBtn('К настройкам','pubBack')+btn('pubConfirm','Подтвердить в демо','primary'));
   sheetBack=publication;
 }
@@ -2255,18 +2321,18 @@ function sendDemo(){
   plan().published={rows:copyGrid(plan().approved),formats};
   recordEvent('Публикация в макете','Telegram и MAX · '+formats.map(i=>formatNames[i]).join(' и ')+'.','send');
   render();
-  sheet('Результат публикации',heading('Кухня · '+monthTitle(),'Демонстрация')+panel(['Telegram','MAX'].map(x=>'<div class="okrow">'+x+'<b>✓ Готово</b></div>').join(''))+hint('Изменилось только состояние макета. В Telegram и MAX ничего не отправлено. Разовый текст сброшен.'),backBtn('Готово'));
+  sheet('Результат публикации',heading(serviceName+' · '+monthTitle(),'Демонстрация')+panel(['Telegram','MAX'].map(x=>'<div class="okrow">'+x+'<b>✓ Готово</b></div>').join(''))+hint('Изменилось только состояние макета. В Telegram и MAX ничего не отправлено. Разовый текст сброшен.'),backBtn('Готово'));
 }
 
 const pageNames=['schedule','team','create','services','tasks','reminders','settings','journal','system','service'];
-const titles=['График','Команда','Формирование','Мои служения','Задачи','Напоминания','Настройки','Журнал напоминаний','О системе','Кухня'];
+const titles=['График','Команда','Формирование','Мои служения','Задачи','Напоминания','Настройки','Журнал напоминаний','О системе'];
 const allowedPage=i=>Number.isInteger(i)&&i>=0&&i<pageNames.length&&(superUser||![7,8].includes(i));
 let taskRules,duty,anchors,linkScope,personalLinks,superUser,dependency,notifications,upcoming,historyDemo;
 function demoReset(){
   duty=3;anchors=[1];linkScope='people';
   personalLinks=Object.fromEntries(initialTasks.flatMap((tasks,id)=>tasks.includes(3)&&tasks.includes(1)&&id!==3?[[id,1]]:[]));
   taskRules=roles.map((name,i)=>({selective:i===2,enabled:i!==4,day:'',level:1,label:i!==0}));
-  minimum.splice(0,roles.length,1,2,1,1,1);capacity.splice(0,roles.length,1,3,1,1,1);
+  minimum=roles.map((_,i)=>i===1?2:1);capacity=roles.map((_,i)=>i===1?3:1);
   superUser=true;dependency=1;upcoming=false;
   notifications={group_template:null,admin_report_template:null,personal_templates:{},group_reminder_ttl_hours:36,
     schedules:initialTasks.flatMap((tasks,actor)=>tasks.filter(()=>actor!==7).map(task=>({
@@ -2309,10 +2375,11 @@ function hub(s){
   const monthStatus=plan().draft?(plan().approved?'Есть правки в черновике':'Черновик'):plan().approved?'Утверждён':'Пока нет графика';
   const next='Включено · '+notifications.reminders.filter(noticeActive).length;
   switch(s){
-    case 3:return btn('page:9',line('<b>Кухня</b>',icon('arrow'))+small(count+' участников · активных задач '+taskRules.filter(r=>r.enabled).length)+line('<span>'+monthTitle()+'</span>','<span>'+monthStatus+'</span>'),'hero')+
-       heading('Быстрый доступ','Кухня')+
+    case 3:return btn('page:9',line('<b class="flex">'+icon(serviceIcon)+serviceName+'</b>',icon('arrow'))+small(count+' участников · активных задач '+taskRules.filter(r=>r.enabled).length)+line('<span>'+monthTitle()+'</span>','<span>'+monthStatus+'</span>'),'hero')+
+       (superUser?btn('switchService','<span class="serviceIcon">'+icon(otherService.icon)+'</span><span class="grow"><b>'+otherService.name+'</b>'+small('Выбрать служение')+'</span>'+icon('right'),'serviceChoice'):'')+
+       heading('Быстрый доступ',serviceName)+
        '<div class="hub">'+tile('page:0','schedule','График',monthTitle())+tile('page:1','users','Команда','Участники и связи')+tile('page:5','calendar','Напоминания',next)+tile('page:4','stack','Задачи','Назначения и правила')+'</div>'+
-       (superUser?panel(actionRow('page:7','Журнал напоминаний','История и ближайшие 7 дней')+actionRow('page:8','О системе','Состояние и обновления'),'flush'):small('Вы управляете служением «Кухня». Другие служения участника доступны только для просмотра.'));
+       (superUser?panel(actionRow('page:7','Журнал напоминаний','История и ближайшие 7 дней')+actionRow('page:8','О системе','Состояние и обновления'),'flush'):small('Вы управляете служением «'+serviceName+'». Другие служения участника доступны только для просмотра.'));
     case 9:return '<div class="hub">'+tile('page:4','stack','Задачи','Назначения и связи')+tile('page:5','send','Напомнить',next)+tile('page:6','gear','Настройки','Чаты и шаблоны')+tile('helpDemo','info','Справка','Как работать с графиком')+'</div>'+
       heading('Планирование',monthTitle()+' · '+monthStatus)+panel(actionRow('page:2','Сформировать график','Опрос, авто или Яндекс Диск')+actionRow('actions','Информация и параметры','История, сводка, тексты и публикация'),'flush');
     case 4:return heading('Задачи команды','Выберите задачу, чтобы настроить команду и правила.')+
@@ -2321,7 +2388,7 @@ function hub(s){
         (dependency&&i===duty?'<br>'+linksInfo():'') )).join(''),'flush');
     case 5:return noticePanel()+btn('previewReminder','Предпросмотр для служения','secondary full')+
       (superUser?btn('page:7',icon('history')+'Журнал напоминаний','secondary full'):'')+hint('В макете отправку и удаление можно проверить без доступа к чатам.');
-    case 6:return heading('Кухня','Включено · Москва, UTC+3')+panel(actionRow('channels','Групповые чаты','Telegram · Церковная кухня<br>MAX · Кухня')+actionRow('page:5','Напоминания',next)+actionRow('texts:actions','Тексты','Опрос и публикация графика')+actionRow('view','Вид отправки','Текст или картинка')+actionRow('pollSettings','Параметры опроса','Время, сроки и нагрузка'),'flush')+panel(heading('Администраторы','Ирина Мельникова · администратор служения'));
+    case 6:return heading(serviceName,'Включено · Москва, UTC+3')+panel(actionRow('channels','Групповые чаты','Telegram · ' + groupTitle() + '<br>MAX · '+serviceName)+actionRow('page:5','Напоминания',next)+actionRow('texts:actions','Тексты','Опрос и публикация графика')+actionRow('view','Вид отправки','Текст или картинка')+actionRow('pollSettings','Параметры опроса','Время, сроки и нагрузка'),'flush')+panel(heading('Администраторы','Ирина Мельникова · администратор служения'));
     case 7:return segment(['История','Ближайшие 7 дней'],Number(upcoming),'journalTab')+
        small('Демонстрационная дата · 01.01.2027, Москва')+
        (upcoming?plannedNotices():historyDemo.map(r=>journalEntry(r,false)).join(''))+small('Тексты в рабочем журнале доступны 7 дней.');
@@ -2331,8 +2398,8 @@ function hub(s){
 function extraFrame(s){
   const parent=[7,8,9].includes(s)?3:9;
   return '<section class="frame v1 hubPage" data-v="0" data-s="'+s+'"><div class="phone"><header>'+
-   (s===3?'':btn('page:'+parent,icon('left')+(parent===3?'Служения':'Кухня'),'context'))+
-   '<h2>'+titles[s]+'</h2></header><div class="viewport"><div class="content">'+hub(s)+'</div></div></div></section>';
+   (s===3?'':btn('page:'+parent,icon('left')+(parent===3?'Служения':serviceName),'context'))+
+   '<h2>'+(s===9?'<span class="flex">'+icon(serviceIcon)+serviceName+'</span>':titles[s])+'</h2></header><div class="viewport"><div class="content">'+hub(s)+'</div></div></div></section>';
 }
 const taskMembers=i=>activeMembers().filter(id=>people[id].tasks.includes(i));
 const taskSize=i=>(minimum[i]===capacity[i]?'':minimum[i]+'–')+capacity[i]+' '+(capacity[i]===1?'место':capacity[i]<5?'места':'мест');
@@ -2433,7 +2500,7 @@ function periodList(){
       calendarDays(i)?.length===month().days.length?'Каждый день служения':periodLabel(i)):'').join(''),'flush')+
     small('Изменения учитываются при следующем расчёте. Ответы и готовые графики сохранятся.'),
     backBtn('К опросу','pollManage')+btn('pollDraft','Предварительный график','primary'));
-  sheet('Даты задач',heading(monthTitle(),'Кухня · подготовка графика')+
+  sheet('Даты задач',heading(monthTitle(),serviceName+' · подготовка графика')+
     panel(selectiveTasks().map(i=>actionRow('periodDates:'+i,roles[i],periodLabel(i))).join(''),'flush')+
     small('Остальные включённые задачи нужны каждый день служения.'),backBtn('К подготовке'));
 }
@@ -2624,7 +2691,7 @@ function noticeRow(r){
 function noticePanel(){
   const n=notifications;
   const rows=n.reminders.map(noticeRow).join('');
-  return heading('В общий чат','Кухня · Telegram и MAX · время МСК')+
+  return heading('В общий чат',serviceName+' · Telegram и MAX · время МСК')+
     panel(rows+actionRow('notice:-1:0','＋ Добавить напоминание','Отправка в общий чат'),'flush')+
     panel(actionRow('personalList','Напоминания по задачам','Лично исполнителям в Telegram','right'),'flush')+
     heading('Шаблоны служения')+
@@ -2636,7 +2703,7 @@ function personalFor(i){
   return notifications.schedules.filter(r=>r.task===i);
 }
 function personalList(){
-  sheet('Напоминания по задачам',heading('Кухня',monthTitle()+' · личные сообщения в Telegram')+
+  sheet('Напоминания по задачам',heading(serviceName,monthTitle()+' · личные сообщения в Telegram')+
     panel(roles.map((name,i)=>actionRow('personalTask:'+i,icon(roleIcons[i])+' '+name,
       taskRules[i].enabled?'Настроено правил · '+personalFor(i).length:'Задача выключена')).join(''),'flush')+
     small('Выберите задачу, чтобы увидеть расписание участников и изменить личный шаблон.'),
@@ -2659,7 +2726,7 @@ function personalTask(i,origin=-1){
       (reason?small('Не отправится · '+reason):'<strong>Отправка · '+sends.join(', ')+'</strong>'+small('По графику · '+dates.map(date).join(', '))))};
   }).sort((a,b)=>Number(!!a.reason)-Number(!!b.reason));
   const others=new Set((approved||[]).flatMap(row=>places[i].map(t=>row[t])).filter(id=>id!=null&&!personalFor(i).some(r=>r.actor===id)));
-  sheet(roles[i]+' · напоминания',(taskRules[i].enabled?'':hint('Задача выключена. Личный шаблон можно подготовить заранее.'))+heading('Лично в Telegram','Кухня · '+monthTitle())+
+  sheet(roles[i]+' · напоминания',(taskRules[i].enabled?'':hint('Задача выключена. Личный шаблон можно подготовить заранее.'))+heading('Лично в Telegram',serviceName+' · '+monthTitle())+
     small('Получат только назначенные по утверждённому графику участники с включёнными уведомлениями. Время выбирает сам участник.')+
     panel(actionRow('noticeText:'+origin+':personal:'+i,'Личный шаблон',notifications.personal_templates[roles[i]]?'Свой текст':'Встроенный'),'flush')+
     heading('Настроенные напоминания',entries.length?'Правил · '+entries.length:'Пока нет личных правил')+
@@ -2673,7 +2740,7 @@ function noticeValues(task,m=monthId,d=0){
   const assignments=roles.flatMap((name,i)=>taskRules[i].enabled&&names(i).length?[(taskRules[i].label?name+' · ':'')+names(i).join(', ')]:[]).join('\n');
   const ids=task?names(roles.indexOf(task)):[];
   const cal=monthData[m];
-  return {service_name:'Кухня',sunday_date:[cal.days[d],cal.month,cal.year].map(v=>String(v).padStart(2,'0')).join('.'),
+  return {service_name:serviceName,sunday_date:[cal.days[d],cal.month,cal.year].map(v=>String(v).padStart(2,'0')).join('.'),
     task_assignments:assignments,week_task_assignments:assignments,informational_notes:'',event_notes:'',
     task,task_responsibles:ids.join(', '),name:ids[0]||'Участник',username:'@demo',telegram_id:'12345',
     delivery_status:'Пример · доставлено',confirmation_status:'Пример · ожидаем ответ'};
@@ -2696,7 +2763,7 @@ function noticeEditor(scope,kind,index){
     '<div class="taskLimits">'+picker('Когда','notifyDays',Array.from({length:7},(_,i)=>[i,i?'За '+daysLabel(i):'В тот же день']),r.reminder_days)+
     '<label class="field">Время, МСК<input type="time" id="notifyTime" value="'+r.reminder_time+'"></label></div>'+
     picker('Срок жизни','notifyTTL',[['','По служению · '+n.group_reminder_ttl_hours+' ч'],...Array.from({length:47},(_,i)=>[i+1,(i+1)+' ч'])],r.ttl_hours??''):
-    small(individual?'Кухня · '+task+' · лично в Telegram':'Для всего служения «Кухня»');
+    small(individual?serviceName+' · '+task+' · лично в Telegram':'Для всего служения «'+serviceName+'»');
   sheet(title,config+'<div id="pausedTask" hidden>'+hint('Задача выключена. Настройки сохранятся, отправки возможны только после включения задачи.')+'</div>'+picker('Источник текста','noticeMode',[[0,item?'По умолчанию':'Встроенный'],[1,'Свой текст']],value!=null?1:0)+
     '<div id="defaultNotice" class="readonly preline"></div><div id="ownNotice">'+memo('noticeValue',value||'',4096,'Текст')+
     '<div class="flex wrap tight" id="noticeTokens"></div></div>'+
@@ -2762,7 +2829,7 @@ function reminderText(m=monthId){
 function journalEntry(r,future){
   const state=future?'Запланировано':r.removed?'Удалено':'Отправлено';
   const content='<p class="journalText">'+esc(r.text)+'</p>';
-  return panel(heading('Кухня · '+r.time,state)+disclosure(future?'Предпросмотр':r.removed?'Сохранённая копия':'Сообщение',content)+['Telegram','MAX'].map((name,i)=>disclosure(name+' · '+state,small(r.time+' · '+(future?'Плановая отправка':'Отправлено')+(r.removed?(i?'<br>28.12 · 07:30 · Повтор после ошибки сети':'')+'<br>28.12 · '+(i?'07:31':'07:30')+' · Удалено':'')+(future?'<br>Срок жизни · '+r.hours+' ч':'')))).join(''),'column');
+  return panel(heading(serviceName+' · '+r.time,state)+disclosure(future?'Предпросмотр':r.removed?'Сохранённая копия':'Сообщение',content)+['Telegram','MAX'].map((name,i)=>disclosure(name+' · '+state,small(r.time+' · '+(future?'Плановая отправка':'Отправлено')+(r.removed?(i?'<br>28.12 · 07:30 · Повтор после ошибки сети':'')+'<br>28.12 · '+(i?'07:31':'07:30')+' · Удалено':'')+(future?'<br>Срок жизни · '+r.hours+' ч':'')))).join(''),'column');
 }
 function navigate(target){
   if(target!==1)rosterQuery='';
@@ -2820,7 +2887,12 @@ function handleAction(element){
     case 'roleMenu':
       sheet('Роль в демонстрации',small('Это переключатель макета. В приложении права определяются по аккаунту Telegram.')+
       panel(actionRow('pickRole:0','Администратор Кухни','График, участники и настройки своего служения')+actionRow('pickRole:1','Суперадминистратор','Дополнительно журнал и «О системе»'),'flush'),backBtn('Закрыть'));return;
-    case 'pickRole':superUser=Boolean(a);navigate(3);return;
+    case 'switchService':
+      if(superUser){switchService();navigate(3)}
+      return;
+    case 'pickRole':
+      if(!a&&serviceIcon!=='kitchen')switchService();
+      superUser=Boolean(a);navigate(3);return;
     case 'journalTab':if(superUser){upcoming=Boolean(a);render(true)}return;
     case 'editDays':return editDays(args.length?a:-1,args[1]);
     case 'toggleDate':dateEdit.days[a]=!dateEdit.days[a];return renderDays();
@@ -2860,14 +2932,14 @@ function handleAction(element){
       sheet('Напомнить сейчас',text?small('Telegram и MAX · только демонстрация')+'<p class="journalText">'+esc(text)+'</p>':hint('Сначала утвердите график выбранного месяца.'),backBtn('Закрыть')+(text?btn('simulateSend','Имитировать отправку','primary'):btn('page:0','К графику','primary')));return;
     }
     case 'simulateSend':historyDemo.unshift({time:'01.01 · 12:00',text:reminderText()});closeSheet();toast('Демонстрационная отправка записана. В чаты ничего не ушло.');return;
-    case 'channels':sheet('Групповые чаты',panel(heading('Telegram · Церковная кухня','Общая тема')+heading('MAX · Кухня','Общий чат'),'column')+hint('Для смены привязки подтвердите нужный чат в самом мессенджере.'),backBtn('Закрыть'));return;
+    case 'channels':sheet('Групповые чаты',panel(heading('Telegram · ' + groupTitle(),'Общая тема')+heading('MAX · '+serviceName,'Общий чат'),'column')+hint('Для смены привязки подтвердите нужный чат в самом мессенджере.'),backBtn('Закрыть'));return;
     case 'helpDemo':sheet('Как подготовить график',panel(heading('1. Выберите месяц','В графике нажмите на месяц и выберите нужный период.')+heading('2. Подготовьте черновик','Опрос, автоматический расчёт или импорт из Яндекс Диска.')+heading('3. Проверьте назначения','Нажмите на имя для правки. Связи и ограничения проверяются перед утверждением.')+heading('4. Утвердите и решите, публиковать ли','Публикация в Telegram и MAX доступна отдельно через шестерёнку.'),'column'),backBtn('Закрыть')+btn('page:0','К графику','primary'));return;
 
     case 'close':return dismissSheet();
     case 'actions':actionsMenu();return;
     case 'picture':picture();return;
     case 'download':{
-      const link=document.createElement('a');link.download='Кухня · '+monthTitle()+(draftMode?' · Черновик':'')+'.png';
+      const link=document.createElement('a');link.download=serviceName+' · '+monthTitle()+(draftMode?' · Черновик':'')+'.png';
       link.href=$('sheet').querySelector('.imagePlan').src;link.click();return;
     }
     case 'exchange':exchange(a,b,false,c===1);return;
@@ -2883,7 +2955,7 @@ function handleAction(element){
     case 'swapAdd':startAdd(a,b,true);return;
     case 'view':composer={...(formDrafts.get('view')||delivery)};formDrafts.delete('view');showView();return;
     case 'viewFormat':saveComposer();composer.format=a;showView();return;
-    case 'viewSample':saveComposer();sheet('Предпросмотр вида',heading('Кухня · '+monthTitle(),formatNames[composer.format]+(plan().approved?' · Утверждённая версия':''))+(plan().approved?(composer.format?imagePreview(plan().approved):panel(plan().approved.map((row,i)=>'<b>'+longDate(i)+'</b>'+row.map((id,j)=>id===null?'':'<p>'+seatTitle(j)+' · '+personName(id)+'</p>').join('')).join('<br>'))):hint('В этом месяце пока нет утверждённого графика.')),backBtn('К настройкам','viewBack')+btn('viewApply','Сохранить','primary'));return;
+    case 'viewSample':saveComposer();sheet('Предпросмотр вида',heading(serviceName+' · '+monthTitle(),formatNames[composer.format]+(plan().approved?' · Утверждённая версия':''))+(plan().approved?(composer.format?imagePreview(plan().approved):panel(plan().approved.map((row,i)=>'<b>'+longDate(i)+'</b>'+row.map((id,j)=>id===null?'':'<p>'+seatTitle(j)+' · '+personName(id)+'</p>').join('')).join('<br>'))):hint('В этом месяце пока нет утверждённого графика.')),backBtn('К настройкам','viewBack')+btn('viewApply','Сохранить','primary'));return;
     case 'viewBack':showView();return;
     case 'viewApply':delivery={...composer};actionsMenu();return;
     case 'viewSave':saveComposer();delivery={...composer};actionsMenu();return;
@@ -2899,7 +2971,10 @@ function handleAction(element){
     case 'backSummary':resumeWorkload();return;
     case 'reset':
       sheet('Сбросить демоданные?','<p>Вернутся исходные назначения, настройки и состав команды.</p>',backBtn()+btn('doReset','Сбросить','primary'));return;
-    case 'doReset':demoReset();defaults();screen=3;closeSheet();render(true);toast('Исходные данные восстановлены.');return;
+    case 'doReset':
+      if(serviceIcon!=='kitchen')switchService();
+      delete orderDemo.state;
+      demoReset();defaults();screen=3;closeSheet();render(true);toast('Исходные данные восстановлены.');return;
     case 'compare':compare=!compare;render(true);return;
     case 'mode':mode=a;compare=false;render(true);return;
     case 'screen':closeSheet();returnSummary=null;binding=null;screen=a;render(true);if(wide.matches){if(a===0)actionsMenu();else if(a===1)showMember(0);else if(sourceId===0)pollSettings()}return;
@@ -2967,7 +3042,7 @@ function handleAction(element){
       });return;
     case 'force':assign(a,b,c);return;
     case 'review':review();return;
-    case 'approve':return pollOpen()?approvalChoice():sheet('Утвердить график?',heading('Кухня · '+monthTitle())+
+    case 'approve':return pollOpen()?approvalChoice():sheet('Утвердить график?',heading(serviceName+' · '+monthTitle())+
       '<p>Черновик станет действующим графиком для напоминаний. Отдельного черновика не останется. В чат ничего не отправится.</p>',
       backBtn('К правкам')+btn('approveFinal','Утвердить','primary'));
     case 'approveFinal':return approveSchedule();
@@ -3064,7 +3139,7 @@ function handleAction(element){
 }
 function applyCalculation(){
   const result=generate();
-  recordEvent(plan().draft?'Черновик заменён':'Создан черновик',sourceId===2?'Яндекс Диск · Кухня.xlsx · '+sheetName():sourceId===0?responseCount(plan().poll):'Авто · по составу команды, без опроса.',sources[sourceId][1]);
+  recordEvent(plan().draft?'Черновик заменён':'Создан черновик',sourceId===2?'Яндекс Диск · '+serviceName+'.xlsx · '+sheetName():sourceId===0?responseCount(plan().poll):'Авто · по составу команды, без опроса.',sources[sourceId][1]);
   archiveDraft();plan().draftOrigin=sourceId;plan().draft=result;draftMode=true;dayId=0;step=0;queueAll=false;
   closeSheet();navigate(0);toast('Черновик подготовлен. Проверьте назначения.');
 }

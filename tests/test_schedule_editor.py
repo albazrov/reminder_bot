@@ -55,6 +55,20 @@ class ScheduleEditorTest(unittest.TestCase):
     def replace(name="C"):
         return {"op": "replace", "day": ONE, "task": ROLE, "person": "A", "new_person": name}
 
+    def test_approved_view_does_not_replace_the_draft(self):
+        self.publish()
+        self.slots[ONE][ROLE] = ["C"]
+        self.draft()
+        draft = self.call()
+        self.assertEqual(draft["status"], "draft")
+        approved = self.call(state=draft, approved_view=True)
+        self.assertTrue(approved["read_only"])
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["slots"][ONE][ROLE], ["A"])
+        self.assertEqual(self.call(), draft)
+        with self.assertRaises(EditorConflict):
+            self.call(state={"version": "old"}, approved_view=True)
+
     def test_dates_png_and_history_are_private_read_only_views(self):
         from bot import identity_catalog, identity_sync
         with self.r._connection() as db:
