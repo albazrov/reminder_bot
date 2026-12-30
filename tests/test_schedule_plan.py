@@ -810,6 +810,54 @@ class SchedulePlanTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_footer_with_retained_png_delivery(self):
+        from tests.test_max_api import mock_max
+
+        async def run():
+            client, session, _ = mock_max()
+            self.registry.max_client = client
+            self.registry.redeem_max_link_code(
+                self.registry.issue_max_link_code(1001, "sound"), -9001, "Команда",
+            )
+            await client.deliver(self.registry, LOG)
+            client.upload_image = AsyncMock(return_value="image-token")
+            self.bot.send_photo = AsyncMock(side_effect=[
+                SimpleNamespace(message_id=55), SimpleNamespace(message_id=56),
+            ])
+            service = {**self.service(), "schedule_publication_switch": "add", "schedule_publication_update": "new"}
+            plan = self.import_max_excel_schedule("Алексей")
+            image = BytesIO()
+            Image.new("RGB", (50, 50)).save(image, format="PNG")
+            plan = await schedule_plan.publish(
+                self.bot, self.registry, service, plan, 1001, LOG, 4096,
+                approved_only=True, mode="png", png_data=image.getvalue(),
+            )
+            plan["publication_stale"] = True
+            session.request.reset_mock()
+            note = "Встреча в 9"
+            settings = self.registry.get_readiness_settings("sound")
+            update = schedule_plan.publication_is_update(self.registry, service, plan)
+            caption = schedule_plan.publication_title(service, plan["month"], update, settings, extra_text=note)
+            options = dict(extra_text=note, extra_after=True)
+            preview = schedule_plan.approved_publication_preview(self.registry, service, plan, **options)
+            await schedule_plan.publish(
+                self.bot, self.registry, service, plan, 1001, LOG, 4096,
+                approved_only=True, mode="text", png_data=image.getvalue(),
+                expected_text=preview, expected_png_title=caption, **options,
+            )
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"], caption)
+            telegram = self.bot.send_message.await_args.args[1]
+            self.assertTrue(telegram.endswith(note))
+            self.assertEqual(telegram.count(note), 1)
+            message, photo = [call.kwargs["json"] for call in session.request.call_args_list]
+            self.assertEqual(photo["attachments"], [{"type": "image", "payload": {"token": "image-token"}}])
+            self.assertEqual(photo["text"], caption)
+            text = message["text"]
+            self.assertTrue(text.endswith(note))
+            self.assertEqual(text.count(note), 1)
+
+        asyncio.run(run())
+
     def test_manual_png_note_is_checked_and_retries_only_the_failed_channel(self):
         self.check_png_retry("new")
 
