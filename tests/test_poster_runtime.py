@@ -84,3 +84,40 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.publisher.read()["failed"])
             self.assertEqual(disk.publish.await_count, 2)
             self.assertEqual(len([c for c in self.bot.send_photo.await_args_list if c.kwargs.get("chat_id")]), 1)
+
+    def test_preview_before_previous_window_closes(self):
+        c = dict(self.c, day=0, lead=48)
+        anchor = self.now - timedelta(days=4)
+        now = self.now + timedelta(days=1)
+        self.assertEqual(occurrence(c, now, anchor).prepare_at, now)
+        self.assertEqual(occurrence(c, now, anchor, delivery=True).publish_at, anchor)
+
+    async def test_changed_before_first_send_requires_new_approval(self):
+        release = occurrence(self.c, self.now, self.anchor)
+        with patch("bot.posters.runtime.Disk") as disk, patch("bot.posters.runtime.build", return_value=(
+            release, {"16x9":"/file.png"}, {"tg": b"tg", "slide": b"slide"}, "changed", "Период"
+        )):
+            await self.publisher.tick(self.now)
+            disk.assert_not_called()
+            self.assertFalse(any(c for c in self.bot.send_photo.await_args_list if c.kwargs.get("chat_id")))
+
+    async def test_rejection_can_be_reapproved_but_timeout_cannot_duplicate(self):
+        from aiogram.exceptions import TelegramBadRequest
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state,"Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        self.bot.send_photo.side_effect = [TelegramBadRequest(method=Mock(),message="denied"),TimeoutError]
+        with patch("bot.posters.runtime.build", return_value=(
+            release, {}, {"tg": b"tg"}, "a", "Период"
+        )):
+            await self.publisher.tick(self.now)
+            state = self.publisher.read()
+            self.assertEqual(state["rejected"],"a")
+            self.assertFalse(state["sent"])
+            state["rejected"] = None
+            self.publisher.store(state,"Одобрено")
+            await self.publisher.tick(self.now+timedelta(minutes=15))
+            await self.publisher.tick(self.now+timedelta(minutes=30))
+            self.assertEqual(self.bot.send_photo.await_count,2)
+            self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()],"pending")

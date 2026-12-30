@@ -1,4 +1,5 @@
 """Compile editor links before substituting schedule data."""
+import html
 import re
 from urllib.parse import urlsplit
 
@@ -35,6 +36,8 @@ def compile_links(template):
         if (not valid_address(address) or not label.strip() or len(label) > 256
                 or re.search(r'[{}\x00-\x1f\x7f]', label) or len(label.splitlines()) != 1):
             raise ValueError(error)
+        if len((html.escape(address)+html.escape(label)).encode("utf-16-le")) // 2 + 15 > 3900:
+            raise ValueError("Сократите адрес или подпись ссылки для MAX.")
         return f"\x00WEB:{_encode_marker_value(address)}:{_encode_marker_value(label)}\x00"
 
     return LINK.sub(convert, template)

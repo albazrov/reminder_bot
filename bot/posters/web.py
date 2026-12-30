@@ -5,7 +5,7 @@ import os
 import secrets
 import shutil
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
 
@@ -110,6 +110,14 @@ def install(app, registry, bot, token):
                 anchor = datetime.fromisoformat(state.get("anchor", now.isoformat()))
                 if any(c[k] != state["config"][k] for k in ("freq", "day", "time")) or "anchor" not in state:
                     anchor = now.replace(second=0, microsecond=0)
+                if c["freq"] == 2:
+                    if now.date() > anchor.date() + timedelta(days=6-anchor.weekday()):
+                        anchor = now.replace(second=0, microsecond=0)
+                    if action == "save" and not c["paused"]:
+                        preview = datetime.fromisoformat(data["anchor"])
+                        if preview.utcoffset() is None or preview > now or preview.date() != anchor.date():
+                            raise ValueError("Откройте свежий предпросмотр ручного выпуска")
+                        anchor = preview.astimezone(MOSCOW)
                 if action == "save" and c["paused"]:
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=None, checked=None, published=None)
                     publisher.store(state, "Выпуск приостановлен")
@@ -139,12 +147,12 @@ def install(app, registry, bot, token):
                         raise ValueError("Данные изменились. Проверьте новый предпросмотр.")
                     registry.require_active_service_editor(actor, "assembly")
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=fingerprint,
-                                 channel=result.get("channel"),
+                                 channel=result.get("channel"), rejected=None,
                                  checked=None, published=None)
                     publisher.store(state, "Выпуск одобрен · "+period)
                     return web.json_response({"saved": True})
-                return web.json_response(dict(result, period=period, start=release.start.isoformat(),
-                    fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=state.get("approved")==fingerprint,
+                return web.json_response(dict(result, period=period, start=release.start.isoformat(), anchor=anchor.isoformat(),
+                    fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=state.get("approved")==fingerprint and state.get("rejected")!=fingerprint,
                     publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
                     prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
                     paths=list(paths.values()), images={k:base64.b64encode(v).decode() for k,v in images.items()}))

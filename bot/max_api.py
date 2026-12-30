@@ -65,7 +65,28 @@ def schedule_message_parts(text: str) -> list[str]:
 
 def reminder_message_parts(text: str) -> list[str]:
     # Use the same boundaries when rendering a correction and leave room for its heading.
-    return screen_text_chunks(plain_text(text, keep_web=True), limit=MAX_REMINDER_PART_UNITS)
+    from .ui import _line_tokens
+
+    result = []
+    for part in screen_text_chunks(plain_text(text, keep_web=True), limit=MAX_REMINDER_PART_UNITS):
+        if "\x00WEB:" not in part or visible_units(escape_rich_text(part)) <= MAX_REMINDER_PART_UNITS:
+            result.append(part)
+            continue
+        chunk = []
+        units = 0
+        for token in _line_tokens(part):
+            cost = visible_units(escape_rich_text(token))
+            if cost > MAX_REMINDER_PART_UNITS:
+                raise ValueError("Слишком длинная ссылка для MAX")
+            if units + cost > MAX_REMINDER_PART_UNITS:
+                result.append("".join(chunk))
+                chunk = []
+                units = 0
+            chunk.append(token)
+            units += cost
+        if chunk:
+            result.append("".join(chunk))
+    return result
 
 
 class MaxClient:

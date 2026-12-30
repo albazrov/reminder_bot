@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 
 import aiohttp
 from aiogram.types import BufferedInputFile
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError
 
 from . import Release, schedule
 from .render import MONTHS, load_templates
@@ -45,7 +46,7 @@ def validate(c):
         raise ValueError("Сократите подпись")
 
 
-def occurrence(c, now, anchor):
+def occurrence(c, now, anchor, *, delivery=False):
     validate(c)
     if c["freq"] == 2:
         pub = anchor
@@ -58,7 +59,10 @@ def occurrence(c, now, anchor):
             pub += interval
         if now >= pub:
             pub += ((now - pub) // interval) * interval
-        if now >= max(pub + timedelta(hours=1), (pub + timedelta(days=6-pub.weekday())).replace(hour=12, minute=0)):
+        cutoff = max(pub + timedelta(hours=1), (pub + timedelta(days=6-pub.weekday())).replace(hour=12, minute=0))
+        if not delivery:
+            cutoff = min(cutoff, pub + interval - timedelta(hours=c["lead"]))
+        if now >= cutoff:
             pub += interval
     return Release(pub, c["count"], c["lead"])
 
@@ -71,8 +75,8 @@ def atomic(path, data):
     os.replace(out.name, path)
 
 
-def build(root, registry, c, now, anchor):
-    release = occurrence(c, now, anchor)
+def build(root, registry, c, now, anchor, *, delivery=False):
+    release = occurrence(c, now, anchor, delivery=delivery)
     paths = release.disk_paths(c["folder"], c["file"], FORMATS[c["formats"]])
     rows = schedule(registry, release.start, release.count)
     template = root / "templates/nbc-layers.json"
@@ -93,7 +97,7 @@ class Publisher:
         self.lock = asyncio.Lock()
 
     def read(self):
-        return json.loads(self.path.read_text()) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
+        return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
     def store(self, state, message):
         state["revision"] += 1
@@ -119,22 +123,25 @@ class Publisher:
             actor = state["actor"]
             self.registry.require_active_service_editor(actor, "assembly")
             anchor = datetime.fromisoformat(state["anchor"])
-            release = occurrence(c, now, anchor)
+            release = occurrence(c, now, anchor, delivery=True)
+            upcoming = occurrence(c, now, anchor)
             if now < release.prepare_at or (c["freq"] == 2 and now.date() > release.start):
                 return
             if state.get("checked"):
                 checked = datetime.fromisoformat(state["checked"])
-                if now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now:
+                if (now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
+                        and not checked < upcoming.prepare_at <= now):
                     return
-            release, paths, images, fingerprint, period = await asyncio.to_thread(
-                build, self.root, self.registry, c, now, anchor)
-            key = release.start.isoformat()
-            if state.get("preview") != fingerprint and state.get("published") != key:
-                recipients = [actor]
-                if c["owner"]:
-                    recipients = self.registry.list_service_admins("assembly")
-                from aiogram.exceptions import TelegramAPIError
-
+            try:
+                prepared = await asyncio.to_thread(build, self.root, self.registry, c, now, anchor)
+            except ValueError:
+                if upcoming == release:
+                    raise
+                prepared = None
+            if prepared:
+                _, _, images, fingerprint, period = prepared
+            if prepared and state.get("preview") != fingerprint and state.get("published") != upcoming.start.isoformat():
+                recipients = self.registry.list_service_admins("assembly") if c["owner"] else [actor]
                 failed = False
                 for uid in recipients or [actor]:
                     try:
@@ -147,6 +154,10 @@ class Publisher:
                 state["preview"] = fingerprint
                 self.store(state, ("Не всем доставлен предпросмотр · " if failed
                                    else "Предпросмотр отправлен · ") + period)
+            if upcoming != release:
+                prepared = await asyncio.to_thread(build, self.root, self.registry, c, now, anchor, delivery=True)
+            release, paths, images, fingerprint, period = prepared
+            key = release.start.isoformat()
             self.registry.require_active_service_editor(actor, "assembly")
             if now < release.publish_at:
                 state["checked"] = now.isoformat()
@@ -170,19 +181,27 @@ class Publisher:
                 else:
                     state.update(disk=fingerprint, published=key, failed=None)
                     self.store(state, "Яндекс Диск · проверено · "+period)
-            if approved and c["tg"] and key not in state.get("sent", {}):
+            if approved and c["tg"] and key not in state.get("sent", {}) and state.get("rejected") != fingerprint:
                 await self.channel(c["cid"], actor)
                 state.setdefault("sent", {})[key] = "pending"
                 self.store(state, "Telegram · отправка · "+period)
                 args = dict(chat_id=int(c["cid"]), caption=c["caption"].replace("{период}", period),
                             parse_mode=None)
                 file = BufferedInputFile(images["tg"], filename=f"Собрание_{key}_1x1.png")
-                if c["sendAs"]:
-                    await self.bot.send_document(document=file, **args)
+                try:
+                    if c["sendAs"]:
+                        await self.bot.send_document(document=file, **args)
+                    else:
+                        await self.bot.send_photo(photo=file, **args)
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    del state["sent"][key]
+                    state["rejected"] = fingerprint
+                    self.store(state, "Telegram отклонил публикацию. Проверьте канал и одобрите повтор · "+period)
+                except (TelegramAPIError, TimeoutError, OSError):
+                    self.store(state, "Telegram · результат неизвестен. Проверьте канал · "+period)
                 else:
-                    await self.bot.send_photo(photo=file, **args)
-                state["sent"][key] = "sent"
-                self.store(state, "Telegram · отправлено · "+period)
+                    state["sent"][key] = "sent"
+                    self.store(state, "Telegram · отправлено · "+period)
 
             state["checked"] = now.isoformat()
             atomic(self.path, json.dumps(state, ensure_ascii=False).encode())

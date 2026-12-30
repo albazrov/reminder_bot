@@ -544,6 +544,7 @@
         token.type="button";
         token.onclick=()=>{
           if(input.readOnly)return;
+          rememberRange();
           input.setRangeText(token.textContent,input.selectionStart,input.selectionEnd,"end");
           input.focus();update();
         };
@@ -553,6 +554,11 @@
     const update=()=>input.dispatchEvent(new Event("input"));
     const encode=s=>btoa(String.fromCharCode(...new TextEncoder().encode(s)))
       .replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
+    let edited=null;
+    function rememberRange(){
+      edited={start:input.selectionStart,end:input.selectionEnd};
+    }
+    input.addEventListener("beforeinput",rememberRange);
     const api=noticeLinks(input,data.links,update);
     return {tools,preview(task){variables(task);api.preview(task);},save(){
       if(api.active())throw Error("Примените ссылку или отмените изменение.");
@@ -604,9 +610,17 @@
             while(a<Math.min(previous.length,text.length)&&previous[a]===text[a])a++;
             while(b<Math.min(previous.length,text.length)-a&&previous.at(-1-b)===text.at(-1-b))b++;
             const delta=text.length-previous.length;
+            if(edited){
+              const {start,end}=edited;
+              if(previous.slice(0,start)===text.slice(0,start) && end+delta>=start &&
+                 previous.slice(end)===text.slice(end+delta)){
+                a=start;b=previous.length-end;
+              }
+            }
             links=links.flatMap(l=>l.end<=a?[l]:l.start>=previous.length-b?[{...l,start:l.start+delta,end:l.end+delta}]:[]);
             previous=text;
           }
+          edited=null;
           const out=$('noticePreview');
           $('noticeLinkHint').textContent=links.length
             ?'Чтобы изменить или снять ссылку, нажмите на неё в предпросмотре.'
@@ -832,7 +846,7 @@
     addMethod("auto",poll?"Предварительный график по ответам":"Авто · рассчитать график","Проверить расчёт перед сохранением","calculate");
     addMethod("cloud","Загрузить с Яндекс Диска","Проверить файл Excel","excel");
   } else {
-    if(enabled.some(s=>s.id==="assembly"))main.append(group(row("Афиша","График «Собрание»",url("poster"))));
+    if(catalog.posters && enabled.some(s=>s.id==="assembly"))main.append(group(row("Афиша","График «Собрание»",url("poster"))));
     main.append(tiles(
       ["stack","Задачи","Назначения и связи",url("tasks")],
       ["send","Напоминания",reminders,url("reminders")],

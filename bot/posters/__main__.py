@@ -13,7 +13,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(".runtime/posters"))
     parser.add_argument("--separate", action="store_true")
     args = parser.parse_args()
-    rows = {date.fromisoformat(k): v for k, v in json.loads(args.schedule.read_text()).items()}
+    rows = {date.fromisoformat(k): v for k, v in json.loads(args.schedule.read_text(encoding="utf-8")).items()}
     images = render(rows, args.root, separate=args.separate)
     out = args.root / "output" / min(rows).isoformat()
     out.mkdir(parents=True, exist_ok=True)

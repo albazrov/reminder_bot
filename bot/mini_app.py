@@ -1,6 +1,7 @@
 """Authenticated navigation and configuration over the bot's own registry."""
 import asyncio
 import logging
+import os
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -36,7 +37,7 @@ def directory(registry, actor, owner, tz):
         if actor == owner:
             from .system_info import local_resources
             system = {**local_resources(Path(__file__).parent), "timezone": str(tz)}
-        return {"system": system, "services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
+        return {"posters": bool(os.getenv("REMINDER_POSTER_ROOT")), "system": system, "services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
                 "super_admin": bool(super_admin)}
 
 

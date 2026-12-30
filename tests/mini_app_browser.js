@@ -27,7 +27,7 @@ async function smoke() {
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
       log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
       prepare:"07.01.2027 · 18:00 мск",paths:["/График/Служение/Собрание.png"]};
-    if (endpoint === "directory") return {services, months, journal:false};
+    if (endpoint === "directory") return {services, months, journal:false, posters:true};
     const {service, month, payload} = JSON.parse(request.body);
     const {action} = payload;
     calls.push({endpoint, service, month, ...payload});
@@ -224,6 +224,16 @@ async function smoke() {
     one('dialog input[type="url"]').value="https://example.org/?a=1&b=2#x";
     await press("dialog button","Применить");
     check(one("dialog .notice-link")?.textContent==="Черновик","missing link in custom preview");
+    const edit=one("dialog textarea");
+    edit.setSelectionRange(0,0);
+    edit.dispatchEvent(new Event("beforeinput"));
+    edit.setRangeText("Ч",0,0,"end");
+    edit.dispatchEvent(new Event("input"));
+    check(one("dialog .notice-link")?.textContent==="Черновик","lost repeated prefix");
+    edit.setSelectionRange(0,1);
+    edit.dispatchEvent(new Event("beforeinput"));
+    edit.setRangeText("",0,1,"end");
+    edit.dispatchEvent(new Event("input"));
     await press("dialog .notice-link","Черновик");
     check(one('dialog input[type="url"]').value.endsWith("&b=2#x"),"lost URL parameters");
     await press("dialog button","Отмена");

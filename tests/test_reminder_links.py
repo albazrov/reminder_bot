@@ -54,3 +54,11 @@ class ReminderLinks(unittest.TestCase):
         self.assertIn("&lt;дата&gt;", rendered)
         original = "Программа https://example.org/?a=b&x=y"
         self.assertEqual(compile_links(original), original)
+
+    def test_max_budget_counts_escaped_addresses(self):
+        text = compile_links(("Текст & "+link("https://example.org/"+"x"*1500))*4)
+        parts = reminder_message_parts(text)
+        self.assertEqual("".join(parts),text)
+        self.assertTrue(all(len(escape_rich_text(p)) <= 3900 for p in parts))
+        with self.assertRaises(ValueError):
+            compile_links(link("https://example.org/"+"&"*1500))

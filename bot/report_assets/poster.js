@@ -85,7 +85,7 @@ window.mountPoster = async (main,initData,admin)=>{
   async function save(action="save"){
     $("confirm").close();$("approve").disabled=true;
     try{
-      await api(action,{revision:current.revision,config:config(),fingerprint:current.fingerprint});
+      await api(action,{revision:current.revision,config:config(),fingerprint:current.fingerprint,anchor:current.anchor});
       location.reload();
     }catch(e){text("notice",e.message);$("approve").disabled=false;}
   }

@@ -39,7 +39,7 @@ def load_templates(path):
         for style in t["dates"] + [t["event"]]:
             for key in ("x", "y", "w", "h", "size"):
                 v = style[key]
-                if type(v) not in (int, float) or not 0 <= v <= 1920:
+                if type(v) not in (int, float) or not 0 <= v <= 1920 or (key == "size" and v < 1):
                     raise ValueError("Неверная геометрия текста")
             if len(style["rgb"]) != 3 or not all(type(c) is int and 0 <= c <= 255 for c in style["rgb"]):
                 raise ValueError("Неверный цвет")
