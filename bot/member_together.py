@@ -145,7 +145,7 @@ def _reserved_plan(data: PlanInput, baseline: Plan, reservations: dict, *, requi
     # пары на время расчёта становится обязательным, оставаясь в max задачи.
     flow_data = replace(constrained, needed=needed)
     plan = Plan({slot: sorted(fixed.get(slot, ())) for slot in baseline.slots},
-                needed=needed, slot_dates=data.slot_dates)
+                needed=needed, slot_dates=data.slot_dates, skipped=data.skipped)
     # Сохраняем исходное распределение, пока оно не конфликтует с резервом
     # пары. Поток переставляет только цепочки, нужные для восстановления мест.
     # A directly reserved preferred duty consumes the person's day too.
@@ -425,6 +425,7 @@ def reconcile(registry, run, primary):
     month = run["month"]
     year, number = map(int, month.split("-"))
     summaries = {run["service_id"]: primary}
+    fixed_peers = {}
     service_rows = registry.list_services()
     enabled = {s["id"] for s in service_rows if s["enabled"]}
     unavailable_notes = []
@@ -456,9 +457,15 @@ def reconcile(registry, run, primary):
                 peer_run = schedule_plan.free_run(peer_service, year, number)
             people = registry.readiness_people(peer_service)
             served = _prior_service_days(registry, peer_service, month, people)
+            saved = registry.get_schedule_plan(peer_service, month)
+            frozen_tasks = None
+            if saved and (saved.get("approved") is not None or saved.get("edited")):
+                fixed_peers[peer_service] = saved
+                frozen_tasks = (saved.get("approved_tasks") if saved.get("approved") is not None
+                                else saved.get("tasks")) or []
             summaries[peer_service] = readiness.summarize(
                 registry, peer_run, assume_free=peer_run["id"] is None,
-                last_served=served, with_together=False,
+                last_served=served, with_together=False, frozen_tasks=frozen_tasks,
             )
             queue.append(peer_service)
     from .together_approval import _member_keys
@@ -471,15 +478,14 @@ def reconcile(registry, run, primary):
     pairs = [((a[0], people[a]), (b[0], people[b])) for a, b in links if a in people and b in people]
     plans = {s: summary.plan for s, summary in summaries.items()}
     frozen = {}
-    for service, summary in summaries.items():
-        saved = registry.get_schedule_plan(service, month)
-        if service != run["service_id"] and saved and (saved.get("approved") is not None or saved.get("edited")):
-            effective = _pair_assignments(
-                registry, saved, summary.people, draft=saved.get("approved") is None,
-            )
-            frozen[service] = Plan({(day, task): list(assigned)
-                                    for day, tasks in effective.items() for task, assigned in tasks.items()},
-                                   summary.plan_input.needed)
+    for service, saved in fixed_peers.items():
+        summary = summaries[service]
+        effective = _pair_assignments(
+            registry, saved, summary.people, draft=saved.get("approved") is None,
+        )
+        frozen[service] = Plan({(day, task): list(assigned)
+                                for day, tasks in effective.items() for task, assigned in tasks.items()},
+                               summary.plan_input.needed, skipped=summary.plan_input.skipped)
     # Приоритет даты пары должен быть одинаков при любом порядке построения
     # служений: используем общую сохранённую историю, а не случайный порядок
     # загрузки истории Excel для текущего открытого экрана.

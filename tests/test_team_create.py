@@ -209,7 +209,7 @@ class TeamCreateHttpTest(CreateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing.status, 400)
         async with service_lock("kitchen"):
             self.assertEqual((await self.post("create", **payload)).status, 409)
-        self.assertEqual((await self.post("create", age=901, **payload)).status, 403)
+        self.assertEqual((await self.post("create", age=3601, **payload)).status, 403)
         self.assertEqual((await self.post("create", telegram_id=3001, **payload)).status, 400)
         response = await self.post("create", **payload)
         self.assertEqual(response.status, 200)

@@ -360,6 +360,10 @@ async def prepare_draft(
     if summary.together_notes:
         note = "\n".join(filter(None, [note, *summary.together_notes]))
     tasks = plan_tasks(registry, run["service_id"], catalog=catalog)
+    for task in tasks:
+        skipped = sorted(d.isoformat() for d, name in summary.plan_input.skipped if name == task["name"])
+        if skipped:
+            task["skip_dates"] = skipped
     default_day = settings["day_from"]
     range_option = next(
         (option for option in run.get("options", ()) if "window" in option), None
@@ -482,8 +486,10 @@ def _names(people: list[dict]) -> dict[str, str]:
 def covered(plan: dict) -> tuple[int, int]:
     """(закрыто обязательных мест, всего обязательных)."""
     done = total = 0
-    for tasks in plan["slots"].values():
+    for day, tasks in plan["slots"].items():
         for task in plan["tasks"]:
+            if day in task.get("skip_dates", ()):
+                continue
             people = tasks.get(task["name"], [])
             done += min(len(people), task["needed"])
             total += task["needed"]
@@ -494,6 +500,8 @@ def gaps(plan: dict) -> list[str]:
     lines = []
     for day in plan["dates"]:
         for task in display_tasks(plan):
+            if day in task.get("skip_dates", ()):
+                continue
             count = len(plan["slots"].get(day, {}).get(task["name"], []))
             if count < task["needed"]:
                 lines.append(
@@ -987,6 +995,9 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             return f"{len(numbered_assignments)}. {label}"
         return label
 
+    if len(plan["tasks"]) == 1 and day in plan["tasks"][0].get("skip_dates", ()):
+        return [f"🗓 {_short(day)}", "  " + plan["tasks"][0]["name"] + " · Нет",
+                *_note_lines(plan.get("schedule_notes"), day, emitted=emitted_note_days)]
     if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
         return [
             line for _, block in _cleaning_day_blocks(
@@ -1044,6 +1055,9 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
             lines.append(f"  {label}")
         for task in tasks:
             name = task["name"]
+            if day in task.get("skip_dates", ()):
+                lines.append(("    " if label else "  ") + name + " · Нет")
+                continue
             people = []
             for key in plan["slots"].get(day, {}).get(name, []):
                 person = by_key.get(key) or {"key": key}
@@ -1538,7 +1552,7 @@ def actual_date_lines(
     service_id: str, start: date, end: date, tasks: dict[str, list[_Assignment]],
     show: Callable[[str, _Assignment], str], *, labels: set[str] | None,
     sunday_only: bool, empty: str, marker: str | None = "🗓", flexible: bool = False,
-    notes_by_day=None,
+    notes_by_day=None, omitted=(),
 ) -> list[str]:
     """Render a date with its tasks. A nested date under a week has no marker."""
     if service_id == "office_cleaning" and (flexible or start != end or start.weekday() != 6):
@@ -1550,7 +1564,7 @@ def actual_date_lines(
     lines = [f"{marker} {label}" if marker else f"  {label}"]
     for task, keys in sort_tasks_for_display(tasks.items(), service_id, name=lambda item: item[0]):
         lines += schedule_task_lines(
-            task, [show(task, key) for key in keys], empty=empty,
+            task, [show(task, key) for key in keys], empty="Нет" if task in omitted else empty,
             indent="  " if marker else "    ",
             show_label=labels is None or normalized_name(task) in labels,
         )
@@ -1564,11 +1578,17 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
     names = {key: display_name(person) for key, person in by_key.items()}
     groups: dict[tuple[date, date], dict[str, list[str]]] = {}
     anchors = {}
+    omitted = {}
     tasks = display_tasks(plan)
     for task in tasks:
         name = task["name"]
         for day in plan["dates"]:
             anchor = date.fromisoformat(day)
+            if day in task.get("skip_dates", ()):
+                span = (anchor, anchor)
+                groups.setdefault(span, {}).setdefault(name, [])
+                omitted.setdefault(span, set()).add(name)
+                continue
             for key in plan["slots"].get(day, {}).get(name, []) or [None]:
                 person = by_key.get(key) or {"key": key}
                 offset = specified_slot_offset(plan, person, day, name)
@@ -1595,7 +1615,7 @@ def excel_preview_lines(plan, people, window, *, empty: str = "—"):
             plan["service_id"], start, end, roles,
             lambda _, key: names.get(key, assignment_name(key)),
             labels=labels, sunday_only=sunday_only, empty=empty,
-            flexible=len(tasks) == 1 and "window" in tasks[0],
+            flexible=len(tasks) == 1 and "window" in tasks[0], omitted=omitted.get((start, end), ()),
         )]
         missing = [key for key, span in anchors.items() if key not in actual_days and span == (start, end)]
         lines += _note_lines(plan.get("schedule_notes"), start.isoformat(), *missing, emitted=emitted_note_days)
@@ -1912,7 +1932,9 @@ def excel_plan(registry, service_id: str, year: int, month: int,
     for person in people:
         keys.setdefault(normalized_name(person["name"]), []).append(person["key"])
     by_key = {person["key"]: person for person in people}
-    tasks = plan_tasks(registry, service_id)
+    from . import task_calendar
+    tasks = task_calendar.apply(registry, service_id, month_key(year, month), plan_tasks(registry, service_id))
+    skipped_dates = {t["name"]: t.get("skip_dates", ()) for t in tasks}
     events = [event for event in events if event.service_id == service_id]
     discovered: dict[str, str] = {}
     roster_assignments: set[tuple[str, str]] = set()
@@ -1927,7 +1949,7 @@ def excel_plan(registry, service_id: str, year: int, month: int,
             if (event.event_date.year, event.event_date.month) != (year, month):
                 continue
             for assignment in event.assignments:
-                if assignment.is_informational or not assignment.name:
+                if assignment.is_informational or not assignment.name or assignment.name.strip().casefold() == "нет":
                     continue
                 task = assignment.task
                 if task not in names:
@@ -1983,6 +2005,11 @@ def excel_plan(registry, service_id: str, year: int, month: int,
                     continue
                 task = new_task
             if task not in names:
+                continue
+            absent = assignment.name.strip().casefold() == "нет"
+            if absent != (day in skipped_dates.get(task, ())):
+                raise ValueError(f"{day} · {task}: Excel и даты задачи расходятся. Проверьте календарь и файл.")
+            if absent:
                 continue
             found = keys.get(normalized_name(assignment.name), [])
             key = found[0] if len(found) == 1 else assignment.name
@@ -2551,7 +2578,7 @@ def _effective_plan_assignments(registry, plan: dict, people: list[dict], *,
     saved_tasks = {"tasks": list(tasks.values())}
     for day_key, slots in plan["approved"].items():
         for task in tasks:
-            if slots.get(task):
+            if slots.get(task) or day_key in tasks[task].get("skip_dates", ()):
                 continue
             moment = date.fromisoformat(day_key) + timedelta(
                 days=slot_offset(saved_tasks, None, day_key, task) or 0,
@@ -2612,7 +2639,7 @@ def _approved_range_window(plan: dict | None, sunday: date) -> tuple | None:
     tasks = plan.get("approved_tasks") or []
     if len(tasks) != 1:
         return None
-    if sunday.isoformat() not in plan["approved"]:
+    if sunday.isoformat() in tasks[0].get("skip_dates", ()) or sunday.isoformat() not in plan["approved"]:
         return None
     window = tasks[0].get("window")
     if window is None:
@@ -2777,6 +2804,13 @@ def _range_overview_entries(
         emitted_note_days = set()
     for sunday in plan["dates"]:
         source_day = date.fromisoformat(sunday)
+        if sunday in shown_tasks[0].get("skip_dates", ()):
+            if bounds is None or bounds[0] <= source_day <= bounds[1]:
+                yield _RangeEntry(source_day, source_day, [
+                    f"🗓 {_short(sunday)}", "Нет",
+                    *_note_lines(plan.get("schedule_notes"), sunday, emitted=emitted_note_days),
+                ])
+            continue
         start, end = (
             source_day + timedelta(days=window[0]),
             source_day + timedelta(days=window[1]),
@@ -3022,6 +3056,7 @@ def month_overview(
                 selected["approval_warnings"]
             )
     assignments: dict[date, dict[str, list[str]]] = {}
+    omissions: dict[date, set[str]] = {}
     range_entries: list[tuple[date, list[str]]] = []
     notes_by_day = _saved_schedule_notes(registry, service_id)
     emitted_note_days = set()
@@ -3045,6 +3080,13 @@ def month_overview(
             plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]
+            if not ranged:
+                for role in shown_tasks:
+                    for omitted_day in role.get("skip_dates", ()):
+                        source = date.fromisoformat(omitted_day)
+                        if first <= source <= last:
+                            omissions.setdefault(source, set()).add(role["name"])
+                            assignments.setdefault(source, {}).setdefault(role["name"], [])
             if not ranged and cursor == first and notes_by_day:
                 # All tasks can move away from the source Sunday. Its note still belongs here.
                 source = plan["slots"] if draft else plan["approved"]
@@ -3093,9 +3135,9 @@ def month_overview(
     for day, current in assignments.items():
         block = actual_date_lines(
             service_id, day, day, current, shown_name, labels=labels,
-            sunday_only=sunday_only, empty=empty,
+            sunday_only=sunday_only, empty=empty, omitted=omissions.get(day, ()),
         )
-        if current and not any(current.values()):
+        if current.keys() - omissions.get(day, set()) and not any(current.values()):
             block.append("Назначений нет.")
         block += _note_lines(notes_by_day, day.isoformat(), emitted=emitted_note_days)
         entries.append((day, block))
@@ -3312,6 +3354,10 @@ def excel_rows(registry, plan: dict, people: list[dict]) -> list[list]:
         for task in display_tasks(plan):
             index = own.get(normalized_name(task["name"]), main)
             pairs = columns[index].layout == "pairs"
+            if day in task.get("skip_dates", ()):
+                cells = blocks.setdefault(date.fromisoformat(day), [[] for _ in columns])
+                cells[index].append([task["name"], "Нет"] if pairs else ["Нет"])
+                continue
             # Задача на дату может разойтись по дням (разовый день
             # человека): название задачи — у первого в каждом блоке.
             labelled: set[date] = set()
@@ -3462,6 +3508,9 @@ def plan_png(
             registry, plan, people, draft=draft, keyed=True, source_sunday=day,
             replacement_people=replacement_people,
         )
+        omitted = {t["name"] for t in shown_tasks if day in t.get("skip_dates", ())}
+        for name in omitted:
+            assignments.setdefault(source_day, {})[name] = []
         if week_numbers is not None:
             for moment, tasks in sorted(assignments.items()):
                 rows = []
@@ -3471,6 +3520,9 @@ def plan_png(
                         rows.append([task])
                         moments.append(None)
                     moments.extend([moment] * len(values))
+                    if task in omitted:
+                        rows.append(["Нет"])
+                        moments.append(moment)
                     rows.extend([png_name(name)] for name in values)
                 style_days.append([moment])
                 row_days.append([moments])
@@ -3491,7 +3543,7 @@ def plan_png(
             tasks = assignments.get(moment, {})
             for task in sort_tasks_for_display(tasks, service_id):
                 index = task_columns.get(normalized_name(task), primary)
-                names = [png_name(name) for name in tasks[task]]
+                names = ["Нет"] if task in omitted else [png_name(name) for name in tasks[task]]
                 suffix = f" ({moment:%d.%m})" if moment != source_day else ""
                 show_label = _show_task_label(plan, task)
                 if spans[index] == 2:
@@ -3611,6 +3663,9 @@ def excel_text(registry, service: dict, plan: dict, people: list[dict]) -> str:
         # скобках у имени.
         parts = []
         for task in display_tasks(plan):
+            if day in task.get("skip_dates", ()):
+                parts.append("Нет" if implicit_plan(plan) else f"{task['name']} — Нет")
+                continue
             moments = task_moments(plan, by_key, day, task["name"])
             usual = date.fromisoformat(day) + timedelta(
                 days=own_days.get(task["name"], 0)
@@ -3951,16 +4006,22 @@ def _telegram_note_days(registry, plan, people, modes, *, draft):
 
 
 def max_assignment_body(service_id, assignments, names, *, schedule_labels=None, empty="—",
-                        notes_by_day=None, source_days=()):
-    # Keep note-only dates out of the assignment snapshot and its delivery signature.
+                        notes_by_day=None, source_days=(), source_tasks=()):
+    # Notes and omitted tasks belong to the message, never to assignment events.
     note_days = set(source_days) & (notes_by_day or {}).keys()
-    days = [(date.fromisoformat(day), assignments.get(day, {})) for day in sorted(assignments.keys() | note_days)]
+    omitted = {}
+    for task in source_tasks:
+        for day in task.get("skip_dates", ()):
+            if day in source_days:
+                omitted.setdefault(day, {})[task["name"]] = []
+    days = [(date.fromisoformat(day), {**omitted.get(day, {}), **assignments.get(day, {})})
+            for day in sorted(assignments.keys() | note_days | omitted.keys())]
     sunday_only = all(day.weekday() == 6 for day, _ in days)
     return "\n\n".join(
         "\n".join(actual_date_lines(
             service_id, day, day, tasks, lambda _, name: names.get(name) or name,
             labels=schedule_labels, sunday_only=sunday_only, empty=empty,
-            notes_by_day=notes_by_day,
+            notes_by_day=notes_by_day, omitted=omitted.get(day.isoformat(), ()),
         ))
         for day, tasks in days
     )
@@ -3993,12 +4054,15 @@ def max_publication_payload(
     names = registry.service_display_names(service_id)
     if text is None:
         notes_by_day = _saved_schedule_notes(registry, service_id)
-        plan = registry.get_schedule_plan(service_id, month) if notes_by_day else None
+        plan = registry.get_schedule_plan(service_id, month)
+        if plan:
+            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
         text = max_assignment_body(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),
             empty=phrase(settings, "empty"),
             notes_by_day=notes_by_day, source_days=(plan or {}).get("approved") or (),
+            source_tasks=(plan or {}).get("approved_tasks") or (),
         )
     if service.get("schedule_publication_show_changes", True):
         changes = (
@@ -4130,6 +4194,7 @@ def _max_publication(
                 schedule_labels=display_plan["schedule_labels"], empty=phrase(settings, "empty"),
                 notes_by_day=display_plan.get("schedule_notes"),
                 source_days=display_plan["approved"] if use_approved else display_plan["slots"],
+                source_tasks=(display_plan.get("approved_tasks") or ()) if use_approved else display_plan["tasks"],
             )
         signature = max_text_signature(signature, text)
         if signature != previous_signature:

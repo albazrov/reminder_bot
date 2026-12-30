@@ -169,7 +169,7 @@ class TeamHttpTest(TeamFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.registry.list_service_members("kitchen")[0]["day_offset"], -3)
 
     async def test_rejects_stale_init_data_and_out_of_scope_requests(self):
-        self.assertEqual((await self.post("list", age=901)).status, 403)
+        self.assertEqual((await self.post("list", age=3601)).status, 403)
         self.assertEqual((await self.post("list", actor=9999)).status, 403)
         self.assertEqual((await self.post("list", service="sound")).status, 403)
         self.assertEqual((await self.post("load", membership_id=True)).status, 403)

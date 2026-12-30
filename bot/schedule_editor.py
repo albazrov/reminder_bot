@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
-from . import editor_settings, readiness, schedule_plan, together_approval
+from . import editor_settings, readiness, schedule_plan, together_approval, task_calendar
 from .assignment_fields import AssignmentFieldResolutionError
 from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
@@ -109,6 +109,8 @@ def _edit(plan, operation, by_key, active_tasks):
     role = next((item for item in plan["tasks"] if item["name"] == task), None)
     if day not in plan["dates"] or not role or (not swap and kind not in ("replace", "remove", "add")):
         raise ValueError("Проверьте выбранное действие, дату и задачу.")
+    if day in role.get("skip_dates", ()):
+        raise ValueError("На эту дату задача не нужна.")
     if not swap and task not in active_tasks:
         raise ValueError("Задача выключена или удалена. Откройте редактирование графика заново.")
     current = list(plan["slots"].get(day, {}).get(task, []))
@@ -439,6 +441,10 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served, na
             keys = plan["slots"].get(day, {}).get(task, [])
             busy = schedule_plan.busy_on(plan, day, task, bundles)
             prefix = f"{day} · {task}: "
+            if day in role.get("skip_dates", ()):
+                if keys:
+                    issue(prefix + "задача не нужна.", day, task, error=True)
+                continue
             minimum = role.get("needed", 1)
             if len(keys) < minimum and not role.get("requires_any"):
                 issue(prefix + f"не хватает ответственных ({len(keys)} из {minimum}).", day, task)
@@ -664,7 +670,7 @@ class _EditorSnapshot:
         poll = {key: value for key, value in self.run.items()
                 if key not in ("poll_stopped", "result_sent", "closed_announced")} if self.run else None
         return registry.schedule_plan_version({
-            "owners": owners,
+            "calendar": task_calendar.revision(db, service_id), "owners": owners,
             "service": self.service, "month": month, "settings": self.settings, "plan": self.stored,
             "people": self.people, "catalog": self.catalog, "poll": poll,
             "answers": self.summary.answered if self.summary else {},
@@ -870,6 +876,9 @@ def _execute(registry, db, actor, service_id, month, payload):
         status="draft" if draft else "approved", has_approved=stored["approved"] is not None,
         source=schedule_plan.plan_source_mode(plan), people=cards, dates=plan["dates"],
         tasks=[{"name": role["name"], "enabled": role["name"] in active_tasks,
+                "skip_dates": role.get("skip_dates", []),
+                "approved_skip_dates": next((t.get("skip_dates", []) for t in stored["approved_tasks"] or []
+                                               if t["name"] == role["name"]), []),
                 "needed": role.get("needed", 1), "max": _maximum(role),
                 "strict_max": bool(role.get("requires_any")), "color": role.get("color")} for role in roles],
         slots=plan["slots"], approved=approved["slots"],

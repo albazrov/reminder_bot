@@ -2873,7 +2873,17 @@ class ServiceRegistry:
         reuse_approved: bool = True, exception_snapshot: list[dict] | None = None,
         previous_draft: dict | None = None,
     ) -> list[str]:
-        tasks = self.plan_tasks(service_id, connection=connection) if tasks is None else tasks
+        if tasks is None:
+            tasks = self.plan_tasks(service_id, connection=connection)
+            if month:
+                stored = self.get_schedule_plan(service_id, month, connection=connection)
+                if stored:
+                    exclusions = {t["name"]: t["skip_dates"] for t in stored["tasks"] if t.get("skip_dates")}
+                    if exclusions:
+                        tasks = [{**t, "skip_dates": exclusions.get(t["name"], [])} for t in tasks]
+        if any(t.get("skip_dates") for t in tasks):
+            from .task_calendar import check_slots
+            check_slots(tasks, slots)
         if not dependent_tasks(tasks):
             return []
         people = self.readiness_people(service_id, connection=connection)
@@ -6314,6 +6324,7 @@ class ServiceRegistry:
                 service_id, assignments, names,
                 schedule_labels=plan["schedule_labels"], empty=phrase(settings, "empty"),
                 notes_by_day=plan.get("schedule_notes"), source_days=plan["approved"],
+                source_tasks=plan.get("approved_tasks") or (),
             )
         signature = max_text_signature(signature, text)
         return self._record_max_schedule(
@@ -8948,7 +8959,9 @@ class ServiceRegistry:
             if connection is None:
                 db.execute("BEGIN")
             if not db.execute("SELECT 1 FROM member_together WHERE service_id=?", (service_id,)).fetchone():
-                return None
+                from . import task_calendar
+                revision = task_calendar.revision(db, service_id)
+                return f"calendar:{revision}" if revision else None
             services, pending, values = set(), [service_id], []
             while pending:
                 current = pending.pop()
@@ -11222,7 +11235,7 @@ class ServiceRegistry:
             limits = {}
             for task in tasks:
                 needed = task.get("needed", 1)
-                limits[task["name"]] = (needed, task.get("max") or needed)
+                limits[task["name"]] = (needed, task.get("max") or needed, task.get("skip_dates", []))
             return limits
 
         approved_tasks = plan["approved_tasks"]
@@ -11709,12 +11722,14 @@ class ServiceRegistry:
                 connection.execute("BEGIN IMMEDIATE")
             self._require_service_editor(connection, actor_id, service_id)
             row = connection.execute(
-                "SELECT days_json, slots_json, editor_draft, editor_owners_json, last_served_json FROM schedule_plans "
+                "SELECT tasks_json, days_json, slots_json, editor_draft, editor_owners_json, last_served_json FROM schedule_plans "
                 "WHERE service_id = ? AND month = ?",
                 (service_id, month),
             ).fetchone()
             if row is None:
                 raise ValueError("График не найден — откройте его заново.")
+            from .task_calendar import check_slots
+            check_slots(json.loads(row["tasks_json"]), slots)
             old_slots = json.loads(row["slots_json"])
             if only_enabled_tasks:
                 changed_tasks = set()

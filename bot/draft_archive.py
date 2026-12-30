@@ -205,7 +205,7 @@ def _restore(snapshot, archive_id):
     former = {names[t["name"]]: t for t in archived["tasks"] if isinstance(t, dict) and t["name"] in names}
     for role in tasks:
         saved = former.get(role["name"], {})
-        for field in ("window", "default_day"):
+        for field in ("window", "default_day", "skip_dates"):
             if field in saved:
                 role[field] = saved[field]
     return {"dates": archived["dates"], "slots": slots, "tasks": tasks, "days": days,

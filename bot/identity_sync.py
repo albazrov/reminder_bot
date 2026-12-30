@@ -161,6 +161,8 @@ def prepare(db):
     delivery_key_migration.index_service_lookups(db)
     task_key_migration.reject_active_reuse(db)
     member_key_migration.prepare(db)
+    from . import task_calendar
+    task_calendar.install(db)
     if _installed_triggers(db) != dict(_triggers()):
         raise ProjectionError("Нарушена регистрация изменений после переноса ключей.")
     result = {module.__name__.split(".")[-1]: len(module.discrepancies(db)) for module in STAGES}

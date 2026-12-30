@@ -74,17 +74,24 @@ def assignment_issues(
     if any(not set(anchors) <= known for anchors in rules.values()):
         return ["В графике отсутствует основная задача дополнительной обязанности."], []
     for day, assigned in sorted(slots.items()):
+        omitted = {t["name"] for t in tasks if day in t.get("skip_dates", ())}
+        for name in sorted(omitted):
+            if assigned.get(name):
+                errors.append(f"{day} · {name}: задача не нужна.")
         for task, anchors in rules.items():
-            people = assigned.get(task, [])
+            # Even without the duty, active anchors must stay distinct.
+            people = [] if task in omitted else assigned.get(task, [])
             if len(people) > 1 or len(people) != len(set(people)):
                 errors.append(f"{day} · {task}: нужен ровно один ответственный.")
-            if complete and not people:
+            if complete and task not in omitted and not people:
                 warnings.append(f"{day} · {task}: ответственный не назначен.")
             team = {
                 person for anchor in anchors for person in assigned.get(anchor, [])
             }
             if complete:
                 for anchor in anchors:
+                    if anchor in omitted:
+                        continue
                     minimum = next(
                         item.get("needed", 1) for item in tasks
                         if item["name"] == anchor

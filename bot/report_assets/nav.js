@@ -41,6 +41,9 @@
       headers:payload ? {"Content-Type":"application/json"} : {"X-Telegram-Init-Data":app.initData},
       body:payload ? JSON.stringify(payload) : undefined});
     const result = await response.json().catch(() => ({}));
+    if ([401,403].includes(response.status) && Date.now() >=
+        (Number(new URLSearchParams(app.initData).get("auth_date"))+3600)*1000)
+      throw new Error("Сеанс завершён. Откройте приложение заново из Telegram.");
     if (!response.ok) throw new Error(result.error || (response.status === 403 ?
       "Нет доступа. Откройте приложение заново из Telegram." : "Не удалось получить данные. Обновите страницу."));
     return result;
@@ -85,7 +88,7 @@
     const a = el("a",label);
     a.dataset.target = target;
     a.href = url(target);
-    if (target === here || (main && target === (page === "services" ? page : "more"))) a.setAttribute("aria-current","page");
+    if (target === here || (main && target === (page === "services" ? page : page==="form" ? "editor" : "more"))) a.setAttribute("aria-current","page");
     nav.append(a);
   }
   function canLeave() {
@@ -313,6 +316,7 @@
     const parent = el("a","‹  "+(["more","system"].includes(page) ? "Служения" : current.caption),"mini-parent");
     parent.href = url(["more","system"].includes(page) ? "services" : "more");
     if (!["more","system"].includes(page)) parent.prepend(serviceIcon(sid));
+    if (page==="form") parent.append(" / Формирование");
     hero.append(parent);
   }
   const title = el("h1",page === "more" ? current.caption : titles[page] || "Ещё");
@@ -452,22 +456,33 @@
       mark.setAttribute("aria-pressed",String(label.controlNode.checked));
     }
     reflect();
+    let frequency = t.frequency || "every";
+    const modes = {every:"Каждый день служения",selected:"Выборочно"};
+    const period = row("Периодичность",modes[frequency],()=>{
+      const choices = Object.entries(modes).map(([key,title])=>{
+        const choice = row(title,key==="every"?"На каждую дату графика.":"Выберите даты при подготовке каждого месяца.",()=>{
+          frequency = key;
+          period.querySelector("small").textContent=title;
+          back();
+        });
+        choice.setAttribute("aria-pressed",String(key===frequency));
+        if (key===frequency) choice.append(el("b","✓"));
+        return choice;
+      });
+      open("Периодичность",el("h3",t.caption),el("p","Как часто нужен ответственный?"),group(...choices),
+        el("p","После сохранения задачи правило применяется при следующей подготовке. Существующий график сохранится.","note"));
+    });
     openForm("task:"+t.key,t.caption,status,pair(toggle,mark),
-      fold("Команда",()=>value(min)+"–"+value(max)+" мест · назначено "+t.count,pair(min,max),row("Участники",t.caption,url("team"))),
+      group(fold("Команда",()=>value(min)+"–"+value(max)+" мест · назначено "+t.count,pair(min,max),row("Участники",t.caption,url("team"))),
       fold("День",()=>day.controlNode.selectedOptions[0]?.textContent || "По служению",day),
-      row("Периодичность","Даты задач · "+monthTitle(month),()=>open("Даты задачи",
-        el("h3",t.caption+" · "+monthTitle(month)),
-        el("p","Даты служения в текущем графике. День задачи можно изменить в разделе «День»."),
-        group(...(info.calendar?.length ? info.calendar.map(({day})=>el("p",
-          new Date(day+"T12:00:00Z").toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"}))) :
-          [el("p","На этот месяц пока нет графика.")])))),
+      period,
       row("Связь",t.requires_any.join(" или ")||"Без связи",()=>dependency(t)),
       fold("Сложность",()=>value(difficulty)+" из 3",difficulty),
-      row("Напоминания","Лично исполнителям · "+t.rules.length,()=>personal(t)),
+      row("Напоминания","Лично исполнителям · "+t.rules.length,()=>personal(t))),
       fold("Назначено · "+t.count,"Участники задачи",
         ...(t.assigned||[]).map(name=>el("p",name)),row("Открыть команду",t.caption,url("team"))),
       el("small","Изменение дня влияет на графики текущего и следующих месяцев. Перед переходом в другой раздел сохраните правки."),
-      primary("Сохранить",()=>save({action:"task",key:t.key,enabled:enabled.controlNode.checked,
+      primary("Сохранить",()=>save({action:"task",key:t.key,frequency,enabled:enabled.controlNode.checked,
         show_schedule_label:label.controlNode.checked,min:+value(min),max:+value(max),
         difficulty:+value(difficulty),day_offset:value(day)===""?null:+value(day)})));
   }
@@ -600,12 +615,18 @@
         el("pre",reminderSample(info.default),"template-sample")),"wide"));
   } else if(page==="form"){
     const poll=info.poll;
-    main.append(group(row("Даты задач",monthTitle(month),url("editor",{panel:"dates"}))));
-    const summary = row(info.draft?"Черновик":state,"Участников · "+info.count,url("editor"));
+    const missing = info.tasks.filter(t=>t.enabled && t.frequency==="selected" && !t.selected);
+    const chosen = info.tasks.filter(t=>t.enabled && t.frequency==="selected" && t.selected)
+      .map(t=>t.caption+" · "+(t.selected.map(d=>d.slice(8)+"."+d.slice(5,7)).join(", ") || "Нет весь месяц"));
+    const hint = missing.length ? "Укажите даты · "+missing.map(t=>t.caption).join(", ") : chosen.join(" / ");
+    main.append(group(row("Даты задач",hint || "Каждый день служения",url("editor",{panel:"dates"}))));
+    const total = (info.calendar||[]).reduce((n,d)=>n+(d.assignments??d.count),0);
+    const summary = row(info.draft?"Черновик":state,"",url("editor"));
+    summary.append(el("small",info.calendar?.length?"Назначений · "+total:"Участников · "+info.count));
     const dates = el("div",null,"formation-days");
     for (const {day,count,missing} of info.calendar || []) {
       const cell=el("span",day.slice(8)+"."+day.slice(5,7),missing?"vacant":"");
-      cell.append(el("small",missing?"−"+missing:count+" чел."));
+      cell.append(el("small",missing?"−"+missing:count?"В сборе":"Нет"));
       dates.append(cell);
     }
     main.append(group(summary,dates),el("h2","Как составить график?"));
@@ -632,6 +653,10 @@
       picker.open=false;
       for (const method of methods.children) method.setAttribute("aria-pressed",String(method===item));
       const survey = action === "launch" || action === "close";
+      if (action==="launch") {
+        selection.querySelector("b").textContent="Опрос";
+        selection.querySelector("small").textContent="Узнать, в какие дни команда сможет служить";
+      }
       const description = el("div",null,"method-description");
       description.append(el("h2",survey?"Опрос готовности":label),
         el("small",current.caption+" · "+monthTitle(month)+" · участников "+info.count));

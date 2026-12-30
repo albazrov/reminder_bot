@@ -7,7 +7,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import draft_archive, editor_bridge, readiness, schedule_plan
+from . import draft_archive, editor_bridge, readiness, schedule_plan, task_calendar
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE, DEFAULT_ADMIN_REPORT_TEMPLATE, DEFAULT_TASK_TEMPLATE
 from .ui import plain_text
@@ -48,6 +48,7 @@ def configuration(registry, actor, sid, month, payload):
         revision = snapshot.version()
         service = next(s for s in registry.list_services(connection=db) if s["id"] == sid)
         tasks = registry.list_service_tasks(sid, connection=db, include_ids=True)
+        dates = task_calendar.read(db, sid, month, tasks)
         people = snapshot.people
         personal = registry.list_service_user_reminder_schedules(actor, sid, connection=db)
         for task in tasks:
@@ -65,7 +66,17 @@ def configuration(registry, actor, sid, month, payload):
         if writing:
             if payload.get("version") != version:
                 raise ValueError("Данные изменились. Обновите страницу.")
+            if payload["action"] == "calendar":
+                task = next((t for t in tasks if t["key"] == payload.get("key")), None)
+                if not task:
+                    raise ValueError("Выберите задачу служения.")
+                return task_calendar.save(snapshot, actor, task, payload)
             _save(registry, db, actor, service, tasks, payload)
+            if payload["action"] == "task" and "frequency" in payload:
+                task = next(t for t in tasks if t["key"] == payload["key"])
+                if payload["frequency"] != task["frequency"]:
+                    task_calendar.save(snapshot, actor, task, {"frequency": payload["frequency"],
+                                                             "selected": []}, mode_only=True)
             return {"saved": True}
         answered, total = snapshot.poll_counts()
         poll = None
@@ -84,10 +95,11 @@ def configuration(registry, actor, sid, month, payload):
                 assigned = {person for keys in slots.values() for person in keys}
                 missing = sum(
                     max(0, task.get("needed", 1) - len(slots.get(task["name"], ())))
-                    for task in plan["tasks"] if not task.get("requires_any")
+                    for task in plan["tasks"] if not task.get("requires_any") and day not in task.get("skip_dates", ())
                 )
-                calendar.append({"day": day, "count": len(assigned), "missing": missing})
-        return {"calendar": calendar, "admins": admins, "version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
+                calendar.append({"day": day, "count": len(assigned), "missing": missing,
+                                 "assignments": sum(map(len, slots.values()))})
+        return {"dates": dates, "calendar": calendar, "admins": admins, "version": version, "editor_version": revision, "archive": draft_archive.history(db, sid, month),
                 "tasks": tasks, "reminders": service["group_reminders"],
                 "report": service.get("admin_report_template"), "report_builtin": DEFAULT_ADMIN_REPORT_TEMPLATE,
                 "task_builtin": DEFAULT_TASK_TEMPLATE, "ttl": service.get("group_reminder_ttl_hours"),

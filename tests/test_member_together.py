@@ -283,6 +283,30 @@ class MemberTogetherRegistryTest(unittest.TestCase):
         self.assertEqual(summary.together_notes, [])
         self.assertEqual(r.get_schedule_plan("sound", "2027-01"), before)
 
+    def test_frozen_peer_keeps_calendar_when_next_month_changes_mode(self):
+        from bot import identity_rehearsal, mini_app, readiness, schedule_plan
+        from bot.member_together import assigned_days
+
+        r = self.registry
+        r.set_member_together(1001, "sound", "A", "kitchen", "C")
+        identity_rehearsal.prepare_test_catalog(r)
+        task = r.plan_tasks("sound")[0]
+        r.set_service_task_day(1001, "sound", task["name"], 0)
+        r.set_service_task_day(1001, "kitchen", r.plan_tasks("kitchen")[0]["name"], 0)
+        days = ["2027-01-03", "2027-01-10"]
+        slots = {days[0]: {task["name"]: []}, days[1]: {task["name"]: ["A"]}}
+        r.save_schedule_draft("sound", "2027-01", run_id=None, dates=days, slots=slots, last_served={},
+                              tasks=[{**task, "day": 0, "skip_dates": days[:1]}])
+        r.approve_schedule_plan(1001, "sound", "2027-01", slots, chat_id=None, message_id=None)
+        info = mini_app.configuration(r, 1001, "sound", "2027-02", {"action": "info"})
+        key = next(t["key"] for t in info["tasks"] if t["name"] == task["name"])
+        mini_app.configuration(r, 1001, "sound", "2027-02", {
+            "action": "calendar", "key": key, "version": info["version"],
+            "frequency": "selected", "selected": ["2027-02-07"],
+        })
+        summary = readiness.summarize(r, schedule_plan.free_run("kitchen", 2027, 1), assume_free=True)
+        self.assertEqual(assigned_days(summary.plan, "C"), frozenset({date(2027, 1, 10)}))
+
     def test_real_registry_disjoint_answers_warn_without_mutating_votes(self):
         from bot import readiness
         r = self.registry

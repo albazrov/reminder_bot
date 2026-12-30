@@ -50,12 +50,16 @@ async function smoke() {
         source:"auto", people:[], dates:[month+"-03"], tasks:[{name:"Смена",needed:1,max:1}], slots:{}, errors:[], warnings:[], publication:{telegram:"Ещё не отправляли"}};
       if (action === "publication_preview") return {telegram:marker, confirmation:"confirm-" + ++serial};
       if (action === "publication_send") return {channels:{telegram:"Отправлено"}};
+      if (action === "view_preview") return payload.view.format==="png"
+        ? {source:"Пример PNG",caption:"Подпись графика",png:document.createElement("canvas").toDataURL().split(",")[1]}
+        : {source:"Пример текста",sample:marker};
       if (action === "settings") return {version:"v1", has_chat:true, view:{format:"text",show_changes:true,update:"edit",switch:"replace"}, texts:[{kind:"pub",title:"Заголовок графика",value:null,default:"График",fields:[],limit:80}], poll:{start_time:"10:00", deadline_time:"20:00",
         duration_days:3, remind_days:1, day_from:0, day_to:0, format:"tasks", month_min:0, month_max:null,
         allocation_priority:1, people:[]}};
     }
     if (endpoint === "app-api") {
-      if (action === "info") return {version:"v1", tasks, task_builtin:"Задача {task}", default:"Общий", channels:["Telegram"], reminders:[{id:7,task:"Музыка",enabled:false}], duration:3, draft, archive, count:2, poll, can_launch:!poll};
+      if (action === "calendar") return {saved:true};
+      if (action === "info") return {version:"v1",editor_version:"v1",dates:[month+"-03",month+"-10"], tasks, task_builtin:"Задача {task}", default:"Общий", channels:["Telegram"], reminders:[{id:7,task:"Музыка",enabled:false}], duration:3, draft, archive, count:2, poll, can_launch:!poll};
       if (action === "prepare") {
         pending = payload.kind;
         return {preview:marker, nonce:"preview-" + ++serial};
@@ -180,6 +184,8 @@ async function smoke() {
       String(saved.changes[0].fields.issue_ids) === "202", "wrong membership or task");
     await more("Задачи");
     await press("main .linkrow", "Смена", 1);
+    await press("dialog .linkrow","Периодичность");
+    await press("dialog .linkrow","Выборочно");
     await press("dialog button","Выключить");
     await press("dialog button","Обозначать");
     one("dialog select").value = "2";
@@ -187,7 +193,7 @@ async function smoke() {
     await press("dialog .mini-close", "×");
     check(one("dialog select").value === "2" && count("task") === 0, "task form not restored");
     await navigate(() => click("dialog .primary", "Сохранить"));
-    check(!last("task").enabled && last("task").key === "202", "wrong task key");
+    check(last("task").frequency==="selected" && !last("task").enabled && last("task").key === "202", "wrong task key");
     await more("Напоминания");
     await press("main .linkrow","Музыка");
     check(one("dialog pre:last-of-type").textContent==="Задача Музыка","wrong existing task preview");
@@ -211,6 +217,16 @@ async function smoke() {
     await navigate(() => click("dialog .primary", "Сохранить"));
     check(last("group").enabled === false && last("group").key === "202", "wrong reminder target");
     await more("Сформировать график");
+    await go("main .linkrow","Даты задач");
+    await press("#modal .calendar-choice","Смена",1);
+    await press("#modal button","Все даты");
+    await press("#modal .calendar-choice","10");
+    await press("#modal button","Проверить изменения");
+    await press("#modal .close","×");
+    check(all('#modal [aria-pressed=true]').length===1 && !count("calendar"),"lost date selection");
+    await press("#modal button","Проверить изменения");
+    await navigate(()=>click("#modal .primary","Сохранить"));
+    check(last("calendar").key==="202" && !last("calendar").draft && last("calendar").selected.length===1,"calendar");
     for (const [label, kind] of [["Авто", "calculate"], ["Загрузить", "excel"], ["Запустить", "launch"]]) {
       await press(".method-picker summary","");
       await press("main button", label);
@@ -245,6 +261,18 @@ async function smoke() {
     policy.value = "new";
     policy.dispatchEvent(new Event("change"));
     await press("#modal button", "Формат и обновление публикации");
+    check(all("#modal select").slice(1).every(s=>s.offsetHeight>=46),"compact menu");
+    await press("#modal button","Пример");
+    check(one("#modal pre").textContent===marker,"missing sample text");
+    await press("#modal .close","×");
+    await press("#modal button","Картинка");
+    await press("#modal button","Пример");
+    for (let i=0;i<50 && !one("#modal canvas");i++) await settle();
+    check(one("#modal canvas")?.width===300,"missing sample PNG");
+    check(one("#modal .note").textContent==="Подпись графика","missing caption");
+    await press("#modal .close","×");
+    check(one("#modal select").value==="png","lost image choice");
+    await press("#modal button","Текст");
     await press("#modal .close", "×");
     await press("#modal button", "Заголовок и общее сообщение");
     await press("#modal button", "Заголовок графика");

@@ -1,6 +1,7 @@
 """Service-wide poll and publication preferences in an editor transaction."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -106,6 +107,41 @@ def _view_preview(service, stored, view):
     return "\n".join(lines)
 
 
+def _example(registry, service, month, stored, settings, people, view):
+    """Render a read-only sample with the proposed settings, without preparing a send."""
+    from .schedule_png import render_month_png
+    from .task_calendar import sundays
+
+    proposed = {**service, **{"schedule_publication_" + k: v for k, v in view.items()}}
+    result = {"preview": _view_preview(service, stored, view)}
+    working = bool(stored and (stored["draft_changed"] or stored["approved"] is None))
+    update = (stored["approved"] is not None and view["show_changes"] if working
+              else schedule_plan.publication_is_update(registry, proposed, stored))
+    if not stored:
+        title = f"{service['name']} · {month} · Пример"
+        day = datetime.fromisoformat(sundays(month)[0]).strftime("%d.%m")
+        result["source"] = "Графика пока нет. Показаны условные данные."
+        if view["format"] == "png":
+            png = render_month_png(title, [("Служение", 2)], [([day], [["Задача", "Анна"]])])
+        else:
+            result["sample"] = f"{title}\n{day}\nЗадача · Анна"
+    else:
+        result["source"] = "Сохранённый черновик" if working else "Утверждённый график"
+        if view["format"] == "png":
+            png = schedule_plan.plan_png(registry, stored, working=working)
+        elif not working and (service.get("group_chat_id") or service.get("max_chat_id")):
+            result["sample"] = plain_text(schedule_plan.approved_publication_preview(
+                registry, proposed, stored, people=people))
+        else:
+            visible = schedule_plan.visible_schedule(registry, stored)
+            result["sample"] = plain_text(schedule_plan.publication_text(
+                proposed, visible, people, (settings["day_from"], settings["day_to"]), settings, update=update))
+    if view["format"] == "png":
+        result["caption"] = plain_text(schedule_plan.publication_title(proposed, month, update, settings))
+        result["png"] = base64.b64encode(png).decode("ascii")
+    return result
+
+
 def _save_view(registry, db, actor, service, view):
     current = _view(service)
     sid = service["id"]
@@ -200,7 +236,7 @@ def handle(registry, db, actor, service, month, stored, settings, people, payloa
         view = payload["view"]
         _validate_view(view)
         if action == "view_preview":
-            return {"preview": _view_preview(service, stored, view)}
+            return _example(registry, service, month, stored, settings, people, view)
         _save_view(registry, db, actor, service, view)
         service.update(registry.editor_service(db, sid))
     elif "kind" in payload:

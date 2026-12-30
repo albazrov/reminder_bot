@@ -3,7 +3,7 @@
 const app = window.Telegram?.WebApp;
 const initData = app?.initData || "";
 const authDate = Number(new URLSearchParams(initData).get("auth_date"));
-const expiresAt = (authDate + 900) * 1000;
+const expiresAt = (authDate + 3600) * 1000;
 const byId = id => document.getElementById(id);
 const labels = {
   queued: "В очереди", send_retry: "Повтор отправки", send_failed: "Ошибка отправки",

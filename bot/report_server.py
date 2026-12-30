@@ -23,7 +23,7 @@ from .reminder_history import legacy_receipts
 from .reminder_forecast import forecast
 
 PAGE_SIZE = 30
-MAX_AGE = 900
+MAX_AGE = 3600
 STATES = {
     "queue": ("queued", "send_retry"),
     "retry": ("send_retry", "delete_retry"),
