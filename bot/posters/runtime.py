@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -14,7 +15,7 @@ from aiogram.types import BufferedInputFile
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError, TelegramMigrateToChat
 
 from . import Release, schedule
-from . import recipient
+from . import recipient, options
 from .render import MONTHS, load_templates
 from .weekly import Disk, MOSCOW, render_png
 
@@ -26,7 +27,7 @@ LOG = logging.getLogger("reminder_bot.debug.posters")
 
 
 def validate(c):
-    if not isinstance(c, dict) or c.keys() != DEFAULT.keys() or any(
+    if not isinstance(c, dict) or set(c) not in (set(DEFAULT), set(DEFAULT) | options.EXTRA) or any(
         type(c[k]) is not type(v) for k, v in DEFAULT.items()
     ):
         raise ValueError("Проверьте параметры выпуска")
@@ -37,13 +38,15 @@ def validate(c):
         raise ValueError("Проверьте количество воскресений и срок подготовки")
     if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", c["time"]):
         raise ValueError("Проверьте время публикации")
-    if c["tg"]:
+    if "weeks" in c:
+        options.validate_extra(c)
+    elif c["tg"]:
         recipient.chat_id(c["cid"])
     if not c["tg"] and not c["disk"]:
         raise ValueError("Выберите получателя")
     if not re.fullmatch(r"[^/\\{}\x00-\x1f]{1,120}", c["folder"]) or len(c["file"]) > 180:
         raise ValueError("Проверьте имя папки и файла")
-    if len(c["caption"].encode("utf-16-le")) > 1800 or c["caption"].count("{период}") > 1:
+    if "weeks" not in c and (len(c["caption"].encode("utf-16-le")) > 1800 or c["caption"].count("{период}") > 1):
         raise ValueError("Сократите подпись")
 
 
@@ -70,7 +73,7 @@ def occurrence(c, now, anchor, *, delivery=False):
             cutoff = min(cutoff, pub + interval - timedelta(hours=c["lead"]))
         if now >= cutoff:
             pub += interval
-    return Release(pub, c["count"], c["lead"])
+    return Release(pub, c["count"], c["lead"], c.get("weeks", 0))
 
 
 def atomic(path, data):
@@ -81,18 +84,36 @@ def atomic(path, data):
     os.replace(out.name, path)
 
 
+def poster_images(root, rows):
+    """Read schedule on every request but only render changed artwork."""
+    assets = (root / "templates/nbc-layers.json", root / "fonts/Kraskario.ttf",
+              root / "fonts/Kraskario_italic.ttf")
+    versions = []
+    for path in assets:
+        info = path.stat()
+        versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return dict(_render_pair(root, tuple(sorted(rows.items())), tuple(versions)))
+
+
+@lru_cache(maxsize=2)
+def _render_pair(root, entries, versions):
+    # The current and next releases can overlap. Cache only immutable PNG bytes.
+    templates = load_templates(root / "templates/nbc-layers.json")
+    return tuple((kind, render_png(root, dict(entries), templates, kind)) for kind in ("slide", "tg"))
+
+
 def build(root, registry, c, now, anchor, *, delivery=False):
     release = occurrence(c, now, anchor, delivery=delivery)
-    paths = release.disk_paths(c["folder"], c["file"], FORMATS[c["formats"]])
+    paths = options.paths_for(release, c, FORMATS[c["formats"]])
     rows = schedule(registry, release.start, release.count)
-    template = root / "templates/nbc-layers.json"
-    templates = load_templates(template)
-    images = {k: render_png(root, rows, templates, k) for k in ("slide", "tg")}
+    images = poster_images(root, rows)
     digest = hashlib.sha256(json.dumps([c, release.publish_at.isoformat()], sort_keys=True).encode())
     for image in images.values():
         digest.update(hashlib.sha256(image).digest())
     dates = [f"{d.day} {MONTHS[d.month-1]}" for d in sorted(rows)]
     period = " — ".join([dates[0], dates[-1]]) if len(dates)>1 else dates[0]
+    if "weeks" in c:
+        options.caption(c, period)
     return release, paths, images, digest.hexdigest(), period
 
 
@@ -110,7 +131,14 @@ class Publisher:
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
-    def store(self, state, message):
+    def store(self, state, message, actor=None):
+        author = "Бот reminder"
+        if actor is not None:
+            name = self.registry.service_admin_display_names("assembly").get(actor)
+            author = name if isinstance(name, str) and name else f"Администратор {actor}"
+        stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M мск")
+        state["history"] = [dict(time=stamp, author=author, text=message),
+                            *state.get("history", [dict(text=t) for t in state["log"]])][:30]
         state["revision"] += 1
         state["log"] = [message, *state["log"]][:30]
         atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
@@ -118,19 +146,35 @@ class Publisher:
     async def channel(self, cid, actor, send_as):
         return await recipient.resolve(self.bot, cid, actor, document=bool(send_as))
 
+    async def refresh_previous(self, state, now, current, actor):
+        """With a lead of one or more weeks, earlier slides may still be in use."""
+        from .delivery import deliver
+
+        c = state["config"]
+        for key, slot in list(state.get("deliveries", {}).items()):
+            if (not slot.get("published") or key == current.start.isoformat()
+                    or now >= datetime.fromisoformat(key).replace(hour=12, tzinfo=MOSCOW)):
+                continue
+            pub = datetime.fromisoformat(slot["publication"])
+            if pub > now or occurrence(c, pub, pub).start.isoformat() != key:
+                continue
+            try:
+                past = await asyncio.to_thread(build, self.root, self.registry, c, pub, pub, delivery=True)
+                await deliver(self, state, past, actor, approved=False)
+            except (ValueError, OSError):
+                LOG.warning("Не удалось обновить афишу за %s", key)
+
     async def tick(self, now):
         async with self.lock:
             state = self.read()
             c = state["config"]
-            if c["paused"]:
+            if c["paused"] or ("weeks" in c and c["freq"] == 2):
                 return
             actor = state["actor"]
             self.registry.require_active_service_editor(actor, "assembly")
             anchor = datetime.fromisoformat(state["anchor"])
             release = occurrence(c, now, anchor, delivery=True)
             upcoming = occurrence(c, now, anchor)
-            if now < release.prepare_at or (c["freq"] == 2 and now.date() > release.start):
-                return
             if state.get("checked"):
                 checked = datetime.fromisoformat(state["checked"])
                 # Allow one final Telegram check even if the usual delay crosses the cutoff.
@@ -140,9 +184,19 @@ class Publisher:
                 error = state.get("tg_error")
                 final_retry = (isinstance(error, dict) and error.get("release") == release.start.isoformat()
                                and checked < end - timedelta(minutes=2) <= now < end)
-                if (not final_retry and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
+                slot = state.get("deliveries", {}).get(release.start.isoformat(), {})
+                retry_due = any(checked.timestamp() < deadline <= now.timestamp()
+                                for deadline in slot.get("retry_after", {}).values())
+                if (not final_retry and not retry_due and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
                         and not checked < upcoming.prepare_at <= now):
                     return
+            if c.get("weeks") and c["disk"] and state.get("deliveries"):
+                await self.refresh_previous(state, now, release, actor)
+            if now < release.prepare_at or (c["freq"] == 2 and now.date() > release.start):
+                if c.get("weeks") and state.get("deliveries"):
+                    state["checked"] = now.isoformat()
+                    atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+                return
             try:
                 prepared = await asyncio.to_thread(build, self.root, self.registry, c, now, anchor)
             except ValueError:
@@ -175,6 +229,12 @@ class Publisher:
                 atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
                 return
             approved = c["mode"] or approved_for(state, release) == fingerprint
+            if "weeks" in c:
+                from .delivery import deliver
+                await deliver(self, state, prepared, actor, approved=approved)
+                state["checked"] = now.isoformat()
+                atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+                return
             if c["disk"] and state.get("disk") != fingerprint and (approved or state.get("published") == key):
                 try:
                     credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"
