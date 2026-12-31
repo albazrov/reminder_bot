@@ -113,12 +113,30 @@ class Reading(unittest.IsolatedAsyncioTestCase):
 
         self.c.update(tg="", max="-123")
         await self.save()
-        self.client.send_message.side_effect = [AttachmentNotReady(), True]
+        self.client.send_message.side_effect = [AttachmentNotReady(), True, True, True]
         with patch("bot.posters.reading_service.asyncio.sleep", new_callable=AsyncMock):
             await self.plan.tick(self.now)
-        self.assertEqual(self.client.send_message.await_count, 2)
-        self.assertEqual(len(self.client.send_message.await_args.kwargs["attachments"]), 3)
+        calls = self.client.send_message.await_args_list
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(len(call.kwargs["attachments"]) == 1 for call in calls))
+        self.assertIn("4 января", calls[1].args[1])
+        self.assertEqual([call.args[1] for call in calls[2:]], ["", ""])
         self.assertEqual(self.plan.read()["sent"]["2027-01-04"], {"max": "sent"})
+
+    async def test_partial_max_files_not_repeated(self):
+        self.c.update(tg="", max="-123")
+        await self.save()
+        self.client.send_message.side_effect = [True, TimeoutError()]
+        await self.plan.tick(self.now)
+        await ReadingPlan(self.root, self.registry, self.bot).tick(self.now)
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertIn("1 из 3", self.plan.read()["status"])
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"]["max"], "pending")
+
+    def test_longest_period(self):
+        text = "а" * 995 + "{период}"
+        with self.assertRaises(ValueError):
+            self.plan.validate(dict(self.c, caption=text, rich=[dict(text=text, marks="", url="")]))
 
     async def test_max_file_only_to_upload_host(self):
         from bot.max_api import MaxAPIError, MaxClient

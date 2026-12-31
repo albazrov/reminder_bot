@@ -93,10 +93,14 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let conflictSettings,operation,attempts=0;
+  let conflictSettings,operation,attempts=0,firstLoad=true;
   window.mockFetch = async (endpoint, request) => {
     if(endpoint==="posters?action=settings"&&conflictSettings)
       return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
+    if(endpoint==="posters?action=reading"&&firstLoad){
+      firstLoad=false;
+      throw Error("Сбой сети");
+    }
     if(endpoint==="posters?action=dispatch"){
       attempts++;
       operation=JSON.parse(request.body).operation;
@@ -418,12 +422,15 @@ async function smoke() {
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
-    reading('rPlan').click();
+    firstLoad=true;reading('rPlan').click();
+    for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
+    check(reading('rSave').disabled&&reading('rRoot').disabled&&!reading('rRetry').hidden,'reading initial failure');
+    reading('rRetry').click();
     for(let i=0;i<30&&!reading('rTiles').childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rTiles').childElementCount===3 && reading('rDay').selectedIndex===6,'reading preview');
     reading('rDay').scrollIntoView({block:'center'});
     reading('rDay').click();
-    const dayMenu=doc().getElementById('choicePopup');
+    const dayMenu=reading('choicePopup');
     check(dayMenu?.matches(':popover-open') && dayMenu.children[6].getAttribute('aria-selected')==='true','reading day menu');
     dayMenu.children[6].click();
     reading('rFold').open=true;
@@ -447,6 +454,10 @@ async function smoke() {
       check(field("examples").textContent.includes("1 января → 10 января"),"poster start");
       field("now").click();
       check(!field("choice").hidden && field("confirm").open,"skip option missing");
+      field("skip").click();
+      const popup=field("choicePopup");
+      check(popup?.matches(":popover-open")&&getComputedStyle(popup).display==="grid","dialog menu style");
+      popup.children[0].click();
       field("ok").click();
       for(let i=0;i<120&&!field("notice").textContent.includes("Доставка завершена");i++)
         await new Promise(resolve=>setTimeout(resolve,20));

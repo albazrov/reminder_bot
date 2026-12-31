@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
-from . import options, runtime
+from . import delivery, options, runtime
 from .runtime import MOSCOW, approved_for
 
 
@@ -76,6 +76,13 @@ async def approve_card(pub, actor, key):
             return stale
         if approved_for(state, release) == version:
             return "Уже одобрено · " + card.get("author", "администратор")
+        if c["tg"]:
+            for row in c["routes"]:
+                await delivery.check_route(pub.bot, row, actor, c)
+        pub.registry.require_active_service_editor(actor, "assembly")
+        if datetime.now(MOSCOW) >= release.publish_at:
+            return "Срок публикации прошёл."
+        state.update(actor=actor, checked=None)
         state.setdefault("approvals", {})[release.start.isoformat()] = version
         pub.store(state, "Выпуск одобрен в Telegram · " + period, actor)
         return "Одобрено · публикация " + release.publish_at.strftime("%d.%m.%Y в %H:%M мск")

@@ -126,7 +126,7 @@ class ReadingPlan:
             raise ValueError("Укажите хотя бы один канал.")
         if c["caption"].count("{период}") > 1 or re.search("[{}]", c["caption"].replace("{период}", "")):
             raise ValueError("Проверьте подстановку периода.")
-        options.caption(c, "28 сентября — 31 декабря 2027")
+        options.caption(c, "20 сентября — 26 сентября 2027")
 
     def authorize(self, actor, c):
         self.registry.require_active_service_editor(actor, "assembly")
@@ -213,6 +213,7 @@ class ReadingPlan:
                 await self.warn(state, actor, key + " · Проверьте три PNG, настройки и права. Выпуск остановлен.")
                 return
             for dest in pending:
+                confirmed = 0
                 label = key + (" · Telegram" if dest == "tg" else " · MAX")
                 try:
                     route = dict(c, **{"max" if dest == "tg" else "tg": ""})
@@ -237,17 +238,28 @@ class ReadingPlan:
                             self.authorize(actor, route)
                             return True
 
-                        for delay in (1, 2, 4, None):
-                            try:
-                                await client.send_message(int(c["max"]), text, is_current=still_authorized,
-                                                          html=True, attachments=attachments)
-                                break
-                            except AttachmentNotReady:
-                                if delay is None:
-                                    raise
-                                await asyncio.sleep(delay)
+                        # MAX allows multiple images, but only one document per message.
+                        batches = [attachments] if c["photos"] else [[item] for item in attachments]
+                        for index, batch in enumerate(batches):
+                            for delay in (1, 2, 4, None):
+                                try:
+                                    await client.send_message(
+                                        int(c["max"]), text if not index else "", is_current=still_authorized,
+                                        html=True, attachments=batch,
+                                    )
+                                    break
+                                except AttachmentNotReady:
+                                    if delay is None:
+                                        raise
+                                    await asyncio.sleep(delay)
+                            confirmed += len(batch)
+                            if confirmed < len(FILES):
+                                state["status"] = f"{label} · подтверждено {confirmed} из 3. Проверьте канал."
+                                self.store(state)
                 except Exception:
                     ledger[dest] = ledger.get(dest, "failed")
+                    if confirmed:
+                        label += f" · подтверждено {confirmed} из 3"
                     await self.warn(state, actor, label + " · отправка не подтверждена. Проверьте канал.")
                 else:
                     ledger[dest] = "sent"

@@ -169,6 +169,25 @@ class ScheduleScenario(OfflineTelegram):
             clock.now.return_value = self.due
             self.assertIn("прошёл", await approve_card(self.pub, 1, key))
 
+    async def test_private_approval_transfers_delivery_to_authorized_admin(self):
+        from bot.posters.preview import approve_card
+        await self.configure(True)
+        state = self.pub.read()
+        state["preview_card"]["users"].append(2)
+        self.pub.store(state, "Подготовлено")
+        def require(uid, service):
+            if uid != 2:
+                raise PermissionError
+        self.registry.require_active_service_editor.side_effect = require
+        with patch("bot.posters.preview.datetime") as clock:
+            clock.now.return_value = self.due - timedelta(minutes=5)
+            clock.fromisoformat = datetime.fromisoformat
+            key = state["preview_card"]["key"]
+            self.assertIn("Одобрено", await approve_card(self.pub, 2, key))
+        self.assertEqual(self.pub.read()["actor"], 2)
+        await self.pub.tick(self.due)
+        self.assertEqual(len(self.outbox), 1)
+
     async def test_partial_preview_not_approvable(self):
         from bot.posters.preview import notify
         from bot.posters.runtime import build

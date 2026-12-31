@@ -64,7 +64,9 @@ function installChoiceMenus(){
   el.focus({preventScroll:true})
   el.setAttribute('aria-expanded','true')
   menu.setAttribute('aria-label',el.getAttribute('aria-label')||el.labels?.[0]?.firstChild?.textContent.trim()||'Выберите вариант')
-  ;(el.closest('dialog[open]')||document.body).append(menu)
+  const scope=el.getRootNode()
+  const parent=el.closest('dialog[open]')||(scope===document?document.body:scope)
+  parent.append(menu)
   menu.showPopover()
   position()
   focusOption(menu.querySelector('[aria-selected=true]:enabled')||menu.querySelector(':enabled'))
@@ -332,7 +334,7 @@ function readingConfig(){
 }
 function readingSummary(){
  const c=readingConfig()
- text('rSummary',[c.tg&&'Telegram · '+c.tg,c.max&&'MAX · '+c.max,
+ text('rSummary',[c.tg&&'Telegram · '+c.tg,c.max&&'MAX · '+c.max+(c.photos?'':' · 3 отдельных сообщения'),
   days[c.day]+' · '+c.time+' мск',c.photos?'Фото с предпросмотром':'3 PNG без сжатия',
   c.enabled?'Еженедельно':'Автопубликация выключена',readingState?.status].filter(Boolean).join('\n'))
  caption($('readingCaption'),readingNodes,'{период}')
@@ -345,7 +347,15 @@ function clearReading(){
  text('rPeriod','Следующая неделя')
  text('rPath','Проверьте папку')
 }
+function readingReady(ready){
+ for(const control of $('reading').querySelectorAll('input,select,button'))control.disabled=!ready
+ $('rRetry').hidden=ready||$('reading').hidden
+}
 async function requestReading(action){
+ if(action==='reading'){
+  readingReady(false)
+  $('rRetry').hidden=true
+ }
  const seq=++readingRequest
  const preview=action==='reading-preview'
  if(!preview)$('reading').inert=true
@@ -380,16 +390,22 @@ async function requestReading(action){
   }
   readingSummary()
   text('rMessage',result.warning||(action==='reading-save'?'Настройки сохранены.':''))
-  if(action==='reading')void requestReading('reading-preview')
- }catch(e){if(seq===readingRequest)text('rMessage',e.message)}
- finally{if(!preview)$('reading').inert=false;if(seq===readingRequest)$('checkReading').disabled=false}
+  if(action==='reading'){readingReady(true);void requestReading('reading-preview')}
+ }catch(e){
+  if(seq===readingRequest){
+   text('rMessage',e.message)
+   if(!readingState)readingReady(false)
+  }
+ }
+ finally{if(!preview)$('reading').inert=false;if(seq===readingRequest&&readingState)$('checkReading').disabled=false}
 }
 function switchPlan(plan){
  $('reading').hidden=!plan
  for(const n of root.querySelectorAll('main>header,main>#tabs,main>.grid'))n.hidden=plan
  $('rPlan').classList.toggle('active',plan)
  $('rSchedule').classList.toggle('active',!plan)
- if(plan&&!readingState)requestReading('reading')
+ $('rRetry').hidden=true
+ if(plan&&!readingState&&!$('reading').inert)requestReading('reading')
 }
 $('rSchedule').onclick=()=>switchPlan(false)
 $('rPlan').onclick=()=>switchPlan(true)
@@ -401,8 +417,9 @@ $('reading').oninput=e=>{
  text('rMessage','Изменения не сохранены.')
  readingSummary()
 }
-$('checkReading').onclick=()=>requestReading(readingState?'reading-preview':'reading')
-$('rSave').onclick=()=>requestReading(readingState?'reading-save':'reading')
+$('rRetry').onclick=()=>requestReading('reading')
+$('checkReading').onclick=()=>requestReading('reading-preview')
+$('rSave').onclick=()=>requestReading('reading-save')
 $('readingCaption').onclick=()=>openCaption(true)
 
 const dateOf=iso=>new Date(iso+"T00:00:00Z")
