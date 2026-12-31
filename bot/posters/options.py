@@ -54,7 +54,9 @@ def validate_extra(c):
         raise ValueError("Укажите от 1 до 20 получателей Telegram")
     seen = set()
     for row in routes:
-        if (not isinstance(row, dict) or set(row) != {"cid", "topic"}
+        if (not isinstance(row, dict) or set(row) not in ({"cid", "topic"}, {"cid", "topic", "name"})
+                or ("name" in row and (not isinstance(row["name"], str) or not row.get("topic")
+                                      or not row["name"].isprintable() or not 1 <= len(row["name"].strip()) <= 128))
                 or not isinstance(row["cid"], str) or type(row["topic"]) is not int
                 or not 0 <= row["topic"] < 2**31):
             raise ValueError("Проверьте чат и ID темы")
@@ -64,10 +66,21 @@ def validate_extra(c):
         seen.add(pair)
     if not isinstance(folders, list) or len(folders) > 20 or (c["disk"] and not folders):
         raise ValueError("Укажите от 1 до 20 папок на Диске")
-    for folder in folders:
-        if (not isinstance(folder, str) or len(folder) > 900 or not folder.startswith("/")
-                or any(part in ("", ".", "..") or part != part.strip() for part in folder.split("/")[1:])):
-            raise ValueError("Укажите полный путь от / без пустых папок и точек")
+    for number, folder in enumerate(folders, 1):
+        prefix = f"Папка № {number}. "
+        if not isinstance(folder, str) or not folder.startswith("/"):
+            raise ValueError(prefix + "Начните путь с /, например /TEST/Афиша")
+        if len(folder) > 900:
+            raise ValueError(prefix + "Сократите путь до 900 символов")
+        if "\n" in folder or "\r" in folder or " и добавить /" in folder:
+            raise ValueError(prefix + "Введите один путь в строку. Для второго нажмите «＋ Добавить папку».")
+        for part in folder.split("/")[1:]:
+            if not part:
+                raise ValueError(prefix + "Уберите повторный / или добавьте название папки")
+            if part in (".", ".."):
+                raise ValueError(prefix + "Замените . или .. названием папки")
+            if part != part.strip():
+                raise ValueError(prefix + "Уберите пробелы рядом с /")
     caption(c, "12 сентября — 19 сентября")
 
 

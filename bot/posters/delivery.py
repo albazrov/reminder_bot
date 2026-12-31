@@ -17,7 +17,20 @@ from .weekly import Disk
 
 async def check_route(bot, row, actor, c):
     label = await recipient.resolve(bot, row["cid"], actor, document=bool(c["sendAs"]), topic=row["topic"])
-    return label + (f' · тема {row["topic"]}' if row["topic"] else "")
+    if not row["topic"]:
+        return label
+    return label + " · " + (row.get("name") or f'Тема группы № {row["topic"]}')
+
+
+def disk_available():
+    directory = os.getenv("CREDENTIALS_DIRECTORY")
+    if not directory:
+        return False
+    try:
+        path = Path(directory) / "yandex"
+        return path.is_file() and path.stat().st_size > 0 and os.access(path, os.R_OK)
+    except OSError:
+        return False
 
 
 async def resolve_target(disk, release, folder, path):
@@ -61,7 +74,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
     skip = direct and manual["skip"]
     author = actor if direct else None
 
-    def record(key, value, message):
+    def record(key, value, message, *, event=None):
         results[key] = value
         if direct and key.startswith("tg:") and not skip:
             # Unknown results survive edits to unrelated settings, independently of the scheduled send.
@@ -74,7 +87,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 scheduled_slot.pop("unconfirmed", None)
         if skip and value in ("sent", "pending"):
             scheduled_slot[key] = value
-        publisher.store(state, message + " · " + period, author)
+        publisher.store(state, message + " · " + period, author, event=event)
 
     if c["tg"] and approved:
         for route in c["routes"]:
@@ -132,7 +145,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             except (TelegramAPIError, TimeoutError, OSError):
                 record(key, "pending", label + " · результат неизвестен. Проверьте чат.")
             else:
-                record(key, "sent", label + " · отправлено")
+                record(key, "sent", label + " · отправлено", event="Отправлено в Telegram")
 
     if not direct and approved and not any(k.startswith("tg:") and v == "failed" for k,v in results.items()):
         state.pop("tg_error", None)
@@ -146,6 +159,10 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             if results.get(key) == digest or (not approved and key not in scheduled_slot.get("published", [])):
                 continue
             publisher.registry.require_active_service_editor(actor, "assembly")
+            if not disk_available():
+                if results.get(key) != "failed":
+                    record(key, "failed", "Яндекс Диск не подключён · " + path)
+                continue
             try:
                 credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"
                 disk = Disk(client, credential.read_text().strip())
@@ -161,7 +178,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 continue
             publisher.registry.require_active_service_editor(actor, "assembly")
             try:
-                await disk.publish(target, image, True)
+                outcome = await disk.publish(target, image, True)
             except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError):
                 if results.get(key) != "failed":
                     record(key, "failed", "Яндекс Диск · ошибка загрузки · " + path)
@@ -182,4 +199,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 else:
                     # Keep the separate scheduled verification requested by the user.
                     scheduled_slot.pop(key, None)
-                record(key, digest, "Яндекс Диск · проверено · " + target)
+                uploaded = outcome == "uploaded and verified"
+                status = "файл загружен" if uploaded else "файл уже на Диске"
+                record(key, digest, f"Яндекс Диск · {status} · {target}",
+                       event="Загружено на Диск" if uploaded else "Проверено без повторной загрузки")

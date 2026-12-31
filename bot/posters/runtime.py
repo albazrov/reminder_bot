@@ -107,7 +107,11 @@ def build(root, registry, c, now, anchor, *, delivery=False):
     paths = options.paths_for(release, c, FORMATS[c["formats"]])
     rows = schedule(registry, release.start, release.count)
     images = poster_images(root, rows)
-    digest = hashlib.sha256(json.dumps([c, release.publish_at.isoformat()], sort_keys=True).encode())
+    # A display-only rename must not turn a partial retry into a new send.
+    delivery_config = c
+    if "routes" in c:
+        delivery_config = dict(c, routes=[dict(cid=r["cid"], topic=r["topic"]) for r in c["routes"]])
+    digest = hashlib.sha256(json.dumps([delivery_config, release.publish_at.isoformat()], sort_keys=True).encode())
     for image in images.values():
         digest.update(hashlib.sha256(image).digest())
     dates = [f"{d.day} {MONTHS[d.month-1]}" for d in sorted(rows)]
@@ -131,15 +135,22 @@ class Publisher:
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
-    def store(self, state, message, actor=None):
+    def store(self, state, message, actor=None, *, settings=False, event=None):
         author = "Бот reminder"
         if actor is not None:
             name = self.registry.service_admin_display_names("assembly").get(actor)
             author = name if isinstance(name, str) and name else f"Администратор {actor}"
-        stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M мск")
-        state["history"] = [dict(time=stamp, author=author, text=message),
+        stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M:%S мск")
+        entry = dict(time=stamp, author=author, text=message)
+        if event:
+            entry["event"] = event
+        state["history"] = [entry,
                             *state.get("history", [dict(text=t) for t in state["log"]])][:30]
+        # Delivery receipts advance the release, but do not invalidate a settings draft.
+        state.setdefault("settings_revision", state["revision"])
         state["revision"] += 1
+        if settings:
+            state.update(settings_revision=state["revision"], settings_author=author, settings_time=stamp)
         state["log"] = [message, *state["log"]][:30]
         atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
 
@@ -241,9 +252,11 @@ class Publisher:
                     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
                         disk = Disk(client, credential.read_text().strip())
                         base = await disk.destination(release, True, c["folder"])
+                        uploaded = False
                         for fmt, path in paths.items():
                             png = images["slide" if fmt == "16x9" else "tg"]
-                            await disk.publish(base.rsplit("/", 1)[0]+"/"+path.rsplit("/", 1)[1], png, True)
+                            result = await disk.publish(base.rsplit("/", 1)[0]+"/"+path.rsplit("/", 1)[1], png, True)
+                            uploaded |= result == "uploaded and verified"
                 except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError) as exc:
                     LOG.warning("Яндекс Диск: %s", type(exc).__name__)
                     if state.get("failed") != fingerprint:
@@ -251,7 +264,8 @@ class Publisher:
                         self.store(state, "Яндекс Диск · ошибка, повтор через 15 минут · "+period)
                 else:
                     state.update(disk=fingerprint, published=key, failed=None)
-                    self.store(state, "Яндекс Диск · проверено · "+period)
+                    self.store(state, "Яндекс Диск · проверено · "+period,
+                               event="Загружено на Диск" if uploaded else "Проверено без повторной загрузки")
             if approved and c["tg"] and key not in state.get("sent", {}) and state.get("rejected") != fingerprint:
                 try:
                     await self.channel(c["cid"], actor, c["sendAs"])
@@ -286,7 +300,7 @@ class Publisher:
                     self.store(state, "Telegram · результат неизвестен. Проверьте чат · "+period)
                 else:
                     state["sent"][key] = "sent"
-                    self.store(state, "Telegram · отправлено · "+period)
+                    self.store(state, "Telegram · отправлено · "+period, event="Отправлено в Telegram")
 
             state["checked"] = now.isoformat()
             atomic(self.path, json.dumps(state, ensure_ascii=False).encode())

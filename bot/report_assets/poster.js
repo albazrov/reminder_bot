@@ -26,6 +26,11 @@ function el(tag,label,cls){
  const node=document.createElement(tag);node.textContent=label||'';node.className=cls||'';return node
 }
 const editor=$('rCaption'),dialog=$('rLink')
+// Keep the editable selection in the document even in WebViews without ShadowRoot.getSelection.
+const slot=el("slot")
+slot.name=editor.slot="caption"
+editor.replaceWith(slot)
+host.append(editor)
 let range,anchor
 const cloneNodes=node=>Array.from(node.childNodes,n=>n.cloneNode(true))
 let savedCaption=cloneNodes(editor)
@@ -51,8 +56,12 @@ $('apply').onclick=()=>{
  savedCaption=cloneNodes(editor)
  $('edit').close();change()
 }
-editor.oninput=editor.onkeyup=editor.onmouseup=sample
-const selection=()=>root.getSelection?.()||window.getSelection()
+const selection=()=>window.getSelection()
+function remember(){
+ const s=selection()
+ if(s.rangeCount&&editor.contains(s.getRangeAt(0).commonAncestorContainer))range=s.getRangeAt(0).cloneRange()
+}
+editor.oninput=editor.onkeyup=editor.onmouseup=editor.ontouchend=()=>{remember();sample()}
 function restore(){
  editor.focus()
  const s=selection()
@@ -73,16 +82,25 @@ editor.onclick=e=>{
 }
 editor.onpaste=e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))}
 editor.ondrop=e=>e.preventDefault()
+$('rTools').onpointerdown=e=>{remember();e.preventDefault()}
 $('rTools').onmousedown=e=>e.preventDefault()
 $('rTools').onclick=e=>{
  const cmd=e.target.closest('button')?.dataset.c
  if(!cmd)return
- const s=selection()
- range=s.rangeCount?s.getRangeAt(0).cloneRange():document.createRange()
+ remember()
  if(!editor.contains(range.commonAncestorContainer)){range.selectNodeContents(editor);range.collapse(false)}
  if(cmd==='link')return editLink(range.startContainer.parentElement?.closest('a'))
  restore()
- if(cmd==='period')document.execCommand('insertText',false,'{период}')
+ if(cmd==='period'){
+   // Preserve native Undo where supported. Embedded browsers can reject insertText.
+   const before=editor.innerHTML
+   if(document.execCommand('insertText',false,'{период}')||editor.innerHTML!==before){
+     remember();sample();return
+   }
+   const token=document.createTextNode('{период}')
+   range.deleteContents();range.insertNode(token);range.setStartAfter(token);range.collapse(true)
+   restore()
+ }
  else document.execCommand(cmd)
  sample()
 }
@@ -156,7 +174,10 @@ function runs(nodes){
    if(node.tagName==="BR")return push("\n")
    if(["DIV","P"].includes(node.tagName)&&parts.length&&!parts.at(-1).text.endsWith("\n"))push("\n")
    const extra=({B:"b",STRONG:"b",I:"i",EM:"i",U:"u"})[node.tagName]||""
-   const next=[..."biu"].filter(k=>(marks+extra).includes(k)).join("")
+   const style=node.style
+   const css=(style.fontWeight==="bold"||Number(style.fontWeight)>=600?"b":"")+
+     (style.fontStyle==="italic"?"i":"")+(style.textDecoration.includes("underline")?"u":"")
+   const next=[..."biu"].filter(k=>(marks+extra+css).includes(k)).join("")
    for(const child of node.childNodes)visit(child,next,node.tagName==="A"?node.href:url)
  }
  nodes.forEach(n=>visit(n))
@@ -177,12 +198,39 @@ function fromRuns(parts){
 const dateOf=iso=>new Date(iso+"T00:00:00Z")
 const shift=(date,weeks)=>new Date(+date+weeks*604800000)
 const fmt=d=>d.toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"})
+// Use the last server occurrence for an unchanged cadence. New schedules start in Moscow.
+function localDates(c){
+ // During conflict recovery fresh settings can be newer than the last rendered draft.
+ const baseline=stored.revision>current.revision?stored:current
+ const moscow=baseline.moscow
+ const reset=["freq","day","time"].some(k=>stored.config[k]!==c[k])||stored.config.paused&&!c.paused
+ let date=baseline.savedDatesByLead?.[c.lead]||baseline.date
+ if(reset&&moscow){
+   const day=dateOf(moscow.slice(0,10))
+   if(c.freq!==2){
+     day.setUTCDate(day.getUTCDate()+(c.day+8-day.getUTCDay())%7)
+     if(day.toISOString().slice(0,10)===moscow.slice(0,10)&&c.time<moscow.slice(11))
+       day.setUTCDate(day.getUTCDate()+7*(1+c.freq))
+   }
+   date=day.toISOString().slice(0,10)
+ }
+ const sunday=dateOf(date)
+ sunday.setUTCDate(sunday.getUTCDate()+(7-sunday.getUTCDay())%7)
+ const start=shift(sunday,c.weeks).toISOString().slice(0,10)
+ const at=new Date(date+"T"+(c.time||"00:00")+"Z")
+ const stamp=d=>d.toLocaleDateString("ru-RU",{timeZone:"UTC"})+" · "+d.toISOString().slice(11,16)+" мск"
+ return {config:c,date,start,publish:stamp(at),prepare:stamp(new Date(+at-c.lead*3600000))}
+}
 function calendar(data){
  const c=data.config, first=dateOf(data.start), pub=dateOf(data.date)
- $("first").replaceChildren()
- for(let i=0;i<=8;i++){
-   const d=shift(first,i-c.weeks)
-   $("first").add(new Option(fmt(d)+" "+d.getUTCFullYear()+(i?"":" · ближайшее"),i))
+ const base=shift(first,-c.weeks).toISOString()
+ if($("first").dataset.base!==base){
+   $("first").dataset.base=base
+   $("first").replaceChildren()
+   for(let i=0;i<=8;i++){
+     const d=shift(first,i-c.weeks)
+     $("first").add(new Option(fmt(d)+" "+d.getUTCFullYear()+(i?"":" · ближайшее"),i))
+   }
  }
  $("first").value=String(c.weeks)
  const period=d=>fmt(d)+(c.count>1?" — "+fmt(shift(d,c.count-1)):"")
@@ -211,32 +259,34 @@ function addChat(route={cid:"",topic:0}){
  const chat=el("select"),cid=el("input"),topic=el("select"),id=el("input"),info=el("output")
  chat.add(new Option("Указать ID вручную",""))
  const choices=new Map(stored.choices.map(x=>[x.cid,x.name]))
- stored.config.routes.forEach((r,i)=>{if(stored.labels[i])choices.set(r.cid,stored.labels[i].split(" · тема ")[0])})
+ stored.config.routes.forEach((r,i)=>{if(stored.labels[i])choices.set(r.cid,stored.labels[i].replace(/( · (?:Супергруппа|Группа|Канал)) · .+$/,"$1"))})
  for(const [key,name] of choices)chat.add(new Option(name,key))
  chat.value=choices.has(route.cid)?route.cid:""
  cid.placeholder="-1001234567890";cid.value=route.cid
  field(row,"Группа или канал",chat)
  const custom=field(row,"ID группы или канала",cid)
  const topicLabel=field(row,"Тема",topic),manual=field(row,"ID темы",id)
+ const name=el("input"),nickname=field(row,"Название темы",name)
+ name.maxLength=128;name.value=route.name||""
  id.inputMode="numeric";id.placeholder="Например, 125"
  function topics(value){
    custom.hidden=!!chat.value
    topic.replaceChildren(new Option("Общая тема","0"))
    const known=new Map()
    for(const x of stored.choices)if(x.cid===cid.value.trim()&&x.topic)known.set(x.topic,x.name)
-   for(const r of stored.config.routes)if(r.cid===cid.value.trim()&&r.topic&&!known.has(r.topic))known.set(r.topic,"Тема")
-   for(const [key,name] of known)topic.add(new Option(name+" · "+key,key))
+   for(const [key,name] of known)topic.add(new Option(name,key))
    topic.add(new Option("Указать ID темы","custom"))
-   topic.value=value&&!known.has(value)?"custom":String(value)
+   topic.value=value&&(name.value||!known.has(value))?"custom":String(value)
    id.value=value?String(value):""
-   manual.hidden=topic.value!=="custom"
+   nickname.hidden=manual.hidden=topic.value!=="custom"
    topicLabel.hidden=false
  }
  topics(route.topic)
- chat.oninput=()=>{cid.value=chat.value;topics(0)}
- cid.oninput=()=>topics(0)
- topic.oninput=()=>{manual.hidden=topic.value!=="custom"}
- row.read=()=>({cid:cid.value.trim(),topic:topic.value==="custom"?(/^[1-9]\d*$/.test(id.value.trim())?Number(id.value):-1):Number(topic.value)})
+ chat.oninput=()=>{name.value="";cid.value=chat.value;topics(0)}
+ cid.oninput=()=>{name.value="";topics(0)}
+ id.oninput=()=>{name.value=""}
+ topic.oninput=()=>{nickname.hidden=manual.hidden=topic.value!=="custom"}
+ row.read=()=>({cid:cid.value.trim(),...(topic.value==="custom"&&name.value.trim()?{name:name.value.trim()}:{}),topic:topic.value==="custom"?(/^[1-9]\d*$/.test(id.value.trim())?Number(id.value):-1):Number(topic.value)})
  row.report=(label,error)=>{
    cid.setAttribute("aria-invalid",String(!!error))
    info.textContent=error||label;info.classList.toggle("error",!!error)
@@ -245,10 +295,17 @@ function addChat(route={cid:"",topic:0}){
  info.setAttribute("aria-live","polite")
  row.append(info,remove)
 }
+function folderPath(value){
+ // PDF copies may wrap after a slash. Never join separate absolute paths.
+ const trimmed=value.trim()
+ if(trimmed.includes(" и добавить /")||/[^/\s][ \t]*[\r\n]+\s*\//.test(trimmed))return trimmed
+ return trimmed.split("/").map(part=>part.trim()).join("/").replace(/\/+$/,"")
+}
 function addFolder(path=stored.standard){
  const {row,remove}=entry("folders")
  const input=el("textarea");input.rows=4;input.value=path
  field(row,"Полный путь к папке",input)
+ input.onblur=()=>{input.value=folderPath(input.value)}
  const reset=el("button","Вернуть стандартный путь")
  reset.onclick=()=>{input.value=stored.standard;change()}
  row.append(reset,remove)
@@ -259,24 +316,23 @@ function config(){
  for(const k of ["paused","tg","disk"])c[k]=on(k)
  c.count=+val("count");c.time=val("time");c.lead=+val("lead");c.weeks=+val("first")
  c.file=val("file")
- c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>e.value.trim().replace(/\/+$/,"")).filter(Boolean)
+ c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>folderPath(e.value)).filter(path=>c.disk||path)
  c.routes=[...$("routes").children].map(r=>r.read())
  if(!c.tg)c.routes=c.routes.filter(r=>/^-[1-9]\d*$/.test(r.cid)&&r.topic>=0)
  c.cid=c.routes[0]?.cid||""
  c.rich=runs(savedCaption);c.caption=c.rich.map(r=>r.text).join("")
  return c
 }
-function previewPaths(c){
- const start=shift(dateOf(current.start),c.weeks-current.config.weeks)
+function previewPaths(c,start){
  const iso=d=>d.toISOString().slice(0,10),date=iso(start)
  const month=start.toLocaleString("ru-RU",{month:"long",timeZone:"UTC"}).toUpperCase()
  const tags={год:date.slice(0,4),месяц:date.slice(5,7),начало:date,конец:iso(shift(start,c.count-1)),
    дата:date.split("-").reverse().join("."),"папка месяца":date.slice(5,7)+" "+month+" "+date.slice(0,4)}
- const files=c.folders.flatMap(dir=>[["16x9"],["16x9","1x1"],["1x1"]][c.formats].map(f=>
+ const files=c.folders.filter(Boolean).flatMap(dir=>[["16x9"],["16x9","1x1"],["1x1"]][c.formats].map(f=>
     (dir+"/"+c.file).replace(/\{([^}]+)\}/g,(m,k)=>k==="формат"?f:Object.hasOwn(tags,k)?tags[k]:m)))
  text("paths",files.join("\n\n"))
 }
-let decoded
+let decoded,decodedKey
 function art(){
  if(!decoded)return
  $("art").classList.toggle("wide",wide)
@@ -302,13 +358,13 @@ function lock(){
 async function show(data,message){
  const seq=sequence
  lock()
- if(!data.warning){
+ if(!data.warning&&(!decoded||!data.imageKey||data.imageKey!==decodedKey)){
    text("updating","Обновляем…")
    $("updating").hidden=false
    try{
      const pair=await decodePair(data)
      if(seq!==sequence)return
-     decoded=pair
+     decoded=pair;decodedKey=data.imageKey
      art()
    }catch{
      if(seq!==sequence)return
@@ -317,6 +373,7 @@ async function show(data,message){
    }
  }
  current=data
+ $("diskWarning").hidden=!data.config.disk||data.diskAvailable!==false
  const c=data.config,manual=c.freq===2
  calendar(data)
  $("updating").hidden=true
@@ -338,11 +395,12 @@ async function show(data,message){
  $("log").replaceChildren()
  for(const entry of data.history||data.log.map(text=>({text}))){
    const li=el("li")
-   if(entry.time)li.append(el("small",entry.time+" · "+entry.author))
+   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
    li.append(entry.text);$("log").append(li)
  }
  const error=data.warning||data.errors.find(Boolean)
- const ready=!error&&!dirty&&!data.legacy
+ const disconnected=c.disk&&data.diskAvailable===false
+ const ready=!disconnected&&!error&&!dirty&&!data.legacy
  const retry=data.failed||data.rejected
  text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
  $("save").onclick=saveSettings
@@ -354,7 +412,7 @@ async function show(data,message){
  $("now").disabled=busy||!ready||data.uncertain&&!data.retry
  text("now",data.retry?"Повторить неудачные отправки":"Отправить сейчас")
  $("ok").disabled=busy
- notice(error||(dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
+ notice(error||(disconnected&&!dirty&&!message?"Яндекс Диск не подключён. Для отправки только в Telegram снимите отметку Диска.":dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
    data.uncertain?"Результат неизвестен. Проверьте чат.":data.retry||retry?"Часть получателей не получила афишу.":message||
    (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
 }
@@ -367,12 +425,16 @@ function change(){
  text("status","Черновик")
  notice("Есть несохранённые изменения.")
  text("updating","Обновляем…")
- $("updating").hidden=c.count===current.config.count&&c.weeks===current.config.weeks&&c.day===current.config.day
- previewPaths(c)
- caption($("cap"))
+ $("diskWarning").hidden=!c.disk||stored.diskAvailable!==false
+ const dates=localDates(c)
+ $("updating").hidden=c.count===current.config.count&&dates.start===current.start
+ calendar(dates)
+ previewPaths(c,dateOf(dates.start))
+ for(const k of ["cap","summary"])caption($(k))
  for(const row of $("routes").children)row.report("","")
  timer=setTimeout(async()=>{
    try{
+     if(c.disk&&c.folders.includes(""))throw Error("Папка № "+(c.folders.indexOf("")+1)+". Укажите полный путь или удалите папку.")
      const data=await api("draft",{revision:stored.revision,config:c,imageKey:current.images?current.imageKey:null})
      if(seq!==sequence)return
      if(!data.images&&data.imageKey&&data.imageKey===current.imageKey)data.images=current.images
@@ -381,10 +443,27 @@ function change(){
      if(seq!==sequence)return
      $("updating").hidden=true
      text("status","Черновик")
+     if(e.field==="conflict")return conflict(e)
      notice(e.message,true)
      if(e.field==="cid")for(const row of $("routes").children)if(!/^-[1-9]\d*$/.test(row.read().cid))row.report("",e.message)
    }
  },350)
+}
+function conflict(error){
+ notice(error.message+". Ваш черновик сохранён в форме.",true)
+ text("save","Проверить мой вариант")
+ $("save").disabled=false
+ $("save").onclick=async()=>{
+   if(!confirm("Проверить ваш черновик поверх новых настроек? При последующем сохранении он заменит все настройки. Чтобы принять изменения другого администратора, отмените свой черновик."))return
+   const seq=sequence
+   lock()
+   try{
+     const fresh=await api("settings")
+     if(seq!==sequence)return
+     stored=fresh
+     change()
+   }catch(e){if(seq===sequence)conflict(e)}
+ }
 }
 async function load(message){
  const data=await api("settings")
@@ -427,6 +506,7 @@ async function submit(next){
    await load(next==="configure"?"Настройки сохранены · "+new Date().toLocaleTimeString("ru-RU",
      {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
  }catch(e){
+   if(e.field==="conflict")return conflict(e)
    if(next==="configure"){
      notice(e.message+" Проверьте настройки ещё раз.",true)
      text("save","Проверить ещё раз")
@@ -444,7 +524,7 @@ $("cancel").onclick=()=>$("confirm").close()
 $("ok").onclick=()=>submit(action)
 $("reset").onclick=()=>location.reload()
 $("addChat").onclick=()=>{addChat();change()}
-$("addFolder").onclick=()=>{addFolder("");change()}
+$("addFolder").onclick=()=>{addFolder("");$("folders").lastChild.querySelector("textarea").focus();change()}
 for(const [i,button] of [...$("tabs").children].entries())button.onclick=()=>{
  for(const b of $("tabs").children)b.classList.toggle("active",b===button)
  root.querySelectorAll(".panel").forEach((panel,j)=>panel.hidden=i!==j)

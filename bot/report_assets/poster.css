@@ -52,7 +52,8 @@ article,.grid>*,.panel,.pair>*{min-width:0}button{color:#155d4c}
 .tools button{background:transparent;border:none;width:auto;min-height:36px;padding:5px 8px;font-size:14px;color:#16382f}
 .tools button:hover,.tools button[aria-pressed=true]{background:white}
 #rCaption,#sample,#cap,#reviewText,#summary{overflow-wrap:anywhere;white-space:pre-wrap}
-#rCaption{min-height:108px;padding:12px;outline:none}
+::slotted(#rCaption){display:block;min-height:108px;padding:12px;outline:none;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text;-webkit-user-select:text}
+#diskWarning{color:#814509}
 a{color:#087565;text-decoration:underline}
 #rLink{width:min(390px,94vw)}
 #rLink label,#rRemove{margin:12px 0}

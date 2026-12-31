@@ -25,10 +25,11 @@ async function smoke() {
     if (endpoint === "posters?action=settings") return {
       images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
-      date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
+      moscow:"2027-01-01T19:00",savedDatesByLead:{24:"2027-01-01"},date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
-      log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
+      log:[],history:[{event:"Загружено на Диск",time:"31.12.2026 · 17:39:05 мск",author:"Анна",text:"Копия"},
+        {text:"Запись без времени"}],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
       prepare:"07.01.2027 · 18:00 мск",paths:["/График/Служение/Собрание.png"]};
     if (endpoint === "directory") return {services, months, journal:false, posters:true};
     const {service, month, payload} = JSON.parse(request.body);
@@ -86,12 +87,31 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
+  let conflictSettings;
   window.mockFetch = async (endpoint, request) => {
+    if(endpoint==="posters?action=settings"&&conflictSettings)
+      return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
     if(endpoint==="posters?action=configure")throw Error("Сбой сети");
     if(endpoint==="posters?action=draft"){
-      const {config}=JSON.parse(request.body);
+      const {config,revision}=JSON.parse(request.body);
+      if(config.file==="mine_{начало}.png"){
+        if(revision===1){
+          conflictSettings={...fixture("posters?action=settings"),revision:2,moscow:"2027-01-10T12:01",
+            date:"2027-01-15",savedDatesByLead:{24:"2027-01-15"},start:"2027-01-24"};
+          return {ok:false,status:400,json:async()=>({field:"conflict",error:"Настройки изменены"})};
+        }
+        check(revision===2,"conflict revision");
+        return {ok:true,status:200,json:async()=>({...conflictSettings,config,labels:["Музыка"],errors:[""],
+          paths:["/Служение/mine_2027-01-24.png","/TEST/Афиша/Прогон-01/2027/01/Копия/mine_2027-01-24.png"]})};
+      }
+      const rollover=["rollover.png","next_{начало}.png"].includes(config.file)?{
+        date:config.day===5?"2027-01-09":"2027-01-08",savedDatesByLead:{24:"2027-01-08"},
+        start:"2027-01-17",moscow:"2027-01-03T12:01",
+        paths:["/Служение/","/TEST/Афиша/Прогон-01/2027/01/Копия/"].map(dir=>
+          dir+config.file.replace("{начало}","2027-01-17"))
+      }:{};
       const error=config.sendAs===1?"Бот reminder не может отправлять файлы в эту группу.":"";
-      return {ok:true,status:200,json:async()=>({...fixture("posters?action=settings"),config,
+      return {ok:true,status:200,json:async()=>({...fixture("posters?action=settings"),...rollover,config,
         errors:[error],labels:[error?"":"Музыка · Супергруппа"]})};
     }
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
@@ -378,9 +398,13 @@ async function smoke() {
     services.push({id:"assembly",enabled:true,name:"Собрание"});
     await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
     await go("main .linkrow","Афиша");
+    check(one(".mini-parent").textContent.includes("Ещё") && !doc().querySelector(".mini-parent svg") &&
+          new URL(one(".mini-parent").href).searchParams.get("page")==="more","poster parent");
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
+    check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&
+          poster.getElementById("log").lastChild.textContent==="Запись без времени","delivery time and legacy history");
     check(poster.getElementById("interval").textContent.includes("пятницам"),"poster weekly schedule");
     poster.getElementById("approve").click();
     check(poster.getElementById("confirm").open && poster.getElementById("reviewFiles").textContent.includes("Служение"),"poster confirmation");
@@ -396,6 +420,14 @@ async function smoke() {
       const cid=field("routes").querySelector("input"), info=field("routes").querySelector("output");
       cid.value="-1001234567890";
       const changed=node=>node.dispatchEvent(new Event("input",{bubbles:true}));
+      field("freq").selectedIndex=1;changed(field("freq"));
+      check(field("examples").textContent.startsWith("15 января → 24 января"),"instant fortnight");
+      field("freq").selectedIndex=2;changed(field("freq"));
+      check(field("publish").textContent==="Вручную","instant manual");
+      field("freq").selectedIndex=0;changed(field("freq"));
+      field("first").value="0";changed(field("first"));
+      check(field("period").textContent.startsWith("3 января"),"instant Sunday");
+      field("first").value="1";changed(field("first"));
       changed(cid);
       await new Promise(resolve=>setTimeout(resolve,650));
       check(info.textContent==="Музыка · Супергруппа" && !field("save").disabled &&
@@ -410,17 +442,66 @@ async function smoke() {
             !field("tgName").textContent.includes("Музыка"),"missing inline permission error");
       field("addFolder").click();
       const folder=field("folders").lastChild.querySelector("textarea");
-      folder.value="/Архив/{дата}";changed(folder);
-      check(field("paths").textContent.includes("/Архив/10.01.2027/"),"live path preview");
+      folder.value="/TEST/\n Афиша/Прогон-01/{год}/{месяц}/Копия";changed(folder);
+      folder.blur();
+      check(folder.value==="/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия" &&
+        field("paths").textContent.includes("/TEST/Афиша/Прогон-01/2027/01/Копия/"),"wrapped PDF path");
       field("editCaption").click();
-      field("rTools").querySelector('[data-c="period"]').click();
+      const editor=poster.host.querySelector("#rCaption");
+      const chooseText=()=>{
+        const selection=doc().getSelection(),range=doc().createRange();
+        range.selectNodeContents(editor);selection.removeAllRanges();selection.addRange(range);
+      };
+      editor.textContent="Программа";chooseText();
+      const tool=cmd=>field("rTools").querySelector('[data-c="'+cmd+'"]').click();
+      for(const [cmd,tag] of [["bold","b"],["italic","i"],["underline","u"]]){
+        tool(cmd);check(field("sample").querySelector(tag),"missing "+cmd);
+      }
+      tool("removeFormat");
+      check(!field("sample").querySelector("b,i,u"),"clear format");
+      doc().getSelection().collapseToEnd();
+      tool("period");
+      check(editor.textContent==="Программа{период}","insert token");
+      doc().execCommand("undo");
+      check(editor.textContent==="Программа","undo period");
+      tool("period");
       check(field("sample").textContent.includes("10 января"),"caption period");
       field("rTools").querySelector('[data-c="link"]').click();
       check(field("rLink").open,"link dialog");
-      const original=field("rCaption").textContent;
+      const original=editor.textContent;
       field("rCancel").click();
-      check(!field("rLink").open&&field("rCaption").textContent===original,"cancel link");
+      check(!field("rLink").open&&editor.textContent===original,"cancel link");
+      chooseText();tool("link");
+      field("rUrl").value="https://example.org/program";
+      field("rLink").querySelector("form").requestSubmit();
+      check(field("sample").querySelector("a")?.href==="https://example.org/program","apply link");
       field("back").click();
+      field("sendAs").selectedIndex=0;
+      field("day").selectedIndex=5;
+      field("file").value="rollover.png";changed(field("file"));
+      for(let i=0;i<80&&!field("period").textContent.startsWith("17 января");i++)
+        await new Promise(resolve=>setTimeout(resolve,20));
+      check(field("period").textContent.startsWith("17 января"),"server rollover");
+      field("day").selectedIndex=4;changed(field("day"));
+      check(field("examples").textContent.startsWith("8 января → 17 января"),"restore saved Friday after rollover");
+      field("file").value="next_{начало}.png";changed(field("file"));
+      check(field("period").textContent.startsWith("17 января") &&
+            field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"stale dates after rollover");
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(!field("save").disabled&&field("period").textContent.startsWith("17 января") &&
+            field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"server path after rollover");
+      field("file").value="mine_{начало}.png";changed(field("file"));
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(field("save").textContent==="Проверить мой вариант","conflict prompt");
+      const originalConfirm=frame.contentWindow.confirm;
+      frame.contentWindow.confirm=()=>true;
+      try{await field("save").onclick()}finally{frame.contentWindow.confirm=originalConfirm}
+      const freshDraft=()=>field("file").value==="mine_{начало}.png" &&
+        field("period").textContent.startsWith("24 января") && field("paths").textContent.includes("mine_2027-01-24.png");
+      check(freshDraft(),"conflict calendar baseline");
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(!field("save").disabled&&field("save").textContent==="Сохранить настройки"&&freshDraft(),"validated draft");
+      conflictSettings=undefined;
     }
     services.pop();
   }

@@ -3,6 +3,7 @@
 .mini *,.mini-nav *{box-sizing:border-box}
 .mini-nav{display:flex;gap:4px;padding:8px 8px 10px;max-width:780px;margin:auto}
 .mini-nav a,.mini a,.mini button{font:inherit;text-decoration:none;cursor:pointer;min-height:44px;color:#115e50;font-weight:650;border-radius:12px}
+.mini #rCaption a{font:inherit;color:#087565;text-decoration:underline;min-height:0}
 .mini-nav a{background:#fff;border:1px solid #d5e0dc;flex:1;display:grid;place-items:center;min-width:0;font-size:clamp(12px,3.55vw,16px)}
 .mini-nav a[aria-current],.mini .primary{background:#116354;color:white;border:0}
 .mini main{max-width:760px;margin:auto;padding:0 14px}

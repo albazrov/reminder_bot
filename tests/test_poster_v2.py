@@ -54,6 +54,35 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             paths_for(self.release,dict(self.c,folders=[STANDARD]*2),("16x9",))
 
+    async def test_lead_can_advance_and_restore_preview(self):
+        self.state["anchor"]=datetime(2027,1,4,12,tzinfo=MOSCOW).isoformat()
+        self.clock.now.return_value=datetime(2027,1,9,20,tzinfo=MOSCOW)
+        self.c.update(day=0,lead=1)
+        for hours,date in [(1,"2027-01-04"),(48,"2027-01-11"),(1,"2027-01-04")]:
+            result=await self.request("draft",config=dict(self.c,lead=hours))
+            self.assertEqual(result["date"],date)
+            self.assertEqual(result["savedDatesByLead"][str(hours)],date)
+
+    async def test_saved_friday_rolls_over_during_saturday_draft(self):
+        self.clock.now.return_value=datetime(2027,1,3,11,59,tzinfo=MOSCOW)
+        initial=await self.request("settings")
+        self.assertEqual(initial["savedDatesByLead"]["24"],"2027-01-01")
+        self.clock.now.return_value=datetime(2027,1,3,12,1,tzinfo=MOSCOW)
+        saturday=await self.request("draft",config=dict(self.c,day=5))
+        self.assertEqual(saturday["date"],"2027-01-09")
+        self.assertEqual(saturday["savedDatesByLead"]["24"],"2027-01-08")
+
+    def test_acceptance_paths(self):
+        self.c["folders"]=["/TEST/Афиша/Прогон-01/{дата}/Служение","/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия"]
+        validate(self.c)
+        paths=paths_for(self.release,self.c,("16x9",))
+        self.assertIn("/10.01.2027/Служение/",paths[0,"16x9"])
+        self.assertIn("/2027/01/Копия/",paths[1,"16x9"])
+        for bad in ["TEST","/TEST//Копия","/TEST/..","/TEST\n/Копия","/TEST/ Копия"]:
+            self.c["folders"][1]=bad
+            with self.assertRaisesRegex(ValueError,"Папка № 2"):
+                validate(self.c)
+
     def test_invalid_destinations(self):
         for change in (dict(weeks=True),dict(weeks=-1),dict(routes=self.c["routes"]*2),
                        dict(routes=[dict(cid="-12",topic=-2)]),dict(folders=["/../private"]),
@@ -125,6 +154,49 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             await self.request("now",confirm=True,skip=True)
         await deliver(self.pub,self.pub.read(),self.prepared,1)
         self.assertEqual(self.bot.send_photo.await_count,2)
+
+    async def test_two_new_folders_and_missing_credential(self):
+        self.c.update(tg=False,folders=["/TEST/{дата}/Служение","/TEST/{год}/Копия"])
+        paths=paths_for(self.release,self.c,("16x9",))
+        self.prepared[1].update(paths)
+        disk=AsyncMock()
+        disk.api.return_value=None
+        with patch.dict(os.environ,CREDENTIALS_DIRECTORY=str(self.root)), patch(
+                "bot.posters.delivery.Disk",return_value=disk):
+            self.assertFalse((await self.request("settings"))["diskAvailable"])
+            await self.request("now",confirm=True,skip=True)
+            disk.publish.assert_not_called()
+            self.assertIn("не подключён",self.state["log"][0])
+            (self.root/"yandex").write_text("mock")
+            self.assertTrue((await self.request("settings"))["diskAvailable"])
+            disk.publish.side_effect=["uploaded and verified","already verified"]
+            await self.request("again")
+            latest,previous=self.state["history"][:2]
+            self.assertEqual(latest["event"],"Проверено без повторной загрузки")
+            self.assertEqual(previous["event"],"Загружено на Диск")
+            datetime.strptime(previous["time"],"%d.%m.%Y · %H:%M:%S мск")
+            for path in paths.values():
+                disk.api.assert_any_await(path.rsplit("/",1)[0],method="PUT")
+                disk.publish.assert_any_await(path,b"slide",True)
+
+    def test_delivery_identity_ignores_only_route_names(self):
+        from bot.posters.runtime import build
+        def fingerprint():
+            return build(self.root,self.pub.registry,self.c,self.now,self.now)[3]
+        with patch("bot.posters.runtime.schedule",return_value={self.release.start:"Собрание"}), patch(
+                "bot.posters.runtime.poster_images",return_value=self.images):
+            initial=fingerprint()
+            self.c["routes"][1]["name"]="Объявления"
+            self.assertEqual(fingerprint(),initial)
+            self.c["routes"][1]["topic"]=46
+            self.assertNotEqual(fingerprint(),initial)
+
+    async def test_named_topic_keeps_numeric_delivery_id(self):
+        self.c["routes"][1]["name"]="Объявления"
+        validate(self.c)
+        await self.request("now",confirm=True,skip=False)
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["message_thread_id"],45)
+        self.assertTrue(any(item.get("event")=="Отправлено в Telegram" for item in self.state["history"]))
 
     async def test_only_failed_disk_path_retried(self):
         self.c.update(tg=False,folders=[STANDARD,"/Архив/{дата}"])
@@ -206,8 +278,14 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info["config"]["weeks"],0)
             self.assertFalse(self.pub.path.exists())
             payload=dict(config=info["config"],revision=0)
+            self.pub.store(self.pub.read(),"Фоновая проверка")
+            self.assertEqual((await client.post(url+"draft",json=payload)).status,200)
+            self.assertEqual((await client.post(url+"now",json=payload)).status,400)
             self.assertEqual((await client.post(url+"configure",json=payload)).status,200)
-            self.assertEqual((await client.post(url+"configure",json=payload)).status,400)
+            conflict=await client.post(url+"configure",json=payload)
+            self.assertEqual(conflict.status,400)
+            self.assertEqual((await conflict.json())["field"],"conflict")
+            self.assertEqual(self.pub.read()["settings_revision"],2)
             self.assertEqual((await client.post(url+"save",json=dict(payload,revision=1))).status,400)
             actor.return_value=None
             self.assertEqual((await client.post(url+"settings")).status,403)
