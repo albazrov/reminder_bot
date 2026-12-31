@@ -92,6 +92,11 @@ $('rTools').onclick=e=>{
  if(cmd==='link')return editLink(range.startContainer.parentElement?.closest('a'))
  restore()
  if(cmd==='period'){
+   // Preserve native Undo where supported. Embedded browsers can reject insertText.
+   const before=editor.innerHTML
+   if(document.execCommand('insertText',false,'{период}')||editor.innerHTML!==before){
+     remember();sample();return
+   }
    const token=document.createTextNode('{период}')
    range.deleteContents();range.insertNode(token);range.setStartAfter(token);range.collapse(true)
    restore()
@@ -287,10 +292,17 @@ function addChat(route={cid:"",topic:0}){
  info.setAttribute("aria-live","polite")
  row.append(info,remove)
 }
+function folderPath(value){
+ // PDF copies may wrap after a slash. Never join separate absolute paths.
+ const trimmed=value.trim()
+ if(trimmed.includes(" и добавить /")||/[^/\s][ \t]*[\r\n]+\s*\//.test(trimmed))return trimmed
+ return trimmed.split("/").map(part=>part.trim()).join("/").replace(/\/+$/,"")
+}
 function addFolder(path=stored.standard){
  const {row,remove}=entry("folders")
  const input=el("textarea");input.rows=4;input.value=path
  field(row,"Полный путь к папке",input)
+ input.onblur=()=>{input.value=folderPath(input.value)}
  const reset=el("button","Вернуть стандартный путь")
  reset.onclick=()=>{input.value=stored.standard;change()}
  row.append(reset,remove)
@@ -301,7 +313,7 @@ function config(){
  for(const k of ["paused","tg","disk"])c[k]=on(k)
  c.count=+val("count");c.time=val("time");c.lead=+val("lead");c.weeks=+val("first")
  c.file=val("file")
- c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>e.value.trim().replace(/\/+$/,"")).filter(path=>c.disk||path)
+ c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>folderPath(e.value)).filter(path=>c.disk||path)
  c.routes=[...$("routes").children].map(r=>r.read())
  if(!c.tg)c.routes=c.routes.filter(r=>/^-[1-9]\d*$/.test(r.cid)&&r.topic>=0)
  c.cid=c.routes[0]?.cid||""
@@ -419,7 +431,7 @@ function change(){
  for(const row of $("routes").children)row.report("","")
  timer=setTimeout(async()=>{
    try{
-     if(c.disk&&c.folders.includes(""))throw Error("Укажите полный путь к новой папке или удалите её.")
+     if(c.disk&&c.folders.includes(""))throw Error("Папка № "+(c.folders.indexOf("")+1)+". Укажите полный путь или удалите папку.")
      const data=await api("draft",{revision:stored.revision,config:c,imageKey:current.images?current.imageKey:null})
      if(seq!==sequence)return
      if(!data.images&&data.imageKey&&data.imageKey===current.imageKey)data.images=current.images

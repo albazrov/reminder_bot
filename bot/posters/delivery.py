@@ -17,7 +17,9 @@ from .weekly import Disk
 
 async def check_route(bot, row, actor, c):
     label = await recipient.resolve(bot, row["cid"], actor, document=bool(c["sendAs"]), topic=row["topic"])
-    return label + (" · " + (row.get("name") or "Тема группы") if row["topic"] else "")
+    if not row["topic"]:
+        return label
+    return label + " · " + (row.get("name") or f'Тема группы № {row["topic"]}')
 
 
 def disk_available():

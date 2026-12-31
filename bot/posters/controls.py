@@ -82,8 +82,9 @@ async def controls(pub, state, actor, action, data):
                 if route["topic"] and not route.get("name"):
                     name = next((x["name"] for x in result["choices"]
                                  if x["cid"] == route["cid"] and x["topic"] == route["topic"]), None)
-                    if name:
-                        label = label.removesuffix(" · Тема группы") + " · " + name
+                    # Numeric thread IDs stay in diagnostics, not the recipient summary.
+                    label = label.removesuffix(f' · Тема группы № {route["topic"]}')
+                    label += " · " + (name or f"Тема получателя {len(result['labels']) + 1}")
                 result["labels"].append(label)
                 result["errors"].append("")
     if not pausing:

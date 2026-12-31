@@ -19,24 +19,38 @@ dir=/etc/reminderbot-posters-test
 drop=/etc/systemd/system/$unit.d
 file=$dir/yandex.cred
 conf=$drop/80-yandex-test.conf
-if [[ -e $file || -e $conf ]]; then
+exec 9>/run/lock/reminderbot-test-yandex.lock
+flock -n 9 || exit 1
+if [[ -e $file || -e $conf || -L $file || -L $conf ]]; then
     echo "Настройка TEST уже существует. Замена отключена." >&2
     exit 1
 fi
 install -d -m 0700 "$dir"
 mkdir -p "$drop"
 tmp=$(mktemp -d "$dir/setup.XXXXXX")
-trap 'rm -f "$tmp/token" "$tmp/dropin"; rmdir "$tmp"' EXIT
+rollback=0
+cleanup() {
+    if (( rollback )); then
+        echo "Не удалось подключить Диск. Возвращаю прежнюю конфигурацию TEST." >&2
+        rm -f "$conf" "$file"
+        systemctl daemon-reload && systemctl restart "$unit" || echo "Проверьте службу TEST вручную." >&2
+    fi
+    rm -f "$tmp/token" "$tmp/dropin"
+    rmdir "$tmp"
+}
+trap cleanup EXIT
 read -r -s -p "OAuth-токен отдельного тестового Диска без префикса OAuth: " secret </dev/tty
 echo
 [[ -n $secret && $secret != *[[:space:]]* ]] || { echo "Пустой токен или пробелы" >&2; exit 1; }
 printf '%s' "$secret" | systemd-creds encrypt --name=yandex --with-key=host - "$tmp/token"
 unset secret
 printf '[Service]\nLoadCredentialEncrypted=yandex:%s\n' "$file" > "$tmp/dropin"
+rollback=1
 install -m 0600 "$tmp/token" "$file"
 install -m 0644 "$tmp/dropin" "$conf"
 systemctl daemon-reload
 systemctl restart "$unit"
 systemctl is-active "$unit"
 test -s "/run/credentials/$unit/yandex"
+rollback=0
 echo "Служба TEST получила данные Диска. Проверьте выгрузку в /TEST/ через Афишу."

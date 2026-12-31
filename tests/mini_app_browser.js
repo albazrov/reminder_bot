@@ -25,7 +25,7 @@ async function smoke() {
     if (endpoint === "posters?action=settings") return {
       images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
-      moscow:"2026-12-31T17:00",date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
+      moscow:"2027-01-01T19:00",date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
       log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
@@ -399,7 +399,7 @@ async function smoke() {
       cid.value="-1001234567890";
       const changed=node=>node.dispatchEvent(new Event("input",{bubbles:true}));
       field("freq").selectedIndex=1;changed(field("freq"));
-      check(field("examples").textContent.includes("15 января → 24 января"),"instant fortnight");
+      check(field("examples").textContent.startsWith("15 января → 24 января"),"instant fortnight");
       field("freq").selectedIndex=2;changed(field("freq"));
       check(field("publish").textContent==="Вручную","instant manual");
       field("freq").selectedIndex=0;changed(field("freq"));
@@ -420,8 +420,10 @@ async function smoke() {
             !field("tgName").textContent.includes("Музыка"),"missing inline permission error");
       field("addFolder").click();
       const folder=field("folders").lastChild.querySelector("textarea");
-      folder.value="/Архив/{дата}";changed(folder);
-      check(field("paths").textContent.includes("/Архив/10.01.2027/"),"live path preview");
+      folder.value="/TEST/\n Афиша/Прогон-01/{год}/{месяц}/Копия";changed(folder);
+      folder.blur();
+      check(folder.value==="/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия" &&
+        field("paths").textContent.includes("/TEST/Афиша/Прогон-01/2027/01/Копия/"),"wrapped PDF path");
       field("editCaption").click();
       const editor=poster.host.querySelector("#rCaption");
       const chooseText=()=>{
@@ -438,6 +440,9 @@ async function smoke() {
       doc().getSelection().collapseToEnd();
       tool("period");
       check(editor.textContent==="Программа{период}","insert token");
+      doc().execCommand("undo");
+      check(editor.textContent==="Программа","undo period");
+      tool("period");
       check(field("sample").textContent.includes("10 января"),"caption period");
       field("rTools").querySelector('[data-c="link"]').click();
       check(field("rLink").open,"link dialog");

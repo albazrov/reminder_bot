@@ -54,6 +54,17 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             paths_for(self.release,dict(self.c,folders=[STANDARD]*2),("16x9",))
 
+    def test_acceptance_paths(self):
+        self.c["folders"]=["/TEST/Афиша/Прогон-01/{дата}/Служение","/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия"]
+        validate(self.c)
+        paths=paths_for(self.release,self.c,("16x9",))
+        self.assertIn("/10.01.2027/Служение/",paths[0,"16x9"])
+        self.assertIn("/2027/01/Копия/",paths[1,"16x9"])
+        for bad in ["TEST","/TEST//Копия","/TEST/..","/TEST\n/Копия","/TEST/ Копия"]:
+            self.c["folders"][1]=bad
+            with self.assertRaisesRegex(ValueError,"Папка № 2"):
+                validate(self.c)
+
     def test_invalid_destinations(self):
         for change in (dict(weeks=True),dict(weeks=-1),dict(routes=self.c["routes"]*2),
                        dict(routes=[dict(cid="-12",topic=-2)]),dict(folders=["/../private"]),
@@ -144,6 +155,18 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             for path in paths.values():
                 disk.api.assert_any_await(path.rsplit("/",1)[0],method="PUT")
                 disk.publish.assert_any_await(path,b"slide",True)
+
+    def test_delivery_identity_ignores_only_route_names(self):
+        from bot.posters.runtime import build
+        def fingerprint():
+            return build(self.root,self.pub.registry,self.c,self.now,self.now)[3]
+        with patch("bot.posters.runtime.schedule",return_value={self.release.start:"Собрание"}), patch(
+                "bot.posters.runtime.poster_images",return_value=self.images):
+            initial=fingerprint()
+            self.c["routes"][1]["name"]="Объявления"
+            self.assertEqual(fingerprint(),initial)
+            self.c["routes"][1]["topic"]=46
+            self.assertNotEqual(fingerprint(),initial)
 
     async def test_named_topic_keeps_numeric_delivery_id(self):
         self.c["routes"][1]["name"]="Объявления"

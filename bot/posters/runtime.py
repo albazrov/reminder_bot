@@ -107,7 +107,11 @@ def build(root, registry, c, now, anchor, *, delivery=False):
     paths = options.paths_for(release, c, FORMATS[c["formats"]])
     rows = schedule(registry, release.start, release.count)
     images = poster_images(root, rows)
-    digest = hashlib.sha256(json.dumps([c, release.publish_at.isoformat()], sort_keys=True).encode())
+    # A display-only rename must not turn a partial retry into a new send.
+    delivery_config = c
+    if "routes" in c:
+        delivery_config = dict(c, routes=[dict(cid=r["cid"], topic=r["topic"]) for r in c["routes"]])
+    digest = hashlib.sha256(json.dumps([delivery_config, release.publish_at.isoformat()], sort_keys=True).encode())
     for image in images.values():
         digest.update(hashlib.sha256(image).digest())
     dates = [f"{d.day} {MONTHS[d.month-1]}" for d in sorted(rows)]
