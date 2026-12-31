@@ -30,6 +30,8 @@ mkdir -p "$drop"
 tmp=$(mktemp -d "$dir/setup.XXXXXX")
 rollback=0
 cleanup() {
+    # The SSH terminal can disappear while systemd restarts the unit.
+    set +e
     if (( rollback )); then
         echo "Не удалось подключить Диск. Возвращаю прежнюю конфигурацию TEST." >&2
         rm -f "$conf" "$file"

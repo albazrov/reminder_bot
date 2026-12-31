@@ -201,8 +201,9 @@ const fmt=d=>d.toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"
 // Use the last server occurrence for an unchanged cadence. New schedules start in Moscow.
 function localDates(c){
  const moscow=current.moscow||stored.moscow
- let date=stored.date
- if(moscow&&(["freq","day","time"].some(k=>stored.config[k]!==c[k])||stored.config.paused&&!c.paused)){
+ const sameSchedule=["freq","day","time","paused"].every(k=>current.config[k]===c[k])
+ let date=sameSchedule?current.date:stored.date
+ if(!sameSchedule&&moscow&&(["freq","day","time"].some(k=>stored.config[k]!==c[k])||stored.config.paused&&!c.paused)){
    const day=dateOf(moscow.slice(0,10))
    if(c.freq!==2){
      day.setUTCDate(day.getUTCDate()+(c.day+8-day.getUTCDay())%7)

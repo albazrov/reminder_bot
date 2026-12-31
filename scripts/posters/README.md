@@ -52,4 +52,4 @@ ssh -t reminder-beelink "sudo bash -c $script"
 
 Используйте OAuth-токен отдельного тестового аккаунта с правами чтения и записи на Диск. Вставьте его только в скрытое приглашение. Скрипт предназначен для первого подключения, шифрует секрет на Beelink с помощью systemd-creds и перезапускает только TEST. Проверка загрузки данных службой не подтверждает права на Диске. Проверьте доставку по пункту 6.2 в [инструкции](../../docs/POSTERS_AND_LINKS.md).
 
-Для отключения после паузы уберите из каталога службы файл 80-yandex-test.conf, выполните `sudo systemctl daemon-reload` и `sudo systemctl restart reminderbot-mirror@test.service`. Зашифрованный файл находится в /etc/reminderbot-posters-test/yandex.cred.
+Для полного отключения приостановите выпуск и сохраните настройки. Удалите только файл `/etc/systemd/system/reminderbot-mirror@test.service.d/80-yandex-test.conf`, выполните `sudo systemctl daemon-reload` и `sudo systemctl restart reminderbot-mirror@test.service`. После проверки запуска удалите также `/etc/reminderbot-posters-test/yandex.cred`. Повторная установка возможна, когда оба файла отсутствуют.
