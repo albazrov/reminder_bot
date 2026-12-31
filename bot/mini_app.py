@@ -1,6 +1,7 @@
 """Authenticated navigation and configuration over the bot's own registry."""
 import asyncio
 import logging
+import os
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -36,7 +37,7 @@ def directory(registry, actor, owner, tz):
         if actor == owner:
             from .system_info import local_resources
             system = {**local_resources(Path(__file__).parent), "timezone": str(tz)}
-        return {"system": system, "services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
+        return {"posters": bool(os.getenv("REMINDER_POSTER_ROOT")), "system": system, "services": [dict(row) for row in rows], "months": months, "journal": actor == owner,
                 "super_admin": bool(super_admin)}
 
 
@@ -368,6 +369,9 @@ def install(app, registry, bot, token, owner, tz):
     async def api(request):
         return await editor_bridge.checked_request(request, token, tz, handle)
 
-    app.router.add_get(r"/reports/{name:app|nav\.js|nav\.css}", asset)
+    from .posters import web as poster_web
+    worker.schedule_source_key = getattr(registry, "schedule_source_key", None)
+    poster_web.install(app, worker, bot, token)
+    app.router.add_get(r"/reports/{name:app|nav\.js|nav\.css|poster\.css|poster\.js}", asset)
     app.router.add_post("/reports/directory", home)
     app.router.add_post("/reports/app-api", api)

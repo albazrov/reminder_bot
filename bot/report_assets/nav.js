@@ -311,7 +311,7 @@
   choose.controlNode.setAttribute("aria-label","Месяц");
   const hero = el("div",null,"hero");
   const heading = el("div",null,"mini-head");
-  const titles = {settings:"Настройки",system:"О системе",services:"Мои служения",tasks:"Задачи",reminders:"Напоминания",form:"График",more:"Ещё"};
+  const titles = {poster:"Афиша",settings:"Настройки",system:"О системе",services:"Мои служения",tasks:"Задачи",reminders:"Напоминания",form:"График",more:"Ещё"};
   if (page !== "services") {
     const parent = el("a","‹  "+(["more","system"].includes(page) ? "Служения" : current.caption),"mini-parent");
     parent.href = url(["more","system"].includes(page) ? "services" : "more");
@@ -333,6 +333,10 @@
   hero.append(heading);
   main.replaceChildren(hero);
   const journal = () => row("Журнал напоминаний","История и ближайшие 7 дней","./?"+new URLSearchParams({service:sid,month}));
+  if(page==="poster"){
+    await window.mountPoster(main,app.initData,catalog.super_admin);
+    return;
+  }
   if (page === "system" && catalog.journal) {
     const metrics = catalog.system || {};
     const gib = bytes=>bytes==null ? "Нет данных" : (bytes/2**30).toLocaleString("ru",{maximumFractionDigits:1})+" ГиБ доступно";
@@ -392,6 +396,7 @@
         ["calendar","Напоминания",reminders,url("reminders")],
         ["stack","Задачи","Назначения и правила",url("tasks")]));
     }
+
     if (catalog.journal) main.append(group(journal(),row("О системе","Состояние и обновления",url("system"))));
     return;
   }
@@ -499,6 +504,141 @@
     return (body||info.default||info.builtin||"").replace(/\{\{|\}\}|\{(\w+)\}/g,
       (token,key)=>key ? fields.get(key) ?? token : token[0]);
   }
+  function decodeBody(body) {
+    const decode = s=>new TextDecoder("utf-8",{fatal:true}).decode(Uint8Array.from(
+      atob(s.replaceAll("-","+").replaceAll("_","/")), c=>c.charCodeAt(0)));
+    let text="", pos=0;
+    const links=[];
+    for(const m of (body||"").matchAll(/\[\[nbc-link:([\w-]+):([\w-]+)\]\]/g)){
+      text+=body.slice(pos,m.index);
+      const start=text.length;
+      text+=decode(m[2]);
+      links.push({start,end:text.length,url:decode(m[1])});
+      pos=m.index+m[0].length;
+    }
+    return {text:text+(body||"").slice(pos),links};
+  }
+  function linkControls(box,initial,sample){
+    const input=box.controlNode, data=decodeBody(initial);
+    input.value=data.text;
+    const tools=el("div",null,"notice-tools"), address=field("","url","");
+    const nodes={noticePreview:sample,noticeLinkHint:el("small"),noticeError:el("small"),
+      linkError:el("small"),linkForm:el("div"),linkUrl:address.controlNode,linkLabel:el("b")};
+    const $=key=>nodes[key];
+    for(const [key,title] of Object.entries({linkAdd:"🔗 Вставить ссылку",linkApply:"Применить",linkCancel:"Отмена",linkRemove:"Снять ссылку"})){
+      nodes[key]=el("button",title);nodes[key].type="button";
+    }
+    address.prepend(nodes.linkLabel);
+    nodes.linkForm.hidden=true;
+    nodes.linkForm.append(address,nodes.linkError,nodes.linkApply,nodes.linkCancel,nodes.linkRemove);
+    tools.append(nodes.linkAdd,nodes.noticeLinkHint,nodes.noticeError,nodes.linkForm);
+    const renderNotice=(part,task)=>part?reminderSample(part,task):"";
+    const tokens=el("div",null,"notice-tokens");
+    tools.append(tokens);
+    function variables(task){
+      const keys="service_name sunday_date task_assignments week_task_assignments informational_notes event_notes"+(task?" task task_responsibles":"");
+      if(tokens.dataset.keys===keys)return;
+      tokens.dataset.keys=keys;
+      tokens.replaceChildren(...keys.split(" ").map(key=>{
+        const token=el("button","{"+key+"}");
+        token.type="button";
+        token.onclick=()=>{
+          if(input.readOnly)return;
+          rememberRange();
+          input.setRangeText(token.textContent,input.selectionStart,input.selectionEnd,"end");
+          input.focus();update();
+        };
+        return token;
+      }));
+    }
+    const update=()=>input.dispatchEvent(new Event("input"));
+    const encode=s=>btoa(String.fromCharCode(...new TextEncoder().encode(s)))
+      .replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
+    let edited=null;
+    function rememberRange(){
+      edited={start:input.selectionStart,end:input.selectionEnd};
+    }
+    input.addEventListener("beforeinput",rememberRange);
+    const api=noticeLinks(input,data.links,update);
+    return {tools,preview(task){variables(task);api.preview(task);},save(){
+      if(api.active())throw Error("Примените ссылку или отмените изменение.");
+      let body=input.value.trim();
+      for(const l of api.save().reverse()){
+        body=body.slice(0,l.start)+"[[nbc-link:"+encode(l.url)+":"+encode(body.slice(l.start,l.end))+"]]"+body.slice(l.end);
+      }
+      return body||null;
+    }};
+    function noticeLinks(input,initial,update){
+      let links=structuredClone(initial||[]),previous=input.value,selection=null;
+      const form=$('linkForm'),url=$('linkUrl'),error=$('linkError');
+      function close(){
+        form.hidden=true;input.readOnly=false;
+        const {start,end}=selection;selection=null;
+        input.focus();input.setSelectionRange(start,end);update();
+      }
+      function edit(link){
+        $('noticeError').textContent='';const start=link?.start??input.selectionStart,end=link?.end??input.selectionEnd;
+        if(start===end||input.value.lastIndexOf("{",start-1)>input.value.lastIndexOf("}",start-1)||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
+          $('noticeError').textContent='Выделите слова в тексте без переменных и переносов строки.';return;
+        }
+        const overlaps=links.filter(l=>start<l.end&&end>l.start);
+        if(overlaps.length>1){$('noticeError').textContent='Выберите одну ссылку.';return}
+        const current=overlaps[0];
+        const words=input.value.slice(start,end);
+        selection=current||{start:start+words.length-words.trimStart().length,end:start+words.trimEnd().length};
+        input.readOnly=true;form.hidden=false;error.textContent='';
+        $('linkLabel').textContent='Ссылка для «'+input.value.slice(selection.start,selection.end)+'»';
+        $('linkRemove').hidden=!current;url.value=current?.url||'';url.focus();
+      }
+      $('linkAdd').onclick=()=>edit();
+      $('linkCancel').onclick=close;
+      $('linkRemove').onclick=()=>{links=links.filter(l=>l!==selection);close()};
+      $('linkApply').onclick=()=>{
+        const address=url.value.trim();
+        try{const parsed=new URL(address);if(!/^https:\/\//i.test(address)||parsed.username||parsed.password||/[\s<>]/.test(address))throw Error()}
+        catch{error.textContent='Укажите полный адрес, начинающийся с https://';return}
+        links=links.filter(l=>l!==selection).concat({...selection,url:address}).sort((a,b)=>a.start-b.start);
+        close();
+      };
+      return {
+        active:()=>!!selection,
+        save:()=>links.map(l=>{const shift=input.value.length-input.value.trimStart().length;return {...l,start:l.start-shift,end:l.end-shift}}),
+        preview(task){
+          const text=input.value;
+          if(text!==previous){
+            let a=0,b=0;
+            while(a<Math.min(previous.length,text.length)&&previous[a]===text[a])a++;
+            while(b<Math.min(previous.length,text.length)-a&&previous.at(-1-b)===text.at(-1-b))b++;
+            const delta=text.length-previous.length;
+            if(edited){
+              const {start,end}=edited;
+              if(previous.slice(0,start)===text.slice(0,start) && end+delta>=start &&
+                 previous.slice(end)===text.slice(end+delta)){
+                a=start;b=previous.length-end;
+              }
+            }
+            links=links.flatMap(l=>l.end<=a?[l]:l.start>=previous.length-b?[{...l,start:l.start+delta,end:l.end+delta}]:[]);
+            previous=text;
+          }
+          edited=null;
+          const out=$('noticePreview');
+          $('noticeLinkHint').textContent=links.length
+            ?'Чтобы изменить или снять ссылку, нажмите на неё в предпросмотре.'
+            :'Выделите слова в тексте и нажмите «Вставить ссылку».';
+          if(!links.length)return;
+          out.replaceChildren();
+          let cursor=0;
+          for(const l of links){
+            const label=text.slice(l.start,l.end);
+            const word=document.createElement('button');
+            word.type='button';word.textContent=label;word.title=l.url;word.className='notice-link';
+            word.onclick=()=>edit(l);out.append(renderNotice(text.slice(cursor,l.start),task),word);cursor=l.end;
+          }
+          out.append(renderNotice(text.slice(cursor),task));
+        }
+      };
+    }
+  }
   function editGroup(r) {
     const active=field("Включено","checkbox",r?.enabled??true);
     const task=field("В общий чат · о чём напомнить","select","",[["","Всё служение"],...info.tasks.filter(t=>t.enabled).map(t=>[t.key,t.caption])]);
@@ -506,25 +646,30 @@
     const time=field("Время, МСК","time",r?.reminder_time||"19:30");
     const ttl=field("Срок жизни","select",r?.ttl_hours??"",[["","По служению"+(info.ttl?" · "+info.ttl+" ч":"")],
       ...Array.from({length:47},(_,i)=>[i+1,(i+1)+" ч"])]);
-    const previewText=el("pre",null,"template-sample");
+
     const text=field("Свой текст","textarea",r?.body);
     const source=field("Источник текста","select",r?.body?"own":"default",[["default","По умолчанию"],["own","Свой текст"]]);
     const sample=el("pre",null,"template-sample");
+    const previewText=el("pre",null,"template-sample");
+    const links=linkControls(text,r?.body,sample);
     function renderText(){
       text.hidden=value(source)!=="own";
       const selectedTask=r ? r.task : info.tasks.find(t=>t.key===value(task))?.caption;
       const fallback=selectedTask ? info.task_builtin : info.default || info.builtin;
-      previewText.textContent=text.hidden ? fallback : value(text).trim() || fallback;
-      sample.textContent=reminderSample(previewText.textContent,selectedTask);
+      previewText.hidden=!text.hidden;
+      previewText.textContent=decodeBody(fallback).text;
+      links.tools.hidden=text.hidden;
+      sample.textContent=reminderSample(text.hidden ? decodeBody(fallback).text : value(text)||decodeBody(fallback).text,selectedTask);
+      if(!text.hidden)links.preview(selectedTask);
     }
     task.controlNode.onchange=source.controlNode.onchange=text.controlNode.oninput=renderText;
     renderText();
-    openForm("group:"+(r?.id??"new"),r?.task||(r?"В общий чат":"Новое напоминание в чат"),active,...(r ? [] : [task]),pair(days,time),ttl,source,text,previewText,
+    openForm("group:"+(r?.id??"new"),r?.task||(r?"В общий чат":"Новое напоминание в чат"),active,...(r ? [] : [task]),pair(days,time),ttl,source,text,links.tools,previewText,
       el("b","Предпросмотр · "+monthTitle(month)),el("small","Пример на условных данных"),sample,
       el("small","Оставьте поля срока и текста пустыми для настроек по умолчанию."),
       primary("Сохранить",()=>save({action:"group",id:r?.id??null,
         key:r?null:value(task)||null,enabled:active.controlNode.checked,days:+value(days),time:value(time),
-        ttl:value(ttl)?+value(ttl):null,body:text.hidden?null:value(text).trim()||null})));
+        ttl:value(ttl)?+value(ttl):null,body:text.hidden?null:links.save()})));
   }
   function archiveHistory() {
     const entries = archive.map(entry => row(entry.caption, entry.reason + " · " + (entry.actor || "Автор неизвестен"),
@@ -578,9 +723,37 @@
     const template = report=>{
       const key=report?"report":"default";
       const body=field("Свой текст","textarea",info[key]);
+      if(!report){
+        const sample=el("pre",null,"template-sample");
+        const links=linkControls(body,info.default,sample);
+        const source=field("Источник текста","select",info.default?"own":"default",[["default","Встроенный"],["own","Свой текст"]]);
+        source.controlNode.onchange=body.controlNode.oninput=()=>{
+          links.tools.hidden=body.hidden=value(source)!=="own";
+          sample.textContent=reminderSample(body.hidden?info.builtin:value(body)||info.builtin);
+          if(body.hidden)return;
+          links.preview();
+        };
+        body.controlNode.oninput();
+        return openForm(key,"Шаблон по умолчанию",source,body,links.tools,el("b","Предпросмотр · "+monthTitle(month)),sample,
+          primary("Сохранить",()=>save({action:key,body:body.hidden?null:links.save()})));
+      }
       openForm(key,report?"Отчёт админам":"Шаблон служения",body,el("small","Встроенный шаблон"),
         el("pre",report?info.report_builtin:info.builtin),primary("Сохранить",()=>save({action:key,body:value(body).trim()||null})));
     };
+    function serviceSample(){
+      const body=info.reminders.find(r=>r.enabled&&!r.task)?.body||info.default||info.builtin;
+      const {text,links}=decodeBody(body), out=el("pre",null,"template-sample");
+      let cursor=0;
+      for(const l of links){
+        const a=el("a",text.slice(l.start,l.end));
+        if(/^https:\/\//i.test(l.url))a.href=l.url;
+        a.target="_blank";a.rel="noopener noreferrer";
+        if(cursor<l.start)out.append(reminderSample(text.slice(cursor,l.start)));
+        out.append(a);cursor=l.end;
+      }
+      if(cursor<text.length)out.append(reminderSample(text.slice(cursor)));
+      return out;
+    }
     const forecast = el("div");
     const rules = info.reminders.map(r=>{
       const item=row(r.task||"Всё служение",(r.reminder_days?"За "+r.reminder_days+" дн.":"В день служения")+" · "+r.reminder_time+
@@ -612,7 +785,7 @@
         row("Отчёт админам",info.report?"Свой текст":"Встроенный · для администраторов",()=>template(true))),
       button("Предпросмотр для служения",()=>open("Предпросмотр для служения",
         el("h3",current.caption+" · "+monthTitle(month)),el("small","Пример на условных данных"),
-        el("pre",reminderSample(info.default),"template-sample")),"wide"));
+        serviceSample()),"wide"));
   } else if(page==="form"){
     const poll=info.poll;
     const missing = info.tasks.filter(t=>t.enabled && t.frequency==="selected" && !t.selected);
@@ -673,6 +846,7 @@
     addMethod("auto",poll?"Предварительный график по ответам":"Авто · рассчитать график","Проверить расчёт перед сохранением","calculate");
     addMethod("cloud","Загрузить с Яндекс Диска","Проверить файл Excel","excel");
   } else {
+    if(catalog.posters && enabled.some(s=>s.id==="assembly"))main.append(group(row("Афиша","График «Собрание»",url("poster"))));
     main.append(tiles(
       ["stack","Задачи","Назначения и связи",url("tasks")],
       ["send","Напоминания",reminders,url("reminders")],

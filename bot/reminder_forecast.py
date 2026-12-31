@@ -129,7 +129,8 @@ def _preview(registry, reminder_id, occurrence, tz, admin_id, public_url, channe
     ))
     data = {"warnings": result["warnings"]} if result.get("warnings") else {}
     if result["has_data"]:
-        data["text"] = plain_text(result["text"])
+        from .reminder_links import message_fields
+        data.update(message_fields(plain_text(result["text"], keep_web=True), "text"))
         if "telegram" in channels and app.visible_units(result["text"]) > app.TELEGRAM_TEXT_LIMIT:
             data["warning"] = "Текст слишком длинный для Telegram. Сократите его перед отправкой."
         return data

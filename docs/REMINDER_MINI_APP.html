@@ -475,7 +475,7 @@ dialog#sheet{width:min(100%,560px);margin:auto auto 0;max-height:93dvh;border-ra
 .hubPage .content>*,.hub button{min-width:0;overflow-wrap:anywhere}
 .hubPage .choice{font-weight:600}.hubPage .choice small{font-weight:400}
 #app .hubPage .phone{grid-template-rows:auto minmax(0,1fr) auto}
-.journalText{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#f2f7f5;border-radius:12px}
+.journalText{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;background:#f2f7f5;border-radius:12px;color:#16382f;font-size:16px;line-height:1.55;text-align:left}
 #app .hubPage details summary{cursor:pointer;min-height:44px;padding-block:10px;font-weight:600}
 #app .hubPage details details{border-top:1px solid var(--line);margin-top:8px}
 #app .hubPage details small{line-height:1.55}
@@ -577,6 +577,7 @@ input[type="checkbox"]:disabled{opacity:.55}
  .seatGroup .slot:has(.taskLabel){grid-template-columns:minmax(0,1fr) 12px;row-gap:3px}
  .seatGroup .slot .taskLabel{grid-column:1/-1}
 }
+body #app #stage:has(#posterMount){width:100%;margin:auto}
 </style></head>
 <body>
 <main id="app" class="gallery">
@@ -599,7 +600,267 @@ input[type="checkbox"]:disabled{opacity:.55}
 </main>
 <dialog id="sheet" aria-labelledby="modalHeading"></dialog>
 <div id="toast" role="status" aria-live="polite"></div>
+<template id="posterTemplate"><style>
+*{box-sizing:border-box}:host{display:block;margin:0;background:#f1f3f6;color:#1d2736;font:15px/1.45 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+main{max-width:980px;margin:auto;padding:26px 18px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:10px}small,label,p{color:#586678}small{font-size:13px}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-1px;margin:12px 0}h2{font-size:19px;letter-spacing:-.4px}section,aside,dialog{background:white;border:1px solid #dce1e7;border-radius:20px;padding:20px}
+nav{justify-content:flex-start;margin:0 0 16px;flex-wrap:wrap;gap:6px}button,input,select{font:inherit;border:1px solid #dce1e7;border-radius:11px;background:white;color:inherit;padding:10px 12px;min-height:44px}button{cursor:pointer;font-weight:600}button:hover{border-color:#245d51}button:disabled{opacity:.5;cursor:default}button.active,.primary{color:white;background:#245d51;border-color:#245d51}
+.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:16px;align-items:start}article{display:grid;gap:14px;min-width:0}b{font-weight:620}.pill{color:#245d51;background:#e1f3eb;padding:5px 10px;border-radius:20px;font-size:13px}.note{border-radius:11px;background:#fff2da;color:#814509;font-size:14px;padding:12px}.sep{border-top:1px solid #e6eaef;padding-top:12px}.full,input,select{width:100%}label{display:grid;gap:6px;min-width:0;font-size:14px}input,select{color:#1d2736;min-width:0}input[type=checkbox]{width:19px;min-height:auto;height:19px;accent-color:#245d51}.check{display:flex;align-items:center}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+[hidden]{display:none!important}.art{position:relative;container-type:inline-size;aspect-ratio:1;background:url(poster-proposal/bg.jpg) 90% center/cover;border-radius:12px;overflow:hidden;color:#0a2e3a}.wide{aspect-ratio:16/9;color:black}.art img{width:100%;position:absolute}.line{position:absolute;width:100%;display:grid;align-items:center;grid-template-columns:32% 1fr;gap:3%;padding-left:22%;font:7cqw/1 Kraskario,Georgia,serif;white-space:nowrap}.line i{font-family:"Kraskario Italic",Kraskario,Georgia,serif}.wide .line{font-size:6.7cqw;grid-template-columns:30% 1fr;gap:6%}.wide .line span{text-align:right}.wide i{font-size:6.25cqw}
+dialog{max-width:min(420px,95vw);color:inherit}dialog::backdrop{background:#10242e66}output{overflow-wrap:anywhere;white-space:pre-line}#log{padding-left:20px;margin:0}li{margin:7px 0}.muted{color:#647287;font-size:13px}
+@media(max-width:700px){.grid{grid-template-columns:1fr}section,aside{padding:15px}main{padding:15px 12px}nav button{flex:1;padding:8px;font-size:14px}h1{font-size:26px}header{font-size:13px}}
+
+:host{background:transparent;color:#16382f;--accent:#155d4c}
+main{padding:0;max-width:none}header{margin-bottom:14px}nav button.active,.primary{background:#155d4c}
+section,aside{border-radius:16px;border-color:#d5e4de}
+@media(max-width:500px){nav{display:grid;grid-template-columns:1fr 1fr}.pair{grid-template-columns:repeat(2,minmax(0,1fr))}section,aside{padding:12px}.row{flex-wrap:wrap}h2{font-size:17px}label,article,section,aside{min-width:0}output{overflow-wrap:anywhere}input[type=file]{max-width:100%}}
+.destination{display:flex;align-items:center;gap:10px;overflow-wrap:anywhere;margin-top:10px}
+.destination svg{width:26px;height:26px;flex:none}
+.destination small,#recipient,#interval{display:block;color:#506c61;font-size:13px}
+#chooseUpload{display:flex;gap:9px;justify-content:center;align-items:center;color:#155d4c;background:#e6f4ed;border-color:#bfddcf}
+#chooseUpload:hover{background:#d6ecdf}
+#selectedFile,#report,#paths,.folderPath{font-size:14px;overflow-wrap:anywhere}
+.folderPath,#paths{background:#f1f7f4;padding:12px;border-radius:12px;color:#245d51}
+.folderPath input{margin-top:5px}
+#defaultFolder{color:#155d4c}
+#confirm{width:min(440px,calc(100vw - 24px));max-width:none;max-height:92dvh;padding:0;box-shadow:0 12px 50px #10242e30}
+#confirm[open]{display:flex;flex-direction:column}
+#confirm h2{padding:20px 20px 12px;font-size:21px}
+#details{overflow:auto;overscroll-behavior:contain;padding:0 20px;overflow-wrap:anywhere}
+#details .timing{display:grid;gap:12px;background:#edf6f1;border-radius:13px;padding:14px}
+#details small{display:block;margin-bottom:3px}
+#details .route{padding:15px 0;display:grid;gap:6px;min-width:0}
+#details .route+.route{border-top:1px solid #dce7e1}
+#details .destination{margin:0 0 3px;font-weight:650}
+#details .caption{padding:8px 11px;background:#f3f5f7;border-radius:10px;font-size:14px}
+#details summary{color:#155d4c;font-weight:600;cursor:pointer;padding:7px 0;font-size:14px}
+#details output{display:block;color:#506c61;font-size:13px;overflow-wrap:anywhere}
+#confirm .actions{padding:13px 20px 18px;border-top:1px solid #dce7e1}
+#confirm .actions small{display:block;text-align:center;margin-bottom:10px}
+#confirm .pair{grid-template-columns:1fr 1.6fr}
+@media(max-width:360px){#confirm .actions,#confirm h2,#details{padding-inline:13px}}
+</style>
+<main><header><b>График «Собрание»</b><span class="pill">Прототип · без отправки</span></header>
+
+<nav id="tabs"><button class="active">Выпуск</button><button>График</button><button>Доставка</button><button>Шаблоны</button></nav>
+<div class="grid"><article>
+<section class="panel"><article><div class="row"><h2 id="period"></h2><small>2027</small></div>
+<div class="pair"><button id="square" class="active">Telegram · 1:1</button><button id="wide">Слайд · 16:9</button></div>
+<div class="art" id="art"></div><small>Пример из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
+<div id="summary"></div></article></section>
+<section class="panel" hidden><article><h2>Когда готовить выпуск</h2>
+<p>Пример недели с 4 по 10 января 2027 года. Начало подборки — ближайшее воскресенье, включая день выпуска.</p>
+<div class="pair"><label>Повторять<select id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
+<label>Воскресений<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
+<div class="pair"><label>День публикации<select id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
+<label>Время · Москва<input type="time" value="18:00" id="time" required></label></div>
+<label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
+<label>Кому прислать предпросмотр<select id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
+<label>Условие отправки<select id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
+<p id="policy" class="note"></p>
+<label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
+<section class="panel" hidden><article><h2>Куда отправлять</h2>
+<label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
+<label>Канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
+<label id="custom" hidden>ID канала<input id="cid" placeholder="-1001234567890"></label>
+<small>Афишу отправит бот reminder. Ему нужны права на публикацию в канале.</small>
+<label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
+<label>Подпись<input id="caption" value="Расписание собраний · {период}"></label>
+<label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
+<label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
+<label>Путь на Яндекс Диске<span class="folderPath"><span id="parentPath"></span><input aria-label="Последняя папка в пути" id="folder" value="Служение" placeholder="Служение" list="posterFolders"></span></label>
+<datalist id="posterFolders"><option value="Служение"><option value="Трансляция"></datalist>
+<button id="defaultFolder">Вернуть «Служение»</button>
+<small>Папка месяца и даты определяется по первому воскресенью выпуска. Выберите конечную папку или введите свою.</small>
+<label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
+<label>Полный путь к файлам<output id="paths"></output></label></article></section>
+<section class="panel" hidden><article><h2>Шаблоны Figma</h2>
+<p>Текущая версия 2 · два формата</p>
+<div class="art wide"><img src="poster-proposal/slide.png" alt="Основа слайда"></div>
+<p>Общий фон 16:9. Для Telegram используется квадратное кадрирование. Заголовки и логотипы у каждого формата свои.</p>
+<input type="file" id="upload" accept=".json" hidden>
+<button id="chooseUpload"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Выбрать файл шаблонов</button>
+<small id="selectedFile">nbc-layers.json · до 64 МБ</small>
+<output id="report" aria-live="polite">Проверка пройдёт на устройстве. Действующие шаблоны сохранятся.</output>
+</article></section>
+</article>
+<aside><article><div class="row"><h2>Выпуск № 1</h2><span class="pill" id="status" aria-live="polite"></span></div>
+<div><small>Предпросмотр</small><div id="when"></div><span id="recipient"></span></div>
+<div><small>Публикация</small><div id="publish"></div><span id="interval"></span></div>
+<div class="sep"><small>Получатели</small><div id="targets">
+<div class="destination" id="tgTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Telegram"><circle cx="14" cy="14" r="14" fill="#229ed9"/><path fill="white" d="M5 13.6 21 7.3q1.2-.5.9 1L19.5 20q-.3 1.4-1.6.6l-5.3-3.9q-.6-.5.1-1.2l5.2-5q.6-.7-.3-.2l-7.3 4.6q-.6.4-1.4.2L5 14.2q-.7-.3 0-.6"/></svg><div><b id="tgName"></b><small id="tgMode"></small></div></div>
+<div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
+</div></div>
+<div class="note" id="notice"></div>
+<button id="approve" class="primary"></button><button id="fail">Пример сбоя Диска</button>
+<button id="reset">Начать заново</button>
+<div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
+<small>Все действия моделируются локально. При перезагрузке настройки сбросятся.</small></article></aside></div>
+<dialog id="confirm" aria-labelledby="confirmTitle">
+<h2 id="confirmTitle">Одобрить отправку афиши?</h2>
+<div id="details">
+<div class="timing">
+<div><small>Период расписания</small><b id="reviewPeriod"></b></div>
+<div><small>Когда бот отправит афишу</small><b id="reviewTime"></b></div>
+</div>
+<div class="route" id="reviewTg">
+<div class="destination">Telegram</div>
+<div id="reviewChannel"></div><p id="reviewMode"></p>
+<div class="caption" id="reviewCaption"><small>Подпись к публикации</small><span id="reviewText"></span></div>
+</div>
+<div class="route" id="reviewDisk">
+<div class="destination">Яндекс Диск</div>
+<div id="reviewFolder"></div><p id="reviewFormat"></p>
+<details id="reviewPaths"><summary>Показать полный путь</summary><output id="reviewFiles"></output></details>
+</div>
+</div>
+<div class="actions"><small>В прототипе сообщения и файлы не отправляются.</small>
+<div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
+</dialog></main>
+</template>
 <script>
+let posterHost=null;
+function createPoster(){
+  const host=document.createElement("div");
+  const root=host.attachShadow({mode:"open"});
+  root.append(document.getElementById("posterTemplate").content.cloneNode(true));
+
+const $=id=>root.getElementById(id), val=id=>$(id).value.trim(), on=id=>$(id).checked
+const dates=['10 января','17 января','24 января','31 января','07 февраля'], events=['причастие','членское','','молитвенное','']
+const pad=n=>String(n).padStart(2,'0')
+let state='draft', wide=false
+function historyLine(text){const li=document.createElement('li');li.textContent=text;$('log').prepend(li)}
+function tab(n){
+  root.querySelectorAll('#tabs button').forEach((b,i)=>b.classList.toggle('active',n===i))
+  root.querySelectorAll('.panel').forEach((p,i)=>p.hidden=n!==i);if(n===0)preview()
+}
+Array.from($('tabs').children).forEach((b,i)=>b.onclick=()=>tab(i))
+function preview(){
+  const n=Number(val('count')),art=$('art')
+  art.classList.toggle('wide',wide)
+  $('wide').classList.toggle('active',wide);$('square').classList.toggle('active',!wide)
+  art.innerHTML='<img alt="" src="poster-proposal/'+(wide?'slide':'tg')+'.png">'
+  for(let i=0;i<n;i++){
+    const line=document.createElement('div')
+    line.className='line'
+    line.style.top=((wide?261:630)+(i+(5-n)/2)*(wide?128:157))/(wide?10.8:19.2)+'%'
+    line.innerHTML='<span>'+dates[i]+'</span><i>'+events[i]+'</i>'
+    art.append(line)
+    for(const node of line.children){
+      if(node.scrollWidth>node.clientWidth && node.clientWidth)node.style.fontSize=parseFloat(getComputedStyle(node).fontSize)*node.clientWidth/node.scrollWidth+'px'
+    }
+  }
+}
+$('wide').onclick=()=>{wide=true;preview()};$('square').onclick=()=>{wide=false;preview()}
+function refresh(){
+  const n=+val('count'), tg=on('tg'),disk=on('disk'),manual=$('freq').selectedIndex===2,auto=$('mode').selectedIndex===1
+  const period=n===1?dates[0]:dates[0]+' — '+dates[n-1]
+  $('period').textContent=period
+  const end=new Date(Date.UTC(2027,0,10+(n-1)*7)).toISOString().slice(0,10)
+  const pub=new Date('2027-01-'+pad(4+$('day').selectedIndex)+'T'+(val('time')||'00:00')+'Z')
+  const fmt=d=>d.getUTCDate()+' января · '+pad(d.getUTCHours())+':'+pad(d.getUTCMinutes())+' мск'
+  $('when').textContent=manual?'По запросу':fmt(new Date(+pub-val('lead')*3600000))
+  $('recipient').textContent=$('owner').selectedIndex?'Бот пришлёт афишу администраторам «Собрания»':'Бот пришлёт вам афишу в личные сообщения'
+  const weekdays=['понедельникам','вторникам','средам','четвергам','пятницам','субботам','воскресеньям']
+  $('publish').textContent=manual?'По команде':fmt(pub)
+  $('interval').textContent=manual?'':($('freq').selectedIndex?'Раз в две недели по ':'Еженедельно по ')+weekdays[$('day').selectedIndex]
+  $('policy').textContent=auto?'После уведомления можно остановить выпуск. При неполных данных отправка блокируется.':'Если никто не подтвердит выпуск к назначенному времени, бот пропустит отправку и уведомит ответственного.'
+  const custom=$('channel').selectedIndex===2,channel=custom?val('cid'):val('channel')
+  $('custom').hidden=!custom
+  const tags={год:'2027',месяц:'01',начало:'2027-01-10',конец:end}
+  const first=new Date(tags.начало+'T00:00:00Z')
+  const month=first.toLocaleString('ru-RU',{month:'long',timeZone:'UTC'}).toUpperCase()
+  const folder=val('folder').replace(/^\/+|\/+$/g,'')
+  const base='/01_СЛАЙДЫ (nbc.church)/Готовые презентации для проектора и трансляции/'+tags.месяц+' '+month+' '+tags.год+'/'+tags.начало.split('-').reverse().join('.')+'/'
+  const files=[['16x9'],['16x9','1x1'],['1x1']][$('formats').selectedIndex].map(f=>
+    (base+folder+'/'+val('file')).replace(/\{([^}]+)\}/g,(m,k)=>k==='формат'?f:Object.hasOwn(tags,k)?tags[k]:m))
+  $('paths').textContent=files.join('\n')
+  $('parentPath').textContent=base
+  $('tgTarget').hidden=!tg
+  $('diskTarget').hidden=!disk
+  $('tgName').textContent=channel
+  $('tgMode').textContent=val('sendAs')
+  $('diskName').textContent=folder
+  $('diskMode').textContent=val('formats')
+  const destinations=[tg?'Telegram · '+channel+' · '+val('sendAs'):'',disk?'Яндекс Диск · '+folder+' · '+val('formats'):''].filter(Boolean).join('\n')
+  $('targets').dataset.summary=destinations
+  $('summary').textContent=tg?val('caption').replaceAll('{период}',period):'Публикация в Telegram выключена'
+  let error=''
+  if(!tg&&!disk)error='Включите хотя бы одно направление в разделе «Доставка».'
+  else if(tg&&custom&&!/^-100\d+$/.test(channel))error='Проверьте ID канала в разделе «Доставка».'
+  else if(disk&&(!folder||folder.includes('//')||folder.split('/').includes('.')||folder.includes('\\')||!val('file').endsWith('.png')||val('file').includes('/')||files.some(s=>/[{}]/.test(s)||s.split('/').includes('..'))||new Set(files).size!==files.length))error='Проверьте путь и имя PNG. Для двух файлов укажите {формат}.'
+  else if(!manual&&!val('time'))error='Задайте время публикации.'
+  else if(on('paused'))error='Выпуск приостановлен. Снимите паузу в разделе «График».'
+  const ready=state==='approved'||auto
+  $('status').textContent=error?'Пауза':state==='done'?'Готово':state==='failed'?'Частично':ready?'Запланирован':'На проверке'
+  $('notice').textContent=error||(state==='done'?'Демо завершено. Реальной отправки не было.':state==='failed'?'Пост опубликован, Диск не ответил. Повтор затронет только Диск.':ready?'Можно смоделировать наступление срока отправки.':'Афиши готовы. Проверьте даты и оба формата. Без одобрения выпуск не выйдет.')
+  $('approve').disabled=!!error||state==='done'
+  $('approve').textContent=state==='failed'?'Повторить загрузку на Диск':ready?'Смоделировать отправку':'Проверить и одобрить'
+  $('fail').hidden=!!error||!tg||!disk||!ready||['done','failed'].includes(state)
+  $('reviewPeriod').textContent=period+' 2027 г.'
+  $('reviewTime').textContent=manual?'По вашей команде':val('day')+', '+fmt(pub)
+  $('reviewTg').hidden=!tg
+  $('reviewDisk').hidden=!disk
+  $('reviewChannel').textContent='Канал «'+channel+'»'
+  $('reviewMode').textContent=val('sendAs')
+  $('reviewCaption').hidden=!val('caption')
+  $('reviewText').textContent=$('summary').textContent
+  $('reviewFolder').textContent='Папка «'+folder+'» за '+dates[0]
+  $('reviewFormat').textContent=['Слайд 16:9 · PNG','Слайд 16:9 и афиша 1:1 · PNG','Афиша 1:1 · PNG'][$('formats').selectedIndex]
+  $('reviewFiles').textContent=files.join('\n\n')
+  $('reviewPaths').querySelector('summary').textContent=files.length===1?'Полный путь к файлу':'Полные пути к файлам'
+  preview()
+}
+root.querySelectorAll('select,input:not([type=file])').forEach(el=>el.oninput=()=>{
+  if(state!=='draft')historyLine(state==='approved'?'Настройки изменились. Одобрение снято.':'Новый пример с изменёнными настройками.')
+  state='draft';refresh()
+})
+for(const [from,to] of [['tgTarget','reviewTg'],['diskTarget','reviewDisk']]){
+  const logo=$(from).querySelector('svg').cloneNode(true)
+  logo.setAttribute('aria-hidden','true')
+  $(to).querySelector('.destination').prepend(logo)
+}
+$('approve').onclick=()=>{
+  if(state==='draft'&&!$('mode').selectedIndex){$('reviewPaths').open=false;$('confirm').showModal();$('details').scrollTop=0;return}
+  historyLine(state==='failed'?'Диск · повтор успешен. Telegram без изменений.':'Демо · доставка завершена. '+$('targets').dataset.summary)
+  state='done';refresh()
+}
+$('cancel').onclick=()=>$('confirm').close()
+$('ok').onclick=()=>{$('confirm').close();state='approved';historyLine('Выпуск одобрен. Отправка ожидает срока.');refresh()}
+$('fail').onclick=()=>{state='failed';historyLine('Telegram · успешно. Диск · тайм-аут.');refresh()}
+$('defaultFolder').onclick=()=>{
+  $('folder').value=$('folder').defaultValue
+  $('folder').dispatchEvent(new Event('input'))
+}
+$('reset').onclick=()=>{posterHost=null;render(true)}
+$('chooseUpload').onclick=()=>$('upload').click()
+$('upload').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return
+  $('selectedFile').textContent=file.name
+  $('report').textContent='Проверяем шаблоны…'
+  $('upload').value=''
+  try{
+    if(file.size>64*1024*1024)throw Error('Размер больше 64 МБ')
+    const ts=JSON.parse(await file.text())
+    if(!Array.isArray(ts)||ts.length!==2)throw Error('Нужны два шаблона')
+    for(const name of ['slide','tg']){
+      const t=ts.find(x=>x.name===name)
+      if(t?.version!==2||t.dates?.length!==5||!t.event||t.height!==(name==='tg'?1920:1080))throw Error('Проверьте формат '+name)
+      for(const k of ['photo','gradients','foreground',...(name==='slide'?['background']:[])]){
+        const src=t.layers[k]
+        if(!src.startsWith('iVBORw0KGgo'))throw Error('Нужен PNG для '+k)
+        const img=new Image();img.src='data:image/png;base64,'+src;await img.decode()
+        if(img.naturalWidth!==1920||img.naturalHeight!==t.height)throw Error('Неверные размеры '+k)
+      }
+    }
+    $('report').textContent='Проверены оба формата и 7 слоёв PNG. Это локальная проверка. На сервер ничего не загружено.'
+  }catch(err){$('report').textContent='Импорт невозможен. '+err.message}
+}
+historyLine('Подготовлены две афиши из графика «Собрание».')
+refresh();new ResizeObserver(entries=>{if(entries[0].contentRect.width)preview()}).observe($('art'))
+return host;
+}
+
 'use strict';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -1291,6 +1552,10 @@ function render(resetScroll=false){
   $('compare').classList.toggle('selected',compare);
   $('compare').setAttribute('aria-label',compare?'Вернуться к варианту':'Сравнить все пять вариантов');
   stage.innerHTML=frame(0,screen);
+  if(screen===10){
+    if(!posterHost)posterHost=createPoster();
+    $('posterMount').append(posterHost);
+  }
   stage.scrollLeft=x;
   document.querySelectorAll('.frame').forEach(frame=>frame.querySelector('.viewport').scrollTop=saved[frame.dataset.v+frame.dataset.s]||0);
   setZoom();
@@ -2324,10 +2589,21 @@ function sendDemo(){
   sheet('Результат публикации',heading(serviceName+' · '+monthTitle(),'Демонстрация')+panel(['Telegram','MAX'].map(x=>'<div class="okrow">'+x+'<b>✓ Готово</b></div>').join(''))+hint('Изменилось только состояние макета. В Telegram и MAX ничего не отправлено. Разовый текст сброшен.'),backBtn('Готово'));
 }
 
-const pageNames=['schedule','team','create','services','tasks','reminders','settings','journal','system','service'];
-const titles=['График','Команда','Формирование','Мои служения','Задачи','Напоминания','Настройки','Журнал напоминаний','О системе'];
+const pageNames=['schedule','team','create','services','tasks','reminders','settings','journal','system','service','poster'];
+const titles=['График','Команда','Формирование','Мои служения','Задачи','Напоминания','Настройки','Журнал напоминаний','О системе','Ещё','Афиша'];
 const allowedPage=i=>Number.isInteger(i)&&i>=0&&i<pageNames.length&&(superUser||![7,8].includes(i));
 let taskRules,duty,anchors,linkScope,personalLinks,superUser,dependency,notifications,upcoming,historyDemo;
+const builtinNotice={
+  "group": "🔔 Напоминание · {service_name}\n\n📅 Воскресенье, {sunday_date}\n\n👥 Кто служит\n{task_assignments}",
+  "admin": "📋 Отчёт · {service_name} · {sunday_date}\n\n{task_assignments}\n\n📨 Личные уведомления:\n{delivery_status}\n\n✅ Подтверждения:\n{confirmation_status}",
+  "task": "🔔 Напоминание · {service_name}\n\n📅 {sunday_date}\n\n📌 {task}\n👤 {task_responsibles}",
+  "personal": "👋 {name}, напоминаем о вашем служении «{service_name}».\n\n📅 {sunday_date}\n📌 Ваша задача — {task}"
+};
+function noticeAssignments(groups){
+  return groups.map(([title,names])=>[
+    ...(title?['📌 '+title]:[]),...names.map(name=>'• '+name)
+  ].join('\n')).join('\n\n');
+}
 function demoReset(){
   duty=3;anchors=[1];linkScope='people';
   personalLinks=Object.fromEntries(initialTasks.flatMap((tasks,id)=>tasks.includes(3)&&tasks.includes(1)&&id!==3?[[id,1]]:[]));
@@ -2340,7 +2616,11 @@ function demoReset(){
     }))),
     reminders:[{id:1,task:null,reminder_days:1,reminder_time:'19:30',enabled:true,ttl_hours:null,body:null},
       {id:2,task:'Скатерти',reminder_days:2,reminder_time:'18:00',enabled:false,ttl_hours:24,body:null}]};
-  historyDemo=[{time:'26.12 · 19:30',text:'Завтра на кухне. Старший — Анна Белова. В смене — Дарья Орлова и Никита Марков.',removed:true}];
+  historyDemo=[{time:'26.12 · 19:30',text:builtinNotice.group
+    .replace('{service_name}','Кухня').replace('{sunday_date}','27.12.2026')
+    .replace('{task_assignments}',noticeAssignments([
+      ['Старший',['Анна Белова']],['В смене',['Дарья Орлова','Никита Марков']]
+    ])),removed:true}];
 }
 demoReset();
 function anchorsFor(id){
@@ -2380,7 +2660,8 @@ function hub(s){
        heading('Быстрый доступ',serviceName)+
        '<div class="hub">'+tile('page:0','schedule','График',monthTitle())+tile('page:1','users','Команда','Участники и связи')+tile('page:5','calendar','Напоминания',next)+tile('page:4','stack','Задачи','Назначения и правила')+'</div>'+
        (superUser?panel(actionRow('page:7','Журнал напоминаний','История и ближайшие 7 дней')+actionRow('page:8','О системе','Состояние и обновления'),'flush'):small('Вы управляете служением «'+serviceName+'». Другие служения участника доступны только для просмотра.'));
-    case 9:return '<div class="hub">'+tile('page:4','stack','Задачи','Назначения и связи')+tile('page:5','send','Напомнить',next)+tile('page:6','gear','Настройки','Чаты и шаблоны')+tile('helpDemo','info','Справка','Как работать с графиком')+'</div>'+
+    case 10:return '<div id="posterMount"></div>';
+    case 9:return '<div class="hub">'+tile('page:10','calendar','Афиша','Собрание · Telegram и Яндекс Диск')+tile('page:4','stack','Задачи','Назначения и связи')+tile('page:5','send','Напомнить',next)+tile('page:6','gear','Настройки','Чаты и шаблоны')+tile('helpDemo','info','Справка','Как работать с графиком')+'</div>'+
       heading('Планирование',monthTitle()+' · '+monthStatus)+panel(actionRow('page:2','Сформировать график','Опрос, авто или Яндекс Диск')+actionRow('actions','Информация и параметры','История, сводка, тексты и публикация'),'flush');
     case 4:return heading('Задачи команды','Выберите задачу, чтобы настроить команду и правила.')+
       panel(roles.map((name,i)=>actionRow('taskSettings:'+i,'<span class="noticeHead"><span class="flex">'+icon(roleIcons[i])+name+'</span>'+pill(taskRules[i].enabled?icon('check')+' Включена':'Ⅱ Выключена',taskRules[i].enabled?'noticeOn':'noticeOff')+'</span>',
@@ -2398,7 +2679,7 @@ function hub(s){
 function extraFrame(s){
   const parent=[7,8,9].includes(s)?3:9;
   return '<section class="frame v1 hubPage" data-v="0" data-s="'+s+'"><div class="phone"><header>'+
-   (s===3?'':btn('page:'+parent,icon('left')+(parent===3?'Служения':serviceName),'context'))+
+   (s===3?'':btn('page:'+parent,icon('left')+(s===10?'Ещё':parent===3?'Служения':serviceName),'context'))+
    '<h2>'+(s===9?'<span class="flex">'+icon(serviceIcon)+serviceName+'</span>':titles[s])+'</h2></header><div class="viewport"><div class="content">'+hub(s)+'</div></div></div></section>';
 }
 const taskMembers=i=>activeMembers().filter(id=>people[id].tasks.includes(i));
@@ -2648,18 +2929,13 @@ function taskSave(i,key){
   render();taskSettings(i);toast('Сохранено в макете');
 }
 // Эскиз встроенных текстов с полями ServiceRegistry. Пользовательские тексты не дополняются.
-const builtinNotice={
-  "group": "🔔 Напоминание · {service_name}\n\n📅 Воскресенье, {sunday_date}\n\n👥 Кто служит\n{task_assignments}",
-  "admin": "📋 Отчёт · {service_name} · {sunday_date}\n\n{task_assignments}\n\n📨 Личные уведомления:\n{delivery_status}\n\n✅ Подтверждения:\n{confirmation_status}",
-  "task": "🔔 Напоминание · {service_name}\n\n📅 {sunday_date}\n\n📌 {task}\n👤 {task_responsibles}",
-  "personal": "👋 {name}, напоминаем о вашем служении «{service_name}».\n\n📅 {sunday_date}\n📌 Ваша задача — {task}"
-};
 function noticeActive(r){
   return r.enabled&&(!r.task||taskRules[roles.indexOf(r.task)].enabled);
 }
 function noticeSource(r){
   return r.body!=null?'Свой текст':r.task?'Шаблон задачи':notifications.group_template?'Шаблон служения':'Встроенный шаблон';
 }
+const lastNotice=new WeakMap();
 function noticeBody(r){
   return r.body??(r.task?builtinNotice.task:notifications.group_template??builtinNotice.group);
 }
@@ -2737,7 +3013,10 @@ function noticeValues(task,m=monthId,d=0){
   const row=plans[m].approved?.[d];
   if(!row)return null;
   const names=i=>places[i].map(k=>row[k]).filter(id=>id!=null).map(id=>people[id].name);
-  const assignments=roles.flatMap((name,i)=>taskRules[i].enabled&&names(i).length?[(taskRules[i].label?name+' · ':'')+names(i).join(', ')]:[]).join('\n');
+  const assignments=noticeAssignments(roles.flatMap((name,i)=>{
+    const members=names(i);
+    return taskRules[i].enabled&&members.length?[[taskRules[i].label?name:'',members]]:[];
+  }));
   const ids=task?names(roles.indexOf(task)):[];
   const cal=monthData[m];
   return {service_name:serviceName,sunday_date:[cal.days[d],cal.month,cal.year].map(v=>String(v).padStart(2,'0')).join('.'),
@@ -2749,6 +3028,67 @@ function renderNotice(text,task,m=monthId,d=0){
   const v=noticeValues(task,m,d);
   if(!v)return 'За выбранный месяц нет утверждённого графика.';
   return text.replace(/\{(\w+)\}/g,(token,key)=>Object.hasOwn(v,key)?v[key]:token);
+}
+function noticeLinks(input,initial,update){
+  let links=structuredClone(initial||[]),previous=input.value,selection=null;
+  const form=$('linkForm'),url=$('linkUrl'),error=$('linkError');
+  function close(){
+    form.hidden=true;input.readOnly=false;
+    const {start,end}=selection;selection=null;
+    input.focus();input.setSelectionRange(start,end);update();
+  }
+  function edit(link){
+    const start=link?.start??input.selectionStart,end=link?.end??input.selectionEnd;
+    if(start===end||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
+      $('noticeError').textContent='Выделите слова в тексте без переменных и переносов строки.';return;
+    }
+    const overlaps=links.filter(l=>start<l.end&&end>l.start);
+    if(overlaps.length>1){$('noticeError').textContent='Выберите одну ссылку.';return}
+    const current=overlaps[0];
+    selection=current||{start,end};
+    input.readOnly=true;form.hidden=false;error.textContent='';
+    $('linkLabel').textContent='Ссылка для «'+input.value.slice(selection.start,selection.end)+'»';
+    $('linkRemove').hidden=!current;url.value=current?.url||'';url.focus();
+  }
+  $('linkAdd').onclick=()=>edit();
+  $('linkCancel').onclick=close;
+  $('linkRemove').onclick=()=>{links=links.filter(l=>l!==selection);close()};
+  $('linkApply').onclick=()=>{
+    const address=url.value.trim();
+    try{const parsed=new URL(address);if(!/^https:\/\//i.test(address)||parsed.username||parsed.password||/[\s<>]/.test(address))throw Error()}
+    catch{error.textContent='Укажите полный адрес, начинающийся с https://';return}
+    links=links.filter(l=>l!==selection).concat({...selection,url:address}).sort((a,b)=>a.start-b.start);
+    close();
+  };
+  return {
+    active:()=>!!selection,
+    save:()=>links.map(l=>{const shift=input.value.length-input.value.trimStart().length;return {...l,start:l.start-shift,end:l.end-shift}}),
+    preview(task){
+      const text=input.value;
+      if(text!==previous){
+        let a=0,b=0;
+        while(a<Math.min(previous.length,text.length)&&previous[a]===text[a])a++;
+        while(b<Math.min(previous.length,text.length)-a&&previous.at(-1-b)===text.at(-1-b))b++;
+        const delta=text.length-previous.length;
+        links=links.flatMap(l=>l.end<=a?[l]:l.start>=previous.length-b?[{...l,start:l.start+delta,end:l.end+delta}]:[]);
+        previous=text;
+      }
+      const out=$('noticePreview');
+      $('noticeLinkHint').textContent=links.length&&noticeValues(task)
+        ?'Чтобы изменить или снять ссылку, нажмите на неё в предпросмотре.'
+        :'Выделите слова в тексте и нажмите «Вставить ссылку».';
+      if(!links.length||!noticeValues(task))return;
+      out.replaceChildren();
+      let cursor=0;
+      for(const l of links){
+        const label=text.slice(l.start,l.end);
+        const word=document.createElement('button');
+        word.type='button';word.textContent=label;word.title=l.url;word.style='min-height:0;color:#116451;text-decoration:underline;font:inherit';
+        word.onclick=()=>edit(l);out.append(renderNotice(text.slice(cursor,l.start),task),word);cursor=l.end;
+      }
+      out.append(renderNotice(text.slice(cursor),task));
+    }
+  };
 }
 function noticeEditor(scope,kind,index){
   const n=notifications,individual=kind==='personal',item=kind==='item';
@@ -2766,6 +3106,9 @@ function noticeEditor(scope,kind,index){
     small(individual?serviceName+' · '+task+' · лично в Telegram':'Для всего служения «'+serviceName+'»');
   sheet(title,config+'<div id="pausedTask" hidden>'+hint('Задача выключена. Настройки сохранятся, отправки возможны только после включения задачи.')+'</div>'+picker('Источник текста','noticeMode',[[0,item?'По умолчанию':'Встроенный'],[1,'Свой текст']],value!=null?1:0)+
     '<div id="defaultNotice" class="readonly preline"></div><div id="ownNotice">'+memo('noticeValue',value||'',4096,'Текст')+
+    ((item||kind==='group')?`<div class="flex wrap tight"><button type="button" class="secondary full" style="margin:8px 0 4px" id="linkAdd">🔗 Вставить ссылку</button><small id="noticeLinkHint" style="display:block;width:100%;margin-bottom:8px">Выделите слова в тексте и нажмите «Вставить ссылку».</small></div>
+    <div hidden id="linkForm"><label class="field"><span id="linkLabel"></span><input id="linkUrl" type="url" placeholder="https://…" autocomplete="off"></label>
+    <div id="linkError" role="alert" class="taskError"></div><div class="flex wrap tight"><button type="button" id="linkApply" class="primary">Применить</button><button type="button" id="linkCancel" class="secondary">Отмена</button><button type="button" id="linkRemove" class="secondary">Снять ссылку</button></div></div>`:'')+
     '<div class="flex wrap tight" id="noticeTokens"></div></div>'+
     '<div class="readonly"><b>Предпросмотр · '+monthTitle()+'</b><p class="preline" id="noticePreview"></p></div>'+
     '<div id="noticeError" role="alert" class="taskError"></div>',
@@ -2774,8 +3117,10 @@ function noticeEditor(scope,kind,index){
   const base=()=>item?noticeBody({task:selected()}):builtinNotice[kind];
   const own=()=>$('noticeMode').value==='1';
   const input=$('noticeValue');
+  const links=$('linkAdd')?noticeLinks(input,item?r.links:n.groupLinks,preview):null;
   function preview(){
     $('noticePreview').textContent=renderNotice(own()?input.value:base(),selected());
+    if(own())links?.preview(selected());
     $('noticeError').textContent='';
   }
   function refresh(){
@@ -2800,18 +3145,24 @@ function noticeEditor(scope,kind,index){
     e.stopPropagation();
     const text=own()?input.value.trim():null;
     const fail=msg=>$('noticeError').textContent=msg;
+    if(links?.active())return fail('Примените ссылку или отмените изменение.');
     if(text==='')return fail('Введите текст или выберите стандартный вариант.');
     const allowed=Array.from($('noticeTokens').children,b=>b.textContent);
     if(text&&/[{}]/.test(text.replace(/\{\{|\}\}|\{\w+\}/g,k=>allowed.includes(k)||k==='{{'||k==='}}'?'':k)))return fail('Проверьте поля в фигурных скобках.');
     if(item){
 
       if(!$('notifyTime').value)return fail('Укажите время.');
+      r.links=own()?links.save():[];
       Object.assign(r,{task:selected(),enabled:$('notifyEnabled').checked,reminder_days:Number($('notifyDays').value),
         reminder_time:$('notifyTime').value,ttl_hours:Number($('notifyTTL').value)||null,body:text});
       if(!original){r.id=Math.max(0,...n.reminders.map(x=>x.id))+1;n.reminders.push(r)}
     }else if(individual){
       if(text===null)delete n.personal_templates[task];else n.personal_templates[task]=text;
-    }else n[kind==='admin'?'admin_report_template':'group_template']=text;
+    }else {
+      if(kind==='group')n.groupLinks=own()?links.save():[];
+      n[kind==='admin'?'admin_report_template':'group_template']=text;
+    }
+    if(item||kind==='group')lastNotice.set(n,item?r.id:null);
     render();
     if(individual)personalTask(index,scope);else closeSheet();
     toast('Сохранено в макете');
@@ -2820,15 +3171,38 @@ function noticeEditor(scope,kind,index){
 function plannedNotices(){
   const result=notifications.reminders.flatMap(r=>upcomingNotices(r)
     .filter(x=>x.when.getTime()<demoToday+7*86400000)
-    .map(x=>({time:x.time,text:renderNotice(noticeBody(r),r.task,x.m,x.d),hours:r.ttl_hours??notifications.group_reminder_ttl_hours})));
+    .map(x=>({time:x.time,...noticeMessage(r,x.m,x.d),hours:r.ttl_hours??notifications.group_reminder_ttl_hours})));
   return result.sort((a,b)=>a.time.localeCompare(b.time)).map(r=>journalEntry(r,true)).join('')||hint('Запланированных напоминаний нет.');
 }
-function reminderText(m=monthId){
-  return plans[m].approved?.length?renderNotice(noticeBody({}),null,m):'';
+function noticeMessage(r={},m=monthId,d=0){
+  const source=noticeBody(r);
+  const links=r.body!=null?r.links:r.task?[]:notifications.groupLinks;
+  const render=part=>renderNotice(part,r.task||null,m,d);
+  if(!plans[m].approved?.length)return {text:'',spans:[]};
+  const spans=[];
+  let text='',cursor=0;
+  for(const link of links||[]){
+    if(link.start<cursor||link.end<=link.start||link.end>source.length||!/^https:\/\//i.test(link.url))continue;
+    text+=render(source.slice(cursor,link.start));
+    const start=text.length;
+    text+=source.slice(link.start,link.end);
+    spans.push({start,end:text.length,url:link.url});
+    cursor=link.end;
+  }
+  return {text:text+render(source.slice(cursor)),spans};
 }
+function noticeMarkup({text,spans=[]}){
+  let markup='',cursor=0;
+  for(const {start,end,url} of spans){
+    markup+=esc(text.slice(cursor,start))+'<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer" style="color:#116451;text-decoration:underline">'+esc(text.slice(start,end))+'</a>';
+    cursor=end;
+  }
+  return markup+esc(text.slice(cursor));
+}
+let pendingNotice;
 function journalEntry(r,future){
   const state=future?'Запланировано':r.removed?'Удалено':'Отправлено';
-  const content='<p class="journalText">'+esc(r.text)+'</p>';
+  const content='<p class="journalText">'+noticeMarkup(r)+'</p>';
   return panel(heading(serviceName+' · '+r.time,state)+disclosure(future?'Предпросмотр':r.removed?'Сохранённая копия':'Сообщение',content)+['Telegram','MAX'].map((name,i)=>disclosure(name+' · '+state,small(r.time+' · '+(future?'Плановая отправка':'Отправлено')+(r.removed?(i?'<br>28.12 · 07:30 · Повтор после ошибки сети':'')+'<br>28.12 · '+(i?'07:31':'07:30')+' · Удалено':'')+(future?'<br>Срок жизни · '+r.hours+' ч':'')))).join(''),'column');
 }
 function navigate(target){
@@ -2928,10 +3302,13 @@ function handleAction(element){
     case 'personalList':personalList();return;
     case 'personalTask':personalTask(a,args.length>1?b:-1);return;
     case 'previewReminder':{
-      const text=reminderText();
-      sheet('Напомнить сейчас',text?small('Telegram и MAX · только демонстрация')+'<p class="journalText">'+esc(text)+'</p>':hint('Сначала утвердите график выбранного месяца.'),backBtn('Закрыть')+(text?btn('simulateSend','Имитировать отправку','primary'):btn('page:0','К графику','primary')));return;
+      const selected=notifications.reminders.find(r=>r.id===lastNotice.get(notifications));
+      pendingNotice=noticeMessage(selected);
+      const {text}=pendingNotice;
+      const source=selected?'Напоминание в чат · '+(selected.task||'Всё служение'):'Шаблон по умолчанию';
+      sheet('Напомнить сейчас',text?small(esc(source)+' · Telegram и MAX · демо')+'<p class="journalText">'+noticeMarkup(pendingNotice)+'</p>':hint('Сначала утвердите график выбранного месяца.'),backBtn('Закрыть')+(text?btn('simulateSend','Имитировать отправку','primary'):btn('page:0','К графику','primary')));return;
     }
-    case 'simulateSend':historyDemo.unshift({time:'01.01 · 12:00',text:reminderText()});closeSheet();toast('Демонстрационная отправка записана. В чаты ничего не ушло.');return;
+    case 'simulateSend':historyDemo.unshift({time:'01.01 · 12:00',...pendingNotice});closeSheet();toast('Демонстрационная отправка записана. В чаты ничего не ушло.');return;
     case 'channels':sheet('Групповые чаты',panel(heading('Telegram · ' + groupTitle(),'Общая тема')+heading('MAX · '+serviceName,'Общий чат'),'column')+hint('Для смены привязки подтвердите нужный чат в самом мессенджере.'),backBtn('Закрыть'));return;
     case 'helpDemo':sheet('Как подготовить график',panel(heading('1. Выберите месяц','В графике нажмите на месяц и выберите нужный период.')+heading('2. Подготовьте черновик','Опрос, автоматический расчёт или импорт из Яндекс Диска.')+heading('3. Проверьте назначения','Нажмите на имя для правки. Связи и ограничения проверяются перед утверждением.')+heading('4. Утвердите и решите, публиковать ли','Публикация в Telegram и MAX доступна отдельно через шестерёнку.'),'column'),backBtn('Закрыть')+btn('page:0','К графику','primary'));return;
 
@@ -2974,7 +3351,7 @@ function handleAction(element){
     case 'doReset':
       if(serviceIcon!=='kitchen')switchService();
       delete orderDemo.state;
-      demoReset();defaults();screen=3;closeSheet();render(true);toast('Исходные данные восстановлены.');return;
+      posterHost=null;demoReset();defaults();screen=3;closeSheet();render(true);toast('Исходные данные восстановлены.');return;
     case 'compare':compare=!compare;render(true);return;
     case 'mode':mode=a;compare=false;render(true);return;
     case 'screen':closeSheet();returnSummary=null;binding=null;screen=a;render(true);if(wide.matches){if(a===0)actionsMenu();else if(a===1)showMember(0);else if(sourceId===0)pollSettings()}return;
@@ -3221,6 +3598,22 @@ function readHash(){
   if(location.hash==='#vacancies'){navigate(0);review();return}
   if(location.hash==='#periodicity'){navigate(2);periodDates(2);return}
   if(location.hash==='#trainee'){navigate(4);taskSettings(4);return}
+  if(location.hash==='#new-reminder-link'||location.hash==='#default-reminder-link'){
+    const group=location.hash==='#default-reminder-link';
+    navigate(5);noticeEditor(-1,group?'group':'item',0);
+    $('noticeMode').value='1';$('noticeMode').dispatchEvent(new Event('change'));
+    requestAnimationFrame(()=>$('linkAdd')?.scrollIntoView({block:'center'}));
+    return;
+  }
+  if(location.hash==='#notice-links'){
+    navigate(5);
+    notifications.group_template='В воскресенье, {sunday_date}, состоится онлайн-встреча.\nПрограмма собрания\n{task_assignments}\n{event_notes}';
+    notifications.groupLinks=['онлайн-встреча','Программа'].map((word,i)=>{
+      const start=notifications.group_template.indexOf(word);
+      return {start,end:start+word.length,url:i?'https://example.org/program':'https://telemost.yandex.ru/j/demo'};
+    });
+    noticeEditor(-1,'group');return;
+  }
   if(location.hash==='#reminder-template'){navigate(5);noticeEditor(-1,'group');return}
   if(location.hash==='#task-link'){navigate(4);taskEdit(3,'link');return}
   const target=pageNames.indexOf(location.hash.slice(1));

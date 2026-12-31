@@ -6,6 +6,7 @@
   <title>Служения</title>
   <link rel="stylesheet" href="nav.css">
   <script defer src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="poster.js"></script>
   <script defer src="nav.js"></script>
 </head>
 <body class="mini">
@@ -13,5 +14,85 @@
     <p role="status">Загружаем служения…</p>
   </main>
   <dialog id="mini-detail" aria-labelledby="mini-title"></dialog>
+<template id="posterTemplate"><link rel="stylesheet" href="poster.css">
+<main><header><b>График «Собрание»</b><span class="pill">Москва</span></header>
+
+<nav id="tabs"><button class="active">Выпуск</button><button>График</button><button>Доставка</button><button>Шаблоны</button></nav>
+<div class="grid"><article>
+<section class="panel"><article><div class="row"><h2 id="period"></h2><small id="year"></small></div>
+<div class="pair"><button id="square" class="active">Telegram · 1:1</button><button id="wide">Слайд · 16:9</button></div>
+<div class="art" id="art"></div><small>Данные из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
+<div id="summary"></div></article></section>
+<section class="panel" hidden><article><h2>Когда готовить выпуск</h2>
+<p>Начало подборки — ближайшее воскресенье, включая день выпуска.</p>
+<div class="pair"><label>Повторять<select id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
+<label>Воскресений<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
+<div class="pair"><label>День публикации<select id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
+<label>Время · Москва<input type="time" value="18:00" id="time" required></label></div>
+<label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
+<label>Кому прислать предпросмотр<select id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
+<label>Условие отправки<select id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
+<p id="policy" class="note"></p>
+<label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
+<section class="panel" hidden><article><h2>Куда отправлять</h2>
+<label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
+<label>Канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
+<label id="custom" hidden>ID канала<input id="cid" placeholder="-1001234567890"></label>
+<small>Афишу отправит бот reminder. Ему нужны права на публикацию в канале.</small>
+<label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
+<label>Подпись<input id="caption" value="Расписание собраний · {период}"></label>
+<label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
+<label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
+<label>Путь на Яндекс Диске<span class="folderPath"><span id="parentPath"></span><input aria-label="Последняя папка в пути" id="folder" value="Служение" placeholder="Служение" list="posterFolders"></span></label>
+<datalist id="posterFolders"><option value="Служение"><option value="Трансляция"></datalist>
+<button id="defaultFolder">Вернуть «Служение»</button>
+<small>Папка месяца и даты определяется по первому воскресенью выпуска. Выберите конечную папку или введите свою.</small>
+<label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
+<label>Полный путь к файлам<output id="paths"></output></label></article></section>
+<section class="panel" hidden><article><h2>Шаблоны Figma</h2>
+<p>Текущая версия 2 · два формата</p>
+<div class="art wide"><img id="slidePreview" alt="Основа слайда"></div>
+<p>Общий фон 16:9. Для Telegram используется квадратное кадрирование. Заголовки и логотипы у каждого формата свои.</p>
+<input type="file" id="upload" accept=".json" hidden>
+<button id="chooseUpload"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Выбрать файл шаблонов</button>
+<small id="selectedFile">nbc-layers.json · до 64 МБ</small>
+<output id="report" aria-live="polite">Загрузка заменит шаблоны и приостановит выпуск.</output>
+</article></section>
+</article>
+<aside><article><div class="row"><h2>Выпуск</h2><span class="pill" id="status" aria-live="polite"></span></div>
+<div><small>Предпросмотр</small><div id="when"></div><span id="recipient"></span></div>
+<div><small>Публикация</small><div id="publish"></div><span id="interval"></span></div>
+<div class="sep"><small>Получатели</small><div id="targets">
+<div class="destination" id="tgTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Telegram"><circle cx="14" cy="14" r="14" fill="#229ed9"/><path fill="white" d="M5 13.6 21 7.3q1.2-.5.9 1L19.5 20q-.3 1.4-1.6.6l-5.3-3.9q-.6-.5.1-1.2l5.2-5q.6-.7-.3-.2l-7.3 4.6q-.6.4-1.4.2L5 14.2q-.7-.3 0-.6"/></svg><div><b id="tgName"></b><small id="tgMode"></small></div></div>
+<div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
+</div></div>
+<div class="note" id="notice"></div>
+<button id="approve" class="primary"></button>
+<button id="reset">Отменить изменения</button>
+<div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
+<small></small></article></aside></div>
+<dialog id="confirm" aria-labelledby="confirmTitle">
+<h2 id="confirmTitle">Одобрить отправку афиши?</h2>
+<div id="details">
+<div class="timing">
+<div><small>Период расписания</small><b id="reviewPeriod"></b></div>
+<div><small>Когда бот отправит афишу</small><b id="reviewTime"></b></div>
+</div>
+<div class="route" id="reviewTg">
+<div class="destination">Telegram</div>
+<div id="reviewChannel"></div><p id="reviewMode"></p>
+<div class="caption" id="reviewCaption"><small>Подпись к публикации</small><span id="reviewText"></span></div>
+</div>
+<div class="route" id="reviewDisk">
+<div class="destination">Яндекс Диск</div>
+<div id="reviewFolder"></div><p id="reviewFormat"></p>
+<details id="reviewPaths"><summary>Показать полный путь</summary><output id="reviewFiles"></output></details>
+</div>
+</div>
+<div class="actions"><small>Проверьте период и получателей перед отправкой.</small>
+<div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
+</dialog></main>
+</template>
 </body>
 </html>

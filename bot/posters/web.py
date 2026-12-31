@@ -1,0 +1,176 @@
+"""Authenticated controls for the embedded poster screen."""
+import asyncio
+import base64
+import os
+import secrets
+import shutil
+from contextlib import suppress
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryFile
+
+from aiohttp import web
+
+from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
+
+
+def install(app, registry, bot, token):
+    from ..report_server import telegram_actor
+
+    directory = os.getenv("REMINDER_POSTER_ROOT")
+    if not directory:
+        return
+    root = Path(directory)
+    publisher = Publisher(root, registry, bot)
+
+    pending = {}
+
+    def discard():
+        if pending:
+            pending["stream"].close()
+            pending.clear()
+
+    async def lifecycle(app):
+        task = asyncio.create_task(publisher.run())
+        try:
+            yield
+        finally:
+            discard()
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def upload(request, actor, state):
+        if request.content_type != "application/octet-stream" or request.headers.get("Content-Encoding"):
+            raise web.HTTPUnsupportedMediaType()
+        if not registry.is_super_admin(actor):
+            raise PermissionError
+        target = root / "templates/nbc-layers.json"
+        offset = int(request.query["offset"])
+        size = int(request.query["size"])
+        if not 0 < size <= 64 * 1024**2:
+            raise ValueError("Размер пакета должен быть от 1 байта до 64 МБ")
+        chunk = await asyncio.wait_for(request.read(), timeout=10)
+        if not chunk or len(chunk) > 120 * 1024 or offset < 0 or offset + len(chunk) > size:
+            raise ValueError("Проверьте размер части пакета")
+        if offset == 0:
+            discard()
+            pending.update(actor=actor, size=size, revision=state["revision"], key=secrets.token_urlsafe(),
+                           stream=TemporaryFile(dir=target.parent))
+        elif (pending.get("actor") != actor or pending["key"] != request.headers.get("X-Poster-Upload")
+              or pending["size"] != size or pending["revision"] != state["revision"]
+              or pending["stream"].tell() != offset):
+            raise ValueError("Загрузите пакет заново")
+        pending["stream"].write(chunk)
+        if offset + len(chunk) < size:
+            return web.json_response({"key": pending["key"]})
+        with NamedTemporaryFile(dir=target.parent, delete=False) as out:
+            path = Path(out.name)
+        try:
+            pending["stream"].seek(0)
+            with path.open("wb") as stream:
+                await asyncio.to_thread(shutil.copyfileobj, pending["stream"], stream)
+            discard()
+            templates = await asyncio.to_thread(load_templates, path)
+            for name in ("tg", "slide"):
+                await asyncio.to_thread(render_png, root, {datetime.now().date(): "причастие"}, templates, name)
+            registry.require_active_service_editor(actor, "assembly")
+            if not registry.is_super_admin(actor):
+                raise PermissionError
+            state.update(config={**state["config"], "paused": True}, approved=None, approvals={}, checked=None, published=None)
+            publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.")
+            os.replace(path, target)
+            return web.json_response({"saved": True})
+        finally:
+            discard()
+            path.unlink(missing_ok=True)
+
+    async def endpoint(request):
+        actor = telegram_actor(request.headers.get("X-Telegram-Init-Data"), token)
+        if not actor:
+            raise web.HTTPForbidden()
+        try:
+            registry.require_active_service_editor(actor, "assembly")
+            action = request.query.get("action", "read")
+            if action not in {"read", "preview", "save", "retry", "upload"}:
+                raise ValueError("Неизвестная операция")
+            async with publisher.lock:
+                registry.require_active_service_editor(actor, "assembly")
+                state = publisher.read()
+                if action == "upload":
+                    if str(state["revision"]) != request.query.get("revision"):
+                        raise ValueError("Обновите страницу перед загрузкой")
+                    return await upload(request, actor, state)
+                now = datetime.now(MOSCOW)
+                data = await request.json() if action != "read" else {}
+                if action != "read" and state["revision"] != data["revision"]:
+                    raise ValueError("Выпуск изменился. Обновите страницу.")
+                c = data.get("config", state["config"])
+                validate(c)
+                anchor = datetime.fromisoformat(state.get("anchor", now.isoformat()))
+                if any(c[k] != state["config"][k] for k in ("freq", "day", "time")) or "anchor" not in state:
+                    anchor = now.replace(second=0, microsecond=0)
+                if c["freq"] == 2:
+                    if now.date() > anchor.date() + timedelta(days=6-anchor.weekday()):
+                        anchor = now.replace(second=0, microsecond=0)
+                    if action == "save" and not c["paused"]:
+                        preview = datetime.fromisoformat(data["anchor"])
+                        if preview.utcoffset() is None or preview > now or preview.date() != anchor.date():
+                            raise ValueError("Откройте свежий предпросмотр ручного выпуска")
+                        anchor = preview.astimezone(MOSCOW)
+                if action == "save" and c["paused"]:
+                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=None, approvals={}, checked=None, published=None)
+                    publisher.store(state, "Выпуск приостановлен")
+                    return web.json_response({"saved": True})
+                result = dict(config=c, revision=state["revision"], log=state["log"])
+                try:
+                    release, paths, images, fingerprint, period = await asyncio.to_thread(
+                        build, root, registry, c, now, anchor)
+                except (ValueError, FileNotFoundError) as exc:
+                    if action != "read":
+                        raise
+                    return web.json_response({**result, "warning": str(exc) if isinstance(exc, ValueError)
+                                              else "Загрузите шаблоны и проверьте установку шрифтов"})
+                if c["tg"]:
+                    if action == "read":
+                        result["channel"] = state.get("channel", c["cid"])
+                    else:
+                        result["channel"] = await publisher.channel(c["cid"], actor)
+                if action == "retry":
+                    if state.get("failed") != fingerprint or c != state["config"]:
+                        raise ValueError("Обновите выпуск перед повторной загрузкой")
+                    state["checked"] = None
+                    publisher.store(state, "Запрошен повтор загрузки на Диск")
+                    return web.json_response({"saved": True})
+                if action == "save":
+                    if fingerprint != data["fingerprint"]:
+                        raise ValueError("Данные изменились. Проверьте новый предпросмотр.")
+                    registry.require_active_service_editor(actor, "assembly")
+                    # A long lead may overlap the previous Sunday's Disk refresh window.
+                    delivery = occurrence(c, now, anchor, delivery=True)
+                    preserve = c == state["config"] and delivery.start != release.start
+                    approvals = {release.start.isoformat(): fingerprint}
+                    previous = approved_for(state, delivery)
+                    if preserve and previous:
+                        approvals[delivery.start.isoformat()] = previous
+                    state.pop("approved", None)
+                    rejected = state.get("rejected") if preserve and state.get("rejected") != fingerprint else None
+                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approvals=approvals,
+                                 channel=result.get("channel"), rejected=rejected,
+                                 checked=None, published=state.get("published") if preserve else None)
+                    publisher.store(state, "Выпуск одобрен · "+period)
+                    return web.json_response({"saved": True})
+                return web.json_response(dict(result, period=period, start=release.start.isoformat(), anchor=anchor.isoformat(),
+                    fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=approved_for(state, release)==fingerprint and state.get("rejected")!=fingerprint,
+                    publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
+                    prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
+                    paths=list(paths.values()), images={k:base64.b64encode(v).decode() for k,v in images.items()}))
+        except PermissionError:
+            raise web.HTTPForbidden() from None
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+            return web.json_response({"error": str(exc) if type(exc) is ValueError else "Проверьте параметры выпуска"}, status=400)
+        except Exception:
+            return web.json_response({"error":"Проверьте шаблоны и доступ бота к каналу"}, status=503)
+
+    app.cleanup_ctx.append(lifecycle)
+    app.router.add_post("/reports/posters", endpoint)

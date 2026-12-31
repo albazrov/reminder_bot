@@ -224,6 +224,8 @@ def validate_notification_template(
 ) -> None:
     from .assignment_fields import assignment_reference
 
+    from .reminder_links import compile_links
+    compile_links(template)
     allowed = ", ".join(sorted(f"{{{field}}}" for field in allowed_fields))
     if "\x00" in template:
         raise ValueError(f"{label}: текст содержит недопустимые символы.")
@@ -7115,7 +7117,7 @@ class ServiceRegistry:
     ) -> tuple[list[str], int, str | None]:
         """Keep acknowledged parts and refresh the pending text if the rendered schedule changed."""
         from .max_api import MAX_REMINDER_PART_UNITS, reminder_message_parts
-        from .ui import visible_units
+        from .ui import escape_rich_text, visible_units
 
         correction_header = "Уточнение к напоминанию. Больше не актуально:\n"
         rendered = json.dumps(parts, ensure_ascii=False)
@@ -7265,8 +7267,9 @@ class ServiceRegistry:
                     short_lines.clear()
                     short_units = 0
 
+            rich_correction = any("\x00WEB:" in line for line in removed)
             for line in removed:
-                units = visible_units(line)
+                units = visible_units(escape_rich_text(line) if rich_correction else line)
                 if units <= MAX_REMINDER_PART_UNITS:
                     if short_units + 1 + units > MAX_REMINDER_PART_UNITS:
                         flush_short_lines()

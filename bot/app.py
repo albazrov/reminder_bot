@@ -1882,6 +1882,8 @@ def _render_group_reminder(
     visible_task_labels: set[str] | None = None,
 ) -> str:
     """Текст группового напоминания; для задачи — только её ответственные."""
+    from .reminder_links import compile_links
+    template = compile_links(template)
     task = reminder.get("task") or ""
     task_names = _reminder_task_names(reminder, assignments)
     scoped = (
@@ -3586,7 +3588,8 @@ async def _prepare_service_test_previews(
             datetime.now(tz).date(),
         )
         issues.extend(field_values.warnings)
-        group_text = effective_group_template.format_map(
+        from .reminder_links import compile_links
+        group_text = compile_links(effective_group_template).format_map(
             _TemplateValues(
                 service_name=service["name"],
                 sunday_date=sunday_str,
