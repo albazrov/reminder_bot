@@ -137,7 +137,9 @@ class Publisher:
                 end = delivery_end(release.publish_at) if c["freq"] != 2 else (
                     release.publish_at + timedelta(days=7-release.publish_at.weekday())
                 ).replace(hour=0, minute=0, second=0, microsecond=0)
-                final_retry = state.get("tg_error") and checked < end - timedelta(minutes=2) <= now < end
+                error = state.get("tg_error")
+                final_retry = (isinstance(error, dict) and error.get("release") == release.start.isoformat()
+                               and checked < end - timedelta(minutes=2) <= now < end)
                 if (not final_retry and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
                         and not checked < upcoming.prepare_at <= now):
                     return
@@ -194,8 +196,9 @@ class Publisher:
                 try:
                     await self.channel(c["cid"], actor, c["sendAs"])
                 except recipient.RecipientError as exc:
-                    if state.get("tg_error") != str(exc):
-                        state["tg_error"] = str(exc)
+                    error = {"release": key, "message": str(exc)}
+                    if state.get("tg_error") != error:
+                        state["tg_error"] = error
                         self.store(state, "Telegram · "+str(exc))
                     state["checked"] = now.isoformat()
                     atomic(self.path, json.dumps(state, ensure_ascii=False).encode())

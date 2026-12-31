@@ -32,11 +32,11 @@ def check_rights(chat, member, *, bot, document):
         return
     if status == "administrator":
         return
-    permissions = member if status == "restricted" else chat.permissions
+    permissions = chat.permissions
     if permissions is None:
         raise RecipientError("Telegram не вернул права группы. Проверьте настройки группы и повторите.")
     field = "can_send_documents" if document else "can_send_photos"
-    if not getattr(permissions, field, False):
+    if not getattr(permissions, field, False) or (status == "restricted" and not getattr(member, field, False)):
         media = "файлы" if document else "фото"
         who = "Бот reminder не может" if bot else "Вы не можете"
         raise RecipientError(f"{who} отправлять {media} в эту группу. Проверьте разрешения группы.")

@@ -132,6 +132,7 @@ def install(app, registry, bot, token):
                         result["recipientError"] = str(exc)
                 if pause:
                     registry.require_active_service_editor(actor, "assembly")
+                    state.pop("tg_error", None)
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), channel=result.get("channel"),
                                  approved=None, approvals={}, checked=None, published=None)
                     publisher.store(state, "Выпуск приостановлен")
@@ -161,6 +162,7 @@ def install(app, registry, bot, token):
                     previous = approved_for(state, delivery)
                     if preserve and previous:
                         approvals[delivery.start.isoformat()] = previous
+                    state.pop("tg_error", None)
                     state.pop("approved", None)
                     rejected = state.get("rejected") if preserve and state.get("rejected") != fingerprint else None
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approvals=approvals,

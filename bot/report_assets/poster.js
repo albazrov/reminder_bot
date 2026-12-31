@@ -5,7 +5,7 @@ window.mountPoster = async (main,initData,admin)=>{
   root.append(document.getElementById("posterTemplate").content.cloneNode(true));
   const $=id=>root.getElementById(id);
   const text=(id,value)=>{$(id).textContent=value;};
-  let current,savedConfig,wide=false,sequence=0,timer;
+  let current,savedConfig,wide=false,recheck=false,sequence=0,timer;
   const indexed=["freq","day","owner","mode","sendAs","formats"];
   const api=async(action,body,offset,size,key)=>{
     const upload=action==="upload";
@@ -98,6 +98,8 @@ window.mountPoster = async (main,initData,admin)=>{
     text("reviewTime",data.publish);text("reviewPeriod",data.period);
   }
   function change(){
+    recheck=false;
+    text("approve",$("paused").checked?"Сохранить паузу":"Проверить и одобрить");
     const seq=++sequence;
     clearTimeout(timer);
     $("approve").disabled=true;
@@ -116,7 +118,14 @@ window.mountPoster = async (main,initData,admin)=>{
     try{
       await api(action,{revision:current.revision,config:config(),fingerprint:current.fingerprint,anchor:current.anchor});
       location.reload();
-    }catch(e){failed(e);}
+    }catch(e){
+      failed(e);
+      if(!$("paused").checked){
+        recheck=true;
+        text("approve","Проверить ещё раз");
+        $("approve").disabled=false;
+      }
+    }
   }
   const tabs=[...$("tabs").children];
   tabs.forEach((b,i)=>b.onclick=()=>{
@@ -165,7 +174,7 @@ window.mountPoster = async (main,initData,admin)=>{
       finally{$("chooseUpload").disabled=false;$("upload").value="";}
     };
     $("reset").onclick=()=>location.reload();
-    $("approve").onclick=()=>$("paused").checked?save():current.failed?save("retry"):$("confirm").showModal();
+    $("approve").onclick=()=>recheck?change():$("paused").checked?save():current.failed?save("retry"):$("confirm").showModal();
     $("cancel").onclick=()=>$("confirm").close();
     $("ok").onclick=()=>save();
     show(data);

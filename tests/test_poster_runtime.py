@@ -180,3 +180,17 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
             await self.publisher.tick(self.now + timedelta(minutes=1))
             self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], new_id)
             self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()], "sent")
+
+    async def test_same_lookup_failure_logged_once_per_release(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        state["config"]["mode"] = 1
+        self.publisher.store(state, "Готово")
+        self.publisher.channel.side_effect = RecipientError("Тайм-аут")
+        for now in (self.now, self.now + timedelta(minutes=16), self.now + timedelta(weeks=1)):
+            release = occurrence(state["config"], now, self.anchor)
+            with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+                await self.publisher.tick(now)
+        self.assertEqual(self.publisher.read()["log"].count("Telegram · Тайм-аут"), 2)

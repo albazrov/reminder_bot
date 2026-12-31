@@ -41,6 +41,9 @@ class PosterRecipient(unittest.IsolatedAsyncioTestCase):
         self.chat.type = "supergroup"
         self.members[42] = Record(status="restricted", is_member=True,
                                   can_send_documents=True, can_send_photos=False)
+        with self.assertRaisesRegex(RecipientError, "файлы"):
+            await self.lookup(True)
+        self.chat.permissions.can_send_documents = True
         self.assertEqual(await self.lookup(True), "Команда · Супергруппа")
         with self.assertRaisesRegex(RecipientError, "фото"):
             await self.lookup()

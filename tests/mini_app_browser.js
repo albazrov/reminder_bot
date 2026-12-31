@@ -84,6 +84,7 @@ async function smoke() {
     throw Error("Unexpected request " + endpoint + " " + action);
   }
   window.mockFetch = async (endpoint, request) => {
+    if(endpoint==="posters?action=save")throw Error("Сбой сети");
     if(endpoint==="posters?action=preview"){
       const {config}=JSON.parse(request.body);
       if(config.sendAs===1)return {ok:false,status:400,json:async()=>({field:"cid",error:"Бот reminder не может отправлять файлы в эту группу."})};
@@ -388,6 +389,15 @@ async function smoke() {
       check(field("recipientCheck").textContent==="Музыка · Супергруппа" &&
             field("tgName").textContent===field("reviewChannel").textContent && !field("approve").disabled,
             "group recipient missing");
+      field("approve").click();
+      field("ok").click();
+      await new Promise(resolve=>setTimeout(resolve,50));
+      check(field("approve").textContent==="Проверить ещё раз" && !field("approve").disabled &&
+            field("cid").getAttribute("aria-invalid")==="false","save failure retry missing");
+      field("approve").click();
+      await new Promise(resolve=>setTimeout(resolve,800));
+      check(!field("confirm").open && !field("approve").disabled && field("cid").value==="-1001234567890" &&
+            field("recipientCheck").textContent==="Музыка · Супергруппа","retry lost destination");
       field("sendAs").selectedIndex=1;
       field("sendAs").dispatchEvent(new Event("input"));
       await new Promise(resolve=>setTimeout(resolve,800));
