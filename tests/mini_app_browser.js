@@ -23,6 +23,8 @@ async function smoke() {
   const marker = "Пример " + "текст".repeat(30);
   function fixture(endpoint, request) {
     if (endpoint === "posters?action=settings") return {
+      images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+              tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
       date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
@@ -377,6 +379,8 @@ async function smoke() {
     await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
     await go("main .linkrow","Афиша");
     const poster=one("#mini-main > div:last-child").shadowRoot;
+    for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
+    check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
     check(poster.getElementById("interval").textContent.includes("пятницам"),"poster weekly schedule");
     poster.getElementById("approve").click();
     check(poster.getElementById("confirm").open && poster.getElementById("reviewFiles").textContent.includes("Служение"),"poster confirmation");
@@ -411,6 +415,11 @@ async function smoke() {
       field("editCaption").click();
       field("rTools").querySelector('[data-c="period"]').click();
       check(field("sample").textContent.includes("10 января"),"caption period");
+      field("rTools").querySelector('[data-c="link"]').click();
+      check(field("rLink").open,"link dialog");
+      const original=field("rCaption").textContent;
+      field("rCancel").click();
+      check(!field("rLink").open&&field("rCaption").textContent===original,"cancel link");
       field("back").click();
     }
     services.pop();
@@ -451,7 +460,7 @@ async function run() {
     }
     const asset = pages.get(path);
     if (!asset) return res.writeHead(404).end();
-    res.writeHead(200, {"Content-Type":asset[0] + "; charset=utf-8", "Content-Security-Policy":"default-src 'self'"});
+    res.writeHead(200, {"Content-Type":asset[0] + "; charset=utf-8", "Content-Security-Policy":"default-src 'self'; img-src 'self' data:"});
     res.end(asset[1]);
   });
   const profile = mkdtempSync(join(temp, "mini-browser-"));

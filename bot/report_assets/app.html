@@ -83,10 +83,10 @@
 </div>
 <div class="actions"><small>Сверьте период и получателей.</small>
 <div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
-</dialog><dialog id="edit"><article><div><b>Подпись к афише</b><div class="editor">
+</dialog><dialog id="edit" aria-labelledby="editTitle"><article><div><b id="editTitle">Подпись к афише</b><div class="editor">
 <div class="tools" id="rTools"><button data-c="bold" aria-label="Полужирный"><strong>Ж</strong></button><button data-c="italic" aria-label="Курсив"><i>К</i></button><button data-c="underline" aria-label="Подчёркнутый"><u>Ч</u></button><button data-c="link">Ссылка</button><button data-c="period">+ Период</button><button data-c="removeFormat" aria-label="Очистить форматирование" title="Очистить форматирование">Tₓ</button></div>
 <div id="rCaption" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Подпись к афише">Расписание собраний · {период}</div></div></div>
-<dialog id="rLink"><form method="dialog"><h2>Ссылка в подписи</h2><label>Текст ссылки<input required id="rText"></label><label>Адрес<input required type="url" pattern="https://.+" id="rUrl" placeholder="https://"></label><div class="pair"><button type="button" id="rCancel">Отмена</button><button class="primary">Применить</button></div><button type="button" id="rRemove">Убрать ссылку</button></form></dialog><b>Предпросмотр</b><div id="sample"></div><div class="pair"><button id="back">Назад</button><button class="primary" id="apply">Применить</button></div></article></dialog></main>
+<dialog id="rLink" aria-labelledby="linkTitle"><form method="dialog"><h2 id="linkTitle">Ссылка в подписи</h2><label>Текст ссылки<input required id="rText"></label><label>Адрес<input required type="url" pattern="https://.+" id="rUrl" placeholder="https://"></label><div class="pair"><button type="button" id="rCancel">Отмена</button><button class="primary">Применить</button></div><button type="button" id="rRemove">Убрать ссылку</button></form></dialog><b>Предпросмотр</b><div id="sample"></div><div class="pair"><button id="back">Назад</button><button class="primary" id="apply">Применить</button></div></article></dialog></main>
 </template>
 </body>
 </html>

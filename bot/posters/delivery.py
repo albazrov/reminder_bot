@@ -55,6 +55,15 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
 
     def record(key, value, message):
         results[key] = value
+        if direct and key.startswith("tg:") and not skip:
+            # Unknown results survive edits to unrelated settings, independently of the scheduled send.
+            unresolved = scheduled_slot.setdefault("unconfirmed", [])
+            if value == "pending" and key not in unresolved:
+                unresolved.append(key)
+            elif value != "pending" and key in unresolved:
+                unresolved.remove(key)
+            if not unresolved:
+                scheduled_slot.pop("unconfirmed", None)
         if skip and value in ("sent", "pending"):
             scheduled_slot[key] = value
         publisher.store(state, message + " · " + period, author)
@@ -65,7 +74,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             key = f'tg:{route["cid"]}:{route["topic"]}'
             if direct and results.get(key) in ("pending", "sent"):
                 continue
-            if direct and scheduled_slot.get(key) == "pending":
+            if direct and (scheduled_slot.get(key) == "pending" or key in scheduled_slot.get("unconfirmed", [])):
                 if results.get(key) != "pending":
                     record(key, "pending", "Результат неизвестен. Проверьте чат " + key[3:])
                 continue
@@ -111,6 +120,12 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
         for (index, fmt), path in paths.items():
             key = "disk:" + path
+            owners = [(day, other, owned) for day, other in state["deliveries"].items()
+                      for owned in other.get("published", []) if owned.casefold() == key.casefold()]
+            if any(day > release.start.isoformat() for day, _, _ in owners):
+                if results.get(key) != "superseded":
+                    record(key, "superseded", "Яндекс Диск · более новый выпуск уже занимает " + path)
+                continue
             image = images["slide" if fmt == "16x9" else "tg"]
             digest = hashlib.sha256(image).hexdigest()
             if results.get(key) == digest or (not approved and key not in scheduled_slot.get("published", [])):
@@ -125,13 +140,17 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                     record(key, "failed", "Яндекс Диск · ошибка загрузки · " + path)
             else:
                 # Only the newest release owning a fixed path may refresh it later.
-                for other in state["deliveries"].values():
-                    if other is not scheduled_slot and key in other.get("published", []):
-                        other["published"].remove(key)
+                for _, other, owned in owners:
+                    if other is not scheduled_slot or owned != key:
+                        other["published"].remove(owned)
+                        other.pop(owned, None)
+                published = scheduled_slot.setdefault("published", [])
+                if key not in published:
+                    published.append(key)
+                scheduled_slot["publication"] = release.publish_at.isoformat()
                 if not direct or skip:
-                    published = scheduled_slot.setdefault("published", [])
-                    if key not in published:
-                        published.append(key)
                     scheduled_slot[key] = digest
-                    scheduled_slot["publication"] = release.publish_at.isoformat()
+                else:
+                    # Keep the separate scheduled verification requested by the user.
+                    scheduled_slot.pop(key, None)
                 record(key, digest, "Яндекс Диск · проверено · " + path)

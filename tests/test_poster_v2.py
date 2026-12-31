@@ -212,3 +212,39 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             actor.return_value=None
             self.assertEqual((await client.post(url+"settings")).status,403)
         self.bot.send_photo.assert_not_called()
+
+    async def test_disk_change_does_not_unlock_unknown_telegram_attempt(self):
+        self.c.update(disk=False)
+        self.bot.send_photo.side_effect = TimeoutError
+        await self.request("now",confirm=True,skip=False)
+        self.c.update(file="другая.png")
+        self.state["manual"]["fingerprint"]="before"
+        self.assertTrue((await self.request("settings"))["uncertain"])
+        with self.assertRaises(ValueError):
+            await self.request("now",confirm=True,skip=False)
+        self.assertEqual(self.bot.send_photo.await_count,2)
+
+    async def test_upgrade_transfers_previous_release_and_normalizes_folder(self):
+        legacy = dict(DEFAULT,folder=" Служение ",tg=True,cid="-1001")
+        self.state.update(config=legacy,sent={"2027-01-03":"pending","2027-01-10":"sent"})
+        self.assertEqual(upgrade(legacy)["folders"],[STANDARD])
+        await self.request("configure",config=self.c)
+        slots=self.state["deliveries"]
+        self.assertEqual(slots["2027-01-03"]["tg:-1001:0"],"pending")
+        self.assertEqual(slots["2027-01-10"]["tg:-1001:0"],"sent")
+
+    async def test_older_release_cannot_reclaim_fixed_path(self):
+        self.c.update(tg=False,folders=["/Зал"],file="афиша.png")
+        self.prepared[1].update(paths_for(self.release,self.c,("16x9",)))
+        later=occurrence(self.c,self.now+timedelta(days=7),self.now)
+        (self.root/"yandex").write_text("mock")
+        disk=AsyncMock()
+        disk.api.return_value={"type":"dir"}
+        with patch.dict(os.environ,CREDENTIALS_DIRECTORY=str(self.root)), patch(
+                "bot.posters.delivery.Disk",return_value=disk):
+            await deliver(self.pub,self.state,self.prepared,1)
+            await deliver(self.pub,self.state,(later,*self.prepared[1:]),1)
+            self.images["slide"]=b"old"
+            await deliver(self.pub,self.state,self.prepared,1)
+            self.assertEqual(disk.publish.await_count,2)
+            self.assertEqual(scheduled(self.state,self.release)["disk:/Зал/афиша.png"],"superseded")

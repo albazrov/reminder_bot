@@ -15,7 +15,7 @@ def upgrade(c):
     if "weeks" in c:
         return c
     return dict(c, weeks=0, routes=[dict(cid=c["cid"], topic=0)] if c["cid"] else [],
-                folders=[STANDARD.rsplit("/", 1)[0] + "/" + c["folder"]],
+                folders=[STANDARD.rsplit("/", 1)[0] + "/" + c["folder"].strip()],
                 rich=[dict(text=c["caption"], marks="", url="")])
 
 

@@ -97,6 +97,7 @@ async def controls(pub, state, actor, action, data):
     if c["tg"]:
         active_keys.update(f'tg:{r["cid"]}:{r["topic"]}' for r in c["routes"])
     statuses = {slot.get(key) for key in active_keys}
+    uncertain = "pending" in statuses or bool(active_keys.intersection(slot.get("unconfirmed", [])))
     same = manual.get("fingerprint") == fingerprint if not pausing else False
     retry = same and "failed" in manual["results"].values() and (
         not manual["skip"] or now < release.publish_at)
@@ -106,7 +107,7 @@ async def controls(pub, state, actor, action, data):
         result.update(period=period, fingerprint=fingerprint,
                       approved=approved_for(state, release) == fingerprint,
                       retry=retry,
-                      uncertain=bool((same and "pending" in manual["results"].values()) or "pending" in statuses),
+                      uncertain=uncertain,
                       rejected="rejected" in statuses, failed="failed" in statuses)
         if data.get("imageKey") != result["imageKey"]:
             result["images"] = await asyncio.to_thread(lambda: {k: thumbnail(v) for k,v in images.items()})
@@ -118,9 +119,12 @@ async def controls(pub, state, actor, action, data):
             raise ValueError("Подтвердите автоматическую публикацию")
         # Carry over a previously attempted single-chat release to prevent a duplicate on upgrade.
         previous = state["config"]
-        status = state.get("sent", {}).get(release.start.isoformat())
-        if "weeks" not in previous and previous["tg"] and status:
-            slot["tg:" + previous["cid"] + ":0"] = status
+        if "weeks" not in previous and previous["tg"]:
+            # The next preview may already be visible during the current delivery window.
+            for day, status in sorted(state.get("sent", {}).items())[-12:]:
+                if status in ("pending", "sent"):
+                    old_slot = state.setdefault("deliveries", {}).setdefault(day, {})
+                    old_slot["tg:" + previous["cid"] + ":0"] = status
         if c != saved:
             state.pop("tg_error", None)
         state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
@@ -150,8 +154,7 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Подтвердите отправку")
             if data["skip"] and (not info["canSkip"] or datetime.now(MOSCOW) >= release.publish_at):
                 raise ValueError("Время отправки изменилось. Обновите выпуск.")
-            if (manual.get("fingerprint") == fingerprint and "pending" in manual["results"].values()
-                    or "pending" in statuses):
+            if uncertain:
                 raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
             manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"])
         pub.store(state, ("Повтор доставки" if action=="again" else "Отправить сейчас") +

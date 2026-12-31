@@ -86,6 +86,7 @@ $('rTools').onclick=e=>{
  else document.execCommand(cmd)
  sample()
 }
+$('rCancel').onclick=()=>{dialog.close();restore()}
 function replaceLink(remove){
  const a=document.createElement('a')
  a.href=val('rUrl');a.target='_blank';a.rel='noopener noreferrer'
@@ -275,18 +276,22 @@ function previewPaths(c){
     (dir+"/"+c.file).replace(/\{([^}]+)\}/g,(m,k)=>k==="формат"?f:Object.hasOwn(tags,k)?tags[k]:m)))
  text("paths",files.join("\n\n"))
 }
-let frame=0
-async function art(data){
- const token=++frame
- if(!data.images)return
- const img=new Image()
- img.alt=data.period
- img.src="data:image/jpeg;base64,"+data.images[wide?"slide":"tg"]
- try{await img.decode()}catch{return}
- if(token!==frame)return
+let decoded
+function art(){
+ if(!decoded)return
  $("art").classList.toggle("wide",wide)
- $("art").replaceChildren(img)
- $("slidePreview").src="data:image/jpeg;base64,"+data.images.slide
+ $("art").replaceChildren(wide?decoded.slide:decoded.tg)
+ $("slidePreview").src=decoded.slide.src
+}
+async function decodePair(data){
+ if(!data.images?.slide||!data.images?.tg)throw Error("Нет изображений")
+ const pair={slide:new Image(),tg:new Image()}
+ await Promise.all(Object.entries(pair).map(async ([name,img])=>{
+   img.alt=data.period
+   img.src="data:image/jpeg;base64,"+data.images[name]
+   await img.decode()
+ }))
+ return pair
 }
 function notice(msg,error=false){
  text("notice",msg);$("notice").classList.toggle("error",error)
@@ -294,10 +299,26 @@ function notice(msg,error=false){
 function lock(){
  for(const id of ["save","now","approve","ok"])$(id).disabled=true
 }
-function show(data,message){
+async function show(data,message){
+ const seq=sequence
+ lock()
+ if(!data.warning){
+   text("updating","Обновляем…")
+   $("updating").hidden=false
+   try{
+     const pair=await decodePair(data)
+     if(seq!==sequence)return
+     decoded=pair
+     art()
+   }catch{
+     if(seq!==sequence)return
+     data.warning="Не удалось показать афишу. Обновите выпуск."
+     delete data.images
+   }
+ }
  current=data
  const c=data.config,manual=c.freq===2
- calendar(data);art(data)
+ calendar(data)
  $("updating").hidden=true
  if(data.warning&&$("art").childElementCount){
    $("updating").hidden=false
@@ -355,7 +376,7 @@ function change(){
      const data=await api("draft",{revision:stored.revision,config:c,imageKey:current.images?current.imageKey:null})
      if(seq!==sequence)return
      if(!data.images&&data.imageKey&&data.imageKey===current.imageKey)data.images=current.images
-     show(data)
+     await show(data)
    }catch(e){
      if(seq!==sequence)return
      $("updating").hidden=true
@@ -378,7 +399,7 @@ async function load(message){
  if(!c.routes.length)addChat()
  if(!c.folders.length)addFolder()
  dirty=false;busy=false
- show(data,message)
+ await show(data,message)
 }
 let action
 function confirmAction(next){
@@ -431,7 +452,7 @@ for(const [i,button] of [...$("tabs").children].entries())button.onclick=()=>{
 for(const button of [$("wide"),$("square")])button.onclick=()=>{
  wide=button===$("wide")
  $("wide").classList.toggle("active",wide);$("square").classList.toggle("active",!wide)
- art(current)
+ art()
 }
 root.querySelector(".grid").addEventListener("input",e=>{
  if(e.target!==$("upload")&&stored)change()
