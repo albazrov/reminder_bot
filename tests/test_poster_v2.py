@@ -278,3 +278,25 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
                 await deliver(self.pub,self.state,self.prepared,1,approved=approved)
             disk.publish.assert_not_called()
             self.assertEqual(scheduled(self.state,self.release)["published"],[])
+
+    async def test_scheduled_flood_limit_survives_reload_and_retries_only_the_topic(self):
+        from aiogram.exceptions import TelegramRetryAfter
+
+        self.c.update(disk=False,mode=1)
+        self.state["preview"]="version"
+        self.pub.store(self.state,"Автоматически")
+        self.bot.send_photo.side_effect=[
+            None,TelegramRetryAfter(method=Mock(),message="retry later",retry_after=90),None,
+        ]
+        pub=self.release.publish_at
+        with patch("bot.posters.runtime.build",return_value=self.prepared), patch(
+                "bot.posters.delivery.time") as clock:
+            for seconds,count in [(0,2),(60,2),(120,3),(1200,3)]:
+                now=pub+timedelta(seconds=seconds)
+                clock.time.return_value=now.timestamp()
+                await self.pub.tick(now)
+                self.assertEqual(self.bot.send_photo.await_count,count)
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["message_thread_id"],45)
+        slot=scheduled(self.pub.read(),self.release)
+        self.assertFalse(slot["retry_after"])
+        self.assertEqual(slot["tg:-1001:45"],"sent")

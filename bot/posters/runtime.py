@@ -184,7 +184,10 @@ class Publisher:
                 error = state.get("tg_error")
                 final_retry = (isinstance(error, dict) and error.get("release") == release.start.isoformat()
                                and checked < end - timedelta(minutes=2) <= now < end)
-                if (not final_retry and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
+                slot = state.get("deliveries", {}).get(release.start.isoformat(), {})
+                retry_due = any(checked.timestamp() < deadline <= now.timestamp()
+                                for deadline in slot.get("retry_after", {}).values())
+                if (not final_retry and not retry_due and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
                         and not checked < upcoming.prepare_at <= now):
                     return
             if c.get("weeks") and c["disk"] and state.get("deliveries"):

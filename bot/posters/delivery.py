@@ -1,6 +1,7 @@
 """One durable result per destination, including individual forum topics."""
 import hashlib
 import os
+import time
 from pathlib import Path
 
 import aiohttp
@@ -79,6 +80,13 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
         for route in c["routes"]:
             publisher.registry.require_active_service_editor(actor, "assembly")
             key = f'tg:{route["cid"]}:{route["topic"]}'
+            deadline = scheduled_slot.get("retry_after", {}).get(key)
+            if deadline is not None:
+                if time.time() < deadline:
+                    if direct and key not in results:
+                        record(key, "failed", f"Telegram · {key[3:]} · повторите после снятия ограничения")
+                    continue
+                del scheduled_slot["retry_after"][key]
             if direct and results.get(key) in ("pending", "sent"):
                 continue
             if direct and (scheduled_slot.get(key) == "pending" or key in scheduled_slot.get("unconfirmed", [])):
@@ -107,14 +115,20 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                     await publisher.bot.send_document(document=file, **args)
                 else:
                     await publisher.bot.send_photo(photo=file, **args)
-            except (TelegramBadRequest, TelegramForbiddenError, TelegramMigrateToChat, TelegramRetryAfter):
+            except (TelegramBadRequest, TelegramForbiddenError, TelegramMigrateToChat, TelegramRetryAfter) as exc:
                 if skip:
                     if before is None:
                         scheduled_slot.pop(key, None)
                     else:
                         scheduled_slot[key] = before
-                record(key, "failed" if direct else "rejected",
-                       label + " · Telegram отклонил отправку. Проверьте чат и тему.")
+                if isinstance(exc, TelegramRetryAfter):
+                    scheduled_slot.setdefault("retry_after", {})[key] = time.time() + exc.retry_after
+                    if not direct:
+                        state["tg_error"] = {"release": release.start.isoformat()}
+                    record(key, "failed", f"{label} · Telegram ограничил отправку на {exc.retry_after} с.")
+                else:
+                    record(key, "failed" if direct else "rejected",
+                           label + " · Telegram отклонил отправку. Проверьте чат и тему.")
             except (TelegramAPIError, TimeoutError, OSError):
                 record(key, "pending", label + " · результат неизвестен. Проверьте чат.")
             else:
