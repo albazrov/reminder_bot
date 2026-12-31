@@ -36,3 +36,6 @@ section,aside{border-radius:16px;border-color:#d5e4de}
 #confirm .actions small{display:block;text-align:center;margin-bottom:10px}
 #confirm .pair{grid-template-columns:1fr 1.6fr}
 @media(max-width:360px){#confirm .actions,#confirm h2,#details{padding-inline:13px}}
+#recipientCheck{font-size:14px;color:#155d4c;overflow-wrap:anywhere}
+#recipientCheck.note{color:#814509}
+#cid[aria-invalid=true]{border-color:#b66c20}

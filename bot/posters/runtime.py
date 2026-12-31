@@ -14,6 +14,7 @@ from aiogram.types import BufferedInputFile
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError
 
 from . import Release, schedule
+from . import recipient
 from .render import MONTHS, load_templates
 from .weekly import Disk, MOSCOW, render_png
 
@@ -36,8 +37,8 @@ def validate(c):
         raise ValueError("Проверьте количество воскресений и срок подготовки")
     if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", c["time"]):
         raise ValueError("Проверьте время публикации")
-    if c["tg"] and not re.fullmatch(r"-100[0-9]{6,16}", c["cid"]):
-        raise ValueError("Укажите ID канала Telegram")
+    if c["tg"]:
+        recipient.chat_id(c["cid"])
     if not c["tg"] and not c["disk"]:
         raise ValueError("Выберите получателя")
     if not re.fullmatch(r"[^/\\{}\x00-\x1f]{1,120}", c["folder"]) or len(c["file"]) > 180:
@@ -109,15 +110,8 @@ class Publisher:
         state["log"] = [message, *state["log"]][:30]
         atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
 
-    async def channel(self, cid, actor):
-        chat = await self.bot.get_chat(int(cid))
-        if chat.type != "channel":
-            raise ValueError("Выберите канал Telegram")
-        for user in (actor, self.bot.id):
-            member = await self.bot.get_chat_member(chat.id, user)
-            if member.status != "creator" and not getattr(member, "can_post_messages", False):
-                raise ValueError("Проверьте права публикации администратора и бота")
-        return chat.title
+    async def channel(self, cid, actor, send_as):
+        return await recipient.resolve(self.bot, cid, actor, document=bool(send_as))
 
     async def tick(self, now):
         async with self.lock:
@@ -187,7 +181,16 @@ class Publisher:
                     state.update(disk=fingerprint, published=key, failed=None)
                     self.store(state, "Яндекс Диск · проверено · "+period)
             if approved and c["tg"] and key not in state.get("sent", {}) and state.get("rejected") != fingerprint:
-                await self.channel(c["cid"], actor)
+                try:
+                    await self.channel(c["cid"], actor, c["sendAs"])
+                except recipient.RecipientError as exc:
+                    if state.get("tg_error") != str(exc):
+                        state["tg_error"] = str(exc)
+                        self.store(state, "Telegram · "+str(exc))
+                    state["checked"] = now.isoformat()
+                    atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
+                    return
+                state.pop("tg_error", None)
                 state.setdefault("sent", {})[key] = "pending"
                 self.store(state, "Telegram · отправка · "+period)
                 args = dict(chat_id=int(c["cid"]), caption=c["caption"].replace("{период}", period),
@@ -201,9 +204,9 @@ class Publisher:
                 except (TelegramBadRequest, TelegramForbiddenError):
                     del state["sent"][key]
                     state["rejected"] = fingerprint
-                    self.store(state, "Telegram отклонил публикацию. Проверьте канал и одобрите повтор · "+period)
+                    self.store(state, "Telegram отклонил публикацию. Проверьте чат и одобрите повтор · "+period)
                 except (TelegramAPIError, TimeoutError, OSError):
-                    self.store(state, "Telegram · результат неизвестен. Проверьте канал · "+period)
+                    self.store(state, "Telegram · результат неизвестен. Проверьте чат · "+period)
                 else:
                     state["sent"][key] = "sent"
                     self.store(state, "Telegram · отправлено · "+period)

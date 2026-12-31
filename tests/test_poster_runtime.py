@@ -124,3 +124,21 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
             await self.publisher.tick(self.now+timedelta(minutes=30))
             self.assertEqual(self.bot.send_photo.await_count,2)
             self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()],"pending")
+
+    async def test_group_permissions_revoked_and_restored_before_retry(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        self.publisher.channel.side_effect = [RecipientError("Нет права отправлять фото"), "Команда · Группа"]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            await self.publisher.tick(self.now)
+            self.publisher.channel.assert_awaited_once_with(self.c["cid"], 1, 0)
+            self.bot.send_photo.assert_not_called()
+            self.assertIn("Нет права", self.publisher.read()["log"][0])
+            await self.publisher.tick(self.now + timedelta(minutes=15))
+            self.bot.send_photo.assert_awaited_once()
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], int(self.c["cid"]))
+            self.assertNotIn("tg_error", self.publisher.read())

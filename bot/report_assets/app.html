@@ -36,9 +36,10 @@
 <label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
 <section class="panel" hidden><article><h2>Куда отправлять</h2>
 <label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
-<label>Канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
-<label id="custom" hidden>ID канала<input id="cid" placeholder="-1001234567890"></label>
-<small>Афишу отправит бот reminder. Ему нужны права на публикацию в канале.</small>
+<label>Группа или канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
+<label id="custom" hidden>ID группы или канала<input id="cid" aria-describedby="recipientCheck" placeholder="-1001234567890"></label>
+<output id="recipientCheck" aria-live="polite" hidden></output>
+<small>Афишу отправит бот reminder. Добавьте его в группу или назначьте администратором канала с правом публикации.</small>
 <label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
 <label>Подпись<input id="caption" value="Расписание собраний · {период}"></label>
 <label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
