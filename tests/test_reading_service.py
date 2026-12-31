@@ -1,0 +1,155 @@
+import asyncio
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
+
+from bot.posters.reading_service import FILES, MOSCOW, ROOT, ReadingPlan, next_time, week
+from bot.posters.web import install
+
+
+class Reading(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, REMINDER_BOT_ENV="test"))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.bot = AsyncMock(return_value=[1, 2, 3])
+        self.bot.get_chat.return_value = MagicMock(username=None, active_usernames=[])
+        self.registry = MagicMock()
+        self.client = self.registry.max_client = AsyncMock()
+        self.client.request.return_value = {"chat_id": -123, "is_public": False}
+        self.client.reading_attachment.return_value = {"type": "file"}
+        self.plan = ReadingPlan(self.root, self.registry, self.bot)
+        self.now = datetime(2027, 1, 3, 18, tzinfo=MOSCOW)
+        self.c = dict(self.plan.read()["config"], tg="-100123456789", enabled=True)
+        self.resolve = self.enterContext(patch("bot.posters.recipient.resolve", new_callable=AsyncMock))
+        buf = BytesIO()
+        Image.new("RGB", (4, 8)).save(buf, "PNG")
+        self.fetch = self.enterContext(patch("bot.posters.reading_service.download",
+                                           new=AsyncMock(return_value=dict.fromkeys(FILES, buf.getvalue()))))
+
+    async def save(self, revision=0):
+        return await self.plan.handle("reading-save", 1, dict(config=self.c, revision=revision), self.now)
+
+    def test_calendar(self):
+        self.assertEqual(week(self.now.date(), ROOT)[1], ROOT + "/02 нед 04.01-10.01")
+        self.assertTrue(week(self.now.date()-timedelta(days=7), ROOT)[1].endswith("01 нед 28.12-03.01"))
+        self.assertTrue(week(self.now.replace(month=12,day=26).date(), ROOT)[1].endswith("53 нед 27.12-31.12"))
+        self.assertEqual(next_time(self.c, self.now+timedelta(minutes=1)), self.now+timedelta(days=7))
+        self.assertEqual(next_time(dict(self.c, day=0), self.now), self.now+timedelta(days=1))
+
+    async def test_no_duplicates_after_restart(self):
+        await self.save()
+        await self.plan.tick(self.now-timedelta(minutes=1))
+        self.bot.assert_not_awaited()
+        await asyncio.gather(self.plan.tick(self.now), self.plan.tick(self.now))
+        await ReadingPlan(self.root, self.registry, self.bot).tick(self.now)
+        self.bot.assert_awaited_once()
+        album = self.bot.await_args.args[0]
+        self.assertEqual([x.media.filename for x in album.media], list(FILES))
+        self.assertIn("4 января", album.media[0].caption)
+        self.assertIsNone(album.media[1].caption)
+        await self.plan.tick(self.now+timedelta(days=7))
+        self.assertEqual(self.bot.await_count, 2)
+
+    async def test_missing_and_revoked(self):
+        await self.save()
+        self.fetch.side_effect = OSError
+        await self.plan.tick(self.now)
+        await self.plan.tick(self.now)
+        self.bot.send_message.assert_awaited_once()
+        self.registry.require_active_service_editor.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            await self.plan.tick(self.now+timedelta(days=7))
+        self.bot.assert_not_awaited()
+
+    async def test_both_destinations_timeout(self):
+        self.c.update(max="-123", photos=True)
+        await self.save()
+        self.bot.side_effect = TimeoutError
+        await self.plan.tick(self.now)
+        await self.plan.tick(self.now)
+        self.bot.assert_awaited_once()
+        self.assertEqual(self.client.reading_attachment.await_count, 3)
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"], dict(tg="pending", max="sent"))
+
+    async def test_isolation(self):
+        self.assertTrue(self.c["root"].startswith("/TEST/"))
+        for path in (ROOT, "/TEST/ПЛАН ЧТЕНИЯ/../other", "/TEST/other"):
+            with self.assertRaises(ValueError):
+                self.plan.validate(dict(self.c, root=path))
+        self.bot.get_chat.return_value.username = "public"
+        with self.assertRaises(ValueError):
+            await self.save()
+        self.bot.get_chat.return_value.username = None
+        await self.save()
+        with self.assertRaises(ValueError):
+            await self.save()
+        with patch.dict(os.environ, REMINDER_BOT_ENV="prod"):
+            self.assertFalse(ReadingPlan(self.root,self.registry,self.bot).read()["config"]["enabled"])
+
+    async def test_web(self):
+        app = web.Application()
+        with patch.dict(os.environ, REMINDER_POSTER_ROOT=str(self.root)), patch(
+            "bot.report_server.telegram_actor", return_value=None
+        ) as actor:
+            install(app, self.registry, self.bot, "test")
+            async with TestClient(TestServer(app)) as client:
+                url = "/reports/posters?action=reading"
+                self.assertEqual((await client.post(url)).status,403)
+                actor.return_value = 1
+                self.assertEqual((await client.post(url)).status,200)
+                self.registry.require_active_service_editor.side_effect = PermissionError
+                self.assertEqual((await client.post(url)).status,403)
+
+    async def test_only_retry_explicit_attachment_processing(self):
+        from bot.max_api import AttachmentNotReady
+
+        self.c.update(tg="", max="-123")
+        await self.save()
+        self.client.send_message.side_effect = [AttachmentNotReady(), True]
+        with patch("bot.posters.reading_service.asyncio.sleep", new_callable=AsyncMock):
+            await self.plan.tick(self.now)
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(len(self.client.send_message.await_args.kwargs["attachments"]), 3)
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"], {"max": "sent"})
+
+    async def test_max_file_only_to_upload_host(self):
+        from bot.max_api import MaxAPIError, MaxClient
+
+        session = MagicMock()
+        client = MaxClient("test", session)
+        client.request = AsyncMock(return_value={"url": "https://example.org/upload"})
+        with self.assertRaises(MaxAPIError):
+            await client.reading_attachment(b"image", FILES[0], False)
+        session.post.assert_not_called()
+        client.request.return_value = {"url": "https://fu.oneme.ru/api/upload.do"}
+        response = session.post.return_value.__aenter__.return_value = MagicMock(status=200)
+        response.json = AsyncMock(return_value={"token": "attachment"})
+        attachment = await client.reading_attachment(b"image", FILES[0], False)
+        self.assertEqual(attachment, {"type": "file", "payload": {"token": "attachment"}})
+        self.assertFalse(session.post.call_args.kwargs["allow_redirects"])
+
+    async def test_preview_and_off_switch(self):
+        result = await self.plan.handle("reading-preview", 1, dict(config=self.c, revision=0), self.now)
+        self.assertEqual(len(result["images"]), 3)
+        self.assertFalse(self.plan.path.exists())
+        await self.save()
+        self.c["enabled"] = False
+        await self.save(1)
+        await self.plan.tick(self.now)
+        self.bot.assert_not_awaited()
+
+    async def test_reject_foreign_max(self):
+        self.c.update(max="-123")
+        self.registry.get_service.return_value = {"max_chat_id": -999}
+        self.registry.is_super_admin.return_value = False
+        with self.assertRaises(PermissionError):
+            await self.save()
+        self.client.request.assert_not_awaited()

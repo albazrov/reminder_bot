@@ -363,3 +363,11 @@ body:has(dialog[open]){overflow:hidden}
 .template-sample button {background:transparent;border:0;padding:0}
 .template-sample .notice-link {min-height:0;color:#116451;text-decoration:underline;font:inherit}
 .notice-tokens {display:flex;flex-wrap:wrap;gap:6px}.notice-tokens button {max-width:100%;overflow-wrap:anywhere;font-size:14px}
+
+#choicePopup{position:fixed;inset:auto;margin:0;padding:6px;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;background:white;color:#16382f;box-shadow:0 8px 26px #102e2826;border:1px solid #d5e4de;border-radius:16px;scrollbar-width:thin}
+#choicePopup:popover-open{display:grid;gap:3px}
+#choicePopup button{display:flex;align-items:center;justify-content:space-between;gap:12px;border:0;border-radius:10px;padding:10px 12px;min-height:44px;background:white;color:inherit;font:500 15px/1.35 -apple-system,BlinkMacSystemFont,Arial,sans-serif;text-align:left;overflow-wrap:anywhere}
+#choicePopup button:hover,#choicePopup button:focus-visible{background:#f1f7f4;outline-color:#155d4c}
+#choicePopup button[aria-selected=true]{background:#e0f3ea;color:#105745;font-weight:650}
+#choicePopup button[aria-selected=true]:after{content:'';width:6px;height:12px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 4px 0 0;flex:none}
+@media(prefers-reduced-motion:no-preference){#choicePopup:popover-open{animation:openChoices .14s ease-out}@keyframes openChoices{from{opacity:0;transform:translateY(3px)}}}

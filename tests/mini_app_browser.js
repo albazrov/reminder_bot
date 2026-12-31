@@ -22,6 +22,12 @@ async function smoke() {
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
   function fixture(endpoint, request) {
+    if (endpoint.startsWith("posters?action=reading")) {
+      const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'',max:'',day:6,time:'18:00',enabled:false,photos:false,
+        rich:[{text:'План чтения · {период}',marks:'',url:''}]};
+      return {config,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
+        images:endpoint.endsWith('preview')?Array(3).fill(fixture("posters?action=settings").images.tg):undefined};
+    }
     if (endpoint === "posters?action=settings") return {
       images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
@@ -87,10 +93,19 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let conflictSettings;
+  let conflictSettings,operation,attempts=0;
   window.mockFetch = async (endpoint, request) => {
     if(endpoint==="posters?action=settings"&&conflictSettings)
       return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
+    if(endpoint==="posters?action=dispatch"){
+      attempts++;
+      operation=JSON.parse(request.body).operation;
+      throw Error("Сбой сети");
+    }
+    if(endpoint==="posters?action=progress"){
+      const done=operation&&operation===JSON.parse(request.body).operation&&attempts===1;
+      return {ok:true,status:200,json:async()=>({outcome:done?"done":"unknown"})};
+    }
     if(endpoint==="posters?action=configure")throw Error("Сбой сети");
     if(endpoint==="posters?action=draft"){
       const {config,revision}=JSON.parse(request.body);
@@ -402,6 +417,23 @@ async function smoke() {
           new URL(one(".mini-parent").href).searchParams.get("page")==="more","poster parent");
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
+    const reading=id=>poster.getElementById(id);
+    reading('rPlan').click();
+    for(let i=0;i<30&&!reading('rTiles').childElementCount;i++)await new Promise(r=>setTimeout(r,20));
+    check(reading('rTiles').childElementCount===3 && reading('rDay').selectedIndex===6,'reading preview');
+    reading('rDay').scrollIntoView({block:'center'});
+    reading('rDay').click();
+    const dayMenu=doc().getElementById('choicePopup');
+    check(dayMenu?.matches(':popover-open') && dayMenu.children[6].getAttribute('aria-selected')==='true','reading day menu');
+    dayMenu.children[6].click();
+    reading('rFold').open=true;
+    reading('readingCaption').click();
+    check(reading('sample').textContent.includes('4–10 января'),'reading caption');
+    reading('apply').click();
+    reading('rSave').click();
+    for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
+    check(reading('rMessage').textContent.includes('сохранены'),'save reading');
+    reading('rSchedule').click();
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
     check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&
           poster.getElementById("log").lastChild.textContent==="Запись без времени","delivery time and legacy history");
@@ -415,7 +447,10 @@ async function smoke() {
       check(field("examples").textContent.includes("1 января → 10 января"),"poster start");
       field("now").click();
       check(!field("choice").hidden && field("confirm").open,"skip option missing");
-      field("cancel").click();
+      field("ok").click();
+      for(let i=0;i<120&&!field("notice").textContent.includes("Доставка завершена");i++)
+        await new Promise(resolve=>setTimeout(resolve,20));
+      check(field("notice").textContent.includes("Доставка завершена"),"manual dispatch lost response");
       field("tg").click();
       const cid=field("routes").querySelector("input"), info=field("routes").querySelector("output");
       cid.value="-1001234567890";
@@ -436,7 +471,7 @@ async function smoke() {
       await new Promise(resolve=>setTimeout(resolve,60));
       check(cid.value==="-1001234567890" && cid.getAttribute("aria-invalid")==="false" &&
             field("notice").textContent.includes("Сбой сети"),"lost draft on failure");
-      field("sendAs").selectedIndex=1;changed(field("sendAs"));
+      field("routes").querySelector(".sendAs").selectedIndex=1;changed(field("routes").querySelector(".sendAs"));
       await new Promise(resolve=>setTimeout(resolve,650));
       check(info.getClientRects().length>0 && info.textContent.includes("файлы") && field("save").disabled &&
             !field("tgName").textContent.includes("Музыка"),"missing inline permission error");
@@ -476,7 +511,7 @@ async function smoke() {
       field("rLink").querySelector("form").requestSubmit();
       check(field("sample").querySelector("a")?.href==="https://example.org/program","apply link");
       field("back").click();
-      field("sendAs").selectedIndex=0;
+      field("routes").querySelector(".sendAs").selectedIndex=0;
       field("day").selectedIndex=5;
       field("file").value="rollover.png";changed(field("file"));
       for(let i=0;i<80&&!field("period").textContent.startsWith("17 января");i++)

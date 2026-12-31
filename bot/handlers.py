@@ -15624,6 +15624,24 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         await hide_nav_keyboard(message.chat.id, actor_id)
         await refresh_user_commands(actor_id)
 
+    @admin_router.callback_query(F.data.startswith("poster:"))
+    async def on_poster_approve(callback: CallbackQuery) -> None:
+        from .posters.preview import approve_card
+        pub = getattr(getattr(context, "service_registry", None), "poster_publisher", None)
+        message = callback.message
+        if (not pub or not message or message.chat.type != ChatType.PRIVATE
+                or message.chat.id != callback.from_user.id):
+            await _answer_callback(callback, "Нет доступа.")
+            return
+        try:
+            async with asyncio.timeout(7):
+                result = await approve_card(pub, callback.from_user.id, callback.data.partition(":")[2])
+        except PermissionError:
+            result = "Нет прав на одобрение выпуска."
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            result = "Проверьте выпуск в Афише."
+        await _answer_callback(callback, result[:190], show_alert=True)
+
     @admin_router.callback_query(F.data.startswith("preview:"))
     async def on_preview_menu(callback: CallbackQuery) -> None:
         message = callback.message

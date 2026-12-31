@@ -1,4 +1,119 @@
 "use strict";
+// Keep the original fields as the source of values, validation and form events.
+function installChoiceMenus(){
+ if(!HTMLElement.prototype.showPopover)return
+ const menu=document.createElement('div')
+ menu.id='choicePopup'
+ menu.popover='manual'
+ menu.setAttribute('role','listbox')
+ let field=null,search='',lastKey=0
+ const isField=el=>el?.matches?.('select[data-popover]')&&!el.matches(':disabled')
+ function close(restore=false){
+  if(!field)return
+  const previous=field
+  previous.getRootNode().removeEventListener('scroll',position,true)
+  field=null
+  previous.removeAttribute('aria-expanded')
+  menu.hidePopover()
+  menu.remove()
+  if(restore)previous.focus({preventScroll:true})
+ }
+ function position(){
+  if(!field)return
+  const rect=field.getBoundingClientRect()
+  if(!rect.width||rect.bottom<0||rect.top>innerHeight)return close()
+  const width=Math.min(innerWidth-16,Math.max(rect.width,236))
+  const below=innerHeight-rect.bottom-14,above=rect.top-14
+  menu.style.width=width+'px'
+  menu.style.left=Math.max(8,Math.min(rect.left,innerWidth-width-8))+'px'
+  const up=below<Math.min(320,menu.scrollHeight+2)&&above>below
+  menu.style.maxHeight=Math.min(320,Math.max(60,up?above:below))+'px'
+  menu.style.top=(up?rect.top-6-menu.offsetHeight:rect.bottom+6)+'px'
+ }
+ function focusOption(b){
+  if(!b)return
+  b.focus({preventScroll:true})
+  const top=b.offsetTop,bottom=top+b.offsetHeight
+  if(top<menu.scrollTop)menu.scrollTop=top-6
+  if(bottom>menu.scrollTop+menu.clientHeight)menu.scrollTop=bottom-menu.clientHeight+6
+ }
+ function show(el){
+  close()
+  const source=el
+  menu.replaceChildren()
+  search=''
+  for(const opt of source.options){
+   if(opt.hidden)continue
+   const b=document.createElement('button')
+   b.type='button';b.tabIndex=-1;b.setAttribute('role','option')
+   b.textContent=opt.label||opt.value
+   b.disabled=opt.matches(':disabled')
+   b.setAttribute('aria-selected',String(opt.selected))
+   b.onclick=()=>{
+    const changed=el.selectedIndex!==opt.index
+    close(true)
+    if(!changed)return
+    el.selectedIndex=opt.index
+    for(const type of ['input','change'])el.dispatchEvent(new Event(type,{bubbles:true,composed:true}))
+   }
+   menu.append(b)
+  }
+  if(!menu.childElementCount)return
+  field=el
+  if(el.getRootNode()!==document)el.getRootNode().addEventListener('scroll',position,true)
+  el.focus({preventScroll:true})
+  el.setAttribute('aria-expanded','true')
+  menu.setAttribute('aria-label',el.getAttribute('aria-label')||el.labels?.[0]?.firstChild?.textContent.trim()||'Выберите вариант')
+  ;(el.closest('dialog[open]')||document.body).append(menu)
+  menu.showPopover()
+  position()
+  focusOption(menu.querySelector('[aria-selected=true]:enabled')||menu.querySelector(':enabled'))
+ }
+ document.addEventListener('pointerdown',e=>{
+  const path=e.composedPath()
+  if(field&&!path.includes(menu)&&!path.includes(field))close()
+ },true)
+ document.addEventListener('mousedown',e=>{
+  const el=e.composedPath()[0]
+  if(isField(el)&&el.tagName==='SELECT'&&e.button===0)e.preventDefault()
+ },true)
+ document.addEventListener('click',e=>{
+  const el=e.composedPath()[0]
+  if(!isField(el))return
+  if(el.tagName==='SELECT')e.preventDefault()
+  if(field===el)close(true)
+  else show(el)
+ },true)
+ document.addEventListener('keydown',e=>{
+  const el=e.composedPath()[0],key=e.key
+  if(!field){
+   if(!isField(el)||!(['ArrowDown','ArrowUp','F4'].includes(key)||(el.tagName==='SELECT'&&[' ','Enter','Home','End'].includes(key))))return
+   e.preventDefault();show(el)
+   if(el.tagName==='SELECT'&&!['Home','End'].includes(key))return
+  }
+  if(key==='Escape'){e.preventDefault();e.stopPropagation();close(true);return}
+  if((key==='Enter'||key===' ')&&menu.contains(el)){e.preventDefault();el.click();return}
+  if(key==='Tab'){close(true);return}
+  const items=Array.from(menu.querySelectorAll('button:enabled'))
+  const i=items.indexOf(el)
+  if(!items.length)return
+  let next
+  if(key==='Home')next=items[0]
+  else if(key==='End')next=items.at(-1)
+  else if(key==='ArrowDown')next=items[(i+1)%items.length]
+  else if(key==='ArrowUp')next=items[i<=0?items.length-1:i-1]
+  else if(key.length===1&&key!==' '&&!e.ctrlKey&&!e.metaKey){
+   search=(Date.now()-lastKey<750?search:'')+key.toLowerCase();lastKey=Date.now()
+   next=items.find(b=>b.textContent.toLowerCase().startsWith(search))
+  }else return
+  e.preventDefault();focusOption(next)
+ },true)
+ document.addEventListener('scroll',e=>{if(e.target!==menu)position()},true)
+ window.addEventListener('resize',position)
+ document.addEventListener('close',e=>{if(e.target.contains(field))close()},true)
+}
+installChoiceMenus()
+
 window.mountPoster = async (main,initData,admin)=>{
   const host=document.createElement("div"), root=host.attachShadow({mode:"open"});
   main.append(host);
@@ -6,7 +121,7 @@ window.mountPoster = async (main,initData,admin)=>{
   const $=id=>root.getElementById(id);
   const text=(id,value)=>{$(id).textContent=value;};
   let current,stored,wide=false,busy=false,dirty=false,sequence=0,timer;
-  const indexed=["freq","day","owner","mode","sendAs","formats"];
+  const indexed=["freq","day","owner","mode","formats"];
   const api=async(action,body,offset,size,key)=>{
     const upload=action==="upload";
     const response=await fetch("posters?action="+action+(upload?"&revision="+current.revision+"&offset="+offset+"&size="+size:""),{
@@ -16,7 +131,7 @@ window.mountPoster = async (main,initData,admin)=>{
     const data=await response.json().catch(()=>({}));
     if(!response.ok){
       const error=Error(data.error||"Афиша недоступна. Проверьте подключение и права.");
-      error.field=data.field;
+      error.field=data.field;error.status=response.status;
       throw error;
     }
     return data;
@@ -34,25 +149,37 @@ host.append(editor)
 let range,anchor
 const cloneNodes=node=>Array.from(node.childNodes,n=>n.cloneNode(true))
 let savedCaption=cloneNodes(editor)
-function caption(out,source=savedCaption){
+function caption(out,source=savedCaption,period=$('period').textContent){
  out.replaceChildren(...source.map(n=>n.cloneNode(true)))
  const walker=document.createTreeWalker(out,NodeFilter.SHOW_TEXT)
- while(walker.nextNode())walker.currentNode.data=walker.currentNode.data.replaceAll('{период}',$('period').textContent)
+ while(walker.nextNode())walker.currentNode.data=walker.currentNode.data.replaceAll('{период}',period)
 }
 function sample(){
- caption($('sample'),Array.from(editor.childNodes))
+ caption($('sample'),Array.from(editor.childNodes),editingReading?readingPeriod||'{период}':$('period').textContent)
+ $('rTools').querySelector('[data-c=period]').disabled=editor.textContent.includes('{период}')
  for(const cmd of ['bold','italic','underline']){
    $('rTools').querySelector('[data-c="'+cmd+'"]').setAttribute('aria-pressed',String(document.queryCommandState(cmd)))
  }
 }
-$('editCaption').onclick=()=>{
- editor.replaceChildren(...savedCaption.map(n=>n.cloneNode(true)))
+$('editCaption').onclick=()=>openCaption(false)
+function openCaption(plan){
+ editingReading=plan
+ text('editTitle',plan?'Подпись к альбому':'Подпись к афише')
+ editor.setAttribute('aria-label',$('editTitle').textContent)
+ editor.replaceChildren(...(plan?readingNodes:savedCaption).map(n=>n.cloneNode(true)))
  $('edit').showModal()
  range=document.createRange();range.selectNodeContents(editor);range.collapse(false)
  restore();sample()
 }
 $('back').onclick=()=>$('edit').close()
 $('apply').onclick=()=>{
+ if(editingReading){
+  readingNodes=cloneNodes(editor)
+  $('edit').close()
+  readingSummary()
+  text('rMessage','Изменения не сохранены.')
+  return
+ }
  savedCaption=cloneNodes(editor)
  $('edit').close();change()
 }
@@ -173,11 +300,11 @@ function runs(nodes){
    if(node.nodeType!==1)return
    if(node.tagName==="BR")return push("\n")
    if(["DIV","P"].includes(node.tagName)&&parts.length&&!parts.at(-1).text.endsWith("\n"))push("\n")
-   const extra=({B:"b",STRONG:"b",I:"i",EM:"i",U:"u"})[node.tagName]||""
+   const extra=({B:"b",STRONG:"b",I:"i",EM:"i",U:"u",S:"s",STRIKE:"s"})[node.tagName]||""
    const style=node.style
    const css=(style.fontWeight==="bold"||Number(style.fontWeight)>=600?"b":"")+
-     (style.fontStyle==="italic"?"i":"")+(style.textDecoration.includes("underline")?"u":"")
-   const next=[..."biu"].filter(k=>(marks+extra+css).includes(k)).join("")
+     (style.fontStyle==="italic"?"i":"")+(style.textDecoration.includes("underline")?"u":"")+(style.textDecoration.includes("line-through")?"s":"")
+   const next=[..."bius"].filter(k=>(marks+extra+css).includes(k)).join("")
    for(const child of node.childNodes)visit(child,next,node.tagName==="A"?node.href:url)
  }
  nodes.forEach(n=>visit(n))
@@ -186,7 +313,7 @@ function runs(nodes){
 function fromRuns(parts){
  return parts.map(part=>{
    let node=document.createTextNode(part.text)
-   for(const tag of "biu")if(part.marks.includes(tag)){
+   for(const tag of "bius")if(part.marks.includes(tag)){
      const wrapper=el(tag);wrapper.append(node);node=wrapper
    }
    if(part.url&&/^https:\/\//i.test(part.url)){
@@ -195,6 +322,89 @@ function fromRuns(parts){
    return node
  })
 }
+let readingState,readingNodes=[],readingPeriod='',editingReading=false,readingRequest=0
+const days=['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье']
+days.forEach(day=>$('rDay').add(new Option(day)))
+function readingConfig(){
+ const rich=runs(readingNodes)
+ return {root:val('rRoot').replace(/\/+$/,''),tg:val('rId'),max:val('rMax'),day:$('rDay').selectedIndex,
+   time:val('rTime'),photos:on('rPhotos'),enabled:on('rEnabled'),rich,caption:rich.map(r=>r.text).join('')}
+}
+function readingSummary(){
+ const c=readingConfig()
+ text('rSummary',[c.tg&&'Telegram · '+c.tg,c.max&&'MAX · '+c.max,
+  days[c.day]+' · '+c.time+' мск',c.photos?'Фото с предпросмотром':'3 PNG без сжатия',
+  c.enabled?'Еженедельно':'Автопубликация выключена',readingState?.status].filter(Boolean).join('\n'))
+ caption($('readingCaption'),readingNodes,'{период}')
+ caption($('rPreview'),readingNodes,readingPeriod||'{период}')
+}
+function clearReading(){
+ $('rTiles').replaceChildren()
+ readingPeriod=''
+ text('rStatus','Нет проверки')
+ text('rPeriod','Следующая неделя')
+ text('rPath','Проверьте папку')
+}
+async function requestReading(action){
+ const seq=++readingRequest
+ const preview=action==='reading-preview'
+ if(!preview)$('reading').inert=true
+ text('rMessage',preview?'Проверяем файлы…':'')
+ $('checkReading').disabled=true
+ try{
+  const result=await api(action,readingState?{revision:readingState.revision,config:readingConfig()}: {})
+  if(seq!==readingRequest)return
+  const c=result.config
+  if(!preview){
+   readingState=result
+   for(const [id,value] of Object.entries({rRoot:c.root,rTime:c.time,rId:c.tg,rMax:c.max}))$(id).value=value
+   $('rDay').selectedIndex=c.day
+   $('rEnabled').checked=c.enabled
+   $(c.photos?'rPhotos':'rFiles').checked=true
+   readingNodes=fromRuns(c.rich)
+  }
+  if(action!=='reading-save'||result.folder!==$('rPath').textContent)clearReading()
+  readingPeriod=result.period
+  text('rPeriod',result.period||'Следующая неделя')
+  text('rPath',result.folder||'Проверьте год и папку')
+  text('rDue','Ближайший срок · '+result.due)
+  if(result.images){
+   text('rStatus','3 из 3 PNG')
+   result.images.forEach((src,i)=>{
+    const name=['Светлый','Тёмный','Облака'][i]
+    const b=el('button'),pic=el('img')
+    pic.src='data:image/jpeg;base64,'+src;pic.alt=''
+    b.append(pic,name);$('rTiles').append(b)
+    b.onclick=()=>{$('rPicture').querySelector('img').src=pic.src;$('rPicture').showModal()}
+   })
+  }
+  readingSummary()
+  text('rMessage',result.warning||(action==='reading-save'?'Настройки сохранены.':''))
+  if(action==='reading')void requestReading('reading-preview')
+ }catch(e){if(seq===readingRequest)text('rMessage',e.message)}
+ finally{if(!preview)$('reading').inert=false;if(seq===readingRequest)$('checkReading').disabled=false}
+}
+function switchPlan(plan){
+ $('reading').hidden=!plan
+ for(const n of root.querySelectorAll('main>header,main>#tabs,main>.grid'))n.hidden=plan
+ $('rPlan').classList.toggle('active',plan)
+ $('rSchedule').classList.toggle('active',!plan)
+ if(plan&&!readingState)requestReading('reading')
+}
+$('rSchedule').onclick=()=>switchPlan(false)
+$('rPlan').onclick=()=>switchPlan(true)
+$('rClose').onclick=()=>$('rPicture').close()
+$('reading').oninput=e=>{
+ if(['rDay','rRoot','rTime'].includes(e.target.id)){
+  ++readingRequest;$('checkReading').disabled=false;clearReading();text('rDue','')
+ }
+ text('rMessage','Изменения не сохранены.')
+ readingSummary()
+}
+$('checkReading').onclick=()=>requestReading(readingState?'reading-preview':'reading')
+$('rSave').onclick=()=>requestReading(readingState?'reading-save':'reading')
+$('readingCaption').onclick=()=>openCaption(true)
+
 const dateOf=iso=>new Date(iso+"T00:00:00Z")
 const shift=(date,weeks)=>new Date(+date+weeks*604800000)
 const fmt=d=>d.toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"})
@@ -286,7 +496,14 @@ function addChat(route={cid:"",topic:0}){
  cid.oninput=()=>{name.value="";topics(0)}
  id.oninput=()=>{name.value=""}
  topic.oninput=()=>{nickname.hidden=manual.hidden=topic.value!=="custom"}
- row.read=()=>({cid:cid.value.trim(),...(topic.value==="custom"&&name.value.trim()?{name:name.value.trim()}:{}),topic:topic.value==="custom"?(/^[1-9]\d*$/.test(id.value.trim())?Number(id.value):-1):Number(topic.value)})
+ const send=el('select')
+ send.dataset.popover=chat.dataset.popover=topic.dataset.popover=''
+ send.className='sendAs'
+ send.add(new Option('Фото с предпросмотром'))
+ send.add(new Option('Файл PNG без сжатия'))
+ send.selectedIndex=route.sendAs??stored.config.sendAs
+ field(row,'Способ отправки',send)
+ row.read=()=>({sendAs:send.selectedIndex,cid:cid.value.trim(),...(topic.value==="custom"&&name.value.trim()?{name:name.value.trim()}:{}),topic:topic.value==="custom"?(/^[1-9]\d*$/.test(id.value.trim())?Number(id.value):-1):Number(topic.value)})
  row.report=(label,error)=>{
    cid.setAttribute("aria-invalid",String(!!error))
    info.textContent=error||label;info.classList.toggle("error",!!error)
@@ -301,11 +518,28 @@ function folderPath(value){
  if(trimmed.includes(" и добавить /")||/[^/\s][ \t]*[\r\n]+\s*\//.test(trimmed))return trimmed
  return trimmed.split("/").map(part=>part.trim()).join("/").replace(/\/+$/,"")
 }
+function tokens(input){
+ const bar=el('div','','tokens')
+ for(const name of ['год','месяц','папка месяца','дата','начало','конец','формат']){
+   const b=el('button')
+   b.dataset.insert=name
+   b.onmousedown=e=>e.preventDefault()
+   b.onclick=()=>{
+     input.setRangeText('{'+name+'}',input.selectionStart,input.selectionEnd,'end')
+     input.focus()
+     input.dispatchEvent(new Event('input',{bubbles:true}))
+   }
+   bar.append(b)
+ }
+ input.closest('label').after(bar)
+}
+tokens($('file'))
 function addFolder(path=stored.standard){
  const {row,remove}=entry("folders")
  const input=el("textarea");input.rows=4;input.value=path
  field(row,"Полный путь к папке",input)
- input.onblur=()=>{input.value=folderPath(input.value)}
+ tokens(input)
+ input.onblur=()=>{if(input.value!==folderPath(input.value))input.value=folderPath(input.value)}
  const reset=el("button","Вернуть стандартный путь")
  reset.onclick=()=>{input.value=stored.standard;change()}
  row.append(reset,remove)
@@ -319,6 +553,7 @@ function config(){
  c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>folderPath(e.value)).filter(path=>c.disk||path)
  c.routes=[...$("routes").children].map(r=>r.read())
  if(!c.tg)c.routes=c.routes.filter(r=>/^-[1-9]\d*$/.test(r.cid)&&r.topic>=0)
+ c.sendAs=c.routes[0]?.sendAs??stored.config.sendAs
  c.cid=c.routes[0]?.cid||""
  c.rich=runs(savedCaption);c.caption=c.rich.map(r=>r.text).join("")
  return c
@@ -328,6 +563,10 @@ function previewPaths(c,start){
  const month=start.toLocaleString("ru-RU",{month:"long",timeZone:"UTC"}).toUpperCase()
  const tags={год:date.slice(0,4),месяц:date.slice(5,7),начало:date,конец:iso(shift(start,c.count-1)),
    дата:date.split("-").reverse().join("."),"папка месяца":date.slice(5,7)+" "+month+" "+date.slice(0,4)}
+ for(const b of root.querySelectorAll('[data-insert]')){
+   const name=b.dataset.insert
+   b.textContent='{'+name+'} · '+(tags[name]||(c.formats===2?'1x1':'16x9'))
+ }
  const files=c.folders.filter(Boolean).flatMap(dir=>[["16x9"],["16x9","1x1"],["1x1"]][c.formats].map(f=>
     (dir+"/"+c.file).replace(/\{([^}]+)\}/g,(m,k)=>k==="формат"?f:Object.hasOwn(tags,k)?tags[k]:m)))
  text("paths",files.join("\n\n"))
@@ -351,6 +590,21 @@ async function decodePair(data){
 }
 function notice(msg,error=false){
  text("notice",msg);$("notice").classList.toggle("error",error)
+}
+function folderNames(paths){
+ const parents=[...new Set(paths.map(p=>p.slice(0,p.lastIndexOf('/'))))]
+ return parents.map(path=>{
+   const parts=path.split('/').filter(Boolean)
+   let n=2
+   while(n<parts.length&&parents.some(other=>other!==path&&other.endsWith('/'+parts.slice(-n).join('/'))))n++
+   return parts.slice(-n).join(' / ')
+ }).join('\n')
+}
+function deliveryState(c,tgError='',diskError=''){
+ for(const [id,enabled,error] of [['telegramState',c.tg,tgError],['diskState',c.disk,diskError]]){
+   text(id,error||(enabled?'Включено':'Выключено'))
+   $(id).classList.toggle('error',!!error)
+ }
 }
 function lock(){
  for(const id of ["save","now","approve","ok"])$(id).disabled=true
@@ -381,12 +635,16 @@ async function show(data,message){
    $("updating").hidden=false
    text("updating","Показан предыдущий вариант. "+data.warning)
  }
- const labels=data.labels.map((label,i)=>label||c.routes[i].cid+" · не подтверждён")
+ previewPaths(c,dateOf(data.start))
+ const labels=data.labels.map((label,i)=>(label||c.routes[i].cid+" · не подтверждён")+" · "+
+   ((c.routes[i].sendAs??c.sendAs)?"Файл PNG без сжатия":"Фото с предпросмотром"))
+ deliveryState(c,data.errors.find(Boolean),c.disk&&data.diskAvailable===false?"Диск не подключён":"")
  ;[...$("routes").children].forEach((row,i)=>row.report(data.labels[i],data.errors[i]))
  for(const k of ["reviewChannel","tgName"])text(k,labels.join("\n"))
- for(const k of ["reviewFolder","diskName"])text(k,c.folders.map(d=>d.split("/").pop()).join("\n"))
+ for(const k of ["reviewFolder","diskName"])text(k,folderNames(data.paths))
  for(const k of ["reviewFormat","diskMode"])text(k,val("formats"))
- for(const k of ["reviewMode","tgMode"])text(k,val("sendAs"))
+ $("targetPaths").hidden=!c.disk
+ text("targetFiles",data.paths.join("\n\n"))
  for(const k of ["summary","reviewText","cap"])caption($(k))
  $("tgTarget").hidden=$("reviewTg").hidden=$("summary").hidden=!c.tg
  $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk
@@ -445,6 +703,8 @@ function change(){
      text("status","Черновик")
      if(e.field==="conflict")return conflict(e)
      notice(e.message,true)
+     const telegram=e.field==="cid"||/тем[уаы]|чат|Telegram|получател/i.test(e.message)
+     deliveryState(c,telegram?e.message:"",telegram?"":e.message)
      if(e.field==="cid")for(const row of $("routes").children)if(!/^-[1-9]\d*$/.test(row.read().cid))row.report("",e.message)
    }
  },350)
@@ -484,7 +744,10 @@ let action
 function confirmAction(next){
  action=next
  const direct=next==="now"||next==="again"
- text("confirmTitle",next==="configure"?"Включить автоматическую отправку?":next==="again"?"Повторить неудачные отправки?":
+ $("catchup").hidden=next!=="configure"||!current.askPreview
+ $("catchChoice").selectedIndex=0
+ text("catchInfo",current.prepare+" · "+val("owner")+(current.repeatPreview?" · Предпросмотр уже отправлялся. Вы получите его повторно.":""))
+ text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
    direct?"Отправить афишу сейчас?":"Одобрить выпуск?")
  text("reviewTime",direct?"Сейчас":current.publish)
  $("choice").hidden=next!=="now"||!current.canSkip
@@ -494,6 +757,20 @@ function confirmAction(next){
  $("reviewPaths").open=false
  $("confirm").showModal();$("details").scrollTop=0
 }
+async function sendAndTrack(command,body){
+ const operation=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')
+ let result
+ try{result=await api("dispatch",{...body,command,operation})}
+ catch(e){if(e.status<500)throw e;result={outcome:"running"}}
+ for(let i=0;result.outcome==="running"&&i<300;i++){
+   notice("Проверяем доставку. Повторно отправлять не нужно.")
+   await new Promise(resolve=>setTimeout(resolve,1500))
+   try{result=await api("progress",{operation})}catch(e){if(e.status<500)throw e;continue}
+ }
+ if(result.outcome==="partial")return "Часть отправок не подтверждена. Проверьте историю."
+ if(result.outcome!=="done")throw Error("Результат не подтверждён. Не отправляйте повторно. Проверьте историю.")
+ return "Доставка завершена. Результаты в истории выпуска."
+}
 async function submit(next){
  if(busy)return
  busy=true;lock()
@@ -501,8 +778,15 @@ async function submit(next){
  root.querySelector(".grid").inert=true
  notice("Выполняем…")
  try{
-   await api(next,{config:current.config,revision:current.revision,fingerprint:current.fingerprint,
-     automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1})
+   const payload={config:current.config,revision:current.revision,fingerprint:current.fingerprint,
+     sendPreview:next==="configure"&&current.askPreview&&$("catchChoice").selectedIndex===1,
+     automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1}
+   if(next==="now"||next==="again"){
+     const outcome=await sendAndTrack(next,payload)
+     try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
+     return
+   }
+   await api(next,payload)
    await load(next==="configure"?"Настройки сохранены · "+new Date().toLocaleTimeString("ru-RU",
      {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
  }catch(e){
@@ -516,7 +800,7 @@ async function submit(next){
    text("reset","Обновить выпуск")
  }finally{busy=false;root.querySelector(".grid").inert=false}
 }
-const saveSettings=()=>current.config.mode&&!current.config.paused&&current.config.freq!==2?confirmAction("configure"):submit("configure")
+const saveSettings=()=>(current.config.mode||current.askPreview)&&!current.config.paused&&current.config.freq!==2?confirmAction("configure"):submit("configure")
 $("save").onclick=saveSettings
 $("now").onclick=()=>confirmAction(current.retry?"again":"now")
 $("approve").onclick=()=>confirmAction("approve")

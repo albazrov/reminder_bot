@@ -371,7 +371,11 @@ def install(app, registry, bot, token, owner, tz):
 
     from .posters import web as poster_web
     worker.schedule_source_key = getattr(registry, "schedule_source_key", None)
-    poster_web.install(app, worker, bot, token)
+    worker.max_client = getattr(registry, "max_client", None)
+    publisher = poster_web.install(app, worker, bot, token)
+    if publisher:
+        registry.poster_publisher = publisher
+        publisher.app_url = getattr(getattr(registry, "web_context", None), "mini_app_url", None)
     app.router.add_get(r"/reports/{name:app|nav\.js|nav\.css|poster\.css|poster\.js}", asset)
     app.router.add_post("/reports/directory", home)
     app.router.add_post("/reports/app-api", api)

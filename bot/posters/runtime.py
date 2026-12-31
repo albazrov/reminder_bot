@@ -108,9 +108,7 @@ def build(root, registry, c, now, anchor, *, delivery=False):
     rows = schedule(registry, release.start, release.count)
     images = poster_images(root, rows)
     # A display-only rename must not turn a partial retry into a new send.
-    delivery_config = c
-    if "routes" in c:
-        delivery_config = dict(c, routes=[dict(cid=r["cid"], topic=r["topic"]) for r in c["routes"]])
+    delivery_config = options.delivery_config(c)
     digest = hashlib.sha256(json.dumps([delivery_config, release.publish_at.isoformat()], sort_keys=True).encode())
     for image in images.values():
         digest.update(hashlib.sha256(image).digest())
@@ -129,6 +127,7 @@ def approved_for(state, release):
 class Publisher:
     def __init__(self, root, registry, bot):
         self.root, self.registry, self.bot = root, registry, bot
+        self.app_url = None
         self.path = root / "release.json"
         self.lock = asyncio.Lock()
 
@@ -142,6 +141,8 @@ class Publisher:
             author = name if isinstance(name, str) and name else f"Администратор {actor}"
         stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M:%S мск")
         entry = dict(time=stamp, author=author, text=message)
+        if actor and message.startswith("Выпуск одобрен") and state.get("preview_card"):
+            state["preview_card"]["author"] = author
         if event:
             entry["event"] = event
         state["history"] = [entry,
@@ -216,17 +217,24 @@ class Publisher:
                 prepared = None
             if prepared:
                 _, _, images, fingerprint, period = prepared
-            if prepared and state.get("preview") != fingerprint and state.get("published") != upcoming.start.isoformat():
+            choice = state.get("preview_choice", {})
+            skipped = choice.get("at") == upcoming.publish_at.isoformat() and not choice.get("send")
+            if (prepared and not skipped and now < upcoming.publish_at
+                    and state.get("preview") != fingerprint and state.get("published") != upcoming.start.isoformat()):
+                from .preview import notify
                 recipients = self.registry.list_service_admins("assembly") if c["owner"] else [actor]
-                failed = False
-                for uid in recipients or [actor]:
-                    try:
-                        self.registry.require_active_service_editor(uid, "assembly")
-                        for kind, png in images.items():
-                            await self.bot.send_photo(uid, BufferedInputFile(png, filename=kind+".png"),
-                                                      caption="Предпросмотр · "+period, parse_mode=None)
-                    except (TelegramAPIError, PermissionError, TimeoutError):
-                        failed = True
+                if "weeks" in c:
+                    failed = await notify(self, state, prepared, recipients or [actor])
+                else:
+                    failed = False
+                    for uid in recipients or [actor]:
+                        try:
+                            self.registry.require_active_service_editor(uid, "assembly")
+                            for kind, png in images.items():
+                                await self.bot.send_photo(uid, BufferedInputFile(png, filename=kind+".png"),
+                                                          caption="Предпросмотр · "+period, parse_mode=None)
+                        except (TelegramAPIError, PermissionError, TimeoutError):
+                            failed = True
                 state["preview"] = fingerprint
                 self.store(state, ("Не всем доставлен предпросмотр · " if failed
                                    else "Предпросмотр отправлен · ") + period)
