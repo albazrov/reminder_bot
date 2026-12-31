@@ -21,34 +21,25 @@
 <div class="grid"><article>
 <section class="panel"><article><div class="row"><h2 id="period"></h2><small id="year"></small></div>
 <div class="pair"><button id="square" class="active">Telegram · 1:1</button><button id="wide">Слайд · 16:9</button></div>
-<div class="art" id="art"></div><small>Данные из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
+<div class="art" id="art"></div><small id="updating" hidden>Обновляем…</small><small>Данные из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
 <div id="summary"></div></article></section>
 <section class="panel" hidden><article><h2>Когда готовить выпуск</h2>
-<p>Начало подборки — ближайшее воскресенье, включая день выпуска.</p>
 <div class="pair"><label>Повторять<select id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
 <label>Воскресений<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
 <div class="pair"><label>День публикации<select id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
 <label>Время · Москва<input type="time" value="18:00" id="time" required></label></div>
-<label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
+<label>Первое воскресенье<select id="first"></select></label><output id="examples"></output><label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
 <label>Кому прислать предпросмотр<select id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
 <label>Условие отправки<select id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
 <p id="policy" class="note"></p>
 <label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
 <section class="panel" hidden><article><h2>Куда отправлять</h2>
 <label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
-<label>Группа или канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
-<label id="custom" hidden>ID группы или канала<input id="cid" aria-describedby="recipientCheck" placeholder="-1001234567890"></label>
-<output id="recipientCheck" aria-live="polite" hidden></output>
-<small>Афишу отправит бот reminder. В группе для проверки участников боту могут понадобиться права администратора. В канале дайте ему право публикации.</small>
-<label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
-<label>Подпись<input id="caption" value="Расписание собраний · {период}"></label>
-<label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
+<div id="routes"></div><button id="addChat">＋ Добавить группу или канал</button><label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
+<button id="editCaption">Изменить подпись</button><output id="cap"></output><label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
 <label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
-<label>Путь на Яндекс Диске<span class="folderPath"><span id="parentPath"></span><input aria-label="Последняя папка в пути" id="folder" value="Служение" placeholder="Служение" list="posterFolders"></span></label>
-<datalist id="posterFolders"><option value="Служение"><option value="Трансляция"></datalist>
-<button id="defaultFolder">Вернуть «Служение»</button>
-<small>Папка месяца и даты определяется по первому воскресенью выпуска. Выберите конечную папку или введите свою.</small>
-<label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
+<small>Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
 <small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
 <label>Полный путь к файлам<output id="paths"></output></label></article></section>
 <section class="panel" hidden><article><h2>Шаблоны Figma</h2>
@@ -68,11 +59,10 @@
 <div class="destination" id="tgTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Telegram"><circle cx="14" cy="14" r="14" fill="#229ed9"/><path fill="white" d="M5 13.6 21 7.3q1.2-.5.9 1L19.5 20q-.3 1.4-1.6.6l-5.3-3.9q-.6-.5.1-1.2l5.2-5q.6-.7-.3-.2l-7.3 4.6q-.6.4-1.4.2L5 14.2q-.7-.3 0-.6"/></svg><div><b id="tgName"></b><small id="tgMode"></small></div></div>
 <div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
 </div></div>
-<div class="note" id="notice"></div>
-<button id="approve" class="primary"></button>
-<button id="reset">Отменить изменения</button>
+<div class="note" id="notice" role="status"></div>
+<button id="save" disabled class="primary">Сохранить настройки</button><button id="approve" disabled>Одобрить выпуск</button><button id="now" disabled>Отправить сейчас</button><button id="reset">Отменить изменения</button>
 <div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
-<small></small></article></aside></div>
+</article></aside></div>
 <dialog id="confirm" aria-labelledby="confirmTitle">
 <h2 id="confirmTitle">Одобрить отправку афиши?</h2>
 <div id="details">
@@ -80,7 +70,7 @@
 <div><small>Период расписания</small><b id="reviewPeriod"></b></div>
 <div><small>Когда бот отправит афишу</small><b id="reviewTime"></b></div>
 </div>
-<div class="route" id="reviewTg">
+<label id="choice">Что сделать с ближайшей отправкой?<select id="skip"><option>Оставить по расписанию</option><option>Пропустить один раз</option></select></label><div class="route" id="reviewTg">
 <div class="destination">Telegram</div>
 <div id="reviewChannel"></div><p id="reviewMode"></p>
 <div class="caption" id="reviewCaption"><small>Подпись к публикации</small><span id="reviewText"></span></div>
@@ -91,9 +81,12 @@
 <details id="reviewPaths"><summary>Показать полный путь</summary><output id="reviewFiles"></output></details>
 </div>
 </div>
-<div class="actions"><small>Проверьте период и получателей перед отправкой.</small>
+<div class="actions"><small>Сверьте период и получателей.</small>
 <div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
-</dialog></main>
+</dialog><dialog id="edit"><article><div><b>Подпись к афише</b><div class="editor">
+<div class="tools" id="rTools"><button data-c="bold" aria-label="Полужирный"><strong>Ж</strong></button><button data-c="italic" aria-label="Курсив"><i>К</i></button><button data-c="underline" aria-label="Подчёркнутый"><u>Ч</u></button><button data-c="link">Ссылка</button><button data-c="period">+ Период</button><button data-c="removeFormat" aria-label="Очистить форматирование" title="Очистить форматирование">Tₓ</button></div>
+<div id="rCaption" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Подпись к афише">Расписание собраний · {период}</div></div></div>
+<dialog id="rLink"><form method="dialog"><h2>Ссылка в подписи</h2><label>Текст ссылки<input required id="rText"></label><label>Адрес<input required type="url" pattern="https://.+" id="rUrl" placeholder="https://"></label><div class="pair"><button type="button" id="rCancel">Отмена</button><button class="primary">Применить</button></div><button type="button" id="rRemove">Убрать ссылку</button></form></dialog><b>Предпросмотр</b><div id="sample"></div><div class="pair"><button id="back">Назад</button><button class="primary" id="apply">Применить</button></div></article></dialog></main>
 </template>
 </body>
 </html>

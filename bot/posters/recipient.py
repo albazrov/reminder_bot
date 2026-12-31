@@ -42,13 +42,15 @@ def check_rights(chat, member, *, bot, document):
         raise RecipientError(f"{who} отправлять {media} в эту группу. Проверьте разрешения группы.")
 
 
-async def resolve(bot, value, actor, *, document):
+async def resolve(bot, value, actor, *, document, topic=0):
     cid = chat_id(value)
     try:
         chat = await bot.get_chat(cid)
         kind = {"channel": "Канал", "group": "Группа", "supergroup": "Супергруппа"}.get(chat.type)
         if not kind or chat.id != cid:
             raise RecipientError("Укажите группу, супергруппу или канал Telegram.")
+        if topic and not getattr(chat, "is_forum", False):
+            raise RecipientError("В этой группе нет тем. Выберите общую тему.")
         for uid in (bot.id, actor):
             try:
                 member = await bot.get_chat_member(cid, uid)

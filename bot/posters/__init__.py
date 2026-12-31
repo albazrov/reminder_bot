@@ -52,6 +52,7 @@ class Release:
     publish_at: datetime
     count: int = 5
     lead_hours: int = 24
+    weeks: int = 0
 
     def __post_init__(self):
         if self.publish_at.utcoffset() is None or self.lead_hours < 0:
@@ -65,7 +66,7 @@ class Release:
     @property
     def start(self):
         day = self.publish_at.date()
-        return day + timedelta(days=6-day.weekday())
+        return day + timedelta(days=6-day.weekday(), weeks=self.weeks)
 
     def disk_paths(self, folder="Служение", filename="Собрание_{начало}_{формат}.png",
                    formats=("16x9",), *, base_path=DISK_BASE):

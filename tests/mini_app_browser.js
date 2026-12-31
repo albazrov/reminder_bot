@@ -22,8 +22,9 @@ async function smoke() {
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
   function fixture(endpoint, request) {
-    if (endpoint === "posters?action=read") return {
-      config:{freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
+    if (endpoint === "posters?action=settings") return {
+      date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
+      config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
       log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
       prepare:"07.01.2027 · 18:00 мск",paths:["/График/Служение/Собрание.png"]};
@@ -84,11 +85,12 @@ async function smoke() {
     throw Error("Unexpected request " + endpoint + " " + action);
   }
   window.mockFetch = async (endpoint, request) => {
-    if(endpoint==="posters?action=save")throw Error("Сбой сети");
-    if(endpoint==="posters?action=preview"){
+    if(endpoint==="posters?action=configure")throw Error("Сбой сети");
+    if(endpoint==="posters?action=draft"){
       const {config}=JSON.parse(request.body);
-      if(config.sendAs===1)return {ok:false,status:400,json:async()=>({field:"cid",error:"Бот reminder не может отправлять файлы в эту группу."})};
-      return {ok:true,status:200,json:async()=>({...fixture("posters?action=read"),config,channel:"Музыка · Супергруппа"})};
+      const error=config.sendAs===1?"Бот reminder не может отправлять файлы в эту группу.":"";
+      return {ok:true,status:200,json:async()=>({...fixture("posters?action=settings"),config,
+        errors:[error],labels:[error?"":"Музыка · Супергруппа"]})};
     }
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
     const data = fixture(endpoint, request);
@@ -382,27 +384,34 @@ async function smoke() {
     if(width===390){
       const field=id=>poster.getElementById(id);
       field("tabs").children[2].click();
+      check(field("examples").textContent.includes("1 января → 10 января"),"poster start");
+      field("now").click();
+      check(!field("choice").hidden && field("confirm").open,"skip option missing");
+      field("cancel").click();
       field("tg").click();
-      field("cid").value="-1001234567890";
-      field("cid").dispatchEvent(new Event("input"));
-      await new Promise(resolve=>setTimeout(resolve,800));
-      check(field("recipientCheck").textContent==="Музыка · Супергруппа" &&
-            field("tgName").textContent===field("reviewChannel").textContent && !field("approve").disabled,
-            "group recipient missing");
-      field("approve").click();
-      field("ok").click();
-      await new Promise(resolve=>setTimeout(resolve,50));
-      check(field("approve").textContent==="Проверить ещё раз" && !field("approve").disabled &&
-            field("cid").getAttribute("aria-invalid")==="false","save failure retry missing");
-      field("approve").click();
-      await new Promise(resolve=>setTimeout(resolve,800));
-      check(!field("confirm").open && !field("approve").disabled && field("cid").value==="-1001234567890" &&
-            field("recipientCheck").textContent==="Музыка · Супергруппа","retry lost destination");
-      field("sendAs").selectedIndex=1;
-      field("sendAs").dispatchEvent(new Event("input"));
-      await new Promise(resolve=>setTimeout(resolve,800));
-      check(field("recipientCheck").getClientRects().length>0 && field("recipientCheck").textContent.includes("файлы") && field("approve").disabled &&
+      const cid=field("routes").querySelector("input"), info=field("routes").querySelector("output");
+      cid.value="-1001234567890";
+      const changed=node=>node.dispatchEvent(new Event("input",{bubbles:true}));
+      changed(cid);
+      await new Promise(resolve=>setTimeout(resolve,650));
+      check(info.textContent==="Музыка · Супергруппа" && !field("save").disabled &&
+            field("approve").disabled,"group recipient missing");
+      field("save").click();
+      await new Promise(resolve=>setTimeout(resolve,60));
+      check(cid.value==="-1001234567890" && cid.getAttribute("aria-invalid")==="false" &&
+            field("notice").textContent.includes("Сбой сети"),"lost draft on failure");
+      field("sendAs").selectedIndex=1;changed(field("sendAs"));
+      await new Promise(resolve=>setTimeout(resolve,650));
+      check(info.getClientRects().length>0 && info.textContent.includes("файлы") && field("save").disabled &&
             !field("tgName").textContent.includes("Музыка"),"missing inline permission error");
+      field("addFolder").click();
+      const folder=field("folders").lastChild.querySelector("textarea");
+      folder.value="/Архив/{дата}";changed(folder);
+      check(field("paths").textContent.includes("/Архив/10.01.2027/"),"live path preview");
+      field("editCaption").click();
+      field("rTools").querySelector('[data-c="period"]').click();
+      check(field("sample").textContent.includes("10 января"),"caption period");
+      field("back").click();
     }
     services.pop();
   }

@@ -5,7 +5,7 @@ window.mountPoster = async (main,initData,admin)=>{
   root.append(document.getElementById("posterTemplate").content.cloneNode(true));
   const $=id=>root.getElementById(id);
   const text=(id,value)=>{$(id).textContent=value;};
-  let current,savedConfig,wide=false,recheck=false,sequence=0,timer;
+  let current,stored,wide=false,busy=false,dirty=false,sequence=0,timer;
   const indexed=["freq","day","owner","mode","sendAs","formats"];
   const api=async(action,body,offset,size,key)=>{
     const upload=action==="upload";
@@ -21,137 +21,103 @@ window.mountPoster = async (main,initData,admin)=>{
     }
     return data;
   };
-  function config(){
-    const c={};
-    for(const [k,v] of Object.entries(current.config)){
-      c[k]=indexed.includes(k)?$(k).selectedIndex:typeof v==="boolean"?$(k).checked:
-        typeof v==="number"?Number($(k).value):$(k).value.trim();
-    }
-    return c;
-  }
-  function art(){
-    $("wide").classList.toggle("active",wide);
-    $("square").classList.toggle("active",!wide);
-    $("art").classList.toggle("wide",wide);
-    $("art").replaceChildren();
-    if(!current?.images)return;
-    const img=document.createElement("img");
-    img.alt=current.period;
-    img.src="data:image/png;base64,"+current.images[wide?"slide":"tg"];
-    $("art").append(img);
-    $("slidePreview").src="data:image/png;base64,"+current.images.slide;
-  }
-  function recipientCheck(label,error=false){
-    const enabled=$("tg").checked;
-    $("recipientCheck").hidden=!enabled||!label;
-    $("recipientCheck").classList.toggle("note",error);
-    $("cid").setAttribute("aria-invalid",String(enabled&&error));
-    text("recipientCheck",label);
-    $("tgTarget").hidden=$("reviewTg").hidden=!enabled;
-    const name=error?"Получатель не подтверждён":label;
-    text("tgName",name);text("reviewChannel",name);
-    text("tgMode",error?$("cid").value.trim():$("sendAs").value);
-  }
-  function failed(error){
-    if(error.field==="cid")recipientCheck(error.message,true);
-    else recipientCheck("Проверка не завершена");
-    text("notice",error.message);
-    const c=config();
-    const changed=["tg","cid","sendAs"].some(k=>c[k]!==savedConfig[k]);
-    $("approve").disabled=!c.paused||(error.field==="cid"&&changed);
-    if($("paused").checked)text("approve","Сохранить паузу");
-  }
-  function show(data){
-    current=data;
-    const c=data.config;
-    art();
-    $("approve").disabled=!!data.warning&&!c.paused;
-    text("approve",data.failed?"Повторить загрузку на Диск":c.paused?"Сохранить паузу":"Проверить и одобрить");
-    text("status",c.paused?"Пауза":data.approved?"Одобрено":"На проверке");
-    text("notice",data.warning||(c.paused?"Выпуск приостановлен. Снимите паузу на вкладке «График».":"Проверьте даты, получателей и оба формата."));
-    $("log").replaceChildren();
-    for(const entry of data.log){const li=document.createElement("li");li.textContent=entry;$("log").append(li);}
-    recipientCheck(data.recipientError||data.channel||"",!!data.recipientError);
-    if(data.recipientError){
-      text("notice",data.recipientError);
-      $("approve").disabled=!c.paused&&!data.failed;
-    }
-    if(data.warning)return;
-    const complete=data.approved && !data.recipientError && !data.failed && !c.paused;
-    if(complete){
-      $("approve").disabled=true;
-      text("notice","Выпуск одобрен. Изменения потребуют повторной проверки.");
-    }
-    text("period",data.period);text("year",data.start.slice(0,4));
-    text("when",data.prepare);text("publish",data.publish);
-    text("recipient",c.owner?"Администраторам «Собрания»":"Вам в личные сообщения");
-    text("interval",c.freq===2?"Только вручную":(c.freq?"Раз в две недели по ":"Еженедельно по ")+
-      ["понедельникам","вторникам","средам","четвергам","пятницам","субботам","воскресеньям"][c.day]);
-    text("policy",c.mode?"Автоматически после проверок":"Без одобрения новый выпуск не выйдет.");
-    text("parentPath",data.paths[0].split("/").slice(0,-2).join("/")+"/");
-    text("paths",data.paths.join("\n"));text("reviewFiles",data.paths.join("\n"));
-    $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk;
-    text("reviewMode",$("sendAs").value);
-    text("diskName",c.folder);text("reviewFolder",c.folder);
-    text("diskMode",$("formats").value);text("reviewFormat",$("formats").value);
-    text("reviewText",c.caption.replace("{период}",data.period));
-    text("reviewTime",data.publish);text("reviewPeriod",data.period);
-  }
-  function change(){
-    recheck=false;
-    text("approve",$("paused").checked?"Сохранить паузу":"Проверить и одобрить");
-    const seq=++sequence;
-    clearTimeout(timer);
-    $("approve").disabled=true;
-    text("notice","Проверяем выпуск…");
-    recipientCheck("Проверяем получателя…");
-    $("diskTarget").hidden=!$("disk").checked;
-    timer=setTimeout(async()=>{
-      try{
-        const data=await api("preview",{config:config(),revision:current.revision});
-        if(seq===sequence)show(data);
-      }catch(e){if(seq===sequence)failed(e);}
-    },600);
-  }
-  async function save(action="save"){
-    $("confirm").close();$("approve").disabled=true;
-    try{
-      await api(action,{revision:current.revision,config:config(),fingerprint:current.fingerprint,anchor:current.anchor});
-      location.reload();
-    }catch(e){
-      failed(e);
-      if(!$("paused").checked){
-        recheck=true;
-        text("approve","Проверить ещё раз");
-        $("approve").disabled=false;
-      }
-    }
-  }
-  const tabs=[...$("tabs").children];
-  tabs.forEach((b,i)=>b.onclick=()=>{
-    tabs.forEach(t=>t.classList.toggle("active",b===t));
-    root.querySelectorAll(".panel").forEach((panel,j)=>panel.hidden=i!==j);
-  });
-  $("approve").disabled=true;
-  $("chooseUpload").disabled=true;
-  try{
-    const data=await api("read");
-    savedConfig=data.config;
-    for(const [k,v] of Object.entries(data.config)){
-      if(indexed.includes(k))$(k).selectedIndex=v;
-      else if(typeof v==="boolean")$(k).checked=v;
-      else $(k).value=v;
-      $(k).oninput=change;
-    }
-    const channel=$("channel");
-    channel.replaceChildren(new Option("Указать ID вручную",""));
-    if(data.channel)channel.add(new Option(data.channel,data.config.cid),0);
-    channel.value=data.channel?data.config.cid:"";
-    $("custom").hidden=!!channel.value;
-    channel.onchange=()=>{$("custom").hidden=!!channel.value;$("cid").value=channel.value;change();};
-    $("defaultFolder").onclick=()=>{$("folder").value="Служение";change();};
-    $("square").onclick=()=>{wide=false;art();};
-    $("wide").onclick=()=>{wide=true;art();};
+  const val=id=>$(id).value.trim(),on=id=>$(id).checked;
+function el(tag,label,cls){
+ const node=document.createElement(tag);node.textContent=label||'';node.className=cls||'';return node
+}
+const editor=$('rCaption'),dialog=$('rLink')
+let range,anchor
+const cloneNodes=node=>Array.from(node.childNodes,n=>n.cloneNode(true))
+let savedCaption=cloneNodes(editor)
+function caption(out,source=savedCaption){
+ out.replaceChildren(...source.map(n=>n.cloneNode(true)))
+ const walker=document.createTreeWalker(out,NodeFilter.SHOW_TEXT)
+ while(walker.nextNode())walker.currentNode.data=walker.currentNode.data.replaceAll('{период}',$('period').textContent)
+}
+function sample(){
+ caption($('sample'),Array.from(editor.childNodes))
+ for(const cmd of ['bold','italic','underline']){
+   $('rTools').querySelector('[data-c="'+cmd+'"]').setAttribute('aria-pressed',String(document.queryCommandState(cmd)))
+ }
+}
+$('editCaption').onclick=()=>{
+ editor.replaceChildren(...savedCaption.map(n=>n.cloneNode(true)))
+ $('edit').showModal()
+ range=document.createRange();range.selectNodeContents(editor);range.collapse(false)
+ restore();sample()
+}
+$('back').onclick=()=>$('edit').close()
+$('apply').onclick=()=>{
+ savedCaption=cloneNodes(editor)
+ $('edit').close();change()
+}
+editor.oninput=editor.onkeyup=editor.onmouseup=sample
+const selection=()=>root.getSelection?.()||window.getSelection()
+function restore(){
+ editor.focus()
+ const s=selection()
+ s.removeAllRanges();s.addRange(range)
+}
+function editLink(a){
+ anchor=a
+ $('rUrl').setCustomValidity('');$('rText').setCustomValidity('')
+ if(a)range.selectNode(a)
+ $('rText').value=a?a.textContent:range.toString()
+ $('rUrl').value=a?a.href:''
+ $('rRemove').hidden=!a
+ dialog.showModal()
+}
+editor.onclick=e=>{
+ const a=e.target.closest('a')
+ if(a){e.preventDefault();range=document.createRange();editLink(a)}
+}
+editor.onpaste=e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))}
+editor.ondrop=e=>e.preventDefault()
+$('rTools').onmousedown=e=>e.preventDefault()
+$('rTools').onclick=e=>{
+ const cmd=e.target.closest('button')?.dataset.c
+ if(!cmd)return
+ const s=selection()
+ range=s.rangeCount?s.getRangeAt(0).cloneRange():document.createRange()
+ if(!editor.contains(range.commonAncestorContainer)){range.selectNodeContents(editor);range.collapse(false)}
+ if(cmd==='link')return editLink(range.startContainer.parentElement?.closest('a'))
+ restore()
+ if(cmd==='period')document.execCommand('insertText',false,'{период}')
+ else document.execCommand(cmd)
+ sample()
+}
+function replaceLink(remove){
+ const a=document.createElement('a')
+ a.href=val('rUrl');a.target='_blank';a.rel='noopener noreferrer'
+ dialog.close();restore()
+ if(anchor){
+   if(remove){
+     const last=anchor.lastChild
+     anchor.replaceWith(...anchor.childNodes)
+     if(last)range.setStartAfter(last)
+   }else{
+     anchor.href=a.href
+     if(anchor.textContent!==val('rText'))anchor.textContent=val('rText')
+     range.setStartAfter(anchor)
+   }
+ }else{
+   if(range.toString()===val('rText'))a.append(range.extractContents())
+   else{range.deleteContents();a.textContent=val('rText')}
+   range.insertNode(a);range.setStartAfter(a)
+ }
+ range.collapse(true);restore();sample()
+}
+$('rRemove').onclick=()=>replaceLink(true)
+$('rUrl').oninput=$('rText').oninput=e=>e.target.setCustomValidity('')
+dialog.querySelector('form').onsubmit=e=>{
+ e.preventDefault()
+ if(!val('rText')){$('rText').setCustomValidity('Введите текст ссылки');$('rText').reportValidity();return}
+ const address=new URL(val('rUrl'))
+ if(address.username||address.password){
+   $('rUrl').setCustomValidity('Укажите HTTPS-адрес без логина и пароля');$('rUrl').reportValidity();return
+ }
+ replaceLink(false)
+}
     $("chooseUpload").disabled=!admin;
     $("chooseUpload").onclick=()=>$("upload").click();
     $("upload").onchange=async()=>{
@@ -173,10 +139,304 @@ window.mountPoster = async (main,initData,admin)=>{
       }catch(e){text("report",e.message);}
       finally{$("chooseUpload").disabled=false;$("upload").value="";}
     };
-    $("reset").onclick=()=>location.reload();
-    $("approve").onclick=()=>recheck?change():$("paused").checked?save():current.failed?save("retry"):$("confirm").showModal();
-    $("cancel").onclick=()=>$("confirm").close();
-    $("ok").onclick=()=>save();
-    show(data);
-  }catch(e){host.replaceChildren();root.replaceChildren(document.createTextNode(e.message));}
-};
+
+// Only text and the four supported attributes cross the API boundary.
+function runs(nodes){
+ const parts=[]
+ function push(text,marks="",url=""){
+   if(!text)return
+   const prev=parts.at(-1)
+   if(prev&&prev.marks===marks&&prev.url===url)prev.text+=text
+   else parts.push({text,marks,url})
+ }
+ function visit(node,marks="",url=""){
+   if(node.nodeType===3)return push(node.data,marks,url)
+   if(node.nodeType!==1)return
+   if(node.tagName==="BR")return push("\n")
+   if(["DIV","P"].includes(node.tagName)&&parts.length&&!parts.at(-1).text.endsWith("\n"))push("\n")
+   const extra=({B:"b",STRONG:"b",I:"i",EM:"i",U:"u"})[node.tagName]||""
+   const next=[..."biu"].filter(k=>(marks+extra).includes(k)).join("")
+   for(const child of node.childNodes)visit(child,next,node.tagName==="A"?node.href:url)
+ }
+ nodes.forEach(n=>visit(n))
+ return parts
+}
+function fromRuns(parts){
+ return parts.map(part=>{
+   let node=document.createTextNode(part.text)
+   for(const tag of "biu")if(part.marks.includes(tag)){
+     const wrapper=el(tag);wrapper.append(node);node=wrapper
+   }
+   if(part.url&&/^https:\/\//i.test(part.url)){
+     const a=el("a");a.href=part.url;a.target="_blank";a.rel="noopener noreferrer";a.append(node);node=a
+   }
+   return node
+ })
+}
+const dateOf=iso=>new Date(iso+"T00:00:00Z")
+const shift=(date,weeks)=>new Date(+date+weeks*604800000)
+const fmt=d=>d.toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"})
+function calendar(data){
+ const c=data.config, first=dateOf(data.start), pub=dateOf(data.date)
+ $("first").replaceChildren()
+ for(let i=0;i<=8;i++){
+   const d=shift(first,i-c.weeks)
+   $("first").add(new Option(fmt(d)+" "+d.getUTCFullYear()+(i?"":" · ближайшее"),i))
+ }
+ $("first").value=String(c.weeks)
+ const period=d=>fmt(d)+(c.count>1?" — "+fmt(shift(d,c.count-1)):"")
+ const line=n=>fmt(shift(pub,n))+" → "+period(shift(first,n))
+ text("examples",c.freq===2?"По команде → "+period(first):line(0)+"\n"+line(1+c.freq))
+ text("period",period(first));text("year",first.getUTCFullYear())
+ text("when",c.freq===2?"По запросу":data.prepare)
+ text("publish",c.freq===2?"Вручную":data.publish)
+ text("interval",c.freq===2?"":(c.freq?"Раз в две недели по ":"Еженедельно по ")+
+   ["понедельникам","вторникам","средам","четвергам","пятницам","субботам","воскресеньям"][c.day])
+ text("recipient",c.owner?"Администраторам «Собрания»":"Вам в личные сообщения")
+ text("policy",c.freq===2?"Отправка по кнопке «Отправить сейчас».":c.mode?
+   "После сохранения бот отправит афишу автоматически.":"Для каждого выпуска нужно отдельное одобрение.")
+}
+function field(row,title,input){
+ const label=el("label",title);label.append(input);row.append(label);return label
+}
+function entry(list){
+ const row=el("div","","entry"),remove=el("button","Удалить")
+ remove.onclick=()=>{row.remove();change()}
+ $(list).append(row)
+ return {row,remove}
+}
+function addChat(route={cid:"",topic:0}){
+ const {row,remove}=entry("routes")
+ const chat=el("select"),cid=el("input"),topic=el("select"),id=el("input"),info=el("output")
+ chat.add(new Option("Указать ID вручную",""))
+ const choices=new Map(stored.choices.map(x=>[x.cid,x.name]))
+ stored.config.routes.forEach((r,i)=>{if(stored.labels[i])choices.set(r.cid,stored.labels[i].split(" · тема ")[0])})
+ for(const [key,name] of choices)chat.add(new Option(name,key))
+ chat.value=choices.has(route.cid)?route.cid:""
+ cid.placeholder="-1001234567890";cid.value=route.cid
+ field(row,"Группа или канал",chat)
+ const custom=field(row,"ID группы или канала",cid)
+ const topicLabel=field(row,"Тема",topic),manual=field(row,"ID темы",id)
+ id.inputMode="numeric";id.placeholder="Например, 125"
+ function topics(value){
+   custom.hidden=!!chat.value
+   topic.replaceChildren(new Option("Общая тема","0"))
+   const known=new Map()
+   for(const x of stored.choices)if(x.cid===cid.value.trim()&&x.topic)known.set(x.topic,x.name)
+   for(const r of stored.config.routes)if(r.cid===cid.value.trim()&&r.topic&&!known.has(r.topic))known.set(r.topic,"Тема")
+   for(const [key,name] of known)topic.add(new Option(name+" · "+key,key))
+   topic.add(new Option("Указать ID темы","custom"))
+   topic.value=value&&!known.has(value)?"custom":String(value)
+   id.value=value?String(value):""
+   manual.hidden=topic.value!=="custom"
+   topicLabel.hidden=false
+ }
+ topics(route.topic)
+ chat.oninput=()=>{cid.value=chat.value;topics(0)}
+ cid.oninput=()=>topics(0)
+ topic.oninput=()=>{manual.hidden=topic.value!=="custom"}
+ row.read=()=>({cid:cid.value.trim(),topic:topic.value==="custom"?(/^[1-9]\d*$/.test(id.value.trim())?Number(id.value):-1):Number(topic.value)})
+ row.report=(label,error)=>{
+   cid.setAttribute("aria-invalid",String(!!error))
+   info.textContent=error||label;info.classList.toggle("error",!!error)
+   topicLabel.hidden=!!label&&label.endsWith(" · Канал")&&!row.read().topic
+ }
+ info.setAttribute("aria-live","polite")
+ row.append(info,remove)
+}
+function addFolder(path=stored.standard){
+ const {row,remove}=entry("folders")
+ const input=el("textarea");input.rows=4;input.value=path
+ field(row,"Полный путь к папке",input)
+ const reset=el("button","Вернуть стандартный путь")
+ reset.onclick=()=>{input.value=stored.standard;change()}
+ row.append(reset,remove)
+}
+function config(){
+ const c={...stored.config}
+ for(const k of indexed)c[k]=$(k).selectedIndex
+ for(const k of ["paused","tg","disk"])c[k]=on(k)
+ c.count=+val("count");c.time=val("time");c.lead=+val("lead");c.weeks=+val("first")
+ c.file=val("file")
+ c.folders=[...$("folders").querySelectorAll("textarea")].map(e=>e.value.trim().replace(/\/+$/,"")).filter(Boolean)
+ c.routes=[...$("routes").children].map(r=>r.read())
+ if(!c.tg)c.routes=c.routes.filter(r=>/^-[1-9]\d*$/.test(r.cid)&&r.topic>=0)
+ c.cid=c.routes[0]?.cid||""
+ c.rich=runs(savedCaption);c.caption=c.rich.map(r=>r.text).join("")
+ return c
+}
+function previewPaths(c){
+ const start=shift(dateOf(current.start),c.weeks-current.config.weeks)
+ const iso=d=>d.toISOString().slice(0,10),date=iso(start)
+ const month=start.toLocaleString("ru-RU",{month:"long",timeZone:"UTC"}).toUpperCase()
+ const tags={год:date.slice(0,4),месяц:date.slice(5,7),начало:date,конец:iso(shift(start,c.count-1)),
+   дата:date.split("-").reverse().join("."),"папка месяца":date.slice(5,7)+" "+month+" "+date.slice(0,4)}
+ const files=c.folders.flatMap(dir=>[["16x9"],["16x9","1x1"],["1x1"]][c.formats].map(f=>
+    (dir+"/"+c.file).replace(/\{([^}]+)\}/g,(m,k)=>k==="формат"?f:Object.hasOwn(tags,k)?tags[k]:m)))
+ text("paths",files.join("\n\n"))
+}
+let frame=0
+async function art(data){
+ const token=++frame
+ if(!data.images)return
+ const img=new Image()
+ img.alt=data.period
+ img.src="data:image/jpeg;base64,"+data.images[wide?"slide":"tg"]
+ try{await img.decode()}catch{return}
+ if(token!==frame)return
+ $("art").classList.toggle("wide",wide)
+ $("art").replaceChildren(img)
+ $("slidePreview").src="data:image/jpeg;base64,"+data.images.slide
+}
+function notice(msg,error=false){
+ text("notice",msg);$("notice").classList.toggle("error",error)
+}
+function lock(){
+ for(const id of ["save","now","approve","ok"])$(id).disabled=true
+}
+function show(data,message){
+ current=data
+ const c=data.config,manual=c.freq===2
+ calendar(data);art(data)
+ $("updating").hidden=true
+ if(data.warning&&$("art").childElementCount){
+   $("updating").hidden=false
+   text("updating","Показан предыдущий вариант. "+data.warning)
+ }
+ const labels=data.labels.map((label,i)=>label||c.routes[i].cid+" · не подтверждён")
+ ;[...$("routes").children].forEach((row,i)=>row.report(data.labels[i],data.errors[i]))
+ for(const k of ["reviewChannel","tgName"])text(k,labels.join("\n"))
+ for(const k of ["reviewFolder","diskName"])text(k,c.folders.map(d=>d.split("/").pop()).join("\n"))
+ for(const k of ["reviewFormat","diskMode"])text(k,val("formats"))
+ for(const k of ["reviewMode","tgMode"])text(k,val("sendAs"))
+ for(const k of ["summary","reviewText","cap"])caption($(k))
+ $("tgTarget").hidden=$("reviewTg").hidden=$("summary").hidden=!c.tg
+ $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk
+ text("paths",data.paths.join("\n\n"));text("reviewFiles",data.paths.join("\n\n"))
+ text("reviewPeriod",data.period||"")
+ $("log").replaceChildren()
+ for(const entry of data.history||data.log.map(text=>({text}))){
+   const li=el("li")
+   if(entry.time)li.append(el("small",entry.time+" · "+entry.author))
+   li.append(entry.text);$("log").append(li)
+ }
+ const error=data.warning||data.errors.find(Boolean)
+ const ready=!error&&!dirty&&!data.legacy
+ const retry=data.failed||data.rejected
+ text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
+ $("save").onclick=saveSettings
+ text("save","Сохранить настройки")
+ $("save").disabled=busy||(!dirty&&!data.legacy)||!!error&&!c.paused
+ $("approve").hidden=manual||c.paused||!retry&&(c.mode||data.approved)
+ $("approve").disabled=busy||!ready
+ text("approve",retry?"Повторить неудачные":"Одобрить выпуск")
+ $("now").disabled=busy||!ready||data.uncertain&&!data.retry
+ text("now",data.retry?"Повторить неудачные отправки":"Отправить сейчас")
+ $("ok").disabled=busy
+ notice(error||(dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
+   data.uncertain?"Результат неизвестен. Проверьте чат.":data.retry||retry?"Часть получателей не получила афишу.":message||
+   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+}
+function change(){
+ if(busy)return
+ dirty=true
+ clearTimeout(timer)
+ const seq=++sequence,c=config()
+ lock()
+ text("status","Черновик")
+ notice("Есть несохранённые изменения.")
+ text("updating","Обновляем…")
+ $("updating").hidden=c.count===current.config.count&&c.weeks===current.config.weeks&&c.day===current.config.day
+ previewPaths(c)
+ caption($("cap"))
+ for(const row of $("routes").children)row.report("","")
+ timer=setTimeout(async()=>{
+   try{
+     const data=await api("draft",{revision:stored.revision,config:c,imageKey:current.images?current.imageKey:null})
+     if(seq!==sequence)return
+     if(!data.images&&data.imageKey&&data.imageKey===current.imageKey)data.images=current.images
+     show(data)
+   }catch(e){
+     if(seq!==sequence)return
+     $("updating").hidden=true
+     text("status","Черновик")
+     notice(e.message,true)
+     if(e.field==="cid")for(const row of $("routes").children)if(!/^-[1-9]\d*$/.test(row.read().cid))row.report("",e.message)
+   }
+ },350)
+}
+async function load(message){
+ const data=await api("settings")
+ stored=data
+ const c=data.config
+ for(const k of indexed)$(k).selectedIndex=c[k]
+ for(const k of ["time","lead","count","file"])$(k).value=c[k]
+ for(const k of ["tg","disk","paused"])$(k).checked=c[k]
+ savedCaption=fromRuns(c.rich)
+ $("routes").replaceChildren();$("folders").replaceChildren()
+ c.routes.forEach(addChat);c.folders.forEach(addFolder)
+ if(!c.routes.length)addChat()
+ if(!c.folders.length)addFolder()
+ dirty=false;busy=false
+ show(data,message)
+}
+let action
+function confirmAction(next){
+ action=next
+ const direct=next==="now"||next==="again"
+ text("confirmTitle",next==="configure"?"Включить автоматическую отправку?":next==="again"?"Повторить неудачные отправки?":
+   direct?"Отправить афишу сейчас?":"Одобрить выпуск?")
+ text("reviewTime",direct?"Сейчас":current.publish)
+ $("choice").hidden=next!=="now"||!current.canSkip
+ $("choice").firstChild.textContent="Что сделать с отправкой "+current.publish+"?"
+ $("skip").selectedIndex=0
+ text("ok",direct?"Отправить сейчас":next==="configure"?"Сохранить настройки":"Одобрить")
+ $("reviewPaths").open=false
+ $("confirm").showModal();$("details").scrollTop=0
+}
+async function submit(next){
+ if(busy)return
+ busy=true;lock()
+ $("confirm").close()
+ root.querySelector(".grid").inert=true
+ notice("Выполняем…")
+ try{
+   await api(next,{config:current.config,revision:current.revision,fingerprint:current.fingerprint,
+     automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1})
+   await load(next==="configure"?"Настройки сохранены · "+new Date().toLocaleTimeString("ru-RU",
+     {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
+ }catch(e){
+   if(next==="configure"){
+     notice(e.message+" Проверьте настройки ещё раз.",true)
+     text("save","Проверить ещё раз")
+     $("save").disabled=false
+     $("save").onclick=()=>{$("save").onclick=saveSettings;change()}
+   }else notice(e.message+" Обновите выпуск перед повтором.",true)
+   text("reset","Обновить выпуск")
+ }finally{busy=false;root.querySelector(".grid").inert=false}
+}
+const saveSettings=()=>current.config.mode&&!current.config.paused&&current.config.freq!==2?confirmAction("configure"):submit("configure")
+$("save").onclick=saveSettings
+$("now").onclick=()=>confirmAction(current.retry?"again":"now")
+$("approve").onclick=()=>confirmAction("approve")
+$("cancel").onclick=()=>$("confirm").close()
+$("ok").onclick=()=>submit(action)
+$("reset").onclick=()=>location.reload()
+$("addChat").onclick=()=>{addChat();change()}
+$("addFolder").onclick=()=>{addFolder("");change()}
+for(const [i,button] of [...$("tabs").children].entries())button.onclick=()=>{
+ for(const b of $("tabs").children)b.classList.toggle("active",b===button)
+ root.querySelectorAll(".panel").forEach((panel,j)=>panel.hidden=i!==j)
+}
+for(const button of [$("wide"),$("square")])button.onclick=()=>{
+ wide=button===$("wide")
+ $("wide").classList.toggle("active",wide);$("square").classList.toggle("active",!wide)
+ art(current)
+}
+root.querySelector(".grid").addEventListener("input",e=>{
+ if(e.target!==$("upload")&&stored)change()
+})
+root.querySelector(".grid").inert=true
+try{await load()}catch(e){notice(e.message,true)}
+finally{root.querySelector(".grid").inert=false}
+}

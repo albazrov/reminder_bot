@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 
 from aiohttp import web
 
+from .controls import controls
 from .recipient import RecipientError
 from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
 
@@ -79,7 +80,7 @@ def install(app, registry, bot, token):
             if not registry.is_super_admin(actor):
                 raise PermissionError
             state.update(config={**state["config"], "paused": True}, approved=None, approvals={}, checked=None, published=None)
-            publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.")
+            publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.", actor)
             os.replace(path, target)
             return web.json_response({"saved": True})
         finally:
@@ -93,7 +94,8 @@ def install(app, registry, bot, token):
         try:
             registry.require_active_service_editor(actor, "assembly")
             action = request.query.get("action", "read")
-            if action not in {"read", "preview", "save", "retry", "upload"}:
+            actions = {"settings", "draft", "configure", "approve", "now", "again"}
+            if action not in actions and action not in {"read", "preview", "save", "retry", "upload"}:
                 raise ValueError("Неизвестная операция")
             async with publisher.lock:
                 registry.require_active_service_editor(actor, "assembly")
@@ -103,10 +105,16 @@ def install(app, registry, bot, token):
                         raise ValueError("Обновите страницу перед загрузкой")
                     return await upload(request, actor, state)
                 now = datetime.now(MOSCOW)
-                data = await request.json() if action != "read" else {}
-                if action != "read" and state["revision"] != data["revision"]:
+                data = await request.json() if action not in ("read", "settings") else {}
+                if not isinstance(data, dict):
+                    raise ValueError("Проверьте параметры выпуска")
+                if action not in ("read", "settings") and state["revision"] != data.get("revision"):
                     raise ValueError("Выпуск изменился. Обновите страницу.")
+                if action in actions:
+                    return web.json_response(await controls(publisher, state, actor, action, data))
                 c = data.get("config", state["config"])
+                if "weeks" in state["config"] or (isinstance(c, dict) and "weeks" in c):
+                    raise ValueError("Обновите приложение")
                 validate(c)
                 anchor = datetime.fromisoformat(state.get("anchor", now.isoformat()))
                 if any(c[k] != state["config"][k] for k in ("freq", "day", "time")) or "anchor" not in state:

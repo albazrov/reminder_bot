@@ -1,0 +1,370 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Афиша · согласованный эскиз</title><body style="margin:14px auto;padding:0 12px;max-width:920px;background:#eff5f2"><template id="posterTemplate"><style>
+*{box-sizing:border-box}:host{display:block;margin:0;background:#f1f3f6;color:#1d2736;font:15px/1.45 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+main{max-width:980px;margin:auto;padding:26px 18px}header,.row,nav{display:flex;align-items:center;justify-content:space-between;gap:10px}small,label,p{color:#586678}small{font-size:13px}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:-1px;margin:12px 0}h2{font-size:19px;letter-spacing:-.4px}section,aside,dialog{background:white;border:1px solid #dce1e7;border-radius:20px;padding:20px}
+nav{justify-content:flex-start;margin:0 0 16px;flex-wrap:wrap;gap:6px}button,input,select{font:inherit;border:1px solid #dce1e7;border-radius:11px;background:white;color:inherit;padding:10px 12px;min-height:44px}button{cursor:pointer;font-weight:600}button:hover{border-color:#245d51}button:disabled{opacity:.5;cursor:default}button.active,.primary{color:white;background:#245d51;border-color:#245d51}
+.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:16px;align-items:start}article{display:grid;gap:14px;min-width:0}b{font-weight:620}.pill{color:#245d51;background:#e1f3eb;padding:5px 10px;border-radius:20px;font-size:13px}.note{border-radius:11px;background:#fff2da;color:#814509;font-size:14px;padding:12px}.sep{border-top:1px solid #e6eaef;padding-top:12px}.full,input,select{width:100%}label{display:grid;gap:6px;min-width:0;font-size:14px}input,select{color:#1d2736;min-width:0}input[type=checkbox]{width:19px;min-height:auto;height:19px;accent-color:#245d51}.check{display:flex;align-items:center}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+[hidden]{display:none!important}.art{position:relative;container-type:inline-size;aspect-ratio:1;background:url(poster-proposal/bg.jpg) 90% center/cover;border-radius:12px;overflow:hidden;color:#0a2e3a}.wide{aspect-ratio:16/9;color:black}.art img{width:100%;position:absolute}.line{position:absolute;width:100%;display:grid;align-items:center;grid-template-columns:32% 1fr;gap:3%;padding-left:22%;font:7cqw/1 Kraskario,Georgia,serif;white-space:nowrap}.line i{font-family:"Kraskario Italic",Kraskario,Georgia,serif}.wide .line{font-size:6.7cqw;grid-template-columns:30% 1fr;gap:6%}.wide .line span{text-align:right}.wide i{font-size:6.25cqw}
+dialog{max-width:min(420px,95vw);color:inherit}dialog::backdrop{background:#10242e66}output{overflow-wrap:anywhere;white-space:pre-line}#log{padding-left:20px;margin:0}li{margin:7px 0}.muted{color:#647287;font-size:13px}
+@media(max-width:700px){.grid{grid-template-columns:1fr}section,aside{padding:15px}main{padding:15px 12px}nav button{flex:1;padding:8px;font-size:14px}h1{font-size:26px}header{font-size:13px}}
+
+:host{background:transparent;color:#16382f;--accent:#155d4c}
+main{padding:0;max-width:none}header{margin-bottom:14px}nav button.active,.primary{background:#155d4c}
+section,aside{border-radius:16px;border-color:#d5e4de}
+@media(max-width:500px){nav{display:grid;grid-template-columns:1fr 1fr}.pair{grid-template-columns:repeat(2,minmax(0,1fr))}section,aside{padding:12px}.row{flex-wrap:wrap}h2{font-size:17px}label,article,section,aside{min-width:0}output{overflow-wrap:anywhere}input[type=file]{max-width:100%}}
+.destination{display:flex;align-items:center;gap:10px;overflow-wrap:anywhere;margin-top:10px}
+.destination svg{width:26px;height:26px;flex:none}
+.destination small,#recipient,#interval{display:block;color:#506c61;font-size:13px}
+#chooseUpload{display:flex;gap:9px;justify-content:center;align-items:center;color:#155d4c;background:#e6f4ed;border-color:#bfddcf}
+#chooseUpload:hover{background:#d6ecdf}
+#selectedFile,#report,#paths,.folderPath{font-size:14px;overflow-wrap:anywhere}
+.folderPath,#paths{background:#f1f7f4;padding:12px;border-radius:12px;color:#245d51}
+.folderPath input{margin-top:5px}
+#defaultFolder{color:#155d4c}
+#confirm{width:min(440px,calc(100vw - 24px));max-width:none;max-height:92dvh;padding:0;box-shadow:0 12px 50px #10242e30}
+#confirm[open]{display:flex;flex-direction:column}
+#confirm h2{padding:20px 20px 12px;font-size:21px}
+#details{overflow:auto;overscroll-behavior:contain;padding:0 20px;overflow-wrap:anywhere}
+#details .timing{display:grid;gap:12px;background:#edf6f1;border-radius:13px;padding:14px}
+#details small{display:block;margin-bottom:3px}
+#details .route{padding:15px 0;display:grid;gap:6px;min-width:0}
+#details .route+.route{border-top:1px solid #dce7e1}
+#details .destination{margin:0 0 3px;font-weight:650}
+#details .caption{padding:8px 11px;background:#f3f5f7;border-radius:10px;font-size:14px}
+#details summary{color:#155d4c;font-weight:600;cursor:pointer;padding:7px 0;font-size:14px}
+#details output{display:block;color:#506c61;font-size:13px;overflow-wrap:anywhere}
+#confirm .actions{padding:13px 20px 18px;border-top:1px solid #dce7e1}
+#confirm .actions small{display:block;text-align:center;margin-bottom:10px}
+#confirm .pair{grid-template-columns:1fr 1.6fr}
+@media(max-width:360px){#confirm .actions,#confirm h2,#details{padding-inline:13px}}
+
+select,input:not([type=checkbox]){appearance:none;height:44px;background:white}
+select{background:white url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 6l5 5 5-5' fill='none' stroke='%23155d4c' stroke-width='2'/%3E%3C/svg%3E") right 10px center/14px no-repeat;padding-right:27px}
+textarea{width:100%;font:inherit;border:1px solid #d5e4de;border-radius:12px;padding:10px;resize:vertical;color:inherit}
+article,.grid>*,.panel,.pair>*{min-width:0}button{color:#155d4c}
+#examples,#notice,#sample,#summary{background:#e2f2eb;color:#174e41;padding:12px;border-radius:12px;white-space:pre-line;overflow-wrap:anywhere}
+#notice.error{background:#fff1de;color:#823d00}
+#edit{width:min(440px,95vw);max-height:90dvh;overflow:auto}
+#routes,#folders,.entry{display:grid;gap:9px;min-width:0}
+.entry{background:#f3f7f5;padding:10px;border-radius:12px}
+.entry button{border:0;background:transparent;justify-self:end}
+.editor{border:1px solid #d6e0e7;border-radius:12px;margin-top:8px;overflow:hidden}
+.editor:focus-within{border-color:#155d4c}
+.tools{display:flex;flex-wrap:wrap;background:#eff6f2;padding:4px;gap:3px}
+.tools button{background:transparent;border:none;width:auto;min-height:36px;padding:5px 8px;font-size:14px;color:#16382f}
+.tools button:hover,.tools button[aria-pressed=true]{background:white}
+#rCaption,#sample,#cap,#reviewText,#summary{overflow-wrap:anywhere;white-space:pre-wrap}
+#rCaption{min-height:108px;padding:12px;outline:none}
+a{color:#087565;text-decoration:underline}
+#rLink{width:min(390px,94vw)}
+#rLink label,#rRemove{margin:12px 0}
+@media(max-width:410px){.tools{gap:1px}.tools button{padding-inline:6px}#edit{padding:12px}}
+#reviewText,#reviewChannel,#reviewFolder,#diskName,#tgName{white-space:pre-line}
+#art{background:url(poster-proposal/bg.jpg) center/cover}
+#tabs{position:sticky;top:0;background:#eff5f2;padding:6px 0;z-index:2}
+@media(max-width:700px){.grid{grid-template-columns:minmax(0,1fr)}}
+</style>
+<main><header><b>График «Собрание»</b><span class="pill">Эскиз · без отправки</span></header>
+
+<nav id="tabs"><button class="active">Выпуск</button><button>График</button><button>Доставка</button><button>Шаблоны</button></nav>
+<div class="grid"><article>
+<section class="panel"><article><div class="row"><h2 id="period"></h2><small>2027</small></div>
+<div class="pair"><button id="square" class="active">Telegram · 1:1</button><button id="wide">Слайд · 16:9</button></div>
+<div class="art" id="art"></div><small>Пример из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
+<div id="summary"></div></article></section>
+<section class="panel" hidden><article><h2>Когда готовить выпуск</h2>
+<div class="pair"><label>Повторять<select id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
+<label>Воскресений<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
+<div class="pair"><label>День публикации<select id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
+<label>Время · Москва<input type="time" value="18:00" id="time" required></label></div>
+<label>Первое воскресенье<select id="first"></select></label><output id="examples"></output><label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
+<label>Кому прислать предпросмотр<select id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
+<label>Условие отправки<select id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
+<p id="policy" class="note"></p>
+<label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
+<section class="panel" hidden><article><h2>Куда отправлять</h2>
+<label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
+<div id="routes"></div><button id="addChat">＋ Добавить группу или канал</button><label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
+<button id="editCaption">Изменить подпись</button><output id="cap"></output><label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
+<label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
+<div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
+<small>Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
+<label>Полный путь к файлам<output id="paths"></output></label></article></section>
+<section class="panel" hidden><article><h2>Шаблоны Figma</h2>
+<p>Текущая версия 2 · два формата</p>
+<div class="art wide"><img src="poster-proposal/slide.png" alt="Основа слайда"></div>
+<p>Общий фон 16:9. Для Telegram используется квадратное кадрирование. Заголовки и логотипы у каждого формата свои.</p>
+<input type="file" id="upload" accept=".json" hidden>
+<button id="chooseUpload"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Выбрать файл шаблонов</button>
+<small id="selectedFile">nbc-layers.json · до 64 МБ</small>
+<output id="report" aria-live="polite">Проверка пройдёт на устройстве. Действующие шаблоны сохранятся.</output>
+</article></section>
+</article>
+<aside><article><div class="row"><h2>Выпуск № 1</h2><span class="pill" id="status" aria-live="polite"></span></div>
+<div><small>Предпросмотр</small><div id="when"></div><span id="recipient"></span></div>
+<div><small>Публикация</small><div id="publish"></div><span id="interval"></span></div>
+<div class="sep"><small>Получатели</small><div id="targets">
+<div class="destination" id="tgTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Telegram"><circle cx="14" cy="14" r="14" fill="#229ed9"/><path fill="white" d="M5 13.6 21 7.3q1.2-.5.9 1L19.5 20q-.3 1.4-1.6.6l-5.3-3.9q-.6-.5.1-1.2l5.2-5q.6-.7-.3-.2l-7.3 4.6q-.6.4-1.4.2L5 14.2q-.7-.3 0-.6"/></svg><div><b id="tgName"></b><small id="tgMode"></small></div></div>
+<div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
+</div></div>
+<div class="note" id="notice"></div>
+<button id="save" class="primary">Сохранить настройки</button><button id="approve">Одобрить выпуск</button><button id="now">Отправить сейчас</button><button id="reset">Начать заново</button>
+<div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
+<small>Все действия моделируются локально. При перезагрузке настройки сбросятся.</small></article></aside></div>
+<dialog id="confirm" aria-labelledby="confirmTitle">
+<h2 id="confirmTitle">Одобрить отправку афиши?</h2>
+<div id="details">
+<div class="timing">
+<div><small>Период расписания</small><b id="reviewPeriod"></b></div>
+<div><small>Когда бот отправит афишу</small><b id="reviewTime"></b></div>
+</div>
+<label id="choice">Что сделать с ближайшей отправкой?<select id="skip"><option>Оставить по расписанию</option><option>Пропустить один раз</option></select></label><div class="route" id="reviewTg">
+<div class="destination">Telegram</div>
+<div id="reviewChannel"></div><p id="reviewMode"></p>
+<div class="caption" id="reviewCaption"><small>Подпись к публикации</small><span id="reviewText"></span></div>
+</div>
+<div class="route" id="reviewDisk">
+<div class="destination">Яндекс Диск</div>
+<div id="reviewFolder"></div><p id="reviewFormat"></p>
+<details id="reviewPaths"><summary>Показать полный путь</summary><output id="reviewFiles"></output></details>
+</div>
+</div>
+<div class="actions"><small>В прототипе сообщения и файлы не отправляются.</small>
+<div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
+</dialog><dialog id="edit"><article><div><b>Подпись к афише</b><div class="editor">
+<div class="tools" id="rTools"><button data-c="bold" aria-label="Полужирный"><strong>Ж</strong></button><button data-c="italic" aria-label="Курсив"><i>К</i></button><button data-c="underline" aria-label="Подчёркнутый"><u>Ч</u></button><button data-c="link">Ссылка</button><button data-c="period">+ Период</button><button data-c="removeFormat" aria-label="Очистить форматирование" title="Очистить форматирование">Tₓ</button></div>
+<div id="rCaption" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Подпись к афише">Расписание собраний · {период}</div></div></div>
+<dialog id="rLink"><form method="dialog"><h2>Ссылка в подписи</h2><label>Текст ссылки<input required id="rText"></label><label>Адрес<input required type="url" pattern="https://.+" id="rUrl" placeholder="https://"></label><div class="pair"><button type="button" id="rCancel">Отмена</button><button class="primary">Применить</button></div><button type="button" id="rRemove">Убрать ссылку</button></form></dialog><b>Предпросмотр</b><div id="sample"></div><div class="pair"><button id="back">Назад</button><button class="primary" id="apply">Применить</button></div></article></dialog></main>
+</template>
+<script>
+let posterHost=null;
+function createPoster(){
+  const host=document.createElement("div");
+  const root=host.attachShadow({mode:"open"});
+  root.append(document.getElementById("posterTemplate").content.cloneNode(true));
+
+const $=id=>root.getElementById(id), val=id=>$(id).value.trim(), on=id=>$(id).checked
+let dates=[],events=[];
+const pad=n=>String(n).padStart(2,'0')
+let wide=false,dirty=false,approved=false,skipped=false,immediate=false
+function historyLine(msg,actor="Алексей"){const li=document.createElement("li"),meta=document.createElement("small");meta.textContent="31.12.2026 · "+new Date().toLocaleTimeString("ru-RU",{timeZone:"Europe/Moscow",hour:"2-digit",minute:"2-digit"})+" мск · "+actor;li.append(meta,document.createElement("br"),msg);$("log").prepend(li)}
+function tab(n){
+  root.querySelectorAll('#tabs button').forEach((b,i)=>b.classList.toggle('active',n===i))
+  root.querySelectorAll('.panel').forEach((p,i)=>p.hidden=n!==i);if(n===0)preview()
+}
+Array.from($('tabs').children).forEach((b,i)=>b.onclick=()=>tab(i))
+function preview(){
+  const n=Number(val('count')),art=$('art')
+  art.classList.toggle('wide',wide)
+  $('wide').classList.toggle('active',wide);$('square').classList.toggle('active',!wide)
+  art.innerHTML='<img alt="" src="poster-proposal/'+(wide?'slide':'tg')+'.png">'
+  for(let i=0;i<n;i++){
+    const line=document.createElement('div')
+    line.className='line'
+    line.style.top=((wide?261:630)+(i+(5-n)/2)*(wide?128:157))/(wide?10.8:19.2)+'%'
+    line.innerHTML='<span>'+dates[i]+'</span><i>'+events[i]+'</i>'
+    art.append(line)
+    for(const node of line.children){
+      if(node.scrollWidth>node.clientWidth && node.clientWidth)node.style.fontSize=parseFloat(getComputedStyle(node).fontSize)*node.clientWidth/node.scrollWidth+'px'
+    }
+  }
+}
+$('wide').onclick=()=>{wide=true;preview()};$('square').onclick=()=>{wide=false;preview()}
+function el(tag,label,cls){
+ const node=document.createElement(tag);node.textContent=label||'';node.className=cls||'';return node
+}
+const editor=$('rCaption'),dialog=$('rLink')
+let range,anchor
+const cloneNodes=node=>Array.from(node.childNodes,n=>n.cloneNode(true))
+let savedCaption=cloneNodes(editor)
+function caption(out,source=savedCaption){
+ out.replaceChildren(...source.map(n=>n.cloneNode(true)))
+ const walker=document.createTreeWalker(out,NodeFilter.SHOW_TEXT)
+ while(walker.nextNode())walker.currentNode.data=walker.currentNode.data.replaceAll('{период}',$('period').textContent)
+}
+function sample(){
+ caption($('sample'),Array.from(editor.childNodes))
+ for(const cmd of ['bold','italic','underline']){
+   $('rTools').querySelector('[data-c="'+cmd+'"]').setAttribute('aria-pressed',String(document.queryCommandState(cmd)))
+ }
+}
+$('editCaption').onclick=()=>{
+ editor.replaceChildren(...savedCaption.map(n=>n.cloneNode(true)))
+ $('edit').showModal()
+ range=document.createRange();range.selectNodeContents(editor);range.collapse(false)
+ restore();sample()
+}
+$('back').onclick=()=>$('edit').close()
+$('apply').onclick=()=>{
+ savedCaption=cloneNodes(editor)
+ $('edit').close();change()
+}
+editor.oninput=editor.onkeyup=editor.onmouseup=sample
+const selection=()=>root.getSelection?.()||window.getSelection()
+function restore(){
+ editor.focus()
+ const s=selection()
+ s.removeAllRanges();s.addRange(range)
+}
+function editLink(a){
+ anchor=a
+ $('rUrl').setCustomValidity('');$('rText').setCustomValidity('')
+ if(a)range.selectNode(a)
+ $('rText').value=a?a.textContent:range.toString()
+ $('rUrl').value=a?a.href:''
+ $('rRemove').hidden=!a
+ dialog.showModal()
+}
+editor.onclick=e=>{
+ const a=e.target.closest('a')
+ if(a){e.preventDefault();range=document.createRange();editLink(a)}
+}
+editor.onpaste=e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))}
+editor.ondrop=e=>e.preventDefault()
+$('rTools').onmousedown=e=>e.preventDefault()
+$('rTools').onclick=e=>{
+ const cmd=e.target.closest('button')?.dataset.c
+ if(!cmd)return
+ const s=selection()
+ range=s.rangeCount?s.getRangeAt(0).cloneRange():document.createRange()
+ if(!editor.contains(range.commonAncestorContainer)){range.selectNodeContents(editor);range.collapse(false)}
+ if(cmd==='link')return editLink(range.startContainer.parentElement?.closest('a'))
+ restore()
+ if(cmd==='period')document.execCommand('insertText',false,'{период}')
+ else document.execCommand(cmd)
+ sample()
+}
+function replaceLink(remove){
+ const a=document.createElement('a')
+ a.href=val('rUrl');a.target='_blank';a.rel='noopener noreferrer'
+ dialog.close();restore()
+ if(anchor){
+   if(remove){
+     const last=anchor.lastChild
+     anchor.replaceWith(...anchor.childNodes)
+     if(last)range.setStartAfter(last)
+   }else{
+     anchor.href=a.href
+     if(anchor.textContent!==val('rText'))anchor.textContent=val('rText')
+     range.setStartAfter(anchor)
+   }
+ }else{
+   if(range.toString()===val('rText'))a.append(range.extractContents())
+   else{range.deleteContents();a.textContent=val('rText')}
+   range.insertNode(a);range.setStartAfter(a)
+ }
+ range.collapse(true);restore();sample()
+}
+$('rRemove').onclick=()=>replaceLink(true)
+$('rUrl').oninput=$('rText').oninput=e=>e.target.setCustomValidity('')
+dialog.querySelector('form').onsubmit=e=>{
+ e.preventDefault()
+ if(!val('rText')){$('rText').setCustomValidity('Введите текст ссылки');$('rText').reportValidity();return}
+ const address=new URL(val('rUrl'))
+ if(address.username||address.password){
+   $('rUrl').setCustomValidity('Укажите HTTPS-адрес без логина и пароля');$('rUrl').reportValidity();return
+ }
+ replaceLink(false)
+}
+const path='/01_СЛАЙДЫ (nbc.church)/Готовые презентации для проектора и трансляции/{папка месяца}/{дата}/Служение'
+function add(folder,initial=false){
+ const list=$(folder?'folders':'routes'),row=el('div','','entry')
+ if(folder){
+   const label=el('label','Полный путь к папке'),input=el('textarea')
+   input.rows=4;input.value=initial?path:'/Архив/{дата}'
+   const reset=el('button','Вернуть стандартный путь')
+   reset.onclick=()=>{input.value=path;change()}
+   label.append(input);row.append(label,reset)
+ }else{
+   row.innerHTML='<label>Группа или канал<select><option>Читаем Библию</option><option>НБЦ · объявления</option><option>Указать ID вручную</option></select></label><label hidden>ID чата<input placeholder="-1001234567890"></label><label>Тема<select><option>Общая тема</option><option>Объявления</option><option>Собрания</option></select></label>'
+   row.querySelector('select').selectedIndex=initial?0:1
+ }
+ const remove=el('button','Удалить')
+ remove.onclick=()=>{row.remove();change()}
+ row.append(remove);list.append(row)
+ if(!initial)change()
+}
+add(false,true);add(true,true)
+$('addChat').onclick=()=>add(false);$('addFolder').onclick=()=>add(true)
+const iso=d=>d.toISOString().slice(0,10),day=86400000
+const fmt=d=>d.toLocaleDateString('ru-RU',{timeZone:'UTC',day:'numeric',month:'long'})
+const clock=d=>fmt(d)+' · '+pad(d.getUTCHours())+':'+pad(d.getUTCMinutes())+' мск'
+for(let i=0;i<9;i++)$('first').add(new Option(fmt(new Date(Date.UTC(2027,0,3+i*7)))+' 2027'+(!i?' · ближайшее':''),i))
+$('first').selectedIndex=1
+const set=(key,v)=>$(key).textContent=v
+let saved='Настройки сохранены',manual=false
+function refresh(){
+ const n=+val('count'),offset=+val('first'),tg=on('tg'),disk=on('disk'),auto=$('mode').selectedIndex===1
+ manual=$('freq').selectedIndex===2
+ const pub=new Date(Date.UTC(2026,11,28+$('day').selectedIndex,...(val('time')||'18:00').split(':').map(Number)))
+ const first=new Date(Date.UTC(2027,0,3+7*offset)),end=new Date(+first+(n-1)*7*day)
+ dates=Array.from({length:n},(_,i)=>fmt(new Date(+first+i*7*day)))
+ events=dates.map(d=>({'10 января':'причастие','17 января':'членское','31 января':'молитвенное'})[d]||'')
+ const span=d=>fmt(d)+(n>1?' — '+fmt(new Date(+d+(n-1)*7*day)):'')
+ const period=span(first),step=($('freq').selectedIndex+1)*7*day
+ set('period',period)
+ set('examples',manual?'По команде → '+period:fmt(pub)+' → '+period+'\n'+fmt(new Date(+pub+step))+' → '+span(new Date(+first+step)))
+ set('when',manual?'По запросу':clock(new Date(+pub-val('lead')*3600000)))
+ set('recipient',$('owner').selectedIndex?'Администраторам «Собрания»':'Вам в личные сообщения')
+ set('publish',manual?'Вручную':clock(pub)+(skipped?' · пропуск':''))
+ set('interval',manual?'':val('freq'))
+ set('policy',manual?'Отправка по кнопке «Отправить сейчас».':auto?'После сохранения бот отправит афишу автоматически.':'Для каждого выпуска нужно отдельное одобрение.')
+ const tags={'папка месяца':pad(first.getUTCMonth()+1)+' '+first.toLocaleString('ru',{month:'long',timeZone:'UTC'}).toUpperCase()+' 2027','дата':iso(first).split('-').reverse().join('.'),год:'2027',месяц:pad(first.getUTCMonth()+1),начало:iso(first),конец:iso(end)}
+ const dirs=[...$('folders').querySelectorAll('textarea')].map(e=>e.value.trim().replace(/\/+$/,''))
+ const files=dirs.flatMap(dir=>[['16x9'],['16x9','1x1'],['1x1']][$('formats').selectedIndex].map(f=>
+ (dir+'/'+val('file')).replace(/\{([^}]+)\}/g,(m,k)=>k==='формат'?f:Object.hasOwn(tags,k)?tags[k]:m)))
+ const chats=[...$('routes').children].map(row=>{
+   const [chat,topic]=row.querySelectorAll('select')
+   row.children[1].hidden=chat.selectedIndex!==2;row.children[2].hidden=chat.selectedIndex===1
+   const name=chat.selectedIndex===2?row.querySelector('input').value.trim():chat.value
+   return !name?'':name+(row.children[2].hidden?'':' · '+topic.value)
+ })
+ set('paths',files.join('\n\n'));set('reviewFiles',files.join('\n\n'))
+ for(const key of ['tgName','reviewChannel'])set(key,chats.join('\n'))
+ for(const key of ['diskName','reviewFolder'])set(key,dirs.map(d=>d.split('/').pop()).join('\n'))
+ for(const key of ['reviewMode','tgMode'])set(key,val('sendAs'))
+ for(const key of ['reviewFormat','diskMode'])set(key,val('formats'))
+ $('tgTarget').hidden=$('reviewTg').hidden=!tg;$('diskTarget').hidden=$('reviewDisk').hidden=!disk
+ for(const key of ['cap','summary','reviewText'])caption($(key))
+ $('summary').hidden=!tg
+ const error=!tg&&!disk?'Выберите получателей.':tg&&(!chats.length||chats.includes('')||new Set(chats).size!==chats.length)?'Выберите разные чаты или темы.':disk&&(!dirs.length||dirs.some(d=>!d.startsWith('/'))||files.some(f=>/[{}]/.test(f)||!f.endsWith('.png'))||new Set(files).size!==files.length)?'Проверьте пути, имя PNG и повторы.':''
+ set('status',dirty?'Черновик':on('paused')?'Пауза':manual?'Вручную':approved||auto?'Запланирован':'Ждёт одобрения')
+ set('notice',error||(dirty?'Есть несохранённые изменения.':saved))
+ $('notice').classList.toggle('error',!!error)
+ $('save').disabled=!dirty||!!error
+ $('approve').hidden=manual||auto||on('paused')||approved||skipped
+ $('approve').disabled=$('now').disabled=dirty||!!error
+ set('reviewPeriod',period+' 2027 г.')
+ preview()
+}
+function change(){dirty=true;approved=false;refresh()}
+root.querySelector('main').addEventListener('input',e=>{if(!e.target.closest('dialog')&&e.target.type!=='file')change()})
+$('save').onclick=()=>{dirty=false;saved='Настройки сохранены · '+new Date().toLocaleTimeString('ru',{timeZone:'Europe/Moscow'})+' мск';historyLine(saved);refresh()}
+function confirmSend(now){
+ immediate=now
+ set('confirmTitle',now?'Отправить афишу сейчас?':'Одобрить выпуск?')
+ set('reviewTime',now?'Сейчас':$('publish').textContent)
+ $('choice').hidden=!now||manual||on('paused')||skipped
+ $('choice').firstChild.textContent='Что сделать с отправкой '+$('publish').textContent+'?'
+ $('skip').selectedIndex=0;set('ok',now?'Отправить сейчас':'Одобрить')
+ $('confirm').showModal()
+}
+$('approve').onclick=()=>confirmSend(false);$('now').onclick=()=>confirmSend(true)
+$('ok').onclick=()=>{
+ $('confirm').close()
+ if(immediate){
+   if(!$('choice').hidden&&$('skip').selectedIndex)skipped=true
+   saved='Демо · внеплановая отправка'+(skipped?', ближайшая пропущена':'')
+ }else{approved=true;saved='Выпуск одобрен'}
+ historyLine(saved);refresh()
+}
+$('cancel').onclick=()=>$('confirm').close()
+$('reset').onclick=()=>location.reload()
+$('chooseUpload').onclick=()=>$('upload').click()
+$('upload').onchange=()=>set('selectedFile',$('upload').files[0]?.name||'')
+historyLine('Подготовлены две афиши','Бот reminder')
+refresh();tab(1)
+return host
+}
+document.body.append(createPoster())
+</script></body></html>

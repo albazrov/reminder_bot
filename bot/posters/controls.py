@@ -1,0 +1,162 @@
+"""Authenticated poster actions. Caller holds the publisher lock."""
+import asyncio
+import base64
+import hashlib
+from datetime import datetime
+from functools import lru_cache
+from io import BytesIO
+
+from PIL import Image
+
+from .delivery import check_route, deliver, scheduled
+from .options import STANDARD, paths_for, upgrade
+from .recipient import RecipientError
+from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
+
+
+@lru_cache(maxsize=4)
+def thumbnail(png):
+    with Image.open(BytesIO(png)) as image:
+        image.thumbnail((960, 960))
+        out = BytesIO()
+        image.convert("RGB").save(out, "JPEG", quality=91)
+        return base64.b64encode(out.getvalue()).decode()
+
+
+def directory(registry, actor):
+    result = []
+    for service in registry.list_services():
+        cid = service.get("group_chat_id")
+        if not cid or not service["enabled"]:
+            continue
+        try:
+            registry.require_active_service_editor(actor, service["id"])
+        except PermissionError:
+            continue
+        result.append(dict(cid=str(cid), topic=service.get("group_thread_id") or 0, name=service["name"]))
+    return result
+
+
+def calendar(c, now, anchor):
+    release = occurrence(c, now, anchor)
+    return dict(publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
+                prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
+                date=release.publish_at.date().isoformat(), start=release.start.isoformat(),
+                canSkip=not c["paused"] and c["freq"] != 2 and now < release.publish_at,
+                paths=list(paths_for(release, c, FORMATS[c["formats"]]).values()))
+
+
+async def controls(pub, state, actor, action, data):
+    now = datetime.now(MOSCOW)
+    saved = upgrade(state["config"])
+    c = data.get("config", saved)
+    validate(c)
+    if "weeks" not in c:
+        raise ValueError("Обновите приложение")
+    if action not in ("settings", "draft", "configure") and (c != saved or "weeks" not in state["config"]):
+        raise ValueError("Сначала сохраните настройки")
+    anchor = datetime.fromisoformat(state.get("anchor", now.isoformat()))
+    if ("anchor" not in state or any(saved[k] != c[k] for k in ("freq", "day", "time"))
+            or (saved["paused"] and not c["paused"])):
+        anchor = now.replace(second=0, microsecond=0)
+    if c["freq"] == 2:
+        anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    release = occurrence(c, now, anchor)
+    info = calendar(c, now, anchor)
+    result = dict(info, config=c, revision=state["revision"], log=state["log"],
+                  history=state.get("history"), standard=STANDARD, legacy="weeks" not in state["config"],
+                  labels=[], errors=[], choices=directory(pub.registry, actor))
+    reading = action in ("settings", "draft")
+    pausing = action == "configure" and c["paused"]
+    same_routes = all(c[k] == saved[k] for k in ("tg", "routes", "sendAs"))
+    if c["tg"] and not (pausing and same_routes) and action not in ("now", "again"):
+        for route in c["routes"]:
+            try:
+                label = await check_route(pub.bot, route, actor, c)
+            except RecipientError as exc:
+                if not reading:
+                    raise
+                result["labels"].append("")
+                result["errors"].append(str(exc))
+            else:
+                result["labels"].append(label)
+                result["errors"].append("")
+    if not pausing:
+        try:
+            prepared = await asyncio.to_thread(build, pub.root, pub.registry, c, now, anchor)
+        except (ValueError, FileNotFoundError) as exc:
+            if not reading:
+                raise
+            return dict(result, warning=str(exc) if isinstance(exc, ValueError) else "Проверьте шаблоны и шрифты")
+        release, _, images, fingerprint, period = prepared
+        if not reading and data.get("fingerprint") != fingerprint:
+            raise ValueError("Выпуск изменился. Откройте свежий предпросмотр.")
+    slot = scheduled(state, release)
+    manual = state.get("manual", {})
+    active_keys = {"disk:" + path for path in info["paths"]}
+    if c["tg"]:
+        active_keys.update(f'tg:{r["cid"]}:{r["topic"]}' for r in c["routes"])
+    statuses = {slot.get(key) for key in active_keys}
+    same = manual.get("fingerprint") == fingerprint if not pausing else False
+    retry = same and "failed" in manual["results"].values() and (
+        not manual["skip"] or now < release.publish_at)
+    if reading:
+        pub.registry.require_active_service_editor(actor, "assembly")
+        result["imageKey"] = hashlib.sha256(b"".join(hashlib.sha256(v).digest() for v in images.values())).hexdigest()
+        result.update(period=period, fingerprint=fingerprint,
+                      approved=approved_for(state, release) == fingerprint,
+                      retry=retry,
+                      uncertain=bool((same and "pending" in manual["results"].values()) or "pending" in statuses),
+                      rejected="rejected" in statuses, failed="failed" in statuses)
+        if data.get("imageKey") != result["imageKey"]:
+            result["images"] = await asyncio.to_thread(lambda: {k: thumbnail(v) for k,v in images.items()})
+        return result
+
+    pub.registry.require_active_service_editor(actor, "assembly")
+    if action == "configure":
+        if c["mode"] and not c["paused"] and c["freq"] != 2 and data.get("automatic") is not True:
+            raise ValueError("Подтвердите автоматическую публикацию")
+        # Carry over a previously attempted single-chat release to prevent a duplicate on upgrade.
+        previous = state["config"]
+        status = state.get("sent", {}).get(release.start.isoformat())
+        if "weeks" not in previous and previous["tg"] and status:
+            slot["tg:" + previous["cid"] + ":0"] = status
+        if c != saved:
+            state.pop("tg_error", None)
+        state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
+                     approved=None, approvals={}, published=None, failed=None)
+        pub.store(state, "Настройки сохранены" + (" · пауза" if c["paused"] else ""), actor)
+    elif action == "approve":
+        if c["paused"] or c["freq"] == 2:
+            raise ValueError("Нет активного расписания")
+        state["approvals"] = {**{k:v for k,v in state.get("approvals", {}).items()
+                                 if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
+        state["actor"] = actor
+        state["checked"] = None
+        for key in list(slot):
+            if slot[key] == "rejected":
+                del slot[key]
+        pub.store(state, "Выпуск одобрен · " + period, actor)
+    elif action in ("now", "again"):
+        if action == "again":
+            if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:
+                raise ValueError("Наступило время плановой отправки. Обновите выпуск и проверьте историю.")
+            if not retry:
+                raise ValueError("Нет неудачных отправок для повтора")
+        else:
+            if retry:
+                raise ValueError("Повторите только неудачные отправки")
+            if data.get("confirm") is not True or type(data.get("skip")) is not bool:
+                raise ValueError("Подтвердите отправку")
+            if data["skip"] and (not info["canSkip"] or datetime.now(MOSCOW) >= release.publish_at):
+                raise ValueError("Время отправки изменилось. Обновите выпуск.")
+            if (manual.get("fingerprint") == fingerprint and "pending" in manual["results"].values()
+                    or "pending" in statuses):
+                raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
+            manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"])
+        pub.store(state, ("Повтор доставки" if action=="again" else "Отправить сейчас") +
+                  (" · пропустить ближайшую для успешно доставленных" if manual["skip"] else ""), actor)
+        await deliver(pub, state, prepared, actor, manual=manual)
+    else:
+        raise ValueError("Неизвестная операция")
+    return {"saved": True}
