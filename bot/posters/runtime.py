@@ -112,6 +112,8 @@ def build(root, registry, c, now, anchor, *, delivery=False):
         digest.update(hashlib.sha256(image).digest())
     dates = [f"{d.day} {MONTHS[d.month-1]}" for d in sorted(rows)]
     period = " — ".join([dates[0], dates[-1]]) if len(dates)>1 else dates[0]
+    if "weeks" in c:
+        options.caption(c, period)
     return release, paths, images, digest.hexdigest(), period
 
 

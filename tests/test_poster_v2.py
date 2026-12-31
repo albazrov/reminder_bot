@@ -248,3 +248,33 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             await deliver(self.pub,self.state,self.prepared,1)
             self.assertEqual(disk.publish.await_count,2)
             self.assertEqual(scheduled(self.state,self.release)["disk:/Зал/афиша.png"],"superseded")
+
+    def test_longest_period_is_validated_before_approval(self):
+        for size in (999,1000):
+            label="x"*size+"{период}"
+            config=dict(self.c,caption=label,rich=[dict(text=label,marks="",url="")])
+            if size==999:
+                validate(config)
+            else:
+                with self.assertRaisesRegex(ValueError,"1024"):
+                    validate(config)
+
+    async def test_resolved_date_alias_cannot_overwrite_newer_slide(self):
+        self.c.update(tg=False,folders=[STANDARD,"/2027-01-10/Служение"],file="пример.png")
+        self.prepared[1].update(paths_for(self.release,self.c,("16x9",)))
+        later=occurrence(self.c,self.now+timedelta(days=7),self.now)
+        new_paths=paths_for(later,self.c,("16x9",))
+        (self.root/"yandex").write_text("mock")
+        disk=AsyncMock()
+        disk.destination.side_effect=lambda rel,*args:f"/{rel.start}/Служение/file.png"
+        disk.api.return_value={"type":"dir"}
+        with patch.dict(os.environ,CREDENTIALS_DIRECTORY=str(self.root)), patch(
+                "bot.posters.delivery.Disk",return_value=disk):
+            await deliver(self.pub,self.state,self.prepared,1)
+            await deliver(self.pub,self.state,(later,new_paths,{"slide":b"new"},"b","Далее"),1)
+            disk.publish.reset_mock()
+            self.images["slide"]=b"edited"
+            for approved in (False,True):
+                await deliver(self.pub,self.state,self.prepared,1,approved=approved)
+            disk.publish.assert_not_called()
+            self.assertEqual(scheduled(self.state,self.release)["published"],[])

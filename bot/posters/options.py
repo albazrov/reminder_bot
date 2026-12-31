@@ -68,7 +68,7 @@ def validate_extra(c):
         if (not isinstance(folder, str) or len(folder) > 900 or not folder.startswith("/")
                 or any(part in ("", ".", "..") or part != part.strip() for part in folder.split("/")[1:])):
             raise ValueError("Укажите полный путь от / без пустых папок и точек")
-    caption(c, "01 сентября — 31 декабря")
+    caption(c, "12 сентября — 19 сентября")
 
 
 def paths_for(release, c, formats):

@@ -19,7 +19,7 @@ async def check_route(bot, row, actor, c):
     return label + (f' · тема {row["topic"]}' if row["topic"] else "")
 
 
-async def upload(disk, release, folder, path, image):
+async def resolve_target(disk, release, folder, path):
     parent, filename = path.rsplit("/", 1)
     if folder == STANDARD:
         target = await disk.destination(release, True, "Служение")
@@ -33,7 +33,14 @@ async def upload(disk, release, folder, path, image):
                 await disk.api(current, method="PUT")
             elif info.get("type") != "dir":
                 raise ValueError("Ожидалась папка")
-    await disk.publish(parent + "/" + filename, image, True)
+    return parent + "/" + filename
+
+
+def owners_of(state, target):
+    """Match the actual destination, including historical date directory spellings."""
+    identity = target.casefold()
+    return [(day, slot, key) for day, slot in state["deliveries"].items()
+            for key, actual in slot.get("targets", {}).items() if actual.casefold() == identity]
 
 
 def scheduled(state, release):
@@ -120,12 +127,6 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
         for (index, fmt), path in paths.items():
             key = "disk:" + path
-            owners = [(day, other, owned) for day, other in state["deliveries"].items()
-                      for owned in other.get("published", []) if owned.casefold() == key.casefold()]
-            if any(day > release.start.isoformat() for day, _, _ in owners):
-                if results.get(key) != "superseded":
-                    record(key, "superseded", "Яндекс Диск · более новый выпуск уже занимает " + path)
-                continue
             image = images["slide" if fmt == "16x9" else "tg"]
             digest = hashlib.sha256(image).hexdigest()
             if results.get(key) == digest or (not approved and key not in scheduled_slot.get("published", [])):
@@ -134,16 +135,30 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             try:
                 credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"
                 disk = Disk(client, credential.read_text().strip())
-                await upload(disk, release, c["folders"][index], path, image)
+                target = await resolve_target(disk, release, c["folders"][index], path)
+                owners = owners_of(state, target)
+                if any(day > release.start.isoformat() for day, _, _ in owners):
+                    if results.get(key) != "superseded":
+                        record(key, "superseded", "Яндекс Диск · более новый выпуск уже занимает " + target)
+                    continue
+            except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError):
+                if results.get(key) != "failed":
+                    record(key, "failed", "Яндекс Диск · не удалось открыть путь · " + path)
+                continue
+            publisher.registry.require_active_service_editor(actor, "assembly")
+            try:
+                await disk.publish(target, image, True)
             except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError):
                 if results.get(key) != "failed":
                     record(key, "failed", "Яндекс Диск · ошибка загрузки · " + path)
             else:
                 # Only the newest release owning a fixed path may refresh it later.
                 for _, other, owned in owners:
-                    if other is not scheduled_slot or owned != key:
+                    if other is not scheduled_slot:
                         other["published"].remove(owned)
+                        del other["targets"][owned]
                         other.pop(owned, None)
+                scheduled_slot.setdefault("targets", {})[key] = target
                 published = scheduled_slot.setdefault("published", [])
                 if key not in published:
                     published.append(key)
@@ -153,4 +168,4 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 else:
                     # Keep the separate scheduled verification requested by the user.
                     scheduled_slot.pop(key, None)
-                record(key, digest, "Яндекс Диск · проверено · " + path)
+                record(key, digest, "Яндекс Диск · проверено · " + target)
