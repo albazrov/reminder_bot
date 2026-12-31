@@ -151,7 +151,12 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             self.assertIn("не подключён",self.state["log"][0])
             (self.root/"yandex").write_text("mock")
             self.assertTrue((await self.request("settings"))["diskAvailable"])
+            disk.publish.side_effect=["uploaded and verified","already verified"]
             await self.request("again")
+            latest,previous=self.state["history"][:2]
+            self.assertEqual(latest["event"],"Проверено без повторной загрузки")
+            self.assertEqual(previous["event"],"Загружено на Диск")
+            datetime.strptime(previous["time"],"%d.%m.%Y · %H:%M:%S мск")
             for path in paths.values():
                 disk.api.assert_any_await(path.rsplit("/",1)[0],method="PUT")
                 disk.publish.assert_any_await(path,b"slide",True)
@@ -173,6 +178,7 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         validate(self.c)
         await self.request("now",confirm=True,skip=False)
         self.assertEqual(self.bot.send_photo.await_args.kwargs["message_thread_id"],45)
+        self.assertTrue(any(item.get("event")=="Отправлено в Telegram" for item in self.state["history"]))
 
     async def test_only_failed_disk_path_retried(self):
         self.c.update(tg=False,folders=[STANDARD,"/Архив/{дата}"])

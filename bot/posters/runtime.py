@@ -135,13 +135,16 @@ class Publisher:
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
-    def store(self, state, message, actor=None, *, settings=False):
+    def store(self, state, message, actor=None, *, settings=False, event=None):
         author = "Бот reminder"
         if actor is not None:
             name = self.registry.service_admin_display_names("assembly").get(actor)
             author = name if isinstance(name, str) and name else f"Администратор {actor}"
-        stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M мск")
-        state["history"] = [dict(time=stamp, author=author, text=message),
+        stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M:%S мск")
+        entry = dict(time=stamp, author=author, text=message)
+        if event:
+            entry["event"] = event
+        state["history"] = [entry,
                             *state.get("history", [dict(text=t) for t in state["log"]])][:30]
         # Delivery receipts advance the release, but do not invalidate a settings draft.
         state.setdefault("settings_revision", state["revision"])
@@ -249,9 +252,11 @@ class Publisher:
                     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
                         disk = Disk(client, credential.read_text().strip())
                         base = await disk.destination(release, True, c["folder"])
+                        uploaded = False
                         for fmt, path in paths.items():
                             png = images["slide" if fmt == "16x9" else "tg"]
-                            await disk.publish(base.rsplit("/", 1)[0]+"/"+path.rsplit("/", 1)[1], png, True)
+                            result = await disk.publish(base.rsplit("/", 1)[0]+"/"+path.rsplit("/", 1)[1], png, True)
+                            uploaded |= result == "uploaded and verified"
                 except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError) as exc:
                     LOG.warning("Яндекс Диск: %s", type(exc).__name__)
                     if state.get("failed") != fingerprint:
@@ -259,7 +264,8 @@ class Publisher:
                         self.store(state, "Яндекс Диск · ошибка, повтор через 15 минут · "+period)
                 else:
                     state.update(disk=fingerprint, published=key, failed=None)
-                    self.store(state, "Яндекс Диск · проверено · "+period)
+                    self.store(state, "Яндекс Диск · проверено · "+period,
+                               event="Загружено на Диск" if uploaded else "Проверено без повторной загрузки")
             if approved and c["tg"] and key not in state.get("sent", {}) and state.get("rejected") != fingerprint:
                 try:
                     await self.channel(c["cid"], actor, c["sendAs"])
@@ -294,7 +300,7 @@ class Publisher:
                     self.store(state, "Telegram · результат неизвестен. Проверьте чат · "+period)
                 else:
                     state["sent"][key] = "sent"
-                    self.store(state, "Telegram · отправлено · "+period)
+                    self.store(state, "Telegram · отправлено · "+period, event="Отправлено в Telegram")
 
             state["checked"] = now.isoformat()
             atomic(self.path, json.dumps(state, ensure_ascii=False).encode())

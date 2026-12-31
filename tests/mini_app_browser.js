@@ -28,7 +28,8 @@ async function smoke() {
       moscow:"2027-01-01T19:00",date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
-      log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
+      log:[],history:[{event:"Загружено на Диск",time:"31.12.2026 · 17:39:05 мск",author:"Анна",text:"Копия"},
+        {text:"Запись без времени"}],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
       prepare:"07.01.2027 · 18:00 мск",paths:["/График/Служение/Собрание.png"]};
     if (endpoint === "directory") return {services, months, journal:false, posters:true};
     const {service, month, payload} = JSON.parse(request.body);
@@ -383,6 +384,8 @@ async function smoke() {
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
+    check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&
+          poster.getElementById("log").lastChild.textContent==="Запись без времени","delivery time and legacy history");
     check(poster.getElementById("interval").textContent.includes("пятницам"),"poster weekly schedule");
     poster.getElementById("approve").click();
     check(poster.getElementById("confirm").open && poster.getElementById("reviewFiles").textContent.includes("Служение"),"poster confirmation");

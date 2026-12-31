@@ -392,7 +392,7 @@ async function show(data,message){
  $("log").replaceChildren()
  for(const entry of data.history||data.log.map(text=>({text}))){
    const li=el("li")
-   if(entry.time)li.append(el("small",entry.time+" · "+entry.author))
+   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
    li.append(entry.text);$("log").append(li)
  }
  const error=data.warning||data.errors.find(Boolean)
