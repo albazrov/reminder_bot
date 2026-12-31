@@ -91,7 +91,11 @@ async function smoke() {
     if(endpoint==="posters?action=configure")throw Error("Сбой сети");
     if(endpoint==="posters?action=draft"){
       const {config}=JSON.parse(request.body);
-      const rollover=config.file==="rollover.png"?{date:"2027-01-08",start:"2027-01-17",moscow:"2027-01-03T12:01"}:{};
+      const rollover=["rollover.png","next_{начало}.png"].includes(config.file)?{
+        date:"2027-01-08",start:"2027-01-17",moscow:"2027-01-03T12:01",
+        paths:["/Служение/","/TEST/Афиша/Прогон-01/2027/01/Копия/"].map(dir=>
+          dir+config.file.replace("{начало}","2027-01-17"))
+      }:{};
       const error=config.sendAs===1?"Бот reminder не может отправлять файлы в эту группу.":"";
       return {ok:true,status:200,json:async()=>({...fixture("posters?action=settings"),...rollover,config,
         errors:[error],labels:[error?"":"Музыка · Супергруппа"]})};
@@ -466,6 +470,9 @@ async function smoke() {
       field("file").value="next_{начало}.png";changed(field("file"));
       check(field("period").textContent.startsWith("17 января") &&
             field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"stale dates after rollover");
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(!field("save").disabled&&field("period").textContent.startsWith("17 января") &&
+            field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"server path after rollover");
     }
     services.pop();
   }

@@ -63,6 +63,12 @@ async def controls(pub, state, actor, action, data):
         anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
     release = occurrence(c, now, anchor)
     info = calendar(c, now, anchor)
+    if action in ("settings", "draft"):
+        # A long lead may advance the preview before the previous delivery window closes.
+        info["datesByLead"] = {
+            str(lead): occurrence(dict(c, lead=lead), now, anchor).publish_at.date().isoformat()
+            for lead in (1, 6, 24, 48)
+        }
     result = dict(info, diskAvailable=disk_available(), moscow=now.strftime("%Y-%m-%dT%H:%M"), config=c, revision=state["revision"], log=state["log"],
                   history=state.get("history"), standard=STANDARD, legacy="weeks" not in state["config"],
                   labels=[], errors=[], choices=directory(pub.registry, actor))

@@ -54,6 +54,15 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             paths_for(self.release,dict(self.c,folders=[STANDARD]*2),("16x9",))
 
+    async def test_lead_can_advance_and_restore_preview(self):
+        self.state["anchor"]=datetime(2027,1,4,12,tzinfo=MOSCOW).isoformat()
+        self.clock.now.return_value=datetime(2027,1,9,20,tzinfo=MOSCOW)
+        self.c.update(day=0,lead=1)
+        for hours,date in [(1,"2027-01-04"),(48,"2027-01-11"),(1,"2027-01-04")]:
+            result=await self.request("draft",config=dict(self.c,lead=hours))
+            self.assertEqual(result["date"],date)
+            self.assertEqual(result["datesByLead"][str(hours)],date)
+
     def test_acceptance_paths(self):
         self.c["folders"]=["/TEST/Афиша/Прогон-01/{дата}/Служение","/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия"]
         validate(self.c)
