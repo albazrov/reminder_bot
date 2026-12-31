@@ -391,7 +391,7 @@ async function smoke() {
       field("sendAs").selectedIndex=1;
       field("sendAs").dispatchEvent(new Event("input"));
       await new Promise(resolve=>setTimeout(resolve,800));
-      check(field("recipientCheck").textContent.includes("файлы") && field("approve").disabled &&
+      check(field("recipientCheck").getClientRects().length>0 && field("recipientCheck").textContent.includes("файлы") && field("approve").disabled &&
             !field("tgName").textContent.includes("Музыка"),"missing inline permission error");
     }
     services.pop();

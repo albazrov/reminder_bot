@@ -73,6 +73,13 @@ class PosterRecipient(unittest.IsolatedAsyncioTestCase):
             await self.lookup()
         self.bot.get_chat_member.assert_not_called()
 
+    async def test_actor_lookup_denied_to_ordinary_bot(self):
+        self.bot.get_chat_member.side_effect = [
+            self.members[42], TelegramBadRequest(method=MagicMock(), message="member list inaccessible")
+        ]
+        with self.assertRaisesRegex(RecipientError, "администратором"):
+            await self.lookup()
+
     async def test_safe_errors(self):
         for exc, label in [
             (TelegramBadRequest(method=MagicMock(), message="chat not found"), "не найден"),

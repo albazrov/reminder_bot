@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 
 import aiohttp
 from aiogram.types import BufferedInputFile
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramAPIError, TelegramMigrateToChat
 
 from . import Release, schedule
 from . import recipient
@@ -47,6 +47,11 @@ def validate(c):
         raise ValueError("Сократите подпись")
 
 
+def delivery_end(pub):
+    sunday = (pub + timedelta(days=6-pub.weekday())).replace(hour=12, minute=0)
+    return max(pub + timedelta(hours=1), sunday)
+
+
 def occurrence(c, now, anchor, *, delivery=False):
     validate(c)
     if c["freq"] == 2:
@@ -60,7 +65,7 @@ def occurrence(c, now, anchor, *, delivery=False):
             pub += interval
         if now >= pub:
             pub += ((now - pub) // interval) * interval
-        cutoff = max(pub + timedelta(hours=1), (pub + timedelta(days=6-pub.weekday())).replace(hour=12, minute=0))
+        cutoff = delivery_end(pub)
         if not delivery:
             cutoff = min(cutoff, pub + interval - timedelta(hours=c["lead"]))
         if now >= cutoff:
@@ -128,7 +133,12 @@ class Publisher:
                 return
             if state.get("checked"):
                 checked = datetime.fromisoformat(state["checked"])
-                if (now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
+                # Allow one final Telegram check even if the usual delay crosses the cutoff.
+                end = delivery_end(release.publish_at) if c["freq"] != 2 else (
+                    release.publish_at + timedelta(days=7-release.publish_at.weekday())
+                ).replace(hour=0, minute=0, second=0, microsecond=0)
+                final_retry = state.get("tg_error") and checked < end - timedelta(minutes=2) <= now < end
+                if (not final_retry and now < checked + timedelta(minutes=15) and not checked < release.publish_at <= now
                         and not checked < upcoming.prepare_at <= now):
                     return
             try:
@@ -201,6 +211,10 @@ class Publisher:
                         await self.bot.send_document(document=file, **args)
                     else:
                         await self.bot.send_photo(photo=file, **args)
+                except TelegramMigrateToChat:
+                    del state["sent"][key]
+                    state["rejected"] = fingerprint
+                    self.store(state, "Группа стала супергруппой. Введите новый ID и одобрите выпуск · "+period)
                 except (TelegramBadRequest, TelegramForbiddenError):
                     del state["sent"][key]
                     state["rejected"] = fingerprint

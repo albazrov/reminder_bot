@@ -54,7 +54,7 @@ window.mountPoster = async (main,initData,admin)=>{
   }
   function failed(error){
     if(error.field==="cid")recipientCheck(error.message,true);
-    else recipientCheck("Проверка не завершена",true);
+    else recipientCheck("Проверка не завершена");
     text("notice",error.message);
     const c=config();
     const changed=["tg","cid","sendAs"].some(k=>c[k]!==savedConfig[k]);

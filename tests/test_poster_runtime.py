@@ -142,3 +142,41 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
             self.bot.send_photo.assert_awaited_once()
             self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], int(self.c["cid"]))
             self.assertNotIn("tg_error", self.publisher.read())
+
+    async def test_last_retry_before_sunday_cutoff(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        self.publisher.channel.side_effect = [RecipientError("Тайм-аут"), "Команда · Группа"]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            sunday = self.now + timedelta(hours=42)
+            await self.publisher.tick(sunday - timedelta(minutes=8))
+            await self.publisher.tick(sunday - timedelta(minutes=4))
+            self.bot.send_photo.assert_not_called()
+            await self.publisher.tick(sunday - timedelta(minutes=2))
+            self.bot.send_photo.assert_awaited_once()
+
+    async def test_migration_does_not_block_reapproved_destination(self):
+        from aiogram.exceptions import TelegramMigrateToChat
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        new_id = -1001234567891
+        self.bot.send_photo.side_effect = [TelegramMigrateToChat(
+            method=Mock(), message="migrated", migrate_to_chat_id=new_id), None]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            await self.publisher.tick(self.now)
+            state = self.publisher.read()
+            self.assertEqual(state["rejected"], "a")
+            self.assertNotIn(release.start.isoformat(), state["sent"])
+            state["config"]["cid"] = str(new_id)
+            state.update(rejected=None, checked=None)
+            self.publisher.store(state, "Одобрено")
+            await self.publisher.tick(self.now + timedelta(minutes=1))
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], new_id)
+            self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()], "sent")

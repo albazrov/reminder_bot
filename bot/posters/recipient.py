@@ -50,7 +50,15 @@ async def resolve(bot, value, actor, *, document):
         if not kind or chat.id != cid:
             raise RecipientError("Укажите группу, супергруппу или канал Telegram.")
         for uid in (bot.id, actor):
-            member = await bot.get_chat_member(cid, uid)
+            try:
+                member = await bot.get_chat_member(cid, uid)
+            except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                if uid != bot.id and chat.type != "channel":
+                    raise RecipientError(
+                        "Не удалось проверить ваше участие в группе. Проверьте, что вы в ней, "
+                        "и назначьте бота reminder администратором для проверки участников."
+                    ) from exc
+                raise
             check_rights(chat, member, bot=uid == bot.id, document=document)
     except TelegramMigrateToChat as exc:
         raise RecipientError("Группа стала супергруппой. Введите её новый ID.") from exc
