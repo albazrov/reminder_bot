@@ -8,7 +8,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .delivery import check_route, deliver, scheduled
+from .delivery import check_route, deliver, scheduled, disk_available
 from .options import STANDARD, paths_for, upgrade
 from .recipient import RecipientError
 from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
@@ -63,7 +63,7 @@ async def controls(pub, state, actor, action, data):
         anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
     release = occurrence(c, now, anchor)
     info = calendar(c, now, anchor)
-    result = dict(info, config=c, revision=state["revision"], log=state["log"],
+    result = dict(info, diskAvailable=disk_available(), moscow=now.strftime("%Y-%m-%dT%H:%M"), config=c, revision=state["revision"], log=state["log"],
                   history=state.get("history"), standard=STANDARD, legacy="weeks" not in state["config"],
                   labels=[], errors=[], choices=directory(pub.registry, actor))
     reading = action in ("settings", "draft")
@@ -79,6 +79,11 @@ async def controls(pub, state, actor, action, data):
                 result["labels"].append("")
                 result["errors"].append(str(exc))
             else:
+                if route["topic"] and not route.get("name"):
+                    name = next((x["name"] for x in result["choices"]
+                                 if x["cid"] == route["cid"] and x["topic"] == route["topic"]), None)
+                    if name:
+                        label = label.removesuffix(" · Тема группы") + " · " + name
                 result["labels"].append(label)
                 result["errors"].append("")
     if not pausing:
@@ -129,7 +134,7 @@ async def controls(pub, state, actor, action, data):
             state.pop("tg_error", None)
         state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
                      approved=None, approvals={}, published=None, failed=None)
-        pub.store(state, "Настройки сохранены" + (" · пауза" if c["paused"] else ""), actor)
+        pub.store(state, "Настройки сохранены" + (" · пауза" if c["paused"] else ""), actor, settings=True)
     elif action == "approve":
         if c["paused"] or c["freq"] == 2:
             raise ValueError("Нет активного расписания")

@@ -54,7 +54,9 @@ def validate_extra(c):
         raise ValueError("Укажите от 1 до 20 получателей Telegram")
     seen = set()
     for row in routes:
-        if (not isinstance(row, dict) or set(row) != {"cid", "topic"}
+        if (not isinstance(row, dict) or set(row) not in ({"cid", "topic"}, {"cid", "topic", "name"})
+                or ("name" in row and (not isinstance(row["name"], str) or not row.get("topic")
+                                      or not row["name"].isprintable() or not 1 <= len(row["name"].strip()) <= 128))
                 or not isinstance(row["cid"], str) or type(row["topic"]) is not int
                 or not 0 <= row["topic"] < 2**31):
             raise ValueError("Проверьте чат и ID темы")

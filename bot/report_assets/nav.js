@@ -313,9 +313,9 @@
   const heading = el("div",null,"mini-head");
   const titles = {poster:"Афиша",settings:"Настройки",system:"О системе",services:"Мои служения",tasks:"Задачи",reminders:"Напоминания",form:"График",more:"Ещё"};
   if (page !== "services") {
-    const parent = el("a","‹  "+(["more","system"].includes(page) ? "Служения" : current.caption),"mini-parent");
+    const parent = el("a","‹  "+(["more","system"].includes(page) ? "Служения" : page==="poster" ? "Ещё" : current.caption),"mini-parent");
     parent.href = url(["more","system"].includes(page) ? "services" : "more");
-    if (!["more","system"].includes(page)) parent.prepend(serviceIcon(sid));
+    if (!["more","system","poster"].includes(page)) parent.prepend(serviceIcon(sid));
     if (page==="form") parent.append(" / Формирование");
     hero.append(parent);
   }

@@ -25,7 +25,7 @@ async function smoke() {
     if (endpoint === "posters?action=settings") return {
       images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
-      date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
+      moscow:"2026-12-31T17:00",date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
       log:[],revision:1,period:"10 января — 7 февраля",start:"2027-01-10",publish:"08.01.2027 · 18:00 мск",
@@ -378,6 +378,8 @@ async function smoke() {
     services.push({id:"assembly",enabled:true,name:"Собрание"});
     await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
     await go("main .linkrow","Афиша");
+    check(one(".mini-parent").textContent.includes("Ещё") && !doc().querySelector(".mini-parent svg") &&
+          new URL(one(".mini-parent").href).searchParams.get("page")==="more","poster parent");
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
@@ -396,6 +398,14 @@ async function smoke() {
       const cid=field("routes").querySelector("input"), info=field("routes").querySelector("output");
       cid.value="-1001234567890";
       const changed=node=>node.dispatchEvent(new Event("input",{bubbles:true}));
+      field("freq").selectedIndex=1;changed(field("freq"));
+      check(field("examples").textContent.includes("15 января → 24 января"),"instant fortnight");
+      field("freq").selectedIndex=2;changed(field("freq"));
+      check(field("publish").textContent==="Вручную","instant manual");
+      field("freq").selectedIndex=0;changed(field("freq"));
+      field("first").value="0";changed(field("first"));
+      check(field("period").textContent.startsWith("3 января"),"instant Sunday");
+      field("first").value="1";changed(field("first"));
       changed(cid);
       await new Promise(resolve=>setTimeout(resolve,650));
       check(info.textContent==="Музыка · Супергруппа" && !field("save").disabled &&
@@ -413,13 +423,31 @@ async function smoke() {
       folder.value="/Архив/{дата}";changed(folder);
       check(field("paths").textContent.includes("/Архив/10.01.2027/"),"live path preview");
       field("editCaption").click();
-      field("rTools").querySelector('[data-c="period"]').click();
+      const editor=poster.host.querySelector("#rCaption");
+      const chooseText=()=>{
+        const selection=doc().getSelection(),range=doc().createRange();
+        range.selectNodeContents(editor);selection.removeAllRanges();selection.addRange(range);
+      };
+      editor.textContent="Программа";chooseText();
+      const tool=cmd=>field("rTools").querySelector('[data-c="'+cmd+'"]').click();
+      for(const [cmd,tag] of [["bold","b"],["italic","i"],["underline","u"]]){
+        tool(cmd);check(field("sample").querySelector(tag),"missing "+cmd);
+      }
+      tool("removeFormat");
+      check(!field("sample").querySelector("b,i,u"),"clear format");
+      doc().getSelection().collapseToEnd();
+      tool("period");
+      check(editor.textContent==="Программа{период}","insert token");
       check(field("sample").textContent.includes("10 января"),"caption period");
       field("rTools").querySelector('[data-c="link"]').click();
       check(field("rLink").open,"link dialog");
-      const original=field("rCaption").textContent;
+      const original=editor.textContent;
       field("rCancel").click();
-      check(!field("rLink").open&&field("rCaption").textContent===original,"cancel link");
+      check(!field("rLink").open&&editor.textContent===original,"cancel link");
+      chooseText();tool("link");
+      field("rUrl").value="https://example.org/program";
+      field("rLink").querySelector("form").requestSubmit();
+      check(field("sample").querySelector("a")?.href==="https://example.org/program","apply link");
       field("back").click();
     }
     services.pop();

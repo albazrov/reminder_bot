@@ -17,7 +17,18 @@ from .weekly import Disk
 
 async def check_route(bot, row, actor, c):
     label = await recipient.resolve(bot, row["cid"], actor, document=bool(c["sendAs"]), topic=row["topic"])
-    return label + (f' · тема {row["topic"]}' if row["topic"] else "")
+    return label + (" · " + (row.get("name") or "Тема группы") if row["topic"] else "")
+
+
+def disk_available():
+    directory = os.getenv("CREDENTIALS_DIRECTORY")
+    if not directory:
+        return False
+    try:
+        path = Path(directory) / "yandex"
+        return path.is_file() and path.stat().st_size > 0 and os.access(path, os.R_OK)
+    except OSError:
+        return False
 
 
 async def resolve_target(disk, release, folder, path):
@@ -146,6 +157,10 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             if results.get(key) == digest or (not approved and key not in scheduled_slot.get("published", [])):
                 continue
             publisher.registry.require_active_service_editor(actor, "assembly")
+            if not disk_available():
+                if results.get(key) != "failed":
+                    record(key, "failed", "Яндекс Диск не подключён · " + path)
+                continue
             try:
                 credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex"
                 disk = Disk(client, credential.read_text().strip())

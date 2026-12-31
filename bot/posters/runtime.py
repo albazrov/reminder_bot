@@ -131,7 +131,7 @@ class Publisher:
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
-    def store(self, state, message, actor=None):
+    def store(self, state, message, actor=None, *, settings=False):
         author = "Бот reminder"
         if actor is not None:
             name = self.registry.service_admin_display_names("assembly").get(actor)
@@ -139,7 +139,11 @@ class Publisher:
         stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M мск")
         state["history"] = [dict(time=stamp, author=author, text=message),
                             *state.get("history", [dict(text=t) for t in state["log"]])][:30]
+        # Delivery receipts advance the release, but do not invalidate a settings draft.
+        state.setdefault("settings_revision", state["revision"])
         state["revision"] += 1
+        if settings:
+            state.update(settings_revision=state["revision"], settings_author=author, settings_time=stamp)
         state["log"] = [message, *state["log"]][:30]
         atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
 

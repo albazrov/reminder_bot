@@ -38,8 +38,8 @@
 <div id="routes"></div><button id="addChat">＋ Добавить группу или канал</button><label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
 <button id="editCaption">Изменить подпись</button><output id="cap"></output><label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
 <label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
-<div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
-<small>Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<small id="diskWarning" role="status" hidden>Яндекс Диск не подключён. Настройки можно сохранить, но загрузка недоступна.</small><div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
+<small>Новые папки создаются при отправке. Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
 <small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
 <label>Полный путь к файлам<output id="paths"></output></label></article></section>
 <section class="panel" hidden><article><h2>Шаблоны Figma</h2>

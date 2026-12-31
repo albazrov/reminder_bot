@@ -80,7 +80,7 @@ def install(app, registry, bot, token):
             if not registry.is_super_admin(actor):
                 raise PermissionError
             state.update(config={**state["config"], "paused": True}, approved=None, approvals={}, checked=None, published=None)
-            publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.", actor)
+            publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.", actor, settings=True)
             os.replace(path, target)
             return web.json_response({"saved": True})
         finally:
@@ -108,8 +108,15 @@ def install(app, registry, bot, token):
                 data = await request.json() if action not in ("read", "settings") else {}
                 if not isinstance(data, dict):
                     raise ValueError("Проверьте параметры выпуска")
-                if action not in ("read", "settings") and state["revision"] != data.get("revision"):
-                    raise ValueError("Выпуск изменился. Обновите страницу.")
+                revision = data.get("revision")
+                if action in ("draft", "configure"):
+                    floor = state.get("settings_revision", state["revision"])
+                    if type(revision) is not int or not floor <= revision <= state["revision"]:
+                        detail = " · ".join(filter(None, (state.get("settings_author"), state.get("settings_time"))))
+                        return web.json_response(dict(field="conflict", error="Настройки изменены" +
+                                                 (" · " + detail if detail else "")), status=400)
+                elif action not in ("read", "settings") and state["revision"] != revision:
+                    raise ValueError("Выпуск изменился. Проверьте его перед подтверждением.")
                 if action in actions:
                     return web.json_response(await controls(publisher, state, actor, action, data))
                 c = data.get("config", state["config"])
@@ -143,7 +150,7 @@ def install(app, registry, bot, token):
                     state.pop("tg_error", None)
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), channel=result.get("channel"),
                                  approved=None, approvals={}, checked=None, published=None)
-                    publisher.store(state, "Выпуск приостановлен")
+                    publisher.store(state, "Выпуск приостановлен", actor, settings=True)
                     return web.json_response({"saved": True})
                 try:
                     release, paths, images, fingerprint, period = await asyncio.to_thread(
@@ -176,7 +183,7 @@ def install(app, registry, bot, token):
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approvals=approvals,
                                  channel=result.get("channel"), rejected=rejected,
                                  checked=None, published=state.get("published") if preserve else None)
-                    publisher.store(state, "Выпуск одобрен · "+period)
+                    publisher.store(state, "Выпуск одобрен · "+period, actor, settings=True)
                     return web.json_response({"saved": True})
                 return web.json_response(dict(result, period=period, start=release.start.isoformat(), anchor=anchor.isoformat(),
                     fingerprint=fingerprint, failed=state.get("failed")==fingerprint, approved=approved_for(state, release)==fingerprint and state.get("rejected")!=fingerprint,

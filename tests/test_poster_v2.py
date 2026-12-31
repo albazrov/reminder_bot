@@ -126,6 +126,31 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         await deliver(self.pub,self.pub.read(),self.prepared,1)
         self.assertEqual(self.bot.send_photo.await_count,2)
 
+    async def test_two_new_folders_and_missing_credential(self):
+        self.c.update(tg=False,folders=["/TEST/{дата}/Служение","/TEST/{год}/Копия"])
+        paths=paths_for(self.release,self.c,("16x9",))
+        self.prepared[1].update(paths)
+        disk=AsyncMock()
+        disk.api.return_value=None
+        with patch.dict(os.environ,CREDENTIALS_DIRECTORY=str(self.root)), patch(
+                "bot.posters.delivery.Disk",return_value=disk):
+            self.assertFalse((await self.request("settings"))["diskAvailable"])
+            await self.request("now",confirm=True,skip=True)
+            disk.publish.assert_not_called()
+            self.assertIn("не подключён",self.state["log"][0])
+            (self.root/"yandex").write_text("mock")
+            self.assertTrue((await self.request("settings"))["diskAvailable"])
+            await self.request("again")
+            for path in paths.values():
+                disk.api.assert_any_await(path.rsplit("/",1)[0],method="PUT")
+                disk.publish.assert_any_await(path,b"slide",True)
+
+    async def test_named_topic_keeps_numeric_delivery_id(self):
+        self.c["routes"][1]["name"]="Объявления"
+        validate(self.c)
+        await self.request("now",confirm=True,skip=False)
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["message_thread_id"],45)
+
     async def test_only_failed_disk_path_retried(self):
         self.c.update(tg=False,folders=[STANDARD,"/Архив/{дата}"])
         paths=paths_for(self.release,self.c,("16x9",))
@@ -206,8 +231,14 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info["config"]["weeks"],0)
             self.assertFalse(self.pub.path.exists())
             payload=dict(config=info["config"],revision=0)
+            self.pub.store(self.pub.read(),"Фоновая проверка")
+            self.assertEqual((await client.post(url+"draft",json=payload)).status,200)
+            self.assertEqual((await client.post(url+"now",json=payload)).status,400)
             self.assertEqual((await client.post(url+"configure",json=payload)).status,200)
-            self.assertEqual((await client.post(url+"configure",json=payload)).status,400)
+            conflict=await client.post(url+"configure",json=payload)
+            self.assertEqual(conflict.status,400)
+            self.assertEqual((await conflict.json())["field"],"conflict")
+            self.assertEqual(self.pub.read()["settings_revision"],2)
             self.assertEqual((await client.post(url+"save",json=dict(payload,revision=1))).status,400)
             actor.return_value=None
             self.assertEqual((await client.post(url+"settings")).status,403)
