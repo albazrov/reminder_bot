@@ -87,10 +87,23 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
+  let conflictSettings;
   window.mockFetch = async (endpoint, request) => {
+    if(endpoint==="posters?action=settings"&&conflictSettings)
+      return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
     if(endpoint==="posters?action=configure")throw Error("Сбой сети");
     if(endpoint==="posters?action=draft"){
-      const {config}=JSON.parse(request.body);
+      const {config,revision}=JSON.parse(request.body);
+      if(config.file==="mine_{начало}.png"){
+        if(revision===1){
+          conflictSettings={...fixture("posters?action=settings"),revision:2,moscow:"2027-01-10T12:01",
+            date:"2027-01-15",savedDatesByLead:{24:"2027-01-15"},start:"2027-01-24"};
+          return {ok:false,status:400,json:async()=>({field:"conflict",error:"Настройки изменены"})};
+        }
+        check(revision===2,"conflict revision");
+        return {ok:true,status:200,json:async()=>({...conflictSettings,config,labels:["Музыка"],errors:[""],
+          paths:["/Служение/mine_2027-01-24.png","/TEST/Афиша/Прогон-01/2027/01/Копия/mine_2027-01-24.png"]})};
+      }
       const rollover=["rollover.png","next_{начало}.png"].includes(config.file)?{
         date:config.day===5?"2027-01-09":"2027-01-08",savedDatesByLead:{24:"2027-01-08"},
         start:"2027-01-17",moscow:"2027-01-03T12:01",
@@ -477,6 +490,18 @@ async function smoke() {
       for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
       check(!field("save").disabled&&field("period").textContent.startsWith("17 января") &&
             field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"server path after rollover");
+      field("file").value="mine_{начало}.png";changed(field("file"));
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(field("save").textContent==="Проверить мой вариант","conflict prompt");
+      const originalConfirm=frame.contentWindow.confirm;
+      frame.contentWindow.confirm=()=>true;
+      try{await field("save").onclick()}finally{frame.contentWindow.confirm=originalConfirm}
+      const freshDraft=()=>field("file").value==="mine_{начало}.png" &&
+        field("period").textContent.startsWith("24 января") && field("paths").textContent.includes("mine_2027-01-24.png");
+      check(freshDraft(),"conflict calendar baseline");
+      for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      check(!field("save").disabled&&field("save").textContent==="Сохранить настройки"&&freshDraft(),"validated draft");
+      conflictSettings=undefined;
     }
     services.pop();
   }

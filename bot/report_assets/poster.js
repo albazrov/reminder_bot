@@ -200,9 +200,11 @@ const shift=(date,weeks)=>new Date(+date+weeks*604800000)
 const fmt=d=>d.toLocaleDateString("ru-RU",{day:"numeric",month:"long",timeZone:"UTC"})
 // Use the last server occurrence for an unchanged cadence. New schedules start in Moscow.
 function localDates(c){
- const moscow=current.moscow||stored.moscow
+ // During conflict recovery fresh settings can be newer than the last rendered draft.
+ const baseline=stored.revision>current.revision?stored:current
+ const moscow=baseline.moscow
  const reset=["freq","day","time"].some(k=>stored.config[k]!==c[k])||stored.config.paused&&!c.paused
- let date=current.savedDatesByLead?.[c.lead]||current.date
+ let date=baseline.savedDatesByLead?.[c.lead]||baseline.date
  if(reset&&moscow){
    const day=dateOf(moscow.slice(0,10))
    if(c.freq!==2){
