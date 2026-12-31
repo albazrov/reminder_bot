@@ -25,7 +25,7 @@ async function smoke() {
     if (endpoint === "posters?action=settings") return {
       images:{slide:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
               tg:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
-      moscow:"2027-01-01T19:00",date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
+      moscow:"2027-01-01T19:00",savedDatesByLead:{24:"2027-01-01"},date:"2027-01-01",canSkip:true,standard:"/Служение",choices:[],labels:[],errors:[],fingerprint:"a",
       config:{weeks:1,routes:[],folders:["/Служение"],rich:[{text:"{период}",marks:"",url:""}],freq:0,count:5,day:4,time:"18:00",lead:24,owner:0,mode:0,paused:false,tg:false,cid:"",
         sendAs:0,caption:"{период}",disk:true,formats:0,folder:"Служение",file:"Собрание.png"},
       log:[],history:[{event:"Загружено на Диск",time:"31.12.2026 · 17:39:05 мск",author:"Анна",text:"Копия"},
@@ -92,7 +92,8 @@ async function smoke() {
     if(endpoint==="posters?action=draft"){
       const {config}=JSON.parse(request.body);
       const rollover=["rollover.png","next_{начало}.png"].includes(config.file)?{
-        date:"2027-01-08",start:"2027-01-17",moscow:"2027-01-03T12:01",
+        date:config.day===5?"2027-01-09":"2027-01-08",savedDatesByLead:{24:"2027-01-08"},
+        start:"2027-01-17",moscow:"2027-01-03T12:01",
         paths:["/Служение/","/TEST/Афиша/Прогон-01/2027/01/Копия/"].map(dir=>
           dir+config.file.replace("{начало}","2027-01-17"))
       }:{};
@@ -463,10 +464,13 @@ async function smoke() {
       check(field("sample").querySelector("a")?.href==="https://example.org/program","apply link");
       field("back").click();
       field("sendAs").selectedIndex=0;
+      field("day").selectedIndex=5;
       field("file").value="rollover.png";changed(field("file"));
       for(let i=0;i<80&&!field("period").textContent.startsWith("17 января");i++)
         await new Promise(resolve=>setTimeout(resolve,20));
       check(field("period").textContent.startsWith("17 января"),"server rollover");
+      field("day").selectedIndex=4;changed(field("day"));
+      check(field("examples").textContent.startsWith("8 января → 17 января"),"restore saved Friday after rollover");
       field("file").value="next_{начало}.png";changed(field("file"));
       check(field("period").textContent.startsWith("17 января") &&
             field("paths").textContent.includes("/2027/01/Копия/next_2027-01-17.png"),"stale dates after rollover");

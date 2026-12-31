@@ -61,7 +61,16 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
         for hours,date in [(1,"2027-01-04"),(48,"2027-01-11"),(1,"2027-01-04")]:
             result=await self.request("draft",config=dict(self.c,lead=hours))
             self.assertEqual(result["date"],date)
-            self.assertEqual(result["datesByLead"][str(hours)],date)
+            self.assertEqual(result["savedDatesByLead"][str(hours)],date)
+
+    async def test_saved_friday_rolls_over_during_saturday_draft(self):
+        self.clock.now.return_value=datetime(2027,1,3,11,59,tzinfo=MOSCOW)
+        initial=await self.request("settings")
+        self.assertEqual(initial["savedDatesByLead"]["24"],"2027-01-01")
+        self.clock.now.return_value=datetime(2027,1,3,12,1,tzinfo=MOSCOW)
+        saturday=await self.request("draft",config=dict(self.c,day=5))
+        self.assertEqual(saturday["date"],"2027-01-09")
+        self.assertEqual(saturday["savedDatesByLead"]["24"],"2027-01-08")
 
     def test_acceptance_paths(self):
         self.c["folders"]=["/TEST/Афиша/Прогон-01/{дата}/Служение","/TEST/Афиша/Прогон-01/{год}/{месяц}/Копия"]
