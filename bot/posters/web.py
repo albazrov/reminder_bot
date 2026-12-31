@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 
 from aiohttp import web
 
+from .recipient import RecipientError
 from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
 
 
@@ -118,11 +119,24 @@ def install(app, registry, bot, token):
                         if preview.utcoffset() is None or preview > now or preview.date() != anchor.date():
                             raise ValueError("Откройте свежий предпросмотр ручного выпуска")
                         anchor = preview.astimezone(MOSCOW)
-                if action == "save" and c["paused"]:
-                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), approved=None, approvals={}, checked=None, published=None)
+                result = dict(config=c, revision=state["revision"], log=state["log"])
+                # Pausing the existing destination must work even when Telegram is unavailable.
+                pause = action == "save" and c["paused"]
+                unchanged = all(c[k] == state["config"][k] for k in ("tg", "cid", "sendAs"))
+                if c["tg"] and action != "retry" and not (pause and unchanged):
+                    try:
+                        result["channel"] = await publisher.channel(c["cid"], actor, c["sendAs"])
+                    except RecipientError as exc:
+                        if action != "read":
+                            raise
+                        result["recipientError"] = str(exc)
+                if pause:
+                    registry.require_active_service_editor(actor, "assembly")
+                    state.pop("tg_error", None)
+                    state.update(config=c, actor=actor, anchor=anchor.isoformat(), channel=result.get("channel"),
+                                 approved=None, approvals={}, checked=None, published=None)
                     publisher.store(state, "Выпуск приостановлен")
                     return web.json_response({"saved": True})
-                result = dict(config=c, revision=state["revision"], log=state["log"])
                 try:
                     release, paths, images, fingerprint, period = await asyncio.to_thread(
                         build, root, registry, c, now, anchor)
@@ -131,11 +145,6 @@ def install(app, registry, bot, token):
                         raise
                     return web.json_response({**result, "warning": str(exc) if isinstance(exc, ValueError)
                                               else "Загрузите шаблоны и проверьте установку шрифтов"})
-                if c["tg"]:
-                    if action == "read":
-                        result["channel"] = state.get("channel", c["cid"])
-                    else:
-                        result["channel"] = await publisher.channel(c["cid"], actor)
                 if action == "retry":
                     if state.get("failed") != fingerprint or c != state["config"]:
                         raise ValueError("Обновите выпуск перед повторной загрузкой")
@@ -153,6 +162,7 @@ def install(app, registry, bot, token):
                     previous = approved_for(state, delivery)
                     if preserve and previous:
                         approvals[delivery.start.isoformat()] = previous
+                    state.pop("tg_error", None)
                     state.pop("approved", None)
                     rejected = state.get("rejected") if preserve and state.get("rejected") != fingerprint else None
                     state.update(config=c, actor=actor, anchor=anchor.isoformat(), approvals=approvals,
@@ -165,12 +175,14 @@ def install(app, registry, bot, token):
                     publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
                     prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
                     paths=list(paths.values()), images={k:base64.b64encode(v).decode() for k,v in images.items()}))
+        except RecipientError as exc:
+            return web.json_response({"field": "cid", "error": str(exc)}, status=400)
         except PermissionError:
             raise web.HTTPForbidden() from None
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
             return web.json_response({"error": str(exc) if type(exc) is ValueError else "Проверьте параметры выпуска"}, status=400)
         except Exception:
-            return web.json_response({"error":"Проверьте шаблоны и доступ бота к каналу"}, status=503)
+            return web.json_response({"error":"Проверьте шаблоны и доступ бота к чату"}, status=503)
 
     app.cleanup_ctx.append(lifecycle)
     app.router.add_post("/reports/posters", endpoint)

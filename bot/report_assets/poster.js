@@ -5,7 +5,7 @@ window.mountPoster = async (main,initData,admin)=>{
   root.append(document.getElementById("posterTemplate").content.cloneNode(true));
   const $=id=>root.getElementById(id);
   const text=(id,value)=>{$(id).textContent=value;};
-  let current,wide=false,sequence=0,timer;
+  let current,savedConfig,wide=false,recheck=false,sequence=0,timer;
   const indexed=["freq","day","owner","mode","sendAs","formats"];
   const api=async(action,body,offset,size,key)=>{
     const upload=action==="upload";
@@ -14,7 +14,11 @@ window.mountPoster = async (main,initData,admin)=>{
       body:upload?body:JSON.stringify(body)
     });
     const data=await response.json().catch(()=>({}));
-    if(!response.ok)throw Error(data.error||"Афиша недоступна. Проверьте подключение и права.");
+    if(!response.ok){
+      const error=Error(data.error||"Афиша недоступна. Проверьте подключение и права.");
+      error.field=data.field;
+      throw error;
+    }
     return data;
   };
   function config(){
@@ -37,6 +41,26 @@ window.mountPoster = async (main,initData,admin)=>{
     $("art").append(img);
     $("slidePreview").src="data:image/png;base64,"+current.images.slide;
   }
+  function recipientCheck(label,error=false){
+    const enabled=$("tg").checked;
+    $("recipientCheck").hidden=!enabled||!label;
+    $("recipientCheck").classList.toggle("note",error);
+    $("cid").setAttribute("aria-invalid",String(enabled&&error));
+    text("recipientCheck",label);
+    $("tgTarget").hidden=$("reviewTg").hidden=!enabled;
+    const name=error?"Получатель не подтверждён":label;
+    text("tgName",name);text("reviewChannel",name);
+    text("tgMode",error?$("cid").value.trim():$("sendAs").value);
+  }
+  function failed(error){
+    if(error.field==="cid")recipientCheck(error.message,true);
+    else recipientCheck("Проверка не завершена");
+    text("notice",error.message);
+    const c=config();
+    const changed=["tg","cid","sendAs"].some(k=>c[k]!==savedConfig[k]);
+    $("approve").disabled=!c.paused||(error.field==="cid"&&changed);
+    if($("paused").checked)text("approve","Сохранить паузу");
+  }
   function show(data){
     current=data;
     const c=data.config;
@@ -47,8 +71,13 @@ window.mountPoster = async (main,initData,admin)=>{
     text("notice",data.warning||(c.paused?"Выпуск приостановлен. Снимите паузу на вкладке «График».":"Проверьте даты, получателей и оба формата."));
     $("log").replaceChildren();
     for(const entry of data.log){const li=document.createElement("li");li.textContent=entry;$("log").append(li);}
+    recipientCheck(data.recipientError||data.channel||"",!!data.recipientError);
+    if(data.recipientError){
+      text("notice",data.recipientError);
+      $("approve").disabled=!c.paused&&!data.failed;
+    }
     if(data.warning)return;
-    const complete=data.approved && !data.failed && !c.paused;
+    const complete=data.approved && !data.recipientError && !data.failed && !c.paused;
     if(complete){
       $("approve").disabled=true;
       text("notice","Выпуск одобрен. Изменения потребуют повторной проверки.");
@@ -61,25 +90,27 @@ window.mountPoster = async (main,initData,admin)=>{
     text("policy",c.mode?"Автоматически после проверок":"Без одобрения новый выпуск не выйдет.");
     text("parentPath",data.paths[0].split("/").slice(0,-2).join("/")+"/");
     text("paths",data.paths.join("\n"));text("reviewFiles",data.paths.join("\n"));
-    $("tgTarget").hidden=$("reviewTg").hidden=!c.tg;
     $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk;
-    text("tgName",data.channel||c.cid);text("reviewChannel",data.channel||c.cid);
-    text("tgMode",$("sendAs").value);text("reviewMode",$("sendAs").value);
+    text("reviewMode",$("sendAs").value);
     text("diskName",c.folder);text("reviewFolder",c.folder);
     text("diskMode",$("formats").value);text("reviewFormat",$("formats").value);
     text("reviewText",c.caption.replace("{период}",data.period));
     text("reviewTime",data.publish);text("reviewPeriod",data.period);
   }
   function change(){
+    recheck=false;
+    text("approve",$("paused").checked?"Сохранить паузу":"Проверить и одобрить");
     const seq=++sequence;
     clearTimeout(timer);
     $("approve").disabled=true;
     text("notice","Проверяем выпуск…");
+    recipientCheck("Проверяем получателя…");
+    $("diskTarget").hidden=!$("disk").checked;
     timer=setTimeout(async()=>{
       try{
         const data=await api("preview",{config:config(),revision:current.revision});
         if(seq===sequence)show(data);
-      }catch(e){if(seq===sequence){text("notice",e.message);$("approve").disabled=!$("paused").checked;}}
+      }catch(e){if(seq===sequence)failed(e);}
     },600);
   }
   async function save(action="save"){
@@ -87,7 +118,14 @@ window.mountPoster = async (main,initData,admin)=>{
     try{
       await api(action,{revision:current.revision,config:config(),fingerprint:current.fingerprint,anchor:current.anchor});
       location.reload();
-    }catch(e){text("notice",e.message);$("approve").disabled=false;}
+    }catch(e){
+      failed(e);
+      if(!$("paused").checked){
+        recheck=true;
+        text("approve","Проверить ещё раз");
+        $("approve").disabled=false;
+      }
+    }
   }
   const tabs=[...$("tabs").children];
   tabs.forEach((b,i)=>b.onclick=()=>{
@@ -98,6 +136,7 @@ window.mountPoster = async (main,initData,admin)=>{
   $("chooseUpload").disabled=true;
   try{
     const data=await api("read");
+    savedConfig=data.config;
     for(const [k,v] of Object.entries(data.config)){
       if(indexed.includes(k))$(k).selectedIndex=v;
       else if(typeof v==="boolean")$(k).checked=v;
@@ -135,7 +174,7 @@ window.mountPoster = async (main,initData,admin)=>{
       finally{$("chooseUpload").disabled=false;$("upload").value="";}
     };
     $("reset").onclick=()=>location.reload();
-    $("approve").onclick=()=>current.failed?save("retry"):$("paused").checked?save():$("confirm").showModal();
+    $("approve").onclick=()=>recheck?change():$("paused").checked?save():current.failed?save("retry"):$("confirm").showModal();
     $("cancel").onclick=()=>$("confirm").close();
     $("ok").onclick=()=>save();
     show(data);

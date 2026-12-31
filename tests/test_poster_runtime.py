@@ -124,3 +124,73 @@ class TestPublisher(unittest.IsolatedAsyncioTestCase):
             await self.publisher.tick(self.now+timedelta(minutes=30))
             self.assertEqual(self.bot.send_photo.await_count,2)
             self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()],"pending")
+
+    async def test_group_permissions_revoked_and_restored_before_retry(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        self.publisher.channel.side_effect = [RecipientError("Нет права отправлять фото"), "Команда · Группа"]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            await self.publisher.tick(self.now)
+            self.publisher.channel.assert_awaited_once_with(self.c["cid"], 1, 0)
+            self.bot.send_photo.assert_not_called()
+            self.assertIn("Нет права", self.publisher.read()["log"][0])
+            await self.publisher.tick(self.now + timedelta(minutes=15))
+            self.bot.send_photo.assert_awaited_once()
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], int(self.c["cid"]))
+            self.assertNotIn("tg_error", self.publisher.read())
+
+    async def test_last_retry_before_sunday_cutoff(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        self.publisher.channel.side_effect = [RecipientError("Тайм-аут"), "Команда · Группа"]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            sunday = self.now + timedelta(hours=42)
+            await self.publisher.tick(sunday - timedelta(minutes=8))
+            await self.publisher.tick(sunday - timedelta(minutes=4))
+            self.bot.send_photo.assert_not_called()
+            await self.publisher.tick(sunday - timedelta(minutes=2))
+            self.bot.send_photo.assert_awaited_once()
+
+    async def test_migration_does_not_block_reapproved_destination(self):
+        from aiogram.exceptions import TelegramMigrateToChat
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        self.publisher.store(state, "Готово")
+        release = occurrence(self.c, self.now, self.anchor)
+        new_id = -1001234567891
+        self.bot.send_photo.side_effect = [TelegramMigrateToChat(
+            method=Mock(), message="migrated", migrate_to_chat_id=new_id), None]
+        with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+            await self.publisher.tick(self.now)
+            state = self.publisher.read()
+            self.assertEqual(state["rejected"], "a")
+            self.assertNotIn(release.start.isoformat(), state["sent"])
+            state["config"]["cid"] = str(new_id)
+            state.update(rejected=None, checked=None)
+            self.publisher.store(state, "Одобрено")
+            await self.publisher.tick(self.now + timedelta(minutes=1))
+            self.assertEqual(self.bot.send_photo.await_args.kwargs["chat_id"], new_id)
+            self.assertEqual(self.publisher.read()["sent"][release.start.isoformat()], "sent")
+
+    async def test_same_lookup_failure_logged_once_per_release(self):
+        from bot.posters.recipient import RecipientError
+
+        state = self.publisher.read()
+        state.update(preview="a", disk="a")
+        state["config"]["mode"] = 1
+        self.publisher.store(state, "Готово")
+        self.publisher.channel.side_effect = RecipientError("Тайм-аут")
+        for now in (self.now, self.now + timedelta(minutes=16), self.now + timedelta(weeks=1)):
+            release = occurrence(state["config"], now, self.anchor)
+            with patch("bot.posters.runtime.build", return_value=(release, {}, {"tg": b"tg"}, "a", "Период")):
+                await self.publisher.tick(now)
+        self.assertEqual(self.publisher.read()["log"].count("Telegram · Тайм-аут"), 2)

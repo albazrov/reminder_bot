@@ -660,9 +660,10 @@ section,aside{border-radius:16px;border-color:#d5e4de}
 <label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
 <section class="panel" hidden><article><h2>Куда отправлять</h2>
 <label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
-<label>Канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовый канал</option><option>Указать ID вручную</option></select></label>
-<label id="custom" hidden>ID канала<input id="cid" placeholder="-1001234567890"></label>
-<small>Афишу отправит бот reminder. Ему нужны права на публикацию в канале.</small>
+<label>Группа или канал<select id="channel"><option>НБЦ · объявления</option><option>Тестовая группа</option><option>Указать ID вручную</option></select></label>
+<label id="custom" hidden>ID группы или канала<input id="cid" aria-describedby="recipientCheck" placeholder="-1001234567890"></label>
+<output id="recipientCheck" aria-live="polite" hidden></output>
+<small>Афишу отправит бот reminder. В группе для проверки участников боту могут понадобиться права администратора. В канале дайте ему право публикации.</small>
 <label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
 <label>Подпись<input id="caption" value="Расписание собраний · {период}"></label>
 <label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
@@ -787,10 +788,12 @@ function refresh(){
   $('summary').textContent=tg?val('caption').replaceAll('{период}',period):'Публикация в Telegram выключена'
   let error=''
   if(!tg&&!disk)error='Включите хотя бы одно направление в разделе «Доставка».'
-  else if(tg&&custom&&!/^-100\d+$/.test(channel))error='Проверьте ID канала в разделе «Доставка».'
+  else if(tg&&custom&&!/^-[1-9]\d{0,15}$/.test(channel))error='Введите числовой ID группы или канала со знаком минус.'
   else if(disk&&(!folder||folder.includes('//')||folder.split('/').includes('.')||folder.includes('\\')||!val('file').endsWith('.png')||val('file').includes('/')||files.some(s=>/[{}]/.test(s)||s.split('/').includes('..'))||new Set(files).size!==files.length))error='Проверьте путь и имя PNG. Для двух файлов укажите {формат}.'
   else if(!manual&&!val('time'))error='Задайте время публикации.'
   else if(on('paused'))error='Выпуск приостановлен. Снимите паузу в разделе «График».'
+  $('recipientCheck').hidden=!tg
+  $('recipientCheck').textContent=custom?(error.startsWith('Введите')?error:'Пример · Супергруппа'):(channel+' · '+($('channel').selectedIndex?'Группа':'Канал'))
   const ready=state==='approved'||auto
   $('status').textContent=error?'Пауза':state==='done'?'Готово':state==='failed'?'Частично':ready?'Запланирован':'На проверке'
   $('notice').textContent=error||(state==='done'?'Демо завершено. Реальной отправки не было.':state==='failed'?'Пост опубликован, Диск не ответил. Повтор затронет только Диск.':ready?'Можно смоделировать наступление срока отправки.':'Афиши готовы. Проверьте даты и оба формата. Без одобрения выпуск не выйдет.')
@@ -801,7 +804,7 @@ function refresh(){
   $('reviewTime').textContent=manual?'По вашей команде':val('day')+', '+fmt(pub)
   $('reviewTg').hidden=!tg
   $('reviewDisk').hidden=!disk
-  $('reviewChannel').textContent='Канал «'+channel+'»'
+  $('reviewChannel').textContent=$('recipientCheck').textContent
   $('reviewMode').textContent=val('sendAs')
   $('reviewCaption').hidden=!val('caption')
   $('reviewText').textContent=$('summary').textContent
