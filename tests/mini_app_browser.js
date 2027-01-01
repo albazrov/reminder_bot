@@ -631,6 +631,9 @@ async function smoke() {
       check(ui("now").disabled&&ui("notice").textContent.includes("другой путь"),"newer slide protected");
       live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
       check(ui("now").disabled&&ui("approve").textContent.includes("неудачные"),"retry failed only");
+      live.manualRetry=true;await resume();
+      check(!ui("now").disabled&&ui("approve").hidden&&ui("now").textContent.includes("неудачные"),"paused retry");
+      live.manualRetry=false;
       live.phase="done";live.revision++;Object.assign(live.items[1],{status:"done",time:"20:28:58"});
       await resume();
       check(ui("status").textContent==="Выпуск отправлен"&&ui("diskName").textContent.includes("20:28:58")&&loads===1,"live final");

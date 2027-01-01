@@ -699,7 +699,7 @@ function displayDelivery(data,live){
    const box=el("span",target,"delivery-row")
    const label={waiting:"Ожидает отправки",sending:"Отправляется…",failed:"Ошибка доставки",
       superseded:"Выберите другой путь на Диске",previous:"Доставлена другая версия",unknown:"Проверьте результат",done:chat?"✓ Отправлено":item.verified?"✓ Проверено на Диске":"✓ Загружено"}[item.status]
-   box.append(el("small",mode),el("small",label+(item.status==="done"&&item.time?" в "+item.time:""),"receipt "+item.status))
+   box.append(el("small",mode),el("small",label+((item.status==="done"||item.status==="previous")&&item.time?" в "+item.time:""),"receipt "+item.status))
    ;(chat?tg:disk).push(box)
  }
  $("tgName").replaceChildren(...tg)

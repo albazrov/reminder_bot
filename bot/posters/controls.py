@@ -237,6 +237,12 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Наступило время плановой отправки. Обновите выпуск и проверьте историю.")
             if not retry:
                 raise ValueError("Нет неудачных отправок для повтора")
+            if not same:
+                manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=False)
+            # Derive the allowlist from durable state, never from client input.
+            manual["retry_keys"] = live["retryKeys"]
+            for key in live["retryKeys"]:
+                manual["results"][key] = "failed"
         else:
             if retry:
                 raise ValueError("Повторите только неудачные отправки")

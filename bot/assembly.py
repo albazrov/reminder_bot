@@ -211,6 +211,24 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
     roster = {p["key"]: p for p in summary.people}
     display = person_labels(summary.people)
     actual = dict(data.slot_dates)
+    if redo:
+        # Apply the editor's exact pruning rules to a private copy before matching.
+        from copy import deepcopy
+        from .schedule_editor import _set_slots
+        plan = dict(plan, slots=deepcopy(plan["slots"]), days=deepcopy(plan.get("days", {})))
+        for week in data.dates:
+            day = week.isoformat()
+            removed = {}
+            for role in data.needed:
+                label = labels.get(role)
+                if label is None or target not in (None, label) or (week, role) in skip:
+                    continue
+                current = plan["slots"].get(day, {}).get(label, [])
+                if current:
+                    changes.extend(dict(op="remove", day=day, task=label, person=p) for p in current)
+                    removed[label] = []
+            if removed:
+                _set_slots(plan, day, removed)
     for week in data.dates:
         day = week.isoformat()
         for role in data.needed:
@@ -228,17 +246,12 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
                     if offset is not None:
                         actual[week, role, person] = week + timedelta(days=offset)
             current = plan["slots"].get(day, {}).get(label, [])
-            if key not in skip and target in (None, label) and redo:
-                changes.extend(dict(op="remove", day=day, task=label, person=p) for p in current)
-                continue
             if target not in (None, label) or len(current) >= data.needed[role]:
                 skip.add(key)
             elif current and key not in skip:
                 fixed[key] = frozenset(current)
         for label, people in plan["slots"].get(day, {}).items():
             role = active.get(label, label)
-            if redo and role in data.needed and (week, role) not in skip:
-                continue
             for person in people:
                 member = roster.get(person, {"key": person})
                 offset = schedule_plan.slot_offset(plan, member, day, label)

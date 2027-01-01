@@ -44,7 +44,7 @@ def snapshot(pub, state, release, version, now):
             status = "previous" if previous else "done"
         else:
             status = "waiting"
-        items.append(dict(kind=kind, format=fmt, status=status, time=ledger.get("times", {}).get(key),
+        items.append(dict(key=key, kind=kind, format=fmt, status=status, time=ledger.get("times", {}).get(key),
                           verified=ledger.get("verified", {}).get(key, False)))
 
     if c["tg"]:
@@ -54,7 +54,8 @@ def snapshot(pub, state, release, version, now):
         add("disk:" + path, "disk", fmt)
     statuses = {item["status"] for item in items}
     due = (release.publish_at - now).total_seconds()
-    failed_manual = any(manual["results"][key] == "failed" for key in manual_keys)
+    retry_keys = [item["key"] for item in items if item["status"] == "failed"
+                  and (not scheduled or item["key"] in manual_keys)]
     planned = (bool(manual_keys) and scheduled and not manual["skip"] and due > 0
                and not any(key.startswith("tg:") and value == "sent" for key, value in slot.items()))
     if sending:
@@ -77,7 +78,7 @@ def snapshot(pub, state, release, version, now):
         phase = "approval"
     return dict(phase=phase, items=items, approved=approved, due=due,
                 revision=state["revision"], settingsRevision=state.get("settings_revision", state["revision"]),
-                history=state.get("history", []), manualRetry=failed_manual, planned=planned,
+                history=state.get("history", []), manualRetry=bool(retry_keys), retryKeys=retry_keys, planned=planned,
                 author=state.get("approval_authors", {}).get(version) if approved else None,
                 approvedAt=state.get("approval_times", {}).get(version) if approved else None)
 

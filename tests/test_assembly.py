@@ -67,6 +67,24 @@ class AssemblyTest(unittest.TestCase):
             plan["tasks"][1].pop("day")
             self.assertEqual([op["new_person"] for op in suggest()], ["A"])
 
+    def test_redo_prunes_removed_override_before_matching(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from bot.schedule_planner import PlanInput
+        day = DAYS[0]
+        week = date.fromisoformat(day)
+        data = PlanInput(dates=(week,), needed={"X": 1, "Y": 1}, tasks={"A": frozenset("XY")},
+                         free={"A": frozenset({week})},
+                         slot_dates={(week, k, "A"): week - timedelta(days=6) for k in "XY"})
+        plan = dict(run_id=None, month=MONTH, service_id="assembly", dates=[day], last_served={},
+                    tasks=[{"name":k, "day":-6} for k in "XY"], slots={day: {"X": ["A"], "Y": ["A"]}},
+                    days={day: {schedule_plan.task_day_key("A","X"):0}})
+        with patch("bot.readiness.summarize", return_value=SimpleNamespace(plan_input=data, people=[])):
+            ops = assembly.suggest(self.r, plan, None, {}, "X", True)
+        self.assertEqual(ops, [dict(op="remove", day=day, task="X", person="A")])
+        self.assertEqual(plan["slots"][day]["X"], ["A"])
+        self.assertTrue(plan["days"][day])
+
     def test_partial_staffing(self):
         from unittest.mock import patch
         from types import SimpleNamespace

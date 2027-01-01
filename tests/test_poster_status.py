@@ -214,3 +214,35 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "повтор"):
             await controls(self.pub, self.pub.read(), 2, "now", dict(body, confirm=True, skip=False))
         self.bot.send_photo.assert_awaited_once()
+
+    async def test_pause_then_retry_only_rejection(self):
+        state = self.pub.read()
+        state["config"]["routes"] = [dict(cid="-1001", topic=i) for i in [3, 5, 6]]
+        self.pub.store(state, "settings", 2, settings=True)
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "approve", body)
+        self.bot.send_photo.side_effect = [None, TelegramBadRequest(Mock(), "closed"), asyncio.TimeoutError(), None]
+        await self.pub.tick(self.time)
+        await controls(self.pub, self.pub.read(), 1, "configure", dict(config=dict(state["config"], paused=True)))
+        body = await self.open()
+        live = status.read(self.pub, body, self.time)
+        self.assertTrue(live["manualRetry"])
+        await controls(self.pub, self.pub.read(), 2, "again", body)
+        self.assertTrue(self.pub.read()["config"]["paused"])
+        self.assertEqual([x.kwargs["message_thread_id"] for x in self.bot.send_photo.await_args_list], [3,5,6,5])
+        self.disk.publish.assert_awaited_once()
+        live = status.read(self.pub, body, self.time)
+        # Pausing changed the configuration fingerprint. Earlier successes retain their version.
+        self.assertEqual([x["status"] for x in live["items"]], ["previous","done","unknown","previous"])
+        with self.assertRaises(ValueError):
+            await controls(self.pub, self.pub.read(), 2, "again", body)
+
+    async def test_manual_overdue_version_survives_programme_change(self):
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
+        self.draw.return_value = (("tg", b"T2"), ("slide", b"S2"))
+        self.rows.return_value = {self.time.date(): "другая программа"}
+        live = status.read(self.pub, await self.open(), self.time)
+        self.assertEqual(live["items"][0]["status"], "previous")
+        self.assertEqual(live["items"][0]["time"], "20:28:27")
+        self.bot.send_photo.assert_awaited_once()

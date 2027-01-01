@@ -90,6 +90,7 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
     direct = manual is not None
     results = manual["results"] if direct else scheduled_slot
     skip = direct and manual["skip"]
+    only = manual.get("retry_keys") if direct else None
     author = actor if direct else None
 
     def record(key, value, message, *, event=None):
@@ -103,7 +104,12 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
             receipt = ledger.setdefault(release.start.isoformat(), {})
         stamp = datetime.now(MOSCOW).strftime("%H:%M:%S")
         targets = [receipt]
-        if skip and value not in ("failed", "pending"):
+        overdue = direct and manual.get("before_due") is False and not c["paused"] and c["freq"] != 2
+        recovered = only is not None and scheduled_slot.get(key) in ("failed", "rejected")
+        promote_chat = value == "sent" and (skip or overdue or recovered)
+        promote_file = key.startswith("disk:") and event and (skip or recovered)
+        if promote_chat or promote_file:
+            scheduled_slot[key] = value
             targets.append(state.setdefault("receipts", {}).setdefault(release.start.isoformat(), {}))
         for target in targets:
             target.setdefault("revisions", {})[key] = state["revision"] + 1
@@ -120,11 +126,7 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
                 unresolved.remove(key)
             if not unresolved:
                 scheduled_slot.pop("unconfirmed", None)
-        if (direct and manual.get("before_due") is False and not c["paused"] and c["freq"] != 2
-                and value == "sent"):
-            # A manual send after the deadline also covers a later scheduled Disk retry.
-            scheduled_slot[key] = value
-        if skip and value in ("sent", "pending"):
+        if skip and value == "pending":
             scheduled_slot[key] = value
         publisher.store(state, message + " · " + period, author, event=event)
 
@@ -132,6 +134,8 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
         for route in c["routes"]:
             publisher.registry.require_active_service_editor(actor, "assembly")
             key = f'tg:{route["cid"]}:{route["topic"]}'
+            if only is not None and key not in only:
+                continue
             deadline = scheduled_slot.get("retry_after", {}).get(key)
             if deadline is not None:
                 if time.time() < deadline:
@@ -198,6 +202,8 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70)) as client:
         for (index, fmt), path in paths.items():
             key = "disk:" + path
+            if only is not None and key not in only:
+                continue
             image = images["slide" if fmt == "16x9" else "tg"]
             digest = hashlib.sha256(image).hexdigest()
             if results.get(key) == digest or (not approved and key not in scheduled_slot.get("published", [])):
@@ -239,9 +245,7 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
                 if key not in published:
                     published.append(key)
                 scheduled_slot["publication"] = release.publish_at.isoformat()
-                if not direct or skip:
-                    scheduled_slot[key] = digest
-                else:
+                if direct and not skip and not (only is not None and scheduled_slot.get(key) == "failed"):
                     # Keep the separate scheduled verification requested by the user.
                     scheduled_slot.pop(key, None)
                 uploaded = outcome == "uploaded and verified"
