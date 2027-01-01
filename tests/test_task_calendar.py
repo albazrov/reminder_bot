@@ -115,7 +115,7 @@ class CalendarTest(TeamFixture, unittest.TestCase):
             "action":"view_preview", "version":editor["version"],
             "view":{"format":"text", "show_changes":False, "update":"edit", "switch":"replace"},
         })
-        self.assertIn("A · Нет", preview["sample"])
+        self.assertIn("🗓 03.01\n  Нет\n", preview["sample"])
         self.assertEqual(preview["source"], "Сохранённый черновик")
         changes = schedule_editor.execute(self.registry, 2001, "kitchen", MONTH, {
             "action": "view_preview", "version": editor["version"],
@@ -201,6 +201,17 @@ class CalendarTest(TeamFixture, unittest.TestCase):
             asyncio.run(readiness.send_free_days_reminder(
                 Mock(), self.registry, run, {"id":"kitchen"}, logging.getLogger()))
             claim.assert_not_called()
+
+    def test_skipped_dates_respect_task_labels(self):
+        day = DAYS[0]
+        task = {"name": "Hidden", "skip_dates": [day], "needed": 1}
+        for tasks in ([task], [task, {"name": "B", "needed": 1}]):
+            plan = {"service_id": "kitchen", "tasks": tasks, "slots": {day: {}}, "days": {}}
+            for visible in (False, True):
+                plan["schedule_labels"] = {"hidden"} if visible else set()
+                lines = schedule_plan.plan_day_lines(plan, day, {}, {}, (0, 0), lambda *_: "")
+                self.assertIn("Нет", " ".join(lines))
+                self.assertEqual("Hidden" in " ".join(lines), visible)
 
     def test_omissions_keep_notes_and_export_without_fake_assignments(self):
         day = DAYS[0]
