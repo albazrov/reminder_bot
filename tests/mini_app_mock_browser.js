@@ -89,6 +89,14 @@ function checkNavigation() {
   check(reminderInput.value==='Тест ссылки' && !$('noticePreview').querySelector('button'),'keep words');
   const savedNotifications=structuredClone(notifications);
   const url='https://example.org/program?a=1&b=2#heading';
+  for(const [text,start,allowed] of [['{{hello}}',2,true],['{hello}',1,false],['{{{hello}}}',3,false]]){
+    reminderInput.value=text;
+    reminderInput.dispatchEvent(new Event('input'));
+    reminderInput.setSelectionRange(start,start+5);
+    click($('linkAdd'));
+    check($('linkForm').hidden!==allowed,'escaped braces '+text);
+    if(allowed)click($('linkCancel'));
+  }
   reminderInput.value='{sunday_date} ссылка и ссылка';
   reminderInput.dispatchEvent(new Event('input'));
   for(const [pos,href] of [[14,url],[23,'https://example.org/other']]){

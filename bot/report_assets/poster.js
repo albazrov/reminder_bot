@@ -796,8 +796,9 @@ async function loadSettings(seq=sequence){
  }
  throw Error("Доставка ещё не подтверждена. Проверьте историю позже.")
 }
-async function load(message){
- const data=await loadSettings()
+async function load(message,seq=sequence){
+ const data=await loadSettings(seq)
+ if(seq!==sequence)return
  stored=data
  const c=data.config
  for(const k of indexed)$(k).selectedIndex=c[k]
@@ -880,7 +881,8 @@ $("retryWindow").onclick=async()=>{
  const seq=++sequence
  lock()
  try{
-   const data=current.retryView?await loadSettings(seq):await api("draft",{revision:current.revision,config:current.config,retryStart:current.retryStart})
+   if(current.retryView)return await load(undefined,seq)
+   const data=await api("draft",{revision:current.revision,config:current.config,retryStart:current.retryStart})
    if(seq===sequence)await show(data)
  }catch(e){if(seq===sequence){await show(current);notice(e.message,true)}}
 }
