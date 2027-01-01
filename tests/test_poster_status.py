@@ -107,6 +107,13 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("20:28:27", done["approvedAt"])
                 self.assertEqual((await post("delivery"))["phase"], "done")
                 self.assertIn("error", await post("now", revision=done["revision"], confirm=True, skip=False))
+                await post("dispatch", command="now", operation="2"*32, confirm=True, repeat=True, skip=False)
+                for _ in range(10):
+                    repeat = await post("progress", operation="2"*32)
+                    if repeat.get("outcome") != "running":
+                        break
+                    await asyncio.sleep(.01)
+                self.assertEqual(repeat.get("outcome"), "stale_repeat")
                 await self.pub.tick(self.time + timedelta(minutes=16))
                 self.bot.send_photo.assert_awaited_once()
                 self.disk.publish.assert_awaited_once()
@@ -246,3 +253,22 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live["items"][0]["status"], "previous")
         self.assertEqual(live["items"][0]["time"], "20:28:27")
         self.bot.send_photo.assert_awaited_once()
+
+    async def test_pre_deadline_manual_keeps_previous_receipts_and_schedule(self):
+        now = self.time.replace(hour=18)
+        self.set_time(now)
+        await controls(self.pub, self.pub.read(), 1, "now", dict(await self.open(), confirm=True, skip=False))
+        self.draw.return_value = (("tg", b"T2"), ("slide", b"S2"))
+        self.rows.return_value = {self.time.date(): "другая программа"}
+        body = await self.open()
+        live = status.read(self.pub, body, now)
+        self.assertEqual(live["phase"], "previous")
+        self.assertTrue(live["planned"])
+        self.assertEqual([x["time"] for x in live["items"]], ["18:28:27"]*2)
+        with self.assertRaisesRegex(ValueError, "повтор"):
+            await controls(self.pub, self.pub.read(), 2, "now", dict(body, confirm=True, skip=False))
+        await controls(self.pub, self.pub.read(), 2, "approve", body)
+        self.set_time(self.time)
+        await self.pub.tick(self.time)
+        self.assertEqual(self.bot.send_photo.await_count, 2)
+        self.assertEqual(status.read(self.pub, body, self.time)["phase"], "done")

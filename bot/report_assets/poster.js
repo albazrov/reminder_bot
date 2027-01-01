@@ -709,7 +709,10 @@ function displayDelivery(data,live){
  const failed=items.some(item=>item.status==="failed")
  const automatic=phase==="sending"||phase==="preparing"
  const problem=failed||phase==="unknown"||phase==="superseded"
- const ready=!data.warning&&!data.errors.some(Boolean)&&!(c.disk&&data.diskAvailable===false)
+ const retryKeys=live.manualRetry&&failed?new Set(live.retryKeys):null
+ const chatError=data.errors.find((error,i)=>error&&(!retryKeys||retryKeys.has(items[i]?.key)))
+ const needsDisk=c.disk&&(!retryKeys||items.some(item=>item.kind==="disk"&&retryKeys.has(item.key)))
+ const ready=!data.warning&&!chatError&&!(needsDisk&&data.diskAvailable===false)
  const summary=approved?["Выпуск одобрен",author,approvedAt].filter(Boolean).join(" · ")+". ":""
  const detail=phase==="done"&&live.planned?
    "Отправлено вручную. Плановая публикация "+data.publish+(approved||c.mode?" остаётся в расписании.":" ждёт одобрения."):
@@ -718,11 +721,11 @@ function displayDelivery(data,live){
    phase==="approval"&&live.due<=0?"После одобрения выпуск уйдёт при ближайшем запуске планировщика.":
    phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
    phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
- notice(data.warning||data.errors.find(Boolean)||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
+ notice(data.warning||chatError||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
  data.approved=approved
- data.repeat=phase==="done"||phase==="previous"
  data.retry=live.manualRetry&&failed
- const needsApproval=phase==="approval"||phase==="done"&&live.planned&&!approved&&!c.mode
+ data.repeat=!data.retry&&(live.requiresRepeat??(phase==="done"||phase==="previous"))
+ const needsApproval=phase==="approval"||live.planned&&!approved&&!c.mode
  $("approve").hidden=automatic||live.manualRetry&&failed||c.paused||c.freq===2||!failed&&!needsApproval
  $("approve").disabled=!ready||$("approve").hidden
  text("approve",failed?"Повторить неудачные":"Одобрить выпуск")
@@ -985,6 +988,7 @@ async function sendAndTrack(command,body){
    if(current.delivery&&i%3===0)await syncDelivery()
    try{result=await api("progress",{operation})}catch(e){if(e.status<500)throw e;continue}
  }
+ if(result.outcome==="stale_repeat")return "stale_repeat"
  if(result.outcome==="partial")return "Часть отправок не подтверждена. Проверьте историю."
  if(result.outcome!=="done")throw Error("Результат не подтверждён. Не отправляйте повторно. Проверьте историю.")
  return "Доставка завершена. Результаты в истории выпуска."
@@ -1005,6 +1009,11 @@ async function submit(next){
      if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
        settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
+     if(outcome==="stale_repeat"){
+       await syncDelivery()
+       notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)
+       return
+     }
      if(current.delivery){await syncDelivery();return}
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
      return

@@ -254,7 +254,7 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
             if live["phase"] in ("preparing", "sending", "unknown", "superseded", "partial", "failed"):
                 raise ValueError("Проверьте состояние доставки перед отправкой.")
-            if live["phase"] in ("done", "previous") and data.get("repeat") is not True:
+            if live["requiresRepeat"] and data.get("repeat") is not True:
                 raise ValueError("Выпуск уже отправлен. Подтвердите повтор отдельно.")
             manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"],
                                             before_due=info["canSkip"])

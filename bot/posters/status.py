@@ -19,6 +19,7 @@ def snapshot(pub, state, release, version, now):
     manual_open = now < release.publish_at or not (manual.get("skip") or manual.get("before_due"))
     same_manual = manual.get("fingerprint") == version and manual_open
     manual_keys = set()
+    earlier = set()
     pending = slot.get("unconfirmed", [])
     items = []
 
@@ -42,6 +43,14 @@ def snapshot(pub, state, release, version, now):
         elif value:
             previous = not direct and receipts.get("versions", {}).get(key, version) != version
             status = "previous" if previous else "done"
+        elif key in receipts.get("manual_success", {}):
+            prior = receipts["manual_success"][key]
+            if prior["before_due"]:
+                earlier.add(key)
+            status = "done" if prior["version"] == version else "previous"
+            items.append(dict(key=key, kind=kind, format=fmt, status=status,
+                              time=prior["time"], verified=prior["verified"]))
+            return
         else:
             status = "waiting"
         items.append(dict(key=key, kind=kind, format=fmt, status=status, time=ledger.get("times", {}).get(key),
@@ -56,7 +65,7 @@ def snapshot(pub, state, release, version, now):
     due = (release.publish_at - now).total_seconds()
     retry_keys = [item["key"] for item in items if item["status"] == "failed"
                   and (not scheduled or item["key"] in manual_keys)]
-    planned = (bool(manual_keys) and scheduled and not manual["skip"] and due > 0
+    planned = (scheduled and (bool(earlier) or bool(manual_keys) and not manual["skip"] and due > 0)
                and not any(key.startswith("tg:") and value == "sent" for key, value in slot.items()))
     if sending:
         phase = "sending"
@@ -64,6 +73,8 @@ def snapshot(pub, state, release, version, now):
         phase = "unknown"
     elif "superseded" in statuses:
         phase = "superseded"
+    elif planned and due <= 0 and "failed" not in statuses:
+        phase = "preparing" if approved or c["mode"] else "approval"
     elif statuses == {"done"}:
         phase = "done"
     elif "previous" in statuses and statuses <= {"done", "previous"}:
@@ -77,6 +88,7 @@ def snapshot(pub, state, release, version, now):
     else:
         phase = "approval"
     return dict(phase=phase, items=items, approved=approved, due=due,
+                requiresRepeat=bool(statuses & {"done", "previous"}),
                 revision=state["revision"], settingsRevision=state.get("settings_revision", state["revision"]),
                 history=state.get("history", []), manualRetry=bool(retry_keys), retryKeys=retry_keys, planned=planned,
                 author=state.get("approval_authors", {}).get(version) if approved else None,

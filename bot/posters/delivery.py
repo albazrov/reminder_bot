@@ -95,13 +95,11 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
 
     def record(key, value, message, *, event=None):
         results[key] = value
-        if direct:
-            receipt = manual
-        else:
-            ledger = state.setdefault("receipts", {})
-            for old in set(ledger) - state["deliveries"].keys():
-                del ledger[old]
-            receipt = ledger.setdefault(release.start.isoformat(), {})
+        ledger = state.setdefault("receipts", {})
+        for old in set(ledger) - state["deliveries"].keys():
+            del ledger[old]
+        entry = ledger.setdefault(release.start.isoformat(), {})
+        receipt = manual if direct else entry
         stamp = datetime.now(MOSCOW).strftime("%H:%M:%S")
         targets = [receipt]
         overdue = direct and manual.get("before_due") is False and not c["paused"] and c["freq"] != 2
@@ -110,7 +108,13 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
         promote_file = key.startswith("disk:") and event and (skip or recovered)
         if promote_chat or promote_file:
             scheduled_slot[key] = value
-            targets.append(state.setdefault("receipts", {}).setdefault(release.start.isoformat(), {}))
+            targets.append(entry)
+        if direct and not skip and (value == "sent" or event):
+            # Keep the latest confirmed manual result even if the global manual job
+            # is replaced. This is separate from fulfilment of the scheduled slot.
+            entry.setdefault("manual_success", {})[key] = dict(
+                version=version, time=stamp, before_due=manual.get("before_due", False),
+                verified=event == "Проверено без повторной загрузки")
         for target in targets:
             target.setdefault("revisions", {})[key] = state["revision"] + 1
             target.setdefault("times", {})[key] = stamp

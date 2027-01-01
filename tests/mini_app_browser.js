@@ -110,7 +110,7 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let live,offline=false,polls=0,loads=0;
+  let live,offline=false,polls=0,loads=0,diskAvailable=true;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
     if(live&&endpoint.startsWith("posters?action=")){
@@ -120,8 +120,9 @@ async function smoke() {
         const info=fixture(endpoint);
         info.config.tg=true;
         info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
-        return answer({...info,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
+        return answer({...info,diskAvailable,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
       }
+      if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
       if(endpoint.endsWith("approve")){
         Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
         return answer({saved:true});
@@ -631,7 +632,7 @@ async function smoke() {
       check(ui("now").disabled&&ui("notice").textContent.includes("другой путь"),"newer slide protected");
       live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
       check(ui("now").disabled&&ui("approve").textContent.includes("неудачные"),"retry failed only");
-      live.manualRetry=true;await resume();
+      live.manualRetry=true;live.retryKeys=["disk:file"];live.items[1].key="disk:file";await resume();
       check(!ui("now").disabled&&ui("approve").hidden&&ui("now").textContent.includes("неудачные"),"paused retry");
       live.manualRetry=false;
       live.phase="done";live.revision++;Object.assign(live.items[1],{status:"done",time:"20:28:58"});
@@ -639,7 +640,8 @@ async function smoke() {
       check(ui("status").textContent==="Выпуск отправлен"&&ui("diskName").textContent.includes("20:28:58")&&loads===1,"live final");
       ui("now").click();
       check(ui("confirm").open&&ui("confirmTitle").textContent.includes("ещё раз"),"repeat confirmation");
-      ui("cancel").click();
+      ui("ok").click();await settle();
+      check(ui("notice").textContent.includes("Повтор не выполнен"),"stale repeat shown as done");
       ui("rPlan").click();const before=polls;await resume();
       check(polls===before,"hidden schedule still polling");
       ui("rSchedule").click();await settle();
@@ -650,7 +652,14 @@ async function smoke() {
             !ui("releaseHistory").open,"dirty delivery refresh");
       live.changed=true;await resume();
       check(ui("file").value==="my_new_file.png"&&ui("save").textContent==="Проверить мой вариант","stale form");
-      live=undefined;
+      live.changed=false;diskAvailable=false;
+      live.phase="partial";live.manualRetry=true;live.retryKeys=["tg:chat"];
+      Object.assign(live.items[0],{key:"tg:chat",status:"failed"});
+      await go(".mini-parent","Ещё");
+      await go("main .linkrow","Афиша");
+      for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      check(!ui("now").disabled&&ui("now").textContent.includes("неудачные"),"unrelated disk blocks retry");
+      diskAvailable=true;live=undefined;
     }
     await navigate(()=>{frame.src="/reports/editor?service=assembly&month=2027-01&team=1";});
     await press("#dates button","03.01");

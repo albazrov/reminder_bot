@@ -38,6 +38,8 @@ def install(app, registry, bot, token):
             state = publisher.read()
             if state["revision"] != data.get("revision"):
                 # Never replay a stale command. Resolve the race with a scheduled delivery.
+                if data.get("repeat") is True:
+                    return "stale_repeat"
                 live = await asyncio.to_thread(delivery_status, publisher, data, datetime.now(MOSCOW))
                 if live.get("phase") == "done":
                     return "done"
