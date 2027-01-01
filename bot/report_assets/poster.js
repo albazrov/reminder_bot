@@ -124,10 +124,10 @@ window.mountPoster = async (main,initData,admin)=>{
   const text=(id,value)=>{$(id).textContent=value;};
   let current,stored,wide=false,busy=false,dirty=false,sequence=0,timer;
   const indexed=["freq","day","owner","mode","formats"];
-  const api=async(action,body,offset,size,key)=>{
+  const api=async(action,body,offset,size,key,signal)=>{
     const upload=action==="upload";
     const response=await fetch("posters?action="+action+(upload?"&revision="+current.revision+"&offset="+offset+"&size="+size:""),{
-      method:"POST", headers:{...(key?{"X-Poster-Upload":key}:{}),"X-Telegram-Init-Data":initData,"Content-Type":upload?"application/octet-stream":"application/json"},
+      method:"POST", signal, headers:{...(key?{"X-Poster-Upload":key}:{}),"X-Telegram-Init-Data":initData,"Content-Type":upload?"application/octet-stream":"application/json"},
       body:upload?body:JSON.stringify(body)
     });
     const data=response.ok?await response.json():await response.json().catch(()=>({}));
@@ -438,6 +438,7 @@ function switchPlan(plan){
  $('rPlan').classList.toggle('active',plan)
  $('rSchedule').classList.toggle('active',!plan)
  $('rRetry').hidden=true
+ if(plan)stopTracking();else resumeTracking()
  if(plan&&!readingState&&!$('reading').inert)requestReading('reading')
 }
 $('rSchedule').onclick=()=>switchPlan(false)
@@ -645,9 +646,9 @@ async function decodePair(data){
 function notice(msg,error=false){
  text("notice",msg);$("notice").classList.toggle("error",error)
 }
-function folderNames(paths){
+function folderNames(paths,index){
  const parents=[...new Set(paths.map(p=>p.slice(0,p.lastIndexOf('/'))))]
- return parents.map(path=>{
+ return (index===undefined?parents:[paths[index].slice(0,paths[index].lastIndexOf("/"))]).map(path=>{
    const parts=path.split('/').filter(Boolean)
    let n=2
    while(n<parts.length&&parents.some(other=>other!==path&&other.endsWith('/'+parts.slice(-n).join('/'))))n++
@@ -663,7 +664,148 @@ function deliveryState(c,tgError='',diskError=''){
 function lock(){
  for(const id of ["save","now","approve","retryWindow","ok"])$(id).disabled=true
 }
+let deliveryTimer,deliveryRequest
+function stopTracking(){
+ clearTimeout(deliveryTimer)
+ deliveryRequest?.abort()
+ deliveryRequest=null
+}
+function scheduleStatus(ms){
+ clearTimeout(deliveryTimer)
+ if(host.isConnected&&!document.hidden&&$("reading").hidden&&stored?.delivery)
+   deliveryTimer=setTimeout(()=>syncDelivery(),ms)
+}
+function historyRows(entries){
+ const rows=entries.map(entry=>{
+   const li=el("li")
+   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
+   li.append(entry.text)
+   return li
+ })
+ $("log").replaceChildren(...rows)
+}
+function displayDelivery(data,live){
+ const {phase,items,approved,author,approvedAt}=live
+ const c=data.config
+ const title={approval:"Ждёт одобрения",scheduled:"Ожидает публикации",preparing:"Подготовка к отправке",
+   previous:"Доставлена другая версия",sending:"Отправка выполняется",done:"Выпуск отправлен",partial:"Частично доставлено",
+   failed:"Ошибка доставки",unknown:"Требуется проверка результата",manual:"Вручную",paused:"Пауза"}
+ const tg=[],disk=[]
+ for(const item of items){
+   const chat=item.kind==="tg",i=chat?tg.length:disk.length
+   const target=chat?data.labels[i]||"Telegram · получатель "+(i+1):folderNames(data.paths,i)
+   const mode=chat?((c.routes[i].sendAs??c.sendAs)?"Файл PNG без сжатия":"Фото с предпросмотром"):
+      item.format==="16x9"?"Слайд 16:9":"Афиша 1:1"
+   const box=el("span",target,"delivery-row")
+   const label={waiting:"Ожидает отправки",sending:"Отправляется…",failed:"Ошибка доставки",
+      previous:"Доставлена другая версия",unknown:"Проверьте результат",done:chat?"✓ Отправлено":item.verified?"✓ Проверено на Диске":"✓ Загружено"}[item.status]
+   box.append(el("small",mode),el("small",label+(item.status==="done"&&item.time?" в "+item.time:""),"receipt "+item.status))
+   ;(chat?tg:disk).push(box)
+ }
+ $("tgName").replaceChildren(...tg)
+ $("diskName").replaceChildren(...disk)
+ text("diskMode","")
+ text("status",title[phase])
+ const failed=items.some(item=>item.status==="failed")
+ const automatic=phase==="sending"||phase==="preparing"
+ const problem=failed||phase==="unknown"
+ const ready=!data.warning&&!data.errors.some(Boolean)&&!(c.disk&&data.diskAvailable===false)
+ const summary=approved?["Выпуск одобрен",author,approvedAt].filter(Boolean).join(" · ")+". ":""
+ const detail=phase==="done"&&live.planned?
+   "Отправлено вручную. Плановая публикация "+data.publish+(approved||c.mode?" остаётся в расписании.":" ждёт одобрения."):
+   phase==="scheduled"?"Публикация "+data.publish:
+   phase==="preparing"?"Ожидаем ближайшего запуска планировщика.":
+   phase==="approval"&&live.due<=0?"После одобрения выпуск уйдёт при ближайшем запуске планировщика.":
+   phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
+ notice(data.warning||data.errors.find(Boolean)||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
+ data.approved=approved
+ data.repeat=phase==="done"||phase==="previous"
+ data.retry=live.manual&&failed
+ const needsApproval=phase==="approval"||phase==="done"&&live.planned&&!approved&&!c.mode
+ $("approve").hidden=automatic||live.manual&&failed||c.paused||c.freq===2||!failed&&!needsApproval
+ $("approve").disabled=!ready||$("approve").hidden
+ text("approve",failed?"Повторить неудачные":"Одобрить выпуск")
+ $("now").disabled=!ready||automatic||data.retryView||problem&&!data.retry
+ text("now",data.repeat?"Отправить повторно":data.retry?"Повторить неудачные отправки":"Отправить сейчас")
+ text("reset","Обновить выпуск")
+ $("retryWindow").disabled=false
+ $("ok").disabled=false
+ if($("confirm").open&&action!=="configure"&&(
+    (action==="approve"?$("approve"):$("now")).disabled||
+    action==="again"&&!data.retry||action==="now"&&(data.retry||data.repeat!==confirmedRepeat)
+ ))$("confirm").close()
+}
+function applyDelivery(data,live){
+ if(live.changed){
+   if(dirty){
+     if($("confirm").open)$("confirm").close()
+     conflict(Error("Настройки или содержание выпуска изменились. Обновите предпросмотр"))
+   }else{
+     if($("confirm").open)$("confirm").close()
+     lock()
+     text("status","Выпуск изменился")
+     notice("Изменились настройки, даты или содержание. Обновите предпросмотр.",true)
+     text("reset","Обновить выпуск")
+   }
+   return
+ }
+ const changed=live.revision!==data.revision
+ data.delivery=live
+ data.revision=live.revision
+ if(changed){data.history=live.history;historyRows(live.history)}
+ if(!dirty&&data===current){
+   displayDelivery(data,live)
+ }
+ const fast=["preparing","sending"].includes(live.phase)||(live.phase==="scheduled"||live.planned)&&live.due<60
+ scheduleStatus(fast?4000:live.phase==="scheduled"||live.planned?45000:live.phase==="done"?120000:15000)
+}
+async function syncDelivery(){
+ const data=dirty?stored:current
+ if(!data?.delivery||!host.isConnected||document.hidden||!$("reading").hidden)return false
+ stopTracking()
+ const controller=deliveryRequest=new AbortController()
+ const timeout=setTimeout(()=>controller.abort(),10000)
+ try{
+   const status=await api("delivery",{settingsRevision:data.delivery.settingsRevision,
+     start:data.start,at:data.at,retryView:data.retryView,stamp:data.stamp,fingerprint:data.fingerprint},
+     undefined,undefined,undefined,controller.signal)
+   if(deliveryRequest!==controller||!host.isConnected||data!==(dirty?stored:current))return false
+   applyDelivery(data,status)
+   return true
+ }catch(e){
+   if(deliveryRequest!==controller)return false
+   if(!dirty||e.status===403){
+     lock()
+     notice(e.status===403?"Нет доступа к выпуску.":"Проверяем состояние доставки. Не повторяйте отправку.",true)
+   }
+   if(e.status!==403)scheduleStatus(8000)
+   return false
+ }finally{
+   clearTimeout(timeout)
+   if(deliveryRequest===controller)deliveryRequest=null
+ }
+}
+function resumeTracking(){
+ if(document.hidden||!host.isConnected)stopTracking()
+ else if(!busy)syncDelivery()
+}
+document.addEventListener("visibilitychange",resumeTracking)
+window.addEventListener("online",resumeTracking)
+window.addEventListener("pageshow",resumeTracking)
+window.addEventListener("pagehide",stopTracking)
+const detach=new MutationObserver(()=>{
+ if(host.isConnected)return
+ stopTracking()
+ document.removeEventListener("visibilitychange",resumeTracking)
+ window.removeEventListener("online",resumeTracking)
+ window.removeEventListener("pageshow",resumeTracking)
+ window.removeEventListener("pagehide",stopTracking)
+ detach.disconnect()
+})
+detach.observe(document.body,{childList:true,subtree:true})
+
 async function show(data,message){
+ stopTracking()
  const seq=sequence
  lock()
  if(!data.warning&&(!decoded||!data.imageKey||data.imageKey!==decodedKey)){
@@ -704,24 +846,19 @@ async function show(data,message){
  $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk
  text("paths",data.paths.join("\n\n"));text("reviewFiles",data.paths.join("\n\n"))
  text("reviewPeriod",data.period||"")
- $("log").replaceChildren()
- for(const entry of data.history||data.log.map(text=>({text}))){
-   const li=el("li")
-   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
-   li.append(entry.text);$("log").append(li)
- }
+ historyRows(data.history||data.log.map(text=>({text})))
  const error=data.warning||data.errors.find(Boolean)
  const disconnected=c.disk&&data.diskAvailable===false
  const ready=!disconnected&&!error&&!dirty&&!data.legacy
  const retry=data.failed||data.rejected
- text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":data.expired?"Срок прошёл":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
+ text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
  $("save").onclick=saveSettings
  text("save","Сохранить настройки")
  $("save").disabled=busy||(!dirty&&!data.legacy)||!!error&&!c.paused
  $("retryWindow").hidden=dirty||!data.retryStart
  $("retryWindow").disabled=busy||dirty
  if(data.retryStart)text("retryWindow",data.retryView?"Вернуться к следующему выпуску":"Неудачные отправки · выпуск с "+fmt(dateOf(data.retryStart)))
- $("approve").hidden=manual||c.paused||data.expired||!retry&&(c.mode||data.approved)
+ $("approve").hidden=manual||c.paused||!retry&&(c.mode||data.approved)
  $("approve").disabled=busy||!ready
  text("approve",retry?"Повторить неудачные":"Одобрить выпуск")
  $("now").disabled=busy||data.retryView||!ready||data.uncertain&&!data.retry
@@ -729,7 +866,9 @@ async function show(data,message){
  $("ok").disabled=busy
  notice(error||(disconnected&&!dirty&&!message?"Яндекс Диск не подключён. Для отправки только в Telegram снимите отметку Диска.":dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
    data.uncertain?"Результат неизвестен. Проверьте чат.":data.retry||retry?"Часть получателей не получила афишу.":message||
-   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.expired?"Срок прошёл. Проверьте историю перед ручной отправкой.":data.approved&&data.approvalAuthor?"Одобрено · "+data.approvalAuthor:data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved&&data.approvalAuthor?"Одобрено · "+data.approvalAuthor:data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+ if(data.delivery&&!dirty)applyDelivery(data,data.delivery)
+ else if(dirty)scheduleStatus(15000)
 }
 function change(){
  if(busy)return
@@ -812,8 +951,10 @@ async function load(message,seq=sequence){
  dirty=false;busy=false
  await show(data,message)
 }
-let action
+let action,confirmedRepeat,confirmedRevision
 function confirmAction(next){
+ confirmedRepeat=current.repeat
+ confirmedRevision=current.revision
  action=next
  const direct=next==="now"||next==="again"
  $("catchup").hidden=next!=="configure"||!current.askPreview
@@ -822,12 +963,12 @@ function confirmAction(next){
    " · Выпуск изменился. Старая кнопка одобрения перестанет работать. Чтобы одобрить в Telegram, запросите новый предпросмотр.":
    current.repeatPreview?" · При сохранении без изменений прежняя кнопка или одобрение сохранятся.":""))
  text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
-   direct?"Отправить афишу сейчас?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
- text("reviewTime",direct?"Сейчас":current.retryView?"При ближайшей проверке":current.publish)
+   direct?(current.repeat?"Отправить выпуск ещё раз всем получателям?":"Отправить афишу сейчас?"):current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
+ text("reviewTime",direct?"Сейчас":current.retryView||current.delivery?.due<=0&&next==="approve"?"При ближайшей проверке":current.publish)
  $("choice").hidden=next!=="now"||!current.canSkip
  $("choice").firstChild.textContent="Что сделать с отправкой "+current.publish+"?"
  $("skip").selectedIndex=0
- text("ok",direct?"Отправить сейчас":next==="configure"?"Сохранить настройки":"Одобрить")
+ text("ok",direct?(current.repeat?"Подтвердить повтор":"Отправить сейчас"):next==="configure"?"Сохранить настройки":"Одобрить")
  $("reviewPaths").open=false
  $("confirm").showModal();$("details").scrollTop=0
 }
@@ -839,6 +980,8 @@ async function sendAndTrack(command,body){
  for(let i=0;result.outcome==="running"&&i<300;i++){
    notice("Проверяем доставку. Повторно отправлять не нужно.")
    await new Promise(resolve=>setTimeout(resolve,1500))
+   if(!host.isConnected)return
+   if(current.delivery&&i%3===0)await syncDelivery()
    try{result=await api("progress",{operation})}catch(e){if(e.status<500)throw e;continue}
  }
  if(result.outcome==="partial")return "Часть отправок не подтверждена. Проверьте историю."
@@ -847,6 +990,7 @@ async function sendAndTrack(command,body){
 }
 async function submit(next){
  if(busy)return
+ stopTracking()
  busy=true;lock()
  $("confirm").close()
  root.querySelector(".grid").inert=true
@@ -854,17 +998,31 @@ async function submit(next){
  try{
    const payload={config:current.config,revision:current.revision,fingerprint:current.fingerprint,
      sendPreview:next==="configure"&&current.askPreview&&$("catchChoice").selectedIndex===1,
-     automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1}
+     automatic:next==="configure",confirm:next==="now",repeat:!!current.repeat,skip:next==="now"&&$("skip").selectedIndex===1}
    if(next==="approve"&&current.retryView)payload.retryStart=current.retryStart
    if(next==="now"||next==="again"){
+     if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
+       settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
+     if(current.delivery){await syncDelivery();return}
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
      return
    }
    await api(next,payload)
+   if(next==="approve"&&current.delivery&&!current.retryView){
+     notice("Выпуск одобрен. Проверяем доставку…")
+     await syncDelivery()
+     return
+   }
    await load(next==="configure"?"Настройки сохранены · "+new Date().toLocaleTimeString("ru-RU",
      {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
  }catch(e){
+   if(next!=="configure"&&current.delivery){
+     const previous=current.revision
+     if(await syncDelivery()&&current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)&&!$("status").textContent.includes("изменился"))
+       notice(e.message+" Проверьте результат перед повтором.",true)
+     return
+   }
    if(e.field==="conflict")return conflict(e)
    if(next==="configure"){
      notice(e.message+" Проверьте настройки ещё раз.",true)
@@ -891,7 +1049,7 @@ $("retryWindow").onclick=async()=>{
 $("approve").onclick=()=>confirmAction("approve")
 $("cancel").onclick=()=>$("confirm").close()
 $("ok").onclick=()=>submit(action)
-$("reset").onclick=()=>location.reload()
+$("reset").onclick=()=>{if(!dirty||confirm("Отменить несохранённые изменения и обновить выпуск?"))location.reload()}
 $("addChat").onclick=()=>{addChat();change()}
 $("folderHelp").onclick=()=>{
  const hint=$("folderHint")

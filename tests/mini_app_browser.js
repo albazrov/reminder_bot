@@ -110,8 +110,28 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
+  let live,offline=false,polls=0,loads=0;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
+    if(live&&endpoint.startsWith("posters?action=")){
+      const answer=value=>({ok:true,status:200,json:async()=>structuredClone(value)});
+      if(endpoint.endsWith("settings")){
+        loads++;
+        const info=fixture(endpoint);
+        info.config.tg=true;
+        info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
+        return answer({...info,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
+      }
+      if(endpoint.endsWith("approve")){
+        Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
+        return answer({saved:true});
+      }
+      if(endpoint.endsWith("delivery")){
+        polls++;
+        if(offline)throw Error("Сбой сети");
+        return answer(live);
+      }
+    }
     if(endpoint==="posters?action=settings"&&conflictSettings)
       return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
     if(endpoint==="posters?action=reading"&&firstLoad){
@@ -588,6 +608,44 @@ async function smoke() {
       for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
       check(!field("save").disabled&&field("save").textContent==="Сохранить настройки"&&freshDraft(),"validated draft");
       conflictSettings=undefined;
+      live={phase:"approval",approved:false,revision:1,settingsRevision:1,due:-10,history:[],
+        items:[{kind:"tg",status:"waiting"},{kind:"disk",format:"16x9",status:"waiting"}]};
+      await go(".mini-parent","Ещё");
+      await go("main .linkrow","Афиша");
+      const ui=id=>one("#mini-main > div:last-child").shadowRoot.getElementById(id);
+      const settle=()=>new Promise(resolve=>setTimeout(resolve,30));
+      const resume=async()=>{frame.contentWindow.dispatchEvent(new Event("online"));await settle()};
+      for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      check(!ui("approve").disabled&&ui("tgName").textContent.includes("PNG"),"live preview");
+      ui("approve").click();ui("ok").click();await settle();
+      check(ui("approve").hidden&&ui("now").disabled&&ui("notice").textContent.includes("20:28:27"),"approval receipt");
+      Object.assign(live,{phase:"sending",revision:3,history:[{text:"Telegram получил файл"}]});
+      Object.assign(live.items[0],{status:"done",time:"20:28:49"});
+      live.items[1].status="sending";
+      await resume();
+      check(ui("tgName").textContent.includes("20:28:49")&&ui("diskName").textContent.includes("Отправляется")&&
+        !ui("releaseHistory").open&&ui("log").textContent.includes("получил"),"partial progress");
+      offline=true;await resume();
+      check(ui("now").disabled&&ui("notice").textContent.includes("Не повторяйте"),"offline lock");
+      offline=false;live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
+      check(ui("now").disabled&&ui("approve").textContent.includes("неудачные"),"retry failed only");
+      live.phase="done";live.revision++;Object.assign(live.items[1],{status:"done",time:"20:28:58"});
+      await resume();
+      check(ui("status").textContent==="Выпуск отправлен"&&ui("diskName").textContent.includes("20:28:58")&&loads===1,"live final");
+      ui("now").click();
+      check(ui("confirm").open&&ui("confirmTitle").textContent.includes("ещё раз"),"repeat confirmation");
+      ui("cancel").click();
+      ui("rPlan").click();const before=polls;await resume();
+      check(polls===before,"hidden schedule still polling");
+      ui("rSchedule").click();await settle();
+      check(polls===before+1,"resume schedule");
+      ui("file").value="my_new_file.png";changed(ui("file"));
+      live.revision++;live.history.unshift({text:"Новая запись"});await resume();
+      check(ui("file").value==="my_new_file.png"&&ui("log").textContent.includes("Новая запись")&&
+            !ui("releaseHistory").open,"dirty delivery refresh");
+      live.changed=true;await resume();
+      check(ui("file").value==="my_new_file.png"&&ui("save").textContent==="Проверить мой вариант","stale form");
+      live=undefined;
     }
     await navigate(()=>{frame.src="/reports/editor?service=assembly&month=2027-01&team=1";});
     await press("#dates button","03.01");

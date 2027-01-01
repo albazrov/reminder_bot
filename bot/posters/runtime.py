@@ -84,15 +84,30 @@ def atomic(path, data):
     os.replace(out.name, path)
 
 
-def poster_images(root, rows):
-    """Read schedule on every request but only render changed artwork."""
+def asset_versions(root):
     assets = (root / "templates/nbc-layers.json", root / "fonts/Kraskario.ttf",
               root / "fonts/Kraskario_italic.ttf")
     versions = []
     for path in assets:
         info = path.stat()
         versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return dict(_render_pair(root, tuple(sorted(rows.items())), tuple(versions)))
+    return tuple(versions)
+
+
+def source_stamp(rows, versions):
+    return hashlib.sha256(repr((sorted(rows.items()), versions)).encode()).hexdigest()
+
+
+class Artwork(dict):
+    stamp: str
+
+
+def poster_images(root, rows):
+    """Read schedule on every request but only render changed artwork."""
+    versions = asset_versions(root)
+    images = Artwork(_render_pair(root, tuple(sorted(rows.items())), versions))
+    images.stamp = source_stamp(rows, versions)
+    return images
 
 
 @lru_cache(maxsize=2)
@@ -130,6 +145,7 @@ class Publisher:
         self.app_url = None
         self.path = root / "release.json"
         self.lock = asyncio.Lock()
+        self.active_delivery = None
 
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
@@ -144,8 +160,12 @@ class Publisher:
         if approval:
             authors = state.setdefault("approval_authors", {})
             authors[approval] = author
+            times = state.setdefault("approval_times", {})
+            times[approval] = stamp
             if len(authors) > 24:
-                del authors[next(iter(authors))]
+                oldest = next(iter(authors))
+                del authors[oldest]
+                times.pop(oldest, None)
             if state.get("preview_card", {}).get("version") == approval:
                 state["preview_card"]["author"] = author
         if event:

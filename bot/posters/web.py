@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 from aiohttp import web
 
 from .controls import controls
+from .status import read as delivery_status
 from .reading_service import ReadingPlan
 from .recipient import RecipientError
 from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
@@ -36,7 +37,13 @@ def install(app, registry, bot, token):
             registry.require_active_service_editor(actor, "assembly")
             state = publisher.read()
             if state["revision"] != data.get("revision"):
-                raise ValueError("Выпуск изменился. Обновите Афишу.")
+                # Never replay a stale command. Resolve the race with a scheduled delivery.
+                live = await asyncio.to_thread(delivery_status, publisher, data, datetime.now(MOSCOW))
+                if live.get("phase") == "done":
+                    return "done"
+                if live.get("phase") in ("partial", "failed", "unknown"):
+                    return "partial"
+                raise ValueError("Проверьте актуальное состояние выпуска.")
             await controls(publisher, state, actor, data["command"], data)
             results = state["manual"]["results"]
             failed = any(v in ("failed", "pending", "rejected", "superseded") for v in results.values())
@@ -151,6 +158,13 @@ def install(app, registry, bot, token):
         try:
             registry.require_active_service_editor(actor, "assembly")
             action = request.query.get("action", "read")
+            if action == "delivery":
+                body = await request.json()
+                if not isinstance(body, dict):
+                    raise ValueError("Проверьте параметры выпуска.")
+                result = await asyncio.to_thread(delivery_status, publisher, body, datetime.now(MOSCOW))
+                registry.require_active_service_editor(actor, "assembly")
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
             if action in {"reading", "reading-preview", "reading-save"}:
                 body = {} if action == "reading" else await request.json()
                 if not isinstance(body, dict):
@@ -181,7 +195,7 @@ def install(app, registry, bot, token):
                 if not isinstance(data, dict):
                     raise ValueError("Проверьте параметры выпуска")
                 revision = data.get("revision")
-                if action in ("draft", "configure"):
+                if action in ("draft", "configure", "approve"):
                     floor = state.get("settings_revision", state["revision"])
                     if type(revision) is not int or not floor <= revision <= state["revision"]:
                         detail = " · ".join(filter(None, (state.get("settings_author"), state.get("settings_time"))))

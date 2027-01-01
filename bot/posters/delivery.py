@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 
 import aiohttp
@@ -13,7 +14,7 @@ from aiogram.types import BufferedInputFile
 
 from . import recipient
 from .options import STANDARD, caption, route_mode
-from .weekly import Disk
+from .weekly import Disk, MOSCOW
 
 
 async def check_route(bot, row, actor, c):
@@ -74,7 +75,16 @@ def reopen_rejected(slot):
 
 
 async def deliver(publisher, state, prepared, actor, *, approved=True, manual=None):
-    release, paths, images, _, period = prepared
+    start = prepared[0].start.isoformat()
+    publisher.active_delivery = [start, manual is not None, None]
+    try:
+        await _deliver(publisher, state, prepared, actor, approved=approved, manual=manual)
+    finally:
+        publisher.active_delivery = None
+
+
+async def _deliver(publisher, state, prepared, actor, *, approved, manual):
+    release, paths, images, version, period = prepared
     c = state["config"]
     scheduled_slot = scheduled(state, release)
     direct = manual is not None
@@ -84,6 +94,24 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
 
     def record(key, value, message, *, event=None):
         results[key] = value
+        if direct:
+            receipt = manual
+            receipt["last_revision"] = state["revision"] + 1
+        else:
+            ledger = state.setdefault("receipts", {})
+            for old in set(ledger) - state["deliveries"].keys():
+                del ledger[old]
+            receipt = ledger.setdefault(release.start.isoformat(), {})
+            receipt["revision"] = state["revision"] + 1
+        stamp = datetime.now(MOSCOW).strftime("%H:%M:%S")
+        targets = [receipt]
+        if skip and value not in ("failed", "pending"):
+            targets.append(state.setdefault("receipts", {}).setdefault(release.start.isoformat(), {}))
+        for target in targets:
+            target.setdefault("times", {})[key] = stamp
+            target.setdefault("versions", {})[key] = version
+            if key.startswith("disk:"):
+                target.setdefault("verified", {})[key] = event == "Проверено без повторной загрузки"
         if direct and key.startswith("tg:") and not skip:
             # Unknown results survive edits to unrelated settings, independently of the scheduled send.
             unresolved = scheduled_slot.setdefault("unconfirmed", [])
@@ -110,6 +138,8 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 del scheduled_slot["retry_after"][key]
             if direct and results.get(key) in ("pending", "sent"):
                 continue
+            if not direct and key in scheduled_slot.get("unconfirmed", []):
+                continue
             if direct and (scheduled_slot.get(key) == "pending" or key in scheduled_slot.get("unconfirmed", [])):
                 if results.get(key) != "pending":
                     record(key, "pending", "Результат неизвестен. Проверьте чат " + key[3:])
@@ -131,6 +161,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
             file = BufferedInputFile(images["tg"], filename=f"Собрание_{release.start}_1x1.png")
             before = scheduled_slot.get(key)
             label += " · " + ("Файл PNG" if route_mode(c, route) else "Фото")
+            publisher.active_delivery[2] = key
             record(key, "pending", label + " · отправка")
             try:
                 if route_mode(c, route):
@@ -155,6 +186,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 record(key, "pending", label + " · результат неизвестен. Проверьте чат.")
             else:
                 record(key, "sent", label + " · отправлено", event="Отправлено в Telegram")
+            publisher.active_delivery[2] = None
 
     if not direct and approved and not any(k.startswith("tg:") and v == "failed" for k,v in results.items()):
         state.pop("tg_error", None)
@@ -187,6 +219,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 continue
             publisher.registry.require_active_service_editor(actor, "assembly")
             try:
+                publisher.active_delivery[2] = key
                 outcome = await disk.publish(target, image, True)
             except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError):
                 if results.get(key) != "failed":
@@ -212,3 +245,5 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 status = "файл загружен" if uploaded else "файл уже на Диске"
                 record(key, digest, f"Яндекс Диск · {status} · {target}",
                        event="Загружено на Диск" if uploaded else "Проверено без повторной загрузки")
+            finally:
+                publisher.active_delivery[2] = None

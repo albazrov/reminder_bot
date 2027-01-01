@@ -9,6 +9,7 @@ from io import BytesIO
 from PIL import Image
 
 from .delivery import check_route, deliver, scheduled, disk_available, reopen_rejected
+from .status import snapshot
 from .options import STANDARD, paths_for, upgrade, delivery_config
 from .recipient import RecipientError
 from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
@@ -147,7 +148,10 @@ async def controls(pub, state, actor, action, data):
         result["imageKey"] = hashlib.sha256(b"".join(hashlib.sha256(v).digest() for v in images.values())).hexdigest()
         card = state.get("preview_card")
         result["stalePreview"] = bool(card and card["version"] != fingerprint)
-        result["expired"] = now >= release.publish_at and not c["mode"] and not statuses.intersection({"failed", "rejected"}) and approved_for(state, release) != fingerprint
+        if "weeks" in state["config"] and c == saved:
+            result["delivery"] = snapshot(pub, state, release, fingerprint, now)
+            result["stamp"] = getattr(images, "stamp", None)
+            result["at"] = release.publish_at.isoformat()
         result["approvalAuthor"] = state.get("approval_authors", {}).get(fingerprint)
         result.update(period=period, fingerprint=fingerprint,
                       approved=approved_for(state, release) == fingerprint,
@@ -192,6 +196,7 @@ async def controls(pub, state, actor, action, data):
                 state.pop("preview", None)
             else:
                 state["preview"] = fingerprint
+        settings_changed = c != previous or state.get("anchor") != anchor.isoformat()
         state.update(config=c, anchor=anchor.isoformat(), checked=None)
         if changed or not state.get("actor") or (late and send):
             state["actor"] = actor
@@ -205,18 +210,25 @@ async def controls(pub, state, actor, action, data):
             detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"
         if outdated:
             detail += " · предыдущий предпросмотр утратил актуальность"
-        pub.store(state, "Настройки сохранены" + detail, actor, settings=True)
+        pub.store(state, "Настройки сохранены" + detail, actor, settings=settings_changed)
     elif action == "approve":
         if c["paused"] or c["freq"] == 2:
             raise ValueError("Нет активного расписания")
-        if not targeting and now >= release.publish_at and not statuses.intersection({"failed", "rejected"}):
-            raise ValueError("Срок публикации прошёл. Для ручной отправки выберите «Отправить сейчас».")
+        already = approved_for(state, release) == fingerprint
+        if already and not statuses.intersection({"failed", "rejected"}):
+            return {"saved": True}
+        checked = datetime.now(MOSCOW)
+        if checked >= release.publish_at and occurrence(c, checked, anchor, delivery=True) != release:
+            raise ValueError("Окно доставки изменилось. Обновите выпуск.")
         state["approvals"] = {**{k:v for k,v in state.get("approvals", {}).items()
                                  if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
         state["actor"] = actor
         state["checked"] = None
         reopen_rejected(slot)
-        pub.store(state, "Выпуск одобрен · " + period, actor, approval=fingerprint)
+        if already:
+            pub.store(state, "Запрошен повтор неудачных отправок · " + period, actor)
+        else:
+            pub.store(state, "Выпуск одобрен · " + period, actor, approval=fingerprint)
     elif action in ("now", "again"):
         if action == "again":
             if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:
@@ -232,7 +244,13 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Время отправки изменилось. Обновите выпуск.")
             if uncertain:
                 raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
-            manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"])
+            live = snapshot(pub, state, release, fingerprint, datetime.now(MOSCOW))
+            if live["phase"] in ("preparing", "sending", "unknown", "partial", "failed"):
+                raise ValueError("Проверьте состояние доставки перед отправкой.")
+            if live["phase"] in ("done", "previous") and data.get("repeat") is not True:
+                raise ValueError("Выпуск уже отправлен. Подтвердите повтор отдельно.")
+            manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"],
+                                            before_due=info["canSkip"])
         pub.store(state, ("Повтор доставки" if action=="again" else "Отправить сейчас") +
                   (" · пропустить ближайшую для успешно доставленных" if manual["skip"] else ""), actor)
         await deliver(pub, state, prepared, actor, manual=manual)

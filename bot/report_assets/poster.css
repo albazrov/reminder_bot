@@ -145,3 +145,8 @@ main{background:#f1f2ff;color:#242347;padding:12px;border-radius:16px}
 #folderHelp[aria-expanded=true]{background:#e8e7ff}
 #filePaths>summary{display:list-item;cursor:pointer;font-weight:650;color:#403c85;padding:10px 0;min-height:44px}
 #filePaths>output{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
+.delivery-row,.delivery-row small{display:block;overflow-wrap:anywhere}
+.delivery-row+.delivery-row{border-top:1px solid #d7e6df;margin-top:8px;padding-top:8px}
+.delivery-row .receipt{font-weight:600;margin-top:3px}
+.delivery-row .done{color:#106548}
+.delivery-row .failed,.delivery-row .unknown{color:#9e3f19}
