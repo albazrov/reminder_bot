@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import os
+import re
 import secrets
 import shutil
 from contextlib import suppress
@@ -12,6 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryFile
 from aiohttp import web
 
 from .controls import controls
+from .reading_service import ReadingPlan
 from .recipient import RecipientError
 from .runtime import MOSCOW, Publisher, approved_for, build, load_templates, occurrence, render_png, validate
 
@@ -25,7 +27,53 @@ def install(app, registry, bot, token):
     root = Path(directory)
     publisher = Publisher(root, registry, bot)
 
+    reading = ReadingPlan(root, registry, bot)
     pending = {}
+    jobs = {}
+
+    async def dispatch(actor, operation, data):
+        async with publisher.lock:
+            registry.require_active_service_editor(actor, "assembly")
+            state = publisher.read()
+            if state["revision"] != data.get("revision"):
+                raise ValueError("Выпуск изменился. Обновите Афишу.")
+            await controls(publisher, state, actor, data["command"], data)
+            results = state["manual"]["results"]
+            failed = any(v in ("failed", "pending", "rejected", "superseded") for v in results.values())
+            outcome = "partial" if failed else "done"
+            state["manual"]["operation"] = operation
+            state["manual"]["outcome"] = outcome
+            publisher.store(state, "Ручная отправка · " + ("проверьте историю" if failed else "завершена"), actor)
+            return outcome
+
+    async def operation_status(action, actor, data):
+        operation = data.get("operation")
+        if not isinstance(operation, str) or not re.fullmatch("[a-f0-9]{32}", operation):
+            raise ValueError("Проверьте номер отправки.")
+        key = (actor, operation)
+        job = jobs.get(key)
+        if not job:
+            manual = publisher.read().get("manual", {})
+            if manual.get("operation") == operation:
+                return dict(outcome=manual.get("outcome", "unknown"))
+            if action == "progress":
+                return dict(outcome="unknown")
+            if data.get("command") not in ("now", "again"):
+                raise ValueError("Проверьте команду отправки.")
+            if any(not item.done() for item in jobs.values()):
+                raise ValueError("Уже идёт отправка. Проверьте историю.")
+            while len(jobs) >= 32:
+                jobs.pop(next(iter(jobs)))
+            job = jobs[key] = asyncio.create_task(dispatch(actor, operation, data))
+            job.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        if not job.done():
+            return dict(outcome="running")
+        try:
+            return dict(outcome=job.result())
+        except (ValueError, PermissionError, RecipientError):
+            raise
+        except Exception:
+            return dict(outcome="unknown")
 
     def discard():
         if pending:
@@ -34,11 +82,18 @@ def install(app, registry, bot, token):
 
     async def lifecycle(app):
         task = asyncio.create_task(publisher.run())
+        plans = asyncio.create_task(reading.run())
         try:
             yield
         finally:
             discard()
+            for job in jobs.values():
+                job.cancel()
+            await asyncio.gather(*jobs.values(), return_exceptions=True)
+            plans.cancel()
             task.cancel()
+            with suppress(asyncio.CancelledError):
+                await plans
             with suppress(asyncio.CancelledError):
                 await task
 
@@ -94,6 +149,17 @@ def install(app, registry, bot, token):
         try:
             registry.require_active_service_editor(actor, "assembly")
             action = request.query.get("action", "read")
+            if action in {"reading", "reading-preview", "reading-save"}:
+                body = {} if action == "reading" else await request.json()
+                if not isinstance(body, dict):
+                    raise ValueError("Проверьте параметры плана.")
+                result = await reading.handle(action, actor, body, datetime.now(MOSCOW))
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+            if action in ("dispatch", "progress"):
+                body = await request.json()
+                if not isinstance(body, dict):
+                    raise ValueError("Проверьте параметры отправки.")
+                return web.json_response(await operation_status(action, actor, body))
             actions = {"settings", "draft", "configure", "approve", "now", "again"}
             if action not in actions and action not in {"read", "preview", "save", "retry", "upload"}:
                 raise ValueError("Неизвестная операция")
@@ -201,3 +267,4 @@ def install(app, registry, bot, token):
 
     app.cleanup_ctx.append(lifecycle)
     app.router.add_post("/reports/posters", endpoint)
+    return publisher

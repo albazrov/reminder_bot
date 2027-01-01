@@ -8,8 +8,8 @@ from io import BytesIO
 
 from PIL import Image
 
-from .delivery import check_route, deliver, scheduled, disk_available
-from .options import STANDARD, paths_for, upgrade
+from .delivery import check_route, deliver, scheduled, disk_available, reopen_rejected
+from .options import STANDARD, paths_for, upgrade, delivery_config
 from .recipient import RecipientError
 from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
 
@@ -53,7 +53,7 @@ async def controls(pub, state, actor, action, data):
     validate(c)
     if "weeks" not in c:
         raise ValueError("Обновите приложение")
-    if action not in ("settings", "draft", "configure") and (c != saved or "weeks" not in state["config"]):
+    if action not in ("settings", "draft", "configure") and (delivery_config(c) != delivery_config(saved) or "weeks" not in state["config"]):
         raise ValueError("Сначала сохраните настройки")
     anchor = datetime.fromisoformat(state.get("anchor", now.isoformat()))
     saved_anchor = anchor if "anchor" in state else now.replace(second=0, microsecond=0)
@@ -66,6 +66,9 @@ async def controls(pub, state, actor, action, data):
         anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
     release = occurrence(c, now, anchor)
     info = calendar(c, now, anchor)
+    late = not c["paused"] and c["freq"] != 2 and release.prepare_at <= now < release.publish_at
+    info["askPreview"] = late
+    info["repeatPreview"] = state.get("preview_sent_for") == release.publish_at.isoformat()
     if action in ("settings", "draft"):
         # Refresh the saved cadence even while previewing another day. A long lead
         # can advance the preview before the previous delivery window closes.
@@ -79,7 +82,8 @@ async def controls(pub, state, actor, action, data):
                   labels=[], errors=[], choices=directory(pub.registry, actor))
     reading = action in ("settings", "draft")
     pausing = action == "configure" and c["paused"]
-    same_routes = all(c[k] == saved[k] for k in ("tg", "routes", "sendAs"))
+    current_routes, previous_routes = delivery_config(c), delivery_config(saved)
+    same_routes = all(current_routes[k] == previous_routes[k] for k in ("tg", "routes", "sendAs"))
     if c["tg"] and not (pausing and same_routes) and action not in ("now", "again"):
         for route in c["routes"]:
             try:
@@ -144,9 +148,21 @@ async def controls(pub, state, actor, action, data):
                     old_slot["tg:" + previous["cid"] + ":0"] = status
         if c != saved:
             state.pop("tg_error", None)
+        state.pop("preview_card", None)
+        state.pop("preview_choice", None)
+        if late:
+            send = data.get("sendPreview") is True
+            state["preview_choice"] = dict(at=release.publish_at.isoformat(), send=send)
+            if send:
+                state.pop("preview", None)
+            else:
+                state["preview"] = fingerprint
         state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
                      approved=None, approvals={}, published=None, failed=None)
-        pub.store(state, "Настройки сохранены" + (" · пауза" if c["paused"] else ""), actor, settings=True)
+        detail = " · пауза" if c["paused"] else ""
+        if late:
+            detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"
+        pub.store(state, "Настройки сохранены" + detail, actor, settings=True)
     elif action == "approve":
         if c["paused"] or c["freq"] == 2:
             raise ValueError("Нет активного расписания")
@@ -154,9 +170,7 @@ async def controls(pub, state, actor, action, data):
                                  if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
         state["actor"] = actor
         state["checked"] = None
-        for key in list(slot):
-            if slot[key] == "rejected":
-                del slot[key]
+        reopen_rejected(slot)
         pub.store(state, "Выпуск одобрен · " + period, actor)
     elif action in ("now", "again"):
         if action == "again":

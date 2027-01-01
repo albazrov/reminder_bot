@@ -15,33 +15,66 @@
   </main>
   <dialog id="mini-detail" aria-labelledby="mini-title"></dialog>
 <template id="posterTemplate"><link rel="stylesheet" href="poster.css">
-<main><header><b>График «Собрание»</b><span class="pill">Москва</span></header>
+<main>
+<div id="rNav" class="pair"><button id="rSchedule" class="active">Расписание</button><button id="rPlan">План чтения</button></div>
+<button id="rRetry" hidden>Повторить загрузку настроек</button>
+<div id="reading" hidden>
+<section>
+<div class="row"><h2 id="rPeriod">Следующая неделя</h2><span class="pill" id="rStatus">Нет проверки</span></div>
+<div class="tiles" id="rTiles"></div>
+<div><b>Предпросмотр подписи</b><div id="rPreview"></div></div>
+<div class="where"><small>Яндекс Диск · папка следующей недели</small><span id="rPath"></span></div>
+<label>Папка с недельными планами<input id="rRoot"></label>
+<small>Номер и даты недели бот определяет автоматически.</small><button id="checkReading">Проверить файлы</button><small id="rDue"></small>
+</section>
+<section>
+<h2>Автопубликация</h2>
+<label>Канал Telegram<input id="rId" placeholder="@channel или ID канала"></label>
+<label>Канал MAX<input id="rMax" placeholder="ID канала" inputmode="text"></label>
+<small>Оставьте поле пустым, если в этот канал публиковать не нужно.</small>
+<div class="pair"><label>День недели<select data-popover id="rDay"></select></label><label>Время · Москва<input id="rTime" type="time"></label></div>
+<div role="radiogroup" aria-label="Способ отправки"><b>Способ отправки</b>
+<div class="choices"><label><input id="rFiles" type="radio" name="delivery" checked><span><b>Файлы</b><small>3 PNG без сжатия</small></span></label>
+<label><input id="rPhotos" type="radio" name="delivery"><span><b>Фото</b><small>С предпросмотром</small></span></label></div></div>
+<details id="rFold"><summary><b>Подпись к альбому</b><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><button class="richLabel" id="readingCaption">План чтения · {период}</button></details>
+<label class="check"><input type="checkbox" id="rEnabled">Включить автопубликацию</label>
+<div id="rSummary" class="where"></div>
+<button id="rSave" class="primary">Сохранить</button>
+<output id="rMessage" aria-live="polite"></output>
+<div class="sep"><b>Защита от повторов</b><p>Один выпуск в неделю. При неполном наборе бот остановит отправку и уведомит администратора.</p></div>
+</section>
+</div>
+<dialog id="rPicture"><img alt="План чтения"><button class="full" id="rClose">Закрыть</button></dialog>
+<header><b>График «Собрание»</b></header>
 
-<nav id="tabs"><button class="active">Выпуск</button><button>График</button><button>Доставка</button><button>Шаблоны</button></nav>
+<nav id="tabs"><button class="active">Выпуск</button><button>Публикация</button><button>Доставка</button><button>Шаблоны</button></nav>
 <div class="grid"><article>
 <section class="panel"><article><div class="row"><h2 id="period"></h2><small id="year"></small></div>
 <div class="pair"><button id="square" class="active">Telegram · 1:1</button><button id="wide">Слайд · 16:9</button></div>
 <div class="art" id="art"></div><small id="updating" hidden>Обновляем…</small><small>Данные из «Собрания» · 2я часть и причастие. Пустая строка означает, что отдельного мероприятия нет.</small>
 <div id="summary"></div></article></section>
 <section class="panel" hidden><article><h2>Когда готовить выпуск</h2>
-<div class="pair"><label>Повторять<select id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
-<label>Воскресений<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
-<div class="pair"><label>День публикации<select id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
+<div class="pair"><label>Повторять<select data-popover id="freq"><option>Каждую неделю</option><option>Раз в две недели</option><option>Только вручную</option></select></label>
+<label>Воскресений<select data-popover id="count"><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option></select></label></div>
+<div class="pair"><label>День публикации<select data-popover id="day"><option>Понедельник</option><option>Вторник</option><option>Среда</option><option>Четверг</option><option selected>Пятница</option><option>Суббота</option><option>Воскресенье</option></select></label>
 <label>Время · Москва<input type="time" value="18:00" id="time" required></label></div>
-<label>Первое воскресенье<select id="first"></select></label><output id="examples"></output><label>Подготовить и уведомить<select id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
-<label>Кому прислать предпросмотр<select id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
-<label>Условие отправки<select id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
+<label>Первое воскресенье<select data-popover id="first"></select></label><output id="examples"></output><label>Подготовить и уведомить<select data-popover id="lead"><option value="1">За час</option><option value="6">За 6 часов</option><option value="24" selected>За сутки</option><option value="48">За двое суток</option></select></label>
+<label>Кому прислать предпросмотр<select data-popover id="owner"><option>Мне в личные сообщения</option><option>Администраторам «Собрания»</option></select></label>
+<label>Условие отправки<select data-popover id="mode"><option>Только после одобрения</option><option>Автоматически после проверок</option></select></label>
 <p id="policy" class="note"></p>
 <label class="check"><input type="checkbox" id="paused">Приостановить выпуск</label></article></section>
 <section class="panel" hidden><article><h2>Куда отправлять</h2>
-<label class="check"><input type="checkbox" id="tg" checked><b>Telegram</b></label>
-<div id="routes"></div><button id="addChat">＋ Добавить группу или канал</button><label>Способ отправки<select id="sendAs"><option>Фото с предпросмотром</option><option>Файл PNG без сжатия</option></select></label>
-<button id="editCaption">Изменить подпись</button><output id="cap"></output><label class="check sep"><input type="checkbox" id="disk" checked><b>Яндекс Диск</b></label>
-<label>Какие файлы<select id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
+<details class="delivery" open><summary>Telegram<small id="telegramState"></small></summary><article>
+<label class="check"><input type="checkbox" id="tg" checked>Включить Telegram</label>
+<div id="routes"></div><button id="addChat">＋ Добавить группу или канал</button>
+<button id="editCaption">Изменить общую подпись</button><output id="cap"></output></article></details>
+<details class="delivery" open><summary>Яндекс Диск<small id="diskState"></small></summary><article>
+<label class="check"><input type="checkbox" id="disk" checked>Включить Диск</label>
+<label>Какие файлы<select data-popover id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
 <small id="diskWarning" role="status" hidden>Яндекс Диск не подключён. Настройки можно сохранить, но загрузка недоступна.</small><div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
 <small>Новые папки создаются при отправке. Для стандартного пути нужна существующая базовая папка «Готовые презентации для проектора и трансляции». Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
-<small>Доступны {год}, {месяц}, {начало}, {конец}, {формат}. Даты берутся из выпуска.</small>
-<label>Полный путь к файлам<output id="paths"></output></label></article></section>
+
+<label>Полный путь к файлам<output id="paths"></output></label></article></details></article></section>
 <section class="panel" hidden><article><h2>Шаблоны Figma</h2>
 <p>Текущая версия 2 · два формата</p>
 <div class="art wide"><img id="slidePreview" alt="Основа слайда"></div>
@@ -59,6 +92,7 @@
 <div class="destination" id="tgTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Telegram"><circle cx="14" cy="14" r="14" fill="#229ed9"/><path fill="white" d="M5 13.6 21 7.3q1.2-.5.9 1L19.5 20q-.3 1.4-1.6.6l-5.3-3.9q-.6-.5.1-1.2l5.2-5q.6-.7-.3-.2l-7.3 4.6q-.6.4-1.4.2L5 14.2q-.7-.3 0-.6"/></svg><div><b id="tgName"></b><small id="tgMode"></small></div></div>
 <div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
 </div></div>
+<details id="targetPaths"><summary>Показать полные пути</summary><output id="targetFiles"></output></details>
 <div class="note" id="notice" role="status"></div>
 <button id="save" disabled class="primary">Сохранить настройки</button><button id="approve" disabled>Одобрить выпуск</button><button id="now" disabled>Отправить сейчас</button><button id="reset">Отменить изменения</button>
 <div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
@@ -70,7 +104,9 @@
 <div><small>Период расписания</small><b id="reviewPeriod"></b></div>
 <div><small>Когда бот отправит афишу</small><b id="reviewTime"></b></div>
 </div>
-<label id="choice">Что сделать с ближайшей отправкой?<select id="skip"><option>Оставить по расписанию</option><option>Пропустить один раз</option></select></label><div class="route" id="reviewTg">
+<div id="catchup" hidden><label>Отправить предпросмотр сейчас?<select data-popover id="catchChoice"><option>Не отправлять</option><option>Отправить сейчас</option></select></label>
+<p id="catchInfo"></p><small>Выбор действует только на этот выпуск. Публикация и следующий предпросмотр останутся по расписанию.</small></div>
+<label id="choice">Что сделать с ближайшей отправкой?<select data-popover id="skip"><option>Оставить по расписанию</option><option>Пропустить один раз</option></select></label><div class="route" id="reviewTg">
 <div class="destination">Telegram</div>
 <div id="reviewChannel"></div><p id="reviewMode"></p>
 <div class="caption" id="reviewCaption"><small>Подпись к публикации</small><span id="reviewText"></span></div>
@@ -84,7 +120,7 @@
 <div class="actions"><small>Сверьте период и получателей.</small>
 <div class="pair"><button id="cancel" autofocus>Назад</button><button class="primary" id="ok">Одобрить</button></div></div>
 </dialog><dialog id="edit" aria-labelledby="editTitle"><article><div><b id="editTitle">Подпись к афише</b><div class="editor">
-<div class="tools" id="rTools"><button data-c="bold" aria-label="Полужирный"><strong>Ж</strong></button><button data-c="italic" aria-label="Курсив"><i>К</i></button><button data-c="underline" aria-label="Подчёркнутый"><u>Ч</u></button><button data-c="link">Ссылка</button><button data-c="period">+ Период</button><button data-c="removeFormat" aria-label="Очистить форматирование" title="Очистить форматирование">Tₓ</button></div>
+<div class="tools" id="rTools"><button data-c="bold" aria-label="Полужирный"><strong>Ж</strong></button><button data-c="italic" aria-label="Курсив"><i>К</i></button><button data-c="underline" aria-label="Подчёркнутый"><u>Ч</u></button><button data-c="strikeThrough" aria-label="Зачёркнутый"><s>З</s></button><button data-c="undo" aria-label="Отменить">↶</button><button data-c="redo" aria-label="Повторить">↷</button><button data-c="link">Ссылка</button><button data-c="period">+ Период</button><button data-c="removeFormat" aria-label="Очистить форматирование" title="Очистить форматирование">Tₓ</button></div>
 <div id="rCaption" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Подпись к афише">Расписание собраний · {период}</div></div></div>
 <dialog id="rLink" aria-labelledby="linkTitle"><form method="dialog"><h2 id="linkTitle">Ссылка в подписи</h2><label>Текст ссылки<input required id="rText"></label><label>Адрес<input required type="url" pattern="https://.+" id="rUrl" placeholder="https://"></label><div class="pair"><button type="button" id="rCancel">Отмена</button><button class="primary">Применить</button></div><button type="button" id="rRemove">Убрать ссылку</button></form></dialog><b>Предпросмотр</b><div id="sample"></div><div class="pair"><button id="back">Назад</button><button class="primary" id="apply">Применить</button></div></article></dialog></main>
 </template>

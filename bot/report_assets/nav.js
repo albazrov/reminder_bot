@@ -846,7 +846,7 @@
     addMethod("auto",poll?"Предварительный график по ответам":"Авто · рассчитать график","Проверить расчёт перед сохранением","calculate");
     addMethod("cloud","Загрузить с Яндекс Диска","Проверить файл Excel","excel");
   } else {
-    if(catalog.posters && enabled.some(s=>s.id==="assembly"))main.append(group(row("Афиша","График «Собрание»",url("poster"))));
+    if(catalog.posters && enabled.some(s=>s.id==="assembly"))main.append(group(row("Афиша","Расписание и план чтения",url("poster"))));
     main.append(tiles(
       ["stack","Задачи","Назначения и связи",url("tasks")],
       ["send","Напоминания",reminders,url("reminders")],

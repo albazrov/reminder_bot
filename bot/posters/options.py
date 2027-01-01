@@ -11,6 +11,23 @@ STANDARD = DISK_BASE + "/{папка месяца}/{дата}/Служение"
 EXTRA = {"weeks", "routes", "folders", "rich"}
 
 
+def route_mode(c, row):
+    return row.get("sendAs", c["sendAs"])
+
+
+def delivery_config(c):
+    """Preserve old fingerprints for a uniform album. Names are display-only."""
+    if "routes" not in c:
+        return c
+    routes = [dict(cid=r["cid"], topic=r["topic"]) for r in c["routes"]]
+    modes = [route_mode(c, r) for r in c["routes"]]
+    default = modes[0] if modes else c["sendAs"]
+    for row, mode in zip(routes, modes):
+        if mode != default:
+            row["sendAs"] = mode
+    return dict(c, routes=routes, sendAs=default)
+
+
 def upgrade(c):
     if "weeks" in c:
         return c
@@ -27,7 +44,7 @@ def caption(c, period):
     for run in c["rich"]:
         if (not isinstance(run, dict) or set(run) != {"text", "marks", "url"}
                 or not all(isinstance(v, str) for v in run.values())
-                or not re.fullmatch("b?i?u?", run["marks"])):
+                or not re.fullmatch("b?i?u?s?", run["marks"])):
             raise ValueError("Проверьте форматирование подписи")
         plain.append(run["text"])
         text = html.escape(run["text"].replace("{период}", period))
@@ -54,7 +71,8 @@ def validate_extra(c):
         raise ValueError("Укажите от 1 до 20 получателей Telegram")
     seen = set()
     for row in routes:
-        if (not isinstance(row, dict) or set(row) not in ({"cid", "topic"}, {"cid", "topic", "name"})
+        if (not isinstance(row, dict) or set(row) - {"sendAs"} not in ({"cid", "topic"}, {"cid", "topic", "name"})
+                or type(route_mode(c, row)) is not int or route_mode(c, row) not in (0, 1)
                 or ("name" in row and (not isinstance(row["name"], str) or not row.get("topic")
                                       or not row["name"].isprintable() or not 1 <= len(row["name"].strip()) <= 128))
                 or not isinstance(row["cid"], str) or type(row["topic"]) is not int

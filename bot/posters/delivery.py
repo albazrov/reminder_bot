@@ -11,12 +11,12 @@ from aiogram.exceptions import (
 from aiogram.types import BufferedInputFile
 
 from . import recipient
-from .options import STANDARD, caption
+from .options import STANDARD, caption, route_mode
 from .weekly import Disk
 
 
 async def check_route(bot, row, actor, c):
-    label = await recipient.resolve(bot, row["cid"], actor, document=bool(c["sendAs"]), topic=row["topic"])
+    label = await recipient.resolve(bot, row["cid"], actor, document=bool(route_mode(c, row)), topic=row["topic"])
     if not row["topic"]:
         return label
     return label + " · " + (row.get("name") or f'Тема группы № {row["topic"]}')
@@ -63,6 +63,13 @@ def scheduled(state, release):
     for old in sorted(slots)[:-12]:
         del slots[old]
     return slot
+
+
+def reopen_rejected(slot):
+    """An explicit approval can retry a rejection, never a successful or uncertain send."""
+    for key in list(slot):
+        if slot[key] == "rejected":
+            del slot[key]
 
 
 async def deliver(publisher, state, prepared, actor, *, approved=True, manual=None):
@@ -122,9 +129,10 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 args["message_thread_id"] = route["topic"]
             file = BufferedInputFile(images["tg"], filename=f"Собрание_{release.start}_1x1.png")
             before = scheduled_slot.get(key)
+            label += " · " + ("Файл PNG" if route_mode(c, route) else "Фото")
             record(key, "pending", label + " · отправка")
             try:
-                if c["sendAs"]:
+                if route_mode(c, route):
                     await publisher.bot.send_document(document=file, **args)
                 else:
                     await publisher.bot.send_photo(photo=file, **args)
