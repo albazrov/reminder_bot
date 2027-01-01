@@ -93,7 +93,7 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let conflictSettings,operation,attempts=0,firstLoad=true;
+  let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
     if(endpoint==="posters?action=settings"&&conflictSettings)
       return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
@@ -107,6 +107,10 @@ async function smoke() {
       throw Error("Сбой сети");
     }
     if(endpoint==="posters?action=progress"){
+      if(partialBody){
+        partialBody=false;
+        return {ok:true,status:200,json:async()=>{throw Error("Обрыв ответа")}};
+      }
       const done=operation&&operation===JSON.parse(request.body).operation&&attempts===1;
       return {ok:true,status:200,json:async()=>({outcome:done?"done":"unknown"})};
     }
@@ -459,7 +463,7 @@ async function smoke() {
       check(popup?.matches(":popover-open")&&getComputedStyle(popup).display==="grid","dialog menu style");
       popup.children[0].click();
       field("ok").click();
-      for(let i=0;i<120&&!field("notice").textContent.includes("Доставка завершена");i++)
+      for(let i=0;i<200&&!field("notice").textContent.includes("Доставка завершена");i++)
         await new Promise(resolve=>setTimeout(resolve,20));
       check(field("notice").textContent.includes("Доставка завершена"),"manual dispatch lost response");
       field("tg").click();

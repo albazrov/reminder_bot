@@ -58,11 +58,13 @@ class ScheduleScenario(OfflineTelegram):
         self.images = {"tg": png("blue"), "slide": png("green")}
         self.enterContext(patch("bot.posters.runtime.poster_images", return_value=self.images))
 
-    async def configure(self, document, *, send=True, mixed=False):
+    async def configure(self, document, *, send=True, mixed=False, total=1):
         config = upgrade(dict(DEFAULT, paused=False, disk=False, tg=True,
                               cid="-1001234567890", sendAs=int(document)))
         config["weeks"] = 1
         config["routes"][0]["topic"] = 45
+        for i in range(1, total):
+            config["routes"].append(dict(cid=config["cid"], topic=45+i))
         if mixed:
             config["routes"].append(dict(cid=config["cid"], topic=46, sendAs=1))
         state = self.pub.read()
@@ -187,6 +189,33 @@ class ScheduleScenario(OfflineTelegram):
         self.assertEqual(self.pub.read()["actor"], 2)
         await self.pub.tick(self.due)
         self.assertEqual(len(self.outbox), 1)
+
+    async def test_twenty_route_approval_checks_every_destination(self):
+        from bot.posters.preview import approve_card
+        from bot.posters.recipient import RecipientError
+        await self.configure(False, total=20)
+        key = self.pub.read()["preview_card"]["key"]
+        active = peak = 0
+        checked = []
+        async def verify(bot, row, actor, config):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0)
+            active -= 1
+            checked.append(row["topic"])
+            if row["topic"] == 64 and len(checked) <= 20:
+                raise RecipientError("нет прав")
+        with patch("bot.posters.preview.datetime") as clock, patch(
+                "bot.posters.delivery.check_route", side_effect=verify):
+            clock.now.return_value = self.due - timedelta(minutes=5)
+            clock.fromisoformat = datetime.fromisoformat
+            with self.assertRaises(RecipientError):
+                await approve_card(self.pub, 1, key)
+            self.assertFalse(self.pub.read()["approvals"])
+            self.assertIn("Одобрено", await approve_card(self.pub, 1, key))
+        self.assertCountEqual(checked, list(range(45, 65)) * 2)
+        self.assertTrue(1 < peak <= 5)
 
     async def test_partial_preview_not_approvable(self):
         from bot.posters.preview import notify

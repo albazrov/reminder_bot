@@ -77,8 +77,16 @@ async def approve_card(pub, actor, key):
         if approved_for(state, release) == version:
             return "Уже одобрено · " + card.get("author", "администратор")
         if c["tg"]:
-            for row in c["routes"]:
-                await delivery.check_route(pub.bot, row, actor, c)
+            # Bound concurrent requests and finish each batch before releasing the lock.
+            for start in range(0, len(c["routes"]), 5):
+                batch = c["routes"][start:start + 5]
+                results = await asyncio.gather(
+                    *(delivery.check_route(pub.bot, row, actor, c) for row in batch),
+                    return_exceptions=True,
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
         pub.registry.require_active_service_editor(actor, "assembly")
         if datetime.now(MOSCOW) >= release.publish_at:
             return "Срок публикации прошёл."

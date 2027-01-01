@@ -130,7 +130,7 @@ window.mountPoster = async (main,initData,admin)=>{
       method:"POST", headers:{...(key?{"X-Poster-Upload":key}:{}),"X-Telegram-Init-Data":initData,"Content-Type":upload?"application/octet-stream":"application/json"},
       body:upload?body:JSON.stringify(body)
     });
-    const data=await response.json().catch(()=>({}));
+    const data=response.ok?await response.json():await response.json().catch(()=>({}));
     if(!response.ok){
       const error=Error(data.error||"Афиша недоступна. Проверьте подключение и права.");
       error.field=data.field;error.status=response.status;
