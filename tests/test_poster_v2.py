@@ -326,6 +326,9 @@ class PosterV2(unittest.IsolatedAsyncioTestCase):
             await deliver(self.pub,self.state,self.prepared,1)
             self.assertEqual(disk.publish.await_count,2)
             self.assertEqual(scheduled(self.state,self.release)["disk:/Зал/афиша.png"],"superseded")
+            live = (await self.request("settings"))["delivery"]
+            self.assertEqual(live["phase"], "superseded")
+            self.assertEqual(live["items"][0]["status"], "superseded")
 
     def test_longest_period_is_validated_before_approval(self):
         for size in (999,1000):

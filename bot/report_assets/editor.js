@@ -1494,6 +1494,10 @@ function renderSheet(draft, snapshot = plan) {
         const item = editable ? button("", () => edit(item, day, role, person, undefined, number), "person") : viaDraft ? button("",startDraft,"person") : el("div", "", "person");
         const changed = draft && snapshot.has_approved && !assignments(snapshot.approved, day, task).includes(person);
         const value = el("span", "", "person-value");
+        if (assembly && filterTask) {
+          const period = empty ? when : personPeriod(snapshot, day, task, person);
+          if (period !== "вс " + date(day)) value.append(el("small",period,"actual-period"));
+        }
         if (multiple) item.append(el("span", String(number), "seat-number"));
         if (assembly && empty && !optional && editable) value.append(el("b", "Выбрать", "tag vacancy-label"));
         else if (assembly && draft && automatic.has(slotKey(day, task, person))) value.append(el("b", text, "suggestion"));

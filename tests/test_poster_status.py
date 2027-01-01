@@ -186,7 +186,7 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         state = self.pub.read()
         # Simulate the prior on-disk format, with no receipt timestamps.
         self.assertEqual(status.read(self.pub, body, self.time)["phase"], "approval")
-        for key in ("last_revision", "times", "versions", "verified", "before_due"):
+        for key in ("revisions", "times", "versions", "verified", "before_due"):
             state["manual"].pop(key)
         self.pub.store(state, "reopen")
         live = status.read(self.pub, body, now)
@@ -195,4 +195,22 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(live["items"][0]["time"])
         with self.assertRaisesRegex(ValueError, "повтор"):
             await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
+        self.bot.send_photo.assert_awaited_once()
+
+    async def test_disk_verification_keeps_manual_chat_receipt(self):
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
+        # Simulate the original slot, which kept Telegram only in manual.results.
+        state = self.pub.read()
+        state["deliveries"][body["start"]].pop("tg:-1001:0", None)
+        self.pub.store(state, "legacy receipt")
+        self.disk.publish.return_value = "already verified"
+        self.set_time(self.time.replace(second=56))
+        await self.pub.tick(self.time.replace(second=56))
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "done")
+        self.assertEqual([x["time"] for x in live["items"]], ["20:28:27", "20:28:56"])
+        self.assertTrue(live["items"][1]["verified"])
+        with self.assertRaisesRegex(ValueError, "повтор"):
+            await controls(self.pub, self.pub.read(), 2, "now", dict(body, confirm=True, skip=False))
         self.bot.send_photo.assert_awaited_once()

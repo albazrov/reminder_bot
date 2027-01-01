@@ -380,6 +380,7 @@ body:has(dialog[open]){overflow:hidden}
 .mini-schedule .assembly .vacancy-label{color:#994708;background:#fff0dd;padding:4px 7px}
 .mini-schedule .assembly .focused-task{display:grid;grid-template-columns:auto minmax(0,1fr);border-radius:10px}
 .mini-schedule .assembly .focused-task .slot:not(.multiple){grid-template-columns:1fr}
+.focused-task .actual-period{display:block;color:#49665c;font-size:13px}
 .focused-task .programme,.focused-task .error,.focused-task .warn{grid-column:1/-1}
 .programme-title{padding:5px 10px;background:#f5faf8;color:#49665c;font-size:13px}
 .programme-row{display:grid;grid-template-columns:46% minmax(0,1fr);align-items:center;padding:10px 6px;gap:4px;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}

@@ -16,23 +16,29 @@ def snapshot(pub, state, release, version, now):
     active = getattr(pub, "active_delivery", None)
     sending = active is not None and active[0] == start
     # Older manual records carry results but no per-recipient revision.
-    newer = manual.get("last_revision", 0) > receipts.get("revision", -1)
     manual_open = now < release.publish_at or not (manual.get("skip") or manual.get("before_due"))
-    direct = (manual.get("fingerprint") == version and
-              (active[1] if sending else manual_open and newer))
-    results = manual["results"] if direct else slot
-    ledger = manual if direct else receipts
+    same_manual = manual.get("fingerprint") == version and manual_open
+    manual_keys = set()
     pending = slot.get("unconfirmed", [])
     items = []
 
     def add(key, kind, fmt):
-        value = results.get(key)
+        manual_revision = manual.get("revisions", {}).get(key, manual.get("last_revision", 0))
+        slot_revision = receipts.get("revisions", {}).get(key, -1)
+        direct = (same_manual and key in manual["results"] and
+                  (key not in slot or manual_revision > slot_revision))
+        if direct:
+            manual_keys.add(key)
+        ledger = manual if direct else receipts
+        value = manual["results"][key] if direct else slot.get(key)
         if sending and active[2] == key:
             status = "sending"
         elif value == "pending" or key in pending or slot.get(key) == "pending":
             status = "unknown"
-        elif value in ("failed", "rejected", "superseded"):
-            status = "failed" if value != "superseded" else "unknown"
+        elif value == "superseded":
+            status = "superseded"
+        elif value in ("failed", "rejected"):
+            status = "failed"
         elif value:
             previous = not direct and receipts.get("versions", {}).get(key, version) != version
             status = "previous" if previous else "done"
@@ -48,12 +54,15 @@ def snapshot(pub, state, release, version, now):
         add("disk:" + path, "disk", fmt)
     statuses = {item["status"] for item in items}
     due = (release.publish_at - now).total_seconds()
-    planned = (direct and scheduled and not manual["skip"] and due > 0
+    failed_manual = any(manual["results"][key] == "failed" for key in manual_keys)
+    planned = (bool(manual_keys) and scheduled and not manual["skip"] and due > 0
                and not any(key.startswith("tg:") and value == "sent" for key, value in slot.items()))
     if sending:
         phase = "sending"
     elif "unknown" in statuses:
         phase = "unknown"
+    elif "superseded" in statuses:
+        phase = "superseded"
     elif statuses == {"done"}:
         phase = "done"
     elif "previous" in statuses and statuses <= {"done", "previous"}:
@@ -68,7 +77,7 @@ def snapshot(pub, state, release, version, now):
         phase = "approval"
     return dict(phase=phase, items=items, approved=approved, due=due,
                 revision=state["revision"], settingsRevision=state.get("settings_revision", state["revision"]),
-                history=state.get("history", []), manual=direct, planned=planned,
+                history=state.get("history", []), manualRetry=failed_manual, planned=planned,
                 author=state.get("approval_authors", {}).get(version) if approved else None,
                 approvedAt=state.get("approval_times", {}).get(version) if approved else None)
 

@@ -688,7 +688,7 @@ function displayDelivery(data,live){
  const {phase,items,approved,author,approvedAt}=live
  const c=data.config
  const title={approval:"Ждёт одобрения",scheduled:"Ожидает публикации",preparing:"Подготовка к отправке",
-   previous:"Доставлена другая версия",sending:"Отправка выполняется",done:"Выпуск отправлен",partial:"Частично доставлено",
+   superseded:"Путь занят новым выпуском",previous:"Доставлена другая версия",sending:"Отправка выполняется",done:"Выпуск отправлен",partial:"Частично доставлено",
    failed:"Ошибка доставки",unknown:"Требуется проверка результата",manual:"Вручную",paused:"Пауза"}
  const tg=[],disk=[]
  for(const item of items){
@@ -698,7 +698,7 @@ function displayDelivery(data,live){
       item.format==="16x9"?"Слайд 16:9":"Афиша 1:1"
    const box=el("span",target,"delivery-row")
    const label={waiting:"Ожидает отправки",sending:"Отправляется…",failed:"Ошибка доставки",
-      previous:"Доставлена другая версия",unknown:"Проверьте результат",done:chat?"✓ Отправлено":item.verified?"✓ Проверено на Диске":"✓ Загружено"}[item.status]
+      superseded:"Выберите другой путь на Диске",previous:"Доставлена другая версия",unknown:"Проверьте результат",done:chat?"✓ Отправлено":item.verified?"✓ Проверено на Диске":"✓ Загружено"}[item.status]
    box.append(el("small",mode),el("small",label+(item.status==="done"&&item.time?" в "+item.time:""),"receipt "+item.status))
    ;(chat?tg:disk).push(box)
  }
@@ -708,7 +708,7 @@ function displayDelivery(data,live){
  text("status",title[phase])
  const failed=items.some(item=>item.status==="failed")
  const automatic=phase==="sending"||phase==="preparing"
- const problem=failed||phase==="unknown"
+ const problem=failed||phase==="unknown"||phase==="superseded"
  const ready=!data.warning&&!data.errors.some(Boolean)&&!(c.disk&&data.diskAvailable===false)
  const summary=approved?["Выпуск одобрен",author,approvedAt].filter(Boolean).join(" · ")+". ":""
  const detail=phase==="done"&&live.planned?
@@ -716,13 +716,14 @@ function displayDelivery(data,live){
    phase==="scheduled"?"Публикация "+data.publish:
    phase==="preparing"?"Ожидаем ближайшего запуска планировщика.":
    phase==="approval"&&live.due<=0?"После одобрения выпуск уйдёт при ближайшем запуске планировщика.":
+   phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
    phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
  notice(data.warning||data.errors.find(Boolean)||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
  data.approved=approved
  data.repeat=phase==="done"||phase==="previous"
- data.retry=live.manual&&failed
+ data.retry=live.manualRetry&&failed
  const needsApproval=phase==="approval"||phase==="done"&&live.planned&&!approved&&!c.mode
- $("approve").hidden=automatic||live.manual&&failed||c.paused||c.freq===2||!failed&&!needsApproval
+ $("approve").hidden=automatic||live.manualRetry&&failed||c.paused||c.freq===2||!failed&&!needsApproval
  $("approve").disabled=!ready||$("approve").hidden
  text("approve",failed?"Повторить неудачные":"Одобрить выпуск")
  $("now").disabled=!ready||automatic||data.retryView||problem&&!data.retry

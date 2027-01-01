@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from bot import assembly, draft_archive, schedule_plan
@@ -58,6 +58,14 @@ class AssemblyTest(unittest.TestCase):
             self.assertEqual(suggest(), [])
             programme.clear()
             self.assertEqual([op["new_person"] for op in suggest()], ["B"])
+            plan["tasks"][1]["day"] = -6
+            data.slot_dates[week, "Y", "A"] = week - timedelta(days=6)
+            self.assertEqual([op["new_person"] for op in suggest()], ["B"])
+            plan["days"][DAYS[0]] = {schedule_plan.task_day_key("A", "X"): 0}
+            programme.update({DAYS[0]: {assembly.MAIN: [["Причастие", "Анна · №2"]]}})
+            data.slot_dates[week, "Y", "B"] = week
+            plan["tasks"][1].pop("day")
+            self.assertEqual([op["new_person"] for op in suggest()], ["A"])
 
     def test_partial_staffing(self):
         from unittest.mock import patch

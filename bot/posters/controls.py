@@ -230,6 +230,8 @@ async def controls(pub, state, actor, action, data):
         else:
             pub.store(state, "Выпуск одобрен · " + period, actor, approval=fingerprint)
     elif action in ("now", "again"):
+        live = snapshot(pub, state, release, fingerprint, datetime.now(MOSCOW))
+        retry = live["manualRetry"]
         if action == "again":
             if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:
                 raise ValueError("Наступило время плановой отправки. Обновите выпуск и проверьте историю.")
@@ -244,8 +246,7 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Время отправки изменилось. Обновите выпуск.")
             if uncertain:
                 raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
-            live = snapshot(pub, state, release, fingerprint, datetime.now(MOSCOW))
-            if live["phase"] in ("preparing", "sending", "unknown", "partial", "failed"):
+            if live["phase"] in ("preparing", "sending", "unknown", "superseded", "partial", "failed"):
                 raise ValueError("Проверьте состояние доставки перед отправкой.")
             if live["phase"] in ("done", "previous") and data.get("repeat") is not True:
                 raise ValueError("Выпуск уже отправлен. Подтвердите повтор отдельно.")

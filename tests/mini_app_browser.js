@@ -64,7 +64,7 @@ async function smoke() {
       return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
         tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
         programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
-        slots:{[day]:slots},approved:{},days:{},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
+        slots:{[day]:slots},approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
@@ -627,7 +627,9 @@ async function smoke() {
         !ui("releaseHistory").open&&ui("log").textContent.includes("получил"),"partial progress");
       offline=true;await resume();
       check(ui("now").disabled&&ui("notice").textContent.includes("Не повторяйте"),"offline lock");
-      offline=false;live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
+      offline=false;live.phase="superseded";live.items[1].status="superseded";await resume();
+      check(ui("now").disabled&&ui("notice").textContent.includes("другой путь"),"newer slide protected");
+      live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
       check(ui("now").disabled&&ui("approve").textContent.includes("неудачные"),"retry failed only");
       live.phase="done";live.revision++;Object.assign(live.items[1],{status:"done",time:"20:28:58"});
       await resume();
@@ -657,6 +659,7 @@ async function smoke() {
     await press("#modal button","Сохранить в черновик");
     check(one(".programme-row").innerText.includes("Причастие"),"communion");
     await press(".task-month","Ответственный по ХКЦ");
+    check(one(".focused-task").innerText.includes("05.01"), "actual task date after filter");
     await press("#sheet button","Автоматически");
     await press("#modal button","Применить к черновику");
     check(one("#sheet .suggestion").innerText==="Анна","new assignment");

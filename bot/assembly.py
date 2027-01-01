@@ -219,6 +219,14 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
             if label is None:
                 skip.add(key)
                 continue
+            # A personal date survives adding a second assignment on that week.
+            overrides = plan.get("days", {}).get(day, {})
+            for person in data.free:
+                if person in overrides or schedule_plan.task_day_key(person, label) in overrides:
+                    member = roster.get(person, {"key": person})
+                    offset = schedule_plan.slot_offset(plan, member, day, label)
+                    if offset is not None:
+                        actual[week, role, person] = week + timedelta(days=offset)
             current = plan["slots"].get(day, {}).get(label, [])
             if key not in skip and target in (None, label) and redo:
                 changes.extend(dict(op="remove", day=day, task=label, person=p) for p in current)

@@ -362,12 +362,13 @@ async function demoDelivery(){
        (step===0?$('publish').textContent:step===1?'Ожидаем ближайшего запуска планировщика.':stages[step]))
    set('tgMode','');set('diskMode','')
    recipients('tgName',chats,val('sendAs'),step>=3?'✓ Отправлено в 20:28:49':step===2?'Отправляется…':'Ожидает отправки')
-   recipients('diskName',files.map(f=>f.split('/').slice(-3,-1).join(' / ')),val('formats'),step===4?'✓ Загружено в 20:28:58':step===3?'Отправляется…':'Ожидает отправки')
+   recipients('diskName',files.map(f=>f.split('/').slice(-3).join(' / ')),'',step===4?'✓ Загружено в 20:28:58':step===3?'Отправляется…':'Ожидает отправки')
    if(step===3&&on('tg'))historyLine('Отправлено в Telegram','Бот reminder')
    if(step===4&&on('disk'))historyLine('Загружено на Диск','Бот reminder')
    if(step<4)await new Promise(resolve=>setTimeout(resolve,1300))
  }
  delivered=true
+ $('approve').hidden=manual||$('mode').selectedIndex===1||on('paused')||approved||skipped
  $('now').disabled=false
  set('now','Отправить повторно')
 }

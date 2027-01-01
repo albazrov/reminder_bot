@@ -96,18 +96,17 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
         results[key] = value
         if direct:
             receipt = manual
-            receipt["last_revision"] = state["revision"] + 1
         else:
             ledger = state.setdefault("receipts", {})
             for old in set(ledger) - state["deliveries"].keys():
                 del ledger[old]
             receipt = ledger.setdefault(release.start.isoformat(), {})
-            receipt["revision"] = state["revision"] + 1
         stamp = datetime.now(MOSCOW).strftime("%H:%M:%S")
         targets = [receipt]
         if skip and value not in ("failed", "pending"):
             targets.append(state.setdefault("receipts", {}).setdefault(release.start.isoformat(), {}))
         for target in targets:
+            target.setdefault("revisions", {})[key] = state["revision"] + 1
             target.setdefault("times", {})[key] = stamp
             target.setdefault("versions", {})[key] = version
             if key.startswith("disk:"):
@@ -121,6 +120,10 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
                 unresolved.remove(key)
             if not unresolved:
                 scheduled_slot.pop("unconfirmed", None)
+        if (direct and manual.get("before_due") is False and not c["paused"] and c["freq"] != 2
+                and value == "sent"):
+            # A manual send after the deadline also covers a later scheduled Disk retry.
+            scheduled_slot[key] = value
         if skip and value in ("sent", "pending"):
             scheduled_slot[key] = value
         publisher.store(state, message + " · " + period, author, event=event)
