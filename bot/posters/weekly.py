@@ -95,6 +95,12 @@ def date_names(day):
         f"{day.day}.{day.month}.{day.year}"}
 
 
+class DiskHTTPError(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Яндекс Диск: HTTP {status}")
+
+
 class Disk:
     def __init__(self, client, token):
         self.client = client
@@ -108,7 +114,7 @@ class Disk:
             if resp.status == 404 and method == "GET" and not endpoint:
                 return None
             if resp.status not in (200, 201, 202):
-                raise RuntimeError(f"Яндекс Диск: HTTP {resp.status}")
+                raise DiskHTTPError(resp.status)
             return await resp.json(content_type=None)
 
     async def folder(self, parent, expected, match, write):

@@ -71,10 +71,10 @@
 <details class="delivery" open><summary>Яндекс Диск<small id="diskState"></small></summary><article>
 <label class="check"><input type="checkbox" id="disk" checked>Включить Диск</label>
 <label>Какие файлы<select data-popover id="formats"><option>Только слайд 16:9</option><option>Оба формата</option><option>Только афиша 1:1</option></select></label>
-<small id="diskWarning" role="status" hidden>Яндекс Диск не подключён. Настройки можно сохранить, но загрузка недоступна.</small><div id="folders"></div><button id="addFolder">＋ Добавить папку</button>
-<small>Новые папки создаются при отправке. Для стандартного пути нужна существующая базовая папка «Готовые презентации для проектора и трансляции». Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
+<small id="diskWarning" role="status" hidden>Яндекс Диск не подключён. Настройки можно сохранить, но загрузка недоступна.</small><div id="folders"></div><div class="folderActions"><button id="addFolder">＋ Добавить папку</button><button type="button" id="folderHelp" aria-label="Как указать путь к папке" aria-expanded="false" aria-controls="folderHint">?</button></div>
+<small id="folderHint" hidden>Новые папки создаются при отправке. Для стандартного пути нужна существующая базовая папка «Готовые презентации для проектора и трансляции». Начните путь с /. Переменные {папка месяца} и {дата} формируют папки первого воскресенья.</small><label>Имя файла<input id="file" value="Собрание_{начало}_{формат}.png"></label>
 
-<label>Полный путь к файлам<output id="paths"></output></label></article></details></article></section>
+<details id="filePaths"><summary>Показать полные пути</summary><output id="paths"></output></details></article></details></article></section>
 <section class="panel" hidden><article><h2>Шаблоны Figma</h2>
 <p>Текущая версия 2 · два формата</p>
 <div class="art wide"><img id="slidePreview" alt="Основа слайда"></div>
@@ -95,7 +95,7 @@
 <details id="targetPaths"><summary>Показать полные пути</summary><output id="targetFiles"></output></details>
 <div class="note" id="notice" role="status"></div>
 <button id="save" disabled class="primary">Сохранить настройки</button><button id="approve" disabled>Одобрить выпуск</button><button id="now" disabled>Отправить сейчас</button><button id="reset">Отменить изменения</button>
-<div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
+<details class="sep" id="releaseHistory"><summary>История выпуска</summary><ol id="log"></ol></details>
 </article></aside></div>
 <dialog id="confirm" aria-labelledby="confirmTitle">
 <h2 id="confirmTitle">Одобрить отправку афиши?</h2>

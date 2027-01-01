@@ -160,6 +160,10 @@ def install(app, registry, bot, token):
                 if not isinstance(body, dict):
                     raise ValueError("Проверьте параметры отправки.")
                 return web.json_response(await operation_status(action, actor, body))
+            if action == "settings" and any(not job.done() for job in jobs.values()):
+                # Reopening the app must not wait behind a long delivery holding the lock.
+                return web.json_response({"field": "dispatch", "error": "Проверяем доставку. Повторно отправлять не нужно."},
+                                         status=409)
             actions = {"settings", "draft", "configure", "approve", "now", "again"}
             if action not in actions and action not in {"read", "preview", "save", "retry", "upload"}:
                 raise ValueError("Неизвестная операция")

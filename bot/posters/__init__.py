@@ -35,6 +35,9 @@ def rows_from_notes(notes, start, count):
             text = " ".join((value or "").lower().split())
             if text in ("нет", "-", "—"):
                 text = ""
+            elif key == "причастие":
+                # The row itself denotes the event. The optional value names an assignee.
+                text = "причастие"
             if key in fields and fields[key] != text:
                 raise ValueError(f"Противоречивые данные за {day}")
             fields[key] = text

@@ -41,6 +41,23 @@ class PosterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(result), {"tg", "slide"})
             self.assertEqual(list(build.call_args.args[0].values()), ["причастие", "членское", "", "", ""])
 
+    def test_communion_without_an_assignee_refreshes_the_last_sunday(self):
+        from bot.posters.weekly import read_rows
+
+        rows = [["assembly", str(day), "2я часть", "нет"] for day in self.days]
+        self.registry.save_schedule_notes("current", "before", rows)
+        self.assertEqual(schedule(self.registry, self.days[0])[self.days[-1]], "")
+        for i, (value, expected) in enumerate([
+            ("", "причастие"), (None, "причастие"), ("  ", "причастие"),
+            ("Нет", ""), ("-", ""), ("—", ""), ("ответственный", "причастие"),
+        ]):
+            with self.subTest(value=value):
+                changed = rows + [["assembly", "2027-02-07", "* Причастие", value]]
+                self.registry.save_schedule_notes("current", f"after{i}", changed)
+                current = schedule(self.registry, self.days[0])
+                self.assertEqual(current[self.days[-1]], expected)
+                self.assertEqual(read_rows(self.root / "sample.sqlite3", self.release), current)
+
     def test_missing_is_not_empty(self):
         self.registry.save_schedule_notes("current", "1", [["assembly", str(self.days[0]), "2я часть", "нет"]])
         self.assertEqual(schedule(self.registry, self.days[0], 1), {self.days[0]: ""})

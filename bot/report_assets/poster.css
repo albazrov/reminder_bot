@@ -133,3 +133,15 @@ main{background:#f1f2ff;color:#242347;padding:12px;border-radius:16px}
 #choicePopup button[aria-selected=true]{background:#e0f3ea;color:#105745;font-weight:650}
 #choicePopup button[aria-selected=true]:after{content:'';width:6px;height:12px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 4px 0 0;flex:none}
 @media(prefers-reduced-motion:no-preference){#choicePopup:popover-open{animation:openChoices .14s ease-out}@keyframes openChoices{from{opacity:0;transform:translateY(3px)}}}
+
+.variables{min-width:0}.variables summary{font-size:14px;padding:0 6px}
+:is(#releaseHistory,.variables) summary{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;cursor:pointer;font-weight:650;color:#403c85;list-style:none}
+:is(#releaseHistory,.variables) summary::-webkit-details-marker{display:none}
+:is(#releaseHistory,.variables) summary::after{content:"";width:8px;height:8px;margin:0 6px 4px 0;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}
+:is(#releaseHistory,.variables)[open] summary::after{transform:rotate(225deg);margin-bottom:-4px}
+
+.folderActions{display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:8px;align-items:center}
+#folderHelp{width:44px;height:44px;padding:0;border-radius:50%;font-weight:700;color:#403c85}
+#folderHelp[aria-expanded=true]{background:#e8e7ff}
+#filePaths>summary{display:list-item;cursor:pointer;font-weight:650;color:#403c85;padding:10px 0;min-height:44px}
+#filePaths>output{display:block;white-space:pre-wrap;overflow-wrap:anywhere}

@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import unicodedata
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -15,10 +17,10 @@ from PIL import Image
 
 from ..max_api import AttachmentNotReady
 from . import options, recipient
-from .reading import FILES, reading_album
+from .reading import FILES, ReadingImageError, reading_album
 from .render import MONTHS
 from .runtime import atomic
-from .weekly import Disk, MOSCOW
+from .weekly import Disk, DiskHTTPError, MOSCOW
 
 LOG = logging.getLogger("reminder_bot.debug.reading")
 ROOT = "/ПЛАН ЧТЕНИЯ/2027/png"
@@ -62,26 +64,88 @@ def thumbnails(files):
     return result
 
 
+class ReadingError(Exception):
+    """Only locally constructed, safe messages may reach the UI."""
+
+
+def incident(stage, exc):
+    code = secrets.token_hex(5)
+    # Record only source locations. Exception messages may contain signed URLs.
+    trace = exc.__traceback__
+    locations = []
+    while trace:
+        locations.append(f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}")
+        trace = trace.tb_next
+    LOG.error("План чтения · код %s · этап %s · %s · %s",
+              code, stage, type(exc).__name__, " → ".join(locations[-4:]))
+    return ReadingError(f"Не удалось проверить план. Повторите проверку или передайте администратору код {code}.")
+
+
+async def download_url(disk, folder, name):
+    # Ask for exact resources only. A 404 for /download alone is ambiguous.
+    variants = dict.fromkeys((name, unicodedata.normalize("NFD", name)))
+    for index, variant in enumerate(variants):
+        path = folder + "/" + variant
+        try:
+            return (await disk.api(path, endpoint="/download"))["href"]
+        except DiskHTTPError as exc:
+            if exc.status != 404:
+                raise
+            if not index:
+                parent = await disk.api(folder, fields="type")
+                if parent is None:
+                    raise ReadingError("Папка недели не найдена. Проверьте путь и разместите в ней три PNG.") from None
+                if parent.get("type") != "dir":
+                    raise ReadingError("Проверьте путь к папке недели на Диске.") from None
+            if await disk.api(path, fields="type") is not None:
+                raise ReadingError(f"Не удалось скачать «{name}». Проверьте файл и повторите проверку.") from None
+    raise ReadingError(f"Нет файла «{name}». Добавьте его в папку недели.")
+
+
+async def fetch_png(session, disk, folder, name):
+    limit = 10 * 1024**2
+    try:
+        url = await download_url(disk, folder, name)
+        target = urlsplit(url)
+        if (target.scheme != "https" or target.username is not None or target.port not in (None, 443)
+                or not (target.hostname or "").endswith((".yandex.ru", ".yandex.net"))):
+            raise ReadingError(f"Недопустимый адрес скачивания «{name}». Проверьте подключение Диска.")
+        async with session.get(url, allow_redirects=False) as response:
+            if response.status != 200:
+                raise DiskHTTPError(response.status)
+            data = bytearray()
+            async for part in response.content.iter_chunked(65536):
+                if len(data) + len(part) > limit:
+                    raise ReadingError(f"«{name}» превышает 10 МБ. Уменьшите файл.")
+                data.extend(part)
+            return bytes(data)
+    except DiskHTTPError as exc:
+        reason = {
+            401: "Диск не подтвердил авторизацию (401). Проверьте подключение.",
+            403: "Доступ запрещён (403). Проверьте доступ к файлу.",
+            429: "Превышен лимит запросов (429). Повторите позже.",
+        }.get(exc.status, f"Ошибка скачивания (HTTP {exc.status}). Повторите позже.")
+        raise ReadingError(f"«{name}». {reason}") from None
+    except TimeoutError:
+        raise ReadingError(f"Истекло время ожидания «{name}». Повторите проверку.") from None
+    except aiohttp.ClientError:
+        raise ReadingError(f"Не удалось скачать «{name}». Проверьте соединение и повторите.") from None
+
+
 async def download(folder):
-    token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex").read_text().strip()
+    try:
+        token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "yandex").read_text().strip()
+    except (OSError, KeyError, UnicodeError):
+        raise ReadingError("Нет подключения к Диску. Проверьте настройки сервера.") from None
     files = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as session:
         disk = Disk(session, token)
         for name in FILES:
-            result = await disk.api(folder + "/" + name, endpoint="/download")
-            url = result["href"]
-            target = urlsplit(url)
-            if target.scheme != "https" or not (target.hostname or "").endswith((".yandex.ru", ".yandex.net")):
-                raise RuntimeError("Яндекс Диск")
-            async with session.get(url, allow_redirects=False) as response:
-                response.raise_for_status()
-                data = bytearray()
-                async for part in response.content.iter_chunked(65536):
-                    data.extend(part)
-                    if len(data) > 10 * 1024**2:
-                        raise ValueError("Размер PNG превышает 10 МБ.")
-                files[name] = bytes(data)
-    await asyncio.to_thread(reading_album, 0, files, "")
+            files[name] = await fetch_png(session, disk, folder, name)
+    try:
+        await asyncio.to_thread(reading_album, 0, files, "")
+    except ReadingImageError as exc:
+        raise ReadingError(f"{exc}. Замените повреждённый PNG.") from None
     return files
 
 
@@ -176,14 +240,24 @@ class ReadingPlan:
         reply["due"] = due.strftime("%d.%m.%Y · %H:%M мск")
         try:
             _, folder, period = week(due.date(), c["root"])
+        except ValueError as exc:
+            reply["warning"] = str(exc)
+        else:
             reply.update(folder=folder, period=period)
             if action == "reading-preview":
                 async with self.preview_lock:
                     self.registry.require_active_service_editor(actor, "assembly")
-                    files = await download(folder)
-                    reply["images"] = await asyncio.to_thread(thumbnails, files)
-        except Exception:
-            reply["warning"] = "Не удалось получить три PNG. Проверьте год, папку и доступ к Диску."
+                    try:
+                        files = await download(folder)
+                    except ReadingError as exc:
+                        reply["warning"] = str(exc)
+                    except Exception as exc:
+                        reply["warning"] = str(incident("скачивание", exc))
+                    else:
+                        try:
+                            reply["images"] = await asyncio.to_thread(thumbnails, files)
+                        except Exception as exc:
+                            reply["warning"] = "Не удалось создать миниатюры. " + str(incident("миниатюры", exc))
         self.registry.require_active_service_editor(actor, "assembly")
         return reply
 
@@ -208,9 +282,10 @@ class ReadingPlan:
                 _, folder, period = week(now.date(), c["root"])
                 files = await download(folder)
                 text = options.caption(c, period)
-            except Exception:
+            except Exception as exc:
                 ledger["blocked"] = True
-                await self.warn(state, actor, key + " · Проверьте три PNG, настройки и права. Выпуск остановлен.")
+                reason = str(exc) if isinstance(exc, ReadingError) else str(incident("подготовка", exc))
+                await self.warn(state, actor, key + " · Выпуск остановлен. " + reason)
                 return
             for dest in pending:
                 confirmed = 0
