@@ -272,3 +272,34 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         await self.pub.tick(self.time)
         self.assertEqual(self.bot.send_photo.await_count, 2)
         self.assertEqual(status.read(self.pub, body, self.time)["phase"], "done")
+
+    async def test_old_approval_retains_author_after_access_loss(self):
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "approve", body)
+
+        def check(actor, service):
+            if actor == 1:
+                raise PermissionError
+
+        self.registry.require_active_service_editor.side_effect = check
+        await controls(self.pub, self.pub.read(), 2, "approve", body)
+        self.assertEqual(self.pub.read()["actor"], 2)
+        self.assertEqual(status.read(self.pub, body, self.time)["author"], "Анна")
+        await self.pub.tick(self.time)
+        self.bot.send_photo.assert_awaited_once()
+
+    async def test_one_scheduled_success_does_not_skip_other_recipient(self):
+        now = self.time.replace(hour=18)
+        self.set_time(now)
+        state = self.pub.read()
+        state["config"].update(disk=False, routes=[dict(cid="-1001", topic=i) for i in [3, 5]])
+        state["deliveries"] = {"2027-01-10":{"tg:-1001:3":"sent"}}
+        self.pub.store(state, "rescheduled", 1, settings=True)
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, repeat=True, skip=False))
+        self.assertTrue(status.read(self.pub, body, now)["planned"])
+        await controls(self.pub, self.pub.read(), 1, "approve", body)
+        self.set_time(self.time)
+        await self.pub.tick(self.time)
+        self.assertEqual([x.kwargs["message_thread_id"] for x in self.bot.send_photo.await_args_list], [3,5,5])
+        self.assertFalse(status.read(self.pub, body, self.time)["planned"])

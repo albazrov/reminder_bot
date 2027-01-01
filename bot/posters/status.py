@@ -65,8 +65,11 @@ def snapshot(pub, state, release, version, now):
     due = (release.publish_at - now).total_seconds()
     retry_keys = [item["key"] for item in items if item["status"] == "failed"
                   and (not scheduled or item["key"] in manual_keys)]
-    planned = (scheduled and (bool(earlier) or bool(manual_keys) and not manual["skip"] and due > 0)
-               and not any(key.startswith("tg:") and value == "sent" for key, value in slot.items()))
+    if due > 0 and not manual.get("skip"):
+        earlier.update(manual_keys)
+    planned = scheduled and any(
+        key not in pending and slot.get(key) in (None, "failed", "rejected") for key in earlier
+    )
     if sending:
         phase = "sending"
     elif "unknown" in statuses:

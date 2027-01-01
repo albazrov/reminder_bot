@@ -54,6 +54,19 @@ def delivery_keys(c, paths):
     return keys
 
 
+def ensure_actor(pub, state, actor):
+    """Keep the original delivery actor while authorized, otherwise use the current editor."""
+    previous = state.get("actor")
+    if previous:
+        try:
+            pub.registry.require_active_service_editor(previous, "assembly")
+            return False
+        except PermissionError:
+            pass
+    state.update(actor=actor, checked=None)
+    return True
+
+
 async def controls(pub, state, actor, action, data):
     now = datetime.now(MOSCOW)
     saved = upgrade(state["config"])
@@ -201,10 +214,7 @@ async def controls(pub, state, actor, action, data):
         if changed or not state.get("actor") or (late and send):
             state["actor"] = actor
         elif state["actor"] != actor:
-            try:
-                pub.registry.require_active_service_editor(state["actor"], "assembly")
-            except PermissionError:
-                state["actor"] = actor
+            ensure_actor(pub, state, actor)
         detail = " · пауза" if c["paused"] else ""
         if late:
             detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"
@@ -216,6 +226,8 @@ async def controls(pub, state, actor, action, data):
             raise ValueError("Нет активного расписания")
         already = approved_for(state, release) == fingerprint
         if already and not statuses.intersection({"failed", "rejected"}):
+            if ensure_actor(pub, state, actor):
+                pub.store(state, "Обновлён администратор доставки · " + period, actor)
             return {"saved": True}
         checked = datetime.now(MOSCOW)
         if checked >= release.publish_at and occurrence(c, checked, anchor, delivery=True) != release:
