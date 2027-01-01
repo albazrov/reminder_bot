@@ -256,6 +256,25 @@ class EditorSettingsTest(unittest.TestCase):
         with self.assertRaises(EditorConflict):
             self.call("view_save", view={**VIEW, "format": "text"})
 
+    def test_max_only_example_heading_matches_delivery_and_png_caption(self):
+        from bot import editor_settings
+        service = {"id": "sound", "name": "Звук", "max_chat_id": -42}
+        slots = {"2027-02-07": {"звук": ["Анна"]}}
+        self.registry.save_schedule_draft("sound", MONTH, run_id=None, dates=list(slots),
+                                          tasks=[{"name":"звук","needed":1}], slots=slots, last_served={})
+        self.registry.approve_schedule_plan(ADMIN, "sound", MONTH, slots, chat_id=None, message_id=None)
+        stored = self.registry.get_schedule_plan("sound", MONTH)
+        settings = self.registry.get_readiness_settings("sound")
+        people = self.registry.readiness_people("sound")
+        for sent in (False, True):
+            with patch.object(self.registry, "max_schedule_publication", return_value={"queued": sent}):
+                def example(fmt):
+                    return editor_settings._example(self.registry, service, MONTH, stored, settings, people,
+                                                    {**VIEW, "format":fmt, "show_changes":True})
+                caption = example("png")["caption"]
+                self.assertEqual("обновл" in caption.lower(), sent)
+                self.assertTrue(example("text")["sample"].startswith(caption))
+
     def test_view_preview_uses_the_proposed_policy_without_changing_the_publication(self):
         slots = {"2027-02-07": {"звук": ["Анна"]}}
         self.registry.save_schedule_draft("sound", MONTH, run_id=None, dates=list(slots),
@@ -267,6 +286,9 @@ class EditorSettingsTest(unittest.TestCase):
         self.registry.on_change.reset_mock()
         preview = self.call("view_preview", view=VIEW)
         self.assertIn("Прежний формат останется", preview["preview"])
+        self.assertTrue(preview["png"].startswith("iVBOR"))
+        text = self.call("view_preview", view={**VIEW, "format": "text"})
+        self.assertIn("Анна", text["sample"])
         self.assertEqual(self.registry.get_schedule_plan("sound", MONTH), before)
         self.assertEqual(self.call("load")["version"], self.version)
         self.registry.on_change.assert_not_called()

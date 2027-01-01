@@ -23,7 +23,7 @@ from .reminder_history import legacy_receipts
 from .reminder_forecast import forecast
 
 PAGE_SIZE = 30
-MAX_AGE = 900
+MAX_AGE = 3600
 STATES = {
     "queue": ("queued", "send_retry"),
     "retry": ("send_retry", "delete_retry"),
@@ -264,8 +264,9 @@ def message_body(path, delivery):
     body = None
     if not expired and all(r["body"] is not None for r in parts):
         body = "\n".join(r["body"] for r in parts)
+    from .reminder_links import message_fields
     return dict(status=_shared_status(rows), sent_at=selected["sent_at"], body_until=until,
-                body=body, expired=expired)
+                **message_fields(body), expired=expired)
 
 
 @web.middleware
@@ -279,7 +280,7 @@ async def security(request, handler):
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; script-src 'self' https://telegram.org; "
-                                   "style-src 'self'; connect-src 'self'; base-uri 'none'; "
+                                   "style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
                                    "frame-ancestors https://web.telegram.org https://*.telegram.org",
     })
     return response

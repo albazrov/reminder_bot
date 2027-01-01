@@ -11,6 +11,7 @@ const script = readFileSync(join(__dirname, "../bot/report_assets/team.js"), "ut
 function page(result) {
   const calls = [], ids = {};
   const element = tag => ({
+    addEventListener(event, fn) { this["on" + event] = fn; },
     tag, children: [], value: "", hidden: false,
     append(...items) { this.children.push(...items); },
     prepend(...items) { this.children.unshift(...items); },
@@ -30,7 +31,7 @@ function page(result) {
     window: {Telegram: {WebApp: tg}, scrollTo() {}}, URLSearchParams,
     location: {search: "?service=kitchen&month=2027-01"},
     Option: class {constructor(text, value) {this.textContent = text; this.value = String(value);}},
-    document: {createElement: element, getElementById: get},
+    document: {createElement: element, getElementById: get, querySelector() { return null; }},
     fetch: async (url, request) => {
       assert.equal(url, "team-api");
       const {payload, service} = JSON.parse(request.body);

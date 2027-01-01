@@ -3,6 +3,7 @@
 .mini *,.mini-nav *{box-sizing:border-box}
 .mini-nav{display:flex;gap:4px;padding:8px 8px 10px;max-width:780px;margin:auto}
 .mini-nav a,.mini a,.mini button{font:inherit;text-decoration:none;cursor:pointer;min-height:44px;color:#115e50;font-weight:650;border-radius:12px}
+.mini #rCaption a{font:inherit;color:#087565;text-decoration:underline;min-height:0}
 .mini-nav a{background:#fff;border:1px solid #d5e0dc;flex:1;display:grid;place-items:center;min-width:0;font-size:clamp(12px,3.55vw,16px)}
 .mini-nav a[aria-current],.mini .primary{background:#116354;color:white;border:0}
 .mini main{max-width:760px;margin:auto;padding:0 14px}
@@ -37,3 +38,328 @@
 .mini .pair>*{flex:1;min-width:0}
 .mini [role=alert]{color:#a72424;margin:6px 0}
 .mini :focus-visible,.mini-nav :focus-visible{outline:3px solid #2773bc;outline-offset:-3px}
+
+.mini dialog .mini-close{float:right;width:44px;height:44px;margin:0 0 6px 6px;padding:0;background:transparent;font-size:26px}
+.mini dialog .mini-close ~ :nth-child(3){clear:both}
+
+.mini-brand{display:flex;align-items:center;gap:8px;max-width:780px;margin:auto;padding:calc(6px + env(safe-area-inset-top)) 12px 0;font:16px/1.3 system-ui,sans-serif;color:#17362f}
+.mini-mark{display:grid;place-items:center;width:34px;height:34px;background:#126453;color:white;border-radius:12px;font-weight:bold}
+.mini-role{margin-left:auto;background:#daede6;color:#075c4b;border-radius:22px;padding:10px;font-size:12px;font-weight:650}
+.mini-brand .mini-refresh{border:0;background:transparent;color:#126453;width:44px;min-height:44px;font:24px/1 system-ui;margin:0;padding:0}
+.mini-nav{padding:8px 10px 10px}
+.mini-nav a:not([aria-current]){background:#f7f8fa;color:#345a50;border-color:#d6dfe7}
+.mini-schedule>header,.mini-schedule #month{display:none}
+.mini-schedule main{padding-inline:16px}
+.mini-schedule .top{background:white;border:1px solid var(--line);border-radius:18px 18px 0 0;margin:0 -16px 16px;padding:16px}
+.mini-schedule .mini-service{color:#176353;margin-bottom:6px;font-size:14px;font-weight:600}
+.mini-schedule .top>.row{gap:6px}
+.mini-schedule .top h1{font-size:26px;margin:0}
+.month-picker{width:auto;max-width:48%;min-height:44px;border:0;background:white;color:#116354;font-size:14px;font-weight:650;padding:0}
+.mini-schedule #status{border-radius:18px;padding:6px 12px}
+.mini-schedule .top>.row:last-child{margin-top:5px}
+.mini-form{display:block;width:100%;margin-bottom:10px;background:#e1f2eb;border:none;border-radius:12px;color:#116354;min-height:46px}
+.mini-form:before{content:"＋ ";font-size:18px}
+.mini-schedule #dates button{border-radius:12px;border-color:var(--line)}
+.mini-schedule #dates .gap-day{background:#fff3dc;color:#994708;border-color:#efcf98}
+.mini-schedule .sheet .panel{border-radius:18px}
+.mini-schedule .day{background:#eff8f4;font-size:15px}
+.mini-schedule .day small{font-weight:400}
+.mini-schedule .day .ok:before{content:"✓ "}
+.mini-schedule .sheet .tag{border-radius:16px;font-weight:550;font-size:12px}
+.mini-schedule .person-value{font-size:14px}
+.mini-schedule footer .actions button{border-radius:12px}
+.mini-schedule footer .actions button:not(.primary){background:#e1f2eb;border:0;color:#116354}
+@media(max-width:360px){
+ .mini-brand{padding-inline:8px;gap:4px;font-size:14px}
+ .mini-role{padding:9px 7px;font-size:11px}
+ .mini-schedule .top h1{font-size:21px}
+ .mini-schedule .month-picker{font-size:13px}
+ .mini-schedule .sheet .tag{padding:3px 5px}
+}
+
+/* Shared Mini App surfaces */
+.mini-icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.mini-service,.mini-search,.mini-head{display:flex;align-items:center;gap:8px;min-width:0}
+.mini-head{justify-content:space-between;flex-wrap:wrap}
+.mini-head>*{min-width:0}
+.mini-service svg{width:16px;height:16px}
+body:is(.mini,.mini-schedule,.mini-team){--accent:#106454;--green:#106454;--ink:#172e29;--sub:#48645a;--line:#dce8e2;--base:#f1f6f3;--wash:#e1f2eb;--tint:var(--wash);font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:var(--ink);background:var(--base);-webkit-font-smoothing:antialiased}
+:is(.mini,.mini-schedule,.mini-team) :is(button,input,select,textarea){font-family:inherit}
+:is(.mini,.mini-schedule,.mini-team) :is(b,strong,h1,h2,h3){font-weight:655}
+.mini main{padding-inline:16px}
+.mini .hero,.mini-team-top{display:block;background:white;padding:16px;margin:0 -16px 16px;border:1px solid var(--line);border-radius:18px 18px 0 0}
+.mini .hero h1,.mini-team-top h1{font-size:26px;margin:0;letter-spacing:-.035em}
+.mini .hero select{background:transparent;color:var(--accent);border:0;width:auto;margin:0;padding:0;font-size:14px;font-weight:650;min-height:44px}
+.mini .mini-parent{display:inline-flex;align-items:center;margin:-10px 0 0;font-size:14px}
+.mini .service-card{border-radius:18px;padding:20px;background:#134b3e;color:white;display:grid;gap:10px;text-align:left;width:100%;font-weight:500}
+.service-card .mini-head:last-child{font-size:14px}
+.mini .service-card b{font-size:24px;letter-spacing:-.7px}
+.mini .service-card small{color:#dcece7;margin:0;font-size:14px}
+.mini .mini-hub{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.mini .mini-hub .linkrow{display:grid;justify-content:stretch;align-content:start;justify-items:start;gap:6px;border:1px solid #d5e4de;border-radius:16px;text-align:left;background:white;padding:15px;min-height:120px;color:var(--ink);margin:0;hyphens:auto;overflow-wrap:break-word}
+.mini .mini-hub .linkrow:hover{background:#e5f4ec}
+.mini-hub .linkrow svg{color:#176353;margin-bottom:4px}
+.mini .mini-hub .linkrow:after{content:none}
+.mini-hub b{font-size:17px}
+.mini .linkrow{color:var(--ink);font-weight:500}
+.mini .linkrow>span{min-width:0}
+.mini .linkrow small{font-size:13px;font-weight:450}
+.mini .linkrow .badge{font-size:12px;font-weight:600}
+.mini .linkrow .badge.on{background:#d9f3e7}
+.mini .linkrow .badge.off{background:#ebedf1}
+.mini h2{font-size:18px;letter-spacing:-.025em}
+.mini .linkrow .badge{display:inline-flex;padding:4px 9px}
+.mini .hero~p:not(.warn){font-size:14px;color:var(--sub)}
+.mini-team>header{display:none}
+.mini-team main{padding:0 16px 100px}
+.mini-team-top label{margin:0;display:flex;align-items:center;gap:6px;font-size:0}
+.mini-team-top #scope{padding:0;margin:-8px 0 0;background:white;border:0;color:var(--accent);font-size:15px;font-weight:600;width:auto;max-width:100%}
+.mini-team-top .row .month-picker{flex:0 1 auto;margin:0;min-width:0;padding:0;font-size:14px;width:auto}
+.mini-team .mini-search{background:white;border:1px solid var(--line);border-radius:14px;padding:0 12px;color:var(--sub)}
+.mini-team #search{margin:0;border:none;padding:0;background:transparent;color:var(--ink)}
+.mini-team #view,.mini-schedule .versions{background:#e7ecea}
+.mini-team .mini-team-dock{background:white;border-top:1px solid var(--line);position:fixed;inset:auto 0 0;z-index:2;padding:11px max(16px,calc(50% - 340px)) calc(11px + env(safe-area-inset-bottom))}
+.mini-team-dock:has(#add[hidden]){display:none}
+.mini-team #add{background:var(--accent);color:white;min-height:46px;border:0;margin:0}
+.mini-team :is(#list.brief,#list.detailed button,.member-head,details,#global){border-radius:17px;box-shadow:0 1px 3px #16263108}
+.mini-team #card,.mini-team #create{margin-top:8px}
+.mini-team :is(#back,#create-back){background:none;border:0;padding-inline:0}
+.mini-team #status:empty{display:none}
+.mini-team .pill{border-radius:20px;background:var(--wash);color:var(--accent)}
+.mini-journal{--page:#f1f6f3;--ink:#172e29;--line:#dce8e2;--muted:#48645a;--accent:#106454;--message:#eff8f4}
+.mini-journal main>header #refresh,.mini-journal main>.section{display:none}
+.mini-journal main>header{background:var(--surface);padding:16px;border-radius:18px 18px 0 0;border:1px solid var(--line)}
+.mini-journal #views{border-radius:12px;gap:4px;padding:4px;background:var(--line)}
+.mini-journal #views button{border:0;background:none;color:var(--muted);border-radius:9px}
+.mini-journal #views [aria-pressed=true]{background:var(--surface);color:var(--accent);box-shadow:0 1px 4px #0e162a1f}
+@media(max-width:480px){
+ .mini .mini-hub .linkrow{padding:12px}
+ .mini-hub b{font-size:clamp(14px,4.1vw,17px)}
+}
+@media(max-width:760px){
+ :is(.mini,.mini-schedule,.mini-team) dialog{width:100%;max-width:100%;margin:auto 0 0;border:1px solid var(--line);border-radius:24px 24px 0 0;max-height:93dvh;padding-bottom:calc(16px + env(safe-area-inset-bottom))}
+ :is(.mini,.mini-schedule,.mini-team) dialog::backdrop{background:#172d3780;backdrop-filter:blur(3px)}
+ .mini #mini-title{font-size:20px;min-height:44px;display:flex;align-items:center}
+ .mini dialog :is(input:not([type=checkbox]),textarea,select){font-size:16px;min-height:44px}
+}
+
+.mini .service-row{justify-content:flex-start;gap:12px}
+.service-row>.mini-icon{box-sizing:content-box;padding:9px;color:var(--accent);border-radius:12px;background:var(--wash)}
+.mini .service-row:after{margin-left:auto}
+.service-card .mini-head b{flex:1}
+.mini .mini-parent{align-items:center;gap:6px}
+.scope-icon{color:var(--accent);display:inline-flex}
+.mini-team .mini-team-top #scope{margin:0;max-width:calc(100% - 32px);width:auto}
+.mini-schedule .versions{display:flex;gap:4px;padding:4px;border-radius:12px;margin-bottom:12px}
+.mini-schedule .versions button{flex:1;color:var(--sub);border:0;background:transparent;border-radius:9px;min-height:40px}
+.mini-schedule .versions [aria-pressed=true]{color:var(--accent);background:white;box-shadow:0 1px 4px #0e162a1f}
+.mini-schedule .slot:not(.multiple){grid-template-columns:minmax(116px,30%) minmax(0,1fr) 44px}
+.mini-schedule .slot.read:not(.multiple){grid-template-columns:minmax(116px,30%) minmax(0,1fr)}
+.mini-schedule .role{font-size:14px;box-shadow:none;padding:12px 8px;overflow-wrap:normal;word-break:normal;hyphens:none}
+.mini-schedule .role:before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;vertical-align:1px;border-radius:50%;background:var(--task-color,#126453)}
+.mini-schedule .slot.multiple .role,.mini-schedule .slot.long-role .role{font-weight:655;color:var(--ink);background:white;gap:5px;padding:8px 10px}
+.mini-schedule .slot.multiple .role:before{margin-right:0}
+.mini-schedule .slot.long-role .role{grid-column:1/-1;overflow-wrap:anywhere;padding-bottom:0}
+.mini-schedule .slot.long-role>div:nth-child(2){grid-column:1/3}
+.mini-schedule .slot.long-role .person{padding-left:24px}
+.mini-schedule .person-value{hyphens:auto;overflow-wrap:anywhere}
+.mini-schedule #info{color:var(--sub);text-align:center}
+.mini-schedule .chevron{transform:rotate(-90deg)}
+@media(max-width:365px){
+ .mini-schedule .slot:not(.multiple) .role{grid-column:1/-1;padding:8px 8px 0}
+ .mini-schedule .slot:not(.multiple)>div:nth-child(2){grid-column:1/3}
+ .mini-schedule .slot:not(.multiple) .person{padding-left:22px}
+}
+
+.mini .hero h1{display:flex;align-items:center;gap:8px;overflow-wrap:anywhere}
+.mini .service-list{margin:12px 0;background:white;border-radius:16px;border:1px solid var(--line)}
+.mini .service-list summary{cursor:pointer;padding:14px;color:var(--accent);font-weight:650}
+.mini .service-list section{border:0;margin:0}
+.mini .service-card+section{margin-top:12px}
+.mini .mini-hub{margin-top:12px}
+.mini-schedule #buttons .fill-seats{flex-basis:100%;text-align:left}
+.mini-schedule .role small{display:block;white-space:normal;overflow-wrap:anywhere}
+.mini-schedule .slot:not(.multiple,.long-role) .role{white-space:nowrap}
+.mini-schedule .slot.multiple.read{grid-template-columns:minmax(0,1fr)}
+@media(max-width:850px){
+ .mini-schedule aside{order:0}
+ .mini-schedule #buttons .primary:only-child{flex-basis:100%}
+}
+@media(max-width:365px){
+ .mini .mini-hub .linkrow{padding:10px 8px}
+ .mini-hub b{font-size:13px;letter-spacing:-.25px}
+ .mini .service-card{padding:16px}
+}
+
+/* Common controls and bottom sheets across Mini App pages. */
+body:has(dialog[open]){overflow:hidden}
+:where(.mini,.mini-schedule,.mini-team) dialog{color:var(--ink);scroll-padding-block:82px 95px}
+:is(.mini,.mini-team) dialog{padding:0 16px;border:1px solid var(--line);border-radius:24px;overflow:auto;overscroll-behavior:contain}
+:is(.mini,.mini-team) .sheet-head,.mini-schedule #modal .dialog-title,.mini-schedule #drawer>div>.row:first-child{
+ display:flex;align-items:center;justify-content:space-between;gap:8px;position:sticky;top:0;z-index:3;
+ margin:0 -16px 16px;padding:13px 16px 12px 22px;background:white;border-bottom:1px solid var(--line)
+}
+.mini #mini-title,.mini-team .sheet-head h2,.mini-schedule #modal-heading{margin:0;font-size:20px;letter-spacing:-.03em;line-height:1.2}
+.mini .sheet-head .mini-close,.mini-team .sheet-head button,.mini-schedule dialog .close{
+ flex:none;display:grid;place-items:center;min-height:44px;width:44px;margin:0;padding:0;
+ background:none;border:0;border-radius:50%;font-size:23px;font-weight:400;color:var(--ink)
+}
+.mini .sheet-footer,.mini-schedule #modal>.actions:last-child,.mini-team .team-sheet footer{
+ display:flex;gap:6px;position:sticky;bottom:0;z-index:2;margin:16px -16px 0;padding:12px 10px max(12px,env(safe-area-inset-bottom));
+ background:white;border-top:1px solid var(--line)
+}
+.mini .sheet-footer button,.mini-team .team-sheet footer button,.mini-schedule #modal>.actions:last-child button{
+ flex:1 1 0;min-width:0;min-height:44px;margin:0;padding:9px 5px;font-weight:600;font-size:14px;border:0;border-radius:12px
+}
+.mini .sheet-footer button.primary,.mini-team .team-sheet footer button:last-child,.mini-schedule #modal>.actions:last-child button.primary{flex-grow:1.25;color:white;background:var(--accent)}
+.mini-schedule #modal>.actions:last-child button:not(.primary,.danger),.mini-team .team-sheet footer button:first-child{background:var(--wash);color:var(--accent)}
+.mini-schedule #modal,.mini-schedule #drawer{padding:0 16px 16px;border-radius:24px}
+.mini-schedule #modal:has(>.actions:last-child){padding-bottom:0}
+.mini-schedule dialog h3{margin:0;font-size:18px}
+.mini-schedule dialog h3+p,.mini-schedule dialog .sub{margin-top:0;font-size:14px;color:var(--sub)}
+.mini-schedule dialog>.tag{margin-block:14px;display:table}
+.mini-schedule dialog textarea{min-height:96px;font-size:16px}
+.mini-schedule .segments,.mini-team .choice{display:flex;padding:4px;gap:4px;background:#e7ecea;border-radius:13px;margin:6px 0 16px}
+.mini-schedule .segments button,.mini-team .choice button{flex:1;min-width:0;border:0;background:none;color:var(--sub);padding:10px 4px;font-size:14px;border-radius:10px}
+.mini-schedule .segments [aria-pressed=true],.mini-team .choice [aria-pressed=true]{color:var(--ink);background:white;box-shadow:0 1px 5px #153d3920}
+.mini-schedule .destinations{display:flex;flex-wrap:wrap;gap:6px;margin-block:8px 14px}
+.mini-schedule .destinations span{font-size:13px;border-radius:22px;padding:5px 10px;font-weight:600}
+.mini-schedule .telegram{background:#e5f1ff;color:#126197}
+.mini-schedule .max{background:#eee9ff;color:#5940ab}
+.mini-schedule .channel-preview,.mini .template-sample,.mini-schedule .hint{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;border-radius:16px;padding:14px}
+.mini-schedule .channel-preview{color:var(--ink);max-height:none;overflow:visible}
+.mini-schedule .hint,.mini .template-sample{background:var(--wash);color:var(--accent);font-size:14px}
+.mini-schedule .publication-texts{text-align:left;padding:14px;margin-bottom:16px;border-radius:16px}
+.mini-schedule .publication-texts small{display:block;color:var(--sub);font-weight:400}
+.mini-schedule .preference-group{border-radius:16px;margin-bottom:16px}
+.mini-schedule .preference-group>summary,.mini .task-fold summary{display:block;cursor:pointer;padding:15px;color:var(--ink);font-weight:600}
+.mini-schedule .preference-group>summary::-webkit-details-marker,.mini .task-fold summary::-webkit-details-marker{display:none}
+.mini-schedule .preference-group>summary:after,.mini .task-fold summary:before{content:"⌄";float:right;color:var(--accent);font-size:18px}
+.mini-schedule .preference-group[open]>summary:after,.mini .task-fold[open] summary:before{transform:rotate(180deg)}
+.mini .task-fold{border:1px solid var(--line);border-radius:14px;margin:8px 0}
+.mini .task-fold>label,.mini .task-fold>.pair{padding:0 12px}
+.mini .metric{display:flex;justify-content:space-between;padding:14px;gap:10px}
+.mini .info-panel{padding:15px}
+.mini main h2{margin-bottom:4px;font-size:18px;letter-spacing:-.03em}
+.mini .hero h1{font-size:22px;line-height:1.2}
+.mini .hero{padding:16px 20px}
+.mini .hero+h2{margin-top:2px}
+.mini .hero~small{margin-top:0}
+.mini main[data-page=services] .service-card{margin-bottom:14px}
+.mini main[data-page=tasks] .linkrow span:first-child{flex:1;min-width:0}
+.mini main[data-page=tasks] .linkrow b{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mini main[data-page=tasks] .badge{margin:0 0 0 auto;font-size:12px}
+.mini main[data-page=tasks] .linkrow:after{content:none}
+.mini-schedule .top,.mini-team .mini-team-top{padding:14px 20px 12px}
+.mini-schedule .top .row{min-height:0;margin-block:0}
+.mini-schedule .top .row .row{gap:4px}
+.mini-schedule .top h1,.mini-team .mini-team-top h1{line-height:1.1}
+.mini-schedule .top>.row:last-child{margin:0}
+.mini-team .mini-team-top label{min-height:24px;margin-bottom:4px}
+.mini-team .mini-team-top #scope{min-height:24px;height:24px}
+.mini-team #list button:nth-child(4n+1) .avatar,.mini-team #initials,.mini-schedule .initials{background:#ede6fc;color:#6949a0}
+.mini-team #list button:nth-child(4n+3) .avatar{background:#e0efff;color:#286193}
+.mini-team #list button:nth-child(4n) .avatar{background:#fff0d6;color:#815518}
+.mini-team .team-sheet{width:min(510px,96vw)}
+.mini-team .team-sheet .member-head{border:none;box-shadow:none;padding:0 0 14px}
+.mini-team .team-sheet #name{font-size:19px}
+.mini-team .team-sheet #sections details:only-child[open]{border:0;box-shadow:none;padding:0}
+.mini-team .team-sheet #sections details:only-child[open]>summary{display:none}
+.mini-team .team-sheet [role=status]:empty{display:none}
+.mini-team .team-sheet [role=status]{color:#a52e13}
+.mini-team #confirm{padding:18px}
+.mini-schedule .initials{width:34px;height:34px;display:inline-grid;place-items:center;border-radius:50%;flex:none;font-size:13px}
+.mini-schedule .choices label{align-items:center;border-bottom:1px solid var(--line);padding:10px 6px}
+.mini-schedule .choices input{position:absolute;opacity:0;width:1px;height:1px}
+.mini-schedule .choices label:focus-within{outline:2px solid var(--accent);outline-offset:-2px}
+.mini-schedule .choices label:after{content:"›";margin-left:auto;color:var(--accent)}
+.mini-schedule .choices label:has(:checked):after{content:"✓"}
+.mini-schedule .choices legend{background:white;color:var(--ink)}
+.mini-schedule .choices fieldset{border:1px solid var(--line);border-radius:15px}
+.mini-schedule #drawer .choices{max-height:none}
+.mini-schedule .workload .row b{flex:1}
+.mini-schedule .slot.multiple .seat-number{flex-basis:clamp(34px,17vw,80px)}
+.mini-schedule #buttons button.fill-seats{background:white;font-weight:650;font-size:15px}
+.mini-schedule #buttons .primary:after{content:" ✓"}
+.mini-schedule .logs{max-height:none}
+@media(max-width:760px){
+ .mini-team .team-sheet,.mini #mini-detail,.mini-schedule #modal,.mini-schedule #drawer{width:100%;margin:auto 0 0;border-radius:24px 24px 0 0;max-height:93dvh}
+ .mini-schedule .top h1{font-size:clamp(21px,6.7vw,26px)}
+ .mini-schedule #drawer .row:first-child .label{font-size:16px;letter-spacing:normal;text-transform:none;color:var(--ink)}
+}
+@media(max-width:355px){
+ .mini-mark{display:none}
+ .mini-schedule .slot.multiple .seat-number{flex-basis:26px}
+ .mini .sheet-footer button,.mini-team .team-sheet footer button,.mini-schedule #modal>.actions:last-child button{font-size:13px}
+}
+.mini-schedule #modal>.actions:last-child{width:auto;max-width:none}
+.mini-schedule #modal>.preference-body{border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.mini-schedule .review-day{padding:16px;margin:12px 0;border-radius:16px;border:1px solid var(--line)}
+.mini-schedule .review-day p{margin:8px 0 0}
+.mini-schedule .review-alerts:has(.warn):not(:has(.error)){background:#fff0dd;padding:12px 16px;border-radius:16px;margin:12px 0}
+.mini-schedule .review-alerts p.warn{padding:0;background:transparent}
+.mini-schedule #drawer>div>button.wide:not(.danger){background:var(--wash);border:0;color:var(--accent);margin-bottom:10px}
+.mini .form-gear{color:var(--accent);background:var(--wash);width:44px;height:44px;display:grid;place-items:center;flex:none;border-radius:16px}
+.mini .form-gear svg{width:24px;height:24px}
+.mini .formation-days:not(:empty){display:flex;gap:4px;padding:10px 8px;flex-wrap:wrap}
+.mini .formation-days span{background:var(--wash);padding:6px 0;flex:1 0 42px;text-align:center;border-radius:10px;font-size:13px;font-weight:700}
+.mini .formation-days small{display:block;font-size:11px;color:inherit}
+.mini .formation-days .vacant{background:#fff0dd;color:#a55400}
+.mini .formation-methods .linkrow{margin-bottom:8px}
+.mini .formation-methods [aria-pressed=true]{border-color:var(--accent);background:var(--wash)}
+.mini .formation-submit{position:sticky;bottom:0;background:white;z-index:2;padding:12px 12px max(12px,env(safe-area-inset-bottom));margin:0 -16px;border-top:1px solid var(--line)}
+.mini .formation-submit button{width:100%}
+.mini dialog label[hidden]{display:none}
+.mini-schedule .selected-member{display:flex;align-items:center;gap:12px;margin:12px 0}
+.mini-schedule .selected-member small{display:block;color:var(--sub);font-weight:400}
+.mini-schedule #drawer .selection-footer{display:flex;gap:6px;position:sticky;bottom:-16px;z-index:2;margin:16px -16px -16px;padding:12px 10px max(12px,env(safe-area-inset-bottom));background:white;border-top:1px solid var(--line)}
+.mini-schedule .selection-footer button{flex:1;margin:0}
+.mini-schedule .selection-footer button:first-child,.mini .pair>button{color:var(--accent);border:0;background:var(--wash);font-weight:600}
+.mini .task-fold p{padding:0 16px}
+.mini .method-picker{margin:0 0 12px}
+.mini .method-picker summary{display:flex;align-items:center;gap:12px;cursor:pointer;border:1px solid var(--accent);border-radius:16px;padding:14px;background:var(--wash)}
+.mini .method-picker summary::-webkit-details-marker{display:none}
+.mini .method-picker summary:after{content:"⌄";margin-left:auto;color:var(--accent)}
+.mini .method-picker[open] summary:after{transform:rotate(180deg)}
+.mini .method-picker .mini-icon{width:24px;flex:none;color:var(--accent)}
+.mini .method-description{padding:16px}
+.mini .method-description h2{margin:0}
+.mini .method-description b{display:block;text-align:center;padding:5px;border-radius:20px;color:var(--accent);background:var(--wash);font-size:13px;margin:8px 0}
+.mini .method-picker small,.mini .method-description small{display:block;color:var(--sub)}
+.mini .reminder-rule>span{flex:1;min-width:0}
+.mini .reminder-rule b{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.mini .reminder-rule b .badge{margin-left:auto}
+.mini .reminder-rule .next-send{color:var(--accent);font-weight:600}
+
+/* WebKit uses compact native controls unless the menu appearance is removed. */
+.mini-schedule #modal select,.mini #mini-detail select,.mini-team dialog select,.mini #mini-main section select{
+  -webkit-appearance:none;appearance:none;box-sizing:border-box;width:100%;height:46px;min-height:46px;
+  padding:0 30px 0 11px;border:1px solid #c6d3df;border-radius:11px;font-size:16px;font-weight:400;
+  line-height:normal;text-overflow:ellipsis;background-color:var(--card,#fff);
+  background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);
+  background-repeat:no-repeat;background-size:5px 5px;background-position:right 15px center,right 10px center
+}
+.mini-schedule #modal>.actions:last-child:has(>button:nth-child(3):last-child)>button{flex:1 1 0;width:auto;padding-inline:4px}
+.mini-schedule #modal .calendar-choice{display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;min-height:60px;padding:12px}
+.mini-schedule .calendar-choice small{display:block;color:var(--sub);font-weight:400}
+.mini-schedule .calendar-choice .tag{flex-shrink:0}
+.mini section>.task-fold{border:none;border-radius:0;border-bottom:1px solid var(--line);margin:0}
+.mini section:has(>.task-fold){margin-top:14px}
+.mini-schedule #modal .view-options .note,.mini-schedule #modal .date-list+.actions+.note{
+  display:block;padding:14px 16px;border-radius:17px;background:var(--wash);color:var(--accent);font-size:14px
+}
+.mini-schedule #modal .view-options>label:not([hidden]){margin:18px 0}
+.mini-schedule #drawer h2{margin:0;font-size:20px;letter-spacing:-.03em}
+.mini-schedule #modal .date-list:has(.calendar-choice){display:block;overflow:hidden;border:1px solid var(--line);border-radius:16px}
+.mini-schedule #modal .date-list .calendar-choice{margin:0;background:#fff;color:var(--ink);border-radius:0}
+.mini-schedule #modal .date-list .calendar-choice+.calendar-choice{border-top:1px solid var(--line)}
+.mini-schedule #modal .date-list .calendar-choice .tag.ok{background:var(--wash);color:var(--accent);padding:4px 9px;border-radius:20px}
+.mini #mini-detail .linkrow[aria-pressed]:after{content:none}
+.mini #mini-detail .note{background:var(--wash);color:var(--accent);border-radius:16px;padding:14px;font-size:14px}
+.notice-tools:not([hidden]) {display:grid;gap:8px}
+.notice-tools button {border:0;border-radius:12px;padding:10px;background:#e1f3eb;color:#116451;font-weight:600}
+.notice-tools button:not([hidden]) {min-height:44px}
+.notice-tools small:empty {display:none}
+.template-sample button {background:transparent;border:0;padding:0}
+.template-sample .notice-link {min-height:0;color:#116451;text-decoration:underline;font:inherit}
+.notice-tokens {display:flex;flex-wrap:wrap;gap:6px}.notice-tokens button {max-width:100%;overflow-wrap:anywhere;font-size:14px}

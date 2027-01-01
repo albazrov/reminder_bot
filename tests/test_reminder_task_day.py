@@ -778,6 +778,24 @@ class TaskDayProcessingTest(unittest.TestCase):
         self.assertFalse(self.registry.is_group_reminder_delivered(*key[:2], "max:-9001"))
         bot.send_message.assert_not_called()
 
+    def test_legacy_max_queue_keeps_link(self):
+        from tests.test_max_api import mock_max
+        from tests.test_reminder_links import link
+        client, session, _ = mock_max()
+        self.registry.max_client = client
+        self.registry.redeem_max_link_code(
+            self.registry.issue_max_link_code(SUPER, "sound"), -9001, "Команда",
+        )
+        reminder_id = self.reminder("спевка")
+        key = reminder_id, WEDNESDAY.isoformat(), -9001
+        self.registry.prepare_max_group_reminder(*key, ["old"], run_date=WEDNESDAY, ordinary_only=False)
+        with self.registry._connection() as db:
+            db.execute("UPDATE max_group_reminder_parts SET contextual=0, layout_version=0")
+        self.registry.update_group_reminder(SUPER, reminder_id, body=link("https://example.org/plan"))
+        self.assertEqual(self.registry.max_group_reminder_layout(*key), 0)
+        self.process(reminder_id, None, {"спевка": ["Анна"]})
+        self.assertIn("https://example.org/plan", session.request.call_args.kwargs["json"]["text"])
+
     def test_legacy_max_retry_finishes_with_original_parts(self):
         from tests.test_max_api import mock_max
         from bot.max_api import message_parts

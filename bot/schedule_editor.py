@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
-from . import editor_settings, readiness, schedule_plan, together_approval
+from . import editor_settings, readiness, schedule_plan, together_approval, task_calendar
 from .assignment_fields import AssignmentFieldResolutionError
 from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
@@ -109,6 +109,8 @@ def _edit(plan, operation, by_key, active_tasks):
     role = next((item for item in plan["tasks"] if item["name"] == task), None)
     if day not in plan["dates"] or not role or (not swap and kind not in ("replace", "remove", "add")):
         raise ValueError("Проверьте выбранное действие, дату и задачу.")
+    if day in role.get("skip_dates", ()):
+        raise ValueError("На эту дату задача не нужна.")
     if not swap and task not in active_tasks:
         raise ValueError("Задача выключена или удалена. Откройте редактирование графика заново.")
     current = list(plan["slots"].get(day, {}).get(task, []))
@@ -439,6 +441,10 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served, na
             keys = plan["slots"].get(day, {}).get(task, [])
             busy = schedule_plan.busy_on(plan, day, task, bundles)
             prefix = f"{day} · {task}: "
+            if day in role.get("skip_dates", ()):
+                if keys:
+                    issue(prefix + "задача не нужна.", day, task, error=True)
+                continue
             minimum = role.get("needed", 1)
             if len(keys) < minimum and not role.get("requires_any"):
                 issue(prefix + f"не хватает ответственных ({len(keys)} из {minimum}).", day, task)
@@ -533,6 +539,51 @@ def _assignment_dates(plan, people, *, frozen):
     return {key: sorted(days) for key, days in unique.items()}, slots
 
 
+def _excel_calendar(db, service_id, month):
+    """Display-only dates for approved Excel slots missing a saved account.
+
+    Require agreement between the roster and task contact as of approval.
+    Never promote this evidence to a delivery, archive or assignment owner.
+    """
+    return db.execute("""
+        SELECT m.membership_id, a.starts_on
+        FROM plans p JOIN plan_heads h USING(plan_id)
+        JOIN assignments a ON a.version_id=h.version_id AND a.service_id=p.service_id
+        JOIN plan_versions v ON v.version_id=h.version_id
+        JOIN identity_operations op ON op.operation_id=v.operation_id
+        JOIN service_members b ON b.service_id=p.service_id AND b.name=a.person_key
+        JOIN responsible_contacts c ON c.service_id=b.service_id AND c.name=b.name
+          AND c.telegram_id=b.telegram_id AND c.task=a.task_name AND c.issue_id=a.issue_id
+        JOIN user_accounts u ON u.provider='telegram' AND u.valid_to IS NULL
+          AND u.external_id=CAST(b.telegram_id AS TEXT)
+        JOIN memberships m ON m.service_id=p.service_id AND m.user_id=u.user_id
+          AND m.local_name=b.name AND m.state='active'
+        JOIN membership_issues l ON l.service_id=m.service_id AND l.membership_id=m.membership_id
+          AND l.issue_id=a.issue_id AND l.origin='contact'
+        WHERE p.service_id=? AND h.kind='approved'
+          -- Later recalculations can change the working source without replacing the approval.
+          AND (op.origin='excel' OR (v.baseline=1 AND EXISTS (
+              SELECT 1 FROM plan_versions d
+              WHERE d.operation_id=v.operation_id AND d.plan_id=p.plan_id AND d.kind='draft'
+                AND json_extract(d.source_json,'$.source')='excel'
+          )))
+          AND a.starts_on BETWEEN ? || '-01' AND ? || '-31'
+          AND a.resolution='review' AND a.telegram_id IS NULL AND a.exceptions_json IS NULL
+          AND julianday(b.updated_at)<=julianday(json_extract(v.source_json,'$.approved_at'))
+          AND julianday(c.updated_at)<=julianday(json_extract(v.source_json,'$.approved_at'))
+          AND NOT EXISTS (
+              SELECT 1 FROM identity_sources x WHERE x.service_id=p.service_id
+                AND x.source_table IN ('service_members','responsible_contacts')
+                AND json_extract(x.source_json,'$.name')=b.name
+                AND (x.membership_id IS NOT m.membership_id OR x.account_id IS NOT u.account_id)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM replacements r WHERE r.assignment_id=a.assignment_id
+                AND r.retired_by IS NULL AND r.historical=0
+          )
+    """, (service_id, month, month))
+
+
 def _calendar_load(registry, db, service_id, month, people, plan, cards, *, draft):
     """Count calendar days, including duties shifted across the Sunday month's boundaries."""
     from .service_registry import ReplacementResolutionError
@@ -550,6 +601,8 @@ def _calendar_load(registry, db, service_id, month, people, plan, cards, *, draf
         snapshot = registry.get_schedule_plan(service_id, prev_month, connection=db)
         known = snapshot is not None and snapshot["approved"] is not None
         earlier, _ = schedule_plan.membership_calendar(db, service_id, prev_month)
+        for mid, raw in _excel_calendar(db, service_id, prev_month):
+            earlier.setdefault(mid, set()).add(date.fromisoformat(raw))
         shifted, _ = schedule_plan.membership_calendar(db, service_id, month, exclude_source=month)
         for card in cards:
             mid = card.get("membership_id")
@@ -664,7 +717,7 @@ class _EditorSnapshot:
         poll = {key: value for key, value in self.run.items()
                 if key not in ("poll_stopped", "result_sent", "closed_announced")} if self.run else None
         return registry.schedule_plan_version({
-            "owners": owners,
+            "calendar": task_calendar.revision(db, service_id), "owners": owners,
             "service": self.service, "month": month, "settings": self.settings, "plan": self.stored,
             "people": self.people, "catalog": self.catalog, "poll": poll,
             "answers": self.summary.answered if self.summary else {},
@@ -706,7 +759,8 @@ def _execute(registry, db, actor, service_id, month, payload):
     service, settings, stored = snapshot.service, snapshot.settings, snapshot.stored
     people, run, summary, catalog = snapshot.people, snapshot.run, snapshot.summary, snapshot.catalog
     token = snapshot.version()
-    if action != "load" and payload.get("version") != token:
+    approved_view = action == "load" and payload.get("approved_view") is True
+    if (action != "load" or approved_view) and payload.get("version") != token:
         raise EditorConflict("График изменился. Обновите данные и сравните правки.")
     poll_open = bool(run and run["status"] == "open")
     if "stop_poll" in payload and (action != "approve" or not poll_open):
@@ -731,9 +785,15 @@ def _execute(registry, db, actor, service_id, month, payload):
         "person_periods": {}, "approved_person_periods": {},
         "approved": {}, "approved_days": {}, "people": [], "errors": [], "warnings": [], "issues": [], "changes": [],
         "transfers": [], "template": settings["plan_common_template"], "source": None,
+        "publication_format": service["schedule_publication_format"],
+        "publication_view": {k: service["schedule_publication_" + k] for k in ("format", "update", "switch")},
         "publication": publication_status(registry, service, month, stored, connection=db),
         "poll_open": poll_open,
     }
+    result["publication_view"]["show_changes"] = bool(service["schedule_publication_show_changes"])
+    result["publication_heading"] = (
+        "updated" if schedule_plan.publication_is_update(registry, service, stored, connection=db) else "initial"
+    )
     if poll_open:
         answered, total = snapshot.poll_counts()
         result.update(
@@ -741,6 +801,10 @@ def _execute(registry, db, actor, service_id, month, payload):
             poll_deadline=readiness.local_text(run["deadline"], ZoneInfo("Europe/Moscow")) if run["deadline"] else None,
         )
     read_only = not plan_current(run, stored) and stored is not None and stored["approved"] is not None
+    if approved_view:
+        if not stored or stored["approved"] is None:
+            raise EditorConflict("Утверждённый график изменился. Обновите данные.")
+        read_only = True
     if read_only and action in ("load", "picture", "template") and not operations:
         result["read_only"] = True
     elif not plan_current(run, stored):
@@ -859,6 +923,9 @@ def _execute(registry, db, actor, service_id, month, payload):
         status="draft" if draft else "approved", has_approved=stored["approved"] is not None,
         source=schedule_plan.plan_source_mode(plan), people=cards, dates=plan["dates"],
         tasks=[{"name": role["name"], "enabled": role["name"] in active_tasks,
+                "skip_dates": role.get("skip_dates", []),
+                "approved_skip_dates": next((t.get("skip_dates", []) for t in stored["approved_tasks"] or []
+                                               if t["name"] == role["name"]), []),
                 "needed": role.get("needed", 1), "max": _maximum(role),
                 "strict_max": bool(role.get("requires_any")), "color": role.get("color")} for role in roles],
         slots=plan["slots"], approved=approved["slots"],

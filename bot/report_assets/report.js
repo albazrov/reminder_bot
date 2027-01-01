@@ -3,8 +3,21 @@
 const app = window.Telegram?.WebApp;
 const initData = app?.initData || "";
 const authDate = Number(new URLSearchParams(initData).get("auth_date"));
-const expiresAt = (authDate + 900) * 1000;
+const expiresAt = (authDate + 3600) * 1000;
 const byId = id => document.getElementById(id);
+function messageCopy(text,links=[]){
+  const node=element("div","");
+  let cursor=0;
+  for(const {start,end,url} of links){
+    if(start<cursor||end>text.length||!/^https:\/\//i.test(url))continue;
+    const link=element("a",text.slice(start,end));
+    link.href=url;link.target="_blank";link.rel="noopener noreferrer";
+    node.append(text.slice(cursor,start),link);
+    cursor=end;
+  }
+  node.append(text.slice(cursor));
+  return node;
+}
 const labels = {
   queued: "В очереди", send_retry: "Повтор отправки", send_failed: "Ошибка отправки",
   sent: "Без удаления", untracked: "Ошибка учёта", delete_pending: "Ожидает удаления",
@@ -194,7 +207,7 @@ function messagePanel(row) {
         body.replaceChildren();
         for (const warning of data.warnings || []) body.append(element("div", warning, "warning"));
         if (data.warning) body.append(element("div", data.warning, "warning"));
-        if (data.text) body.append(element("small", "До отправки текст может измениться"), element("div", data.text));
+        if (data.text) body.append(element("small", "До отправки текст может измениться"), messageCopy(data.text,data.links));
         return;
       }
       summary.textContent = messageTitle(data.status);
@@ -205,7 +218,7 @@ function messagePanel(row) {
         body.textContent = preview ? "Текст ещё не подготовлен." : "Текст не сохранился.";
       } else {
         if (data.body_until || !preview) body.dataset.until = data.body_until;
-        body.replaceChildren(element("div", data.body));
+        body.replaceChildren(messageCopy(data.body,data.links));
         if (preview) body.prepend(element("small", "До отправки текст может измениться"));
         checkExpiry();
       }

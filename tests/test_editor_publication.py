@@ -132,3 +132,92 @@ class PublicationTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EditorConflict):
             await self.call(action="publication_send", version=version, confirmation=preview["confirmation"])
         self.assertFalse(self.bot.mock_calls)
+
+    async def test_one_time_heading_and_format_are_confirmed_for_both_channels(self):
+        registry = self.case.r
+        registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")
+        self.case.publish()
+        state = self.case.call()
+        view = dict(state["publication_view"], format="text", show_changes=False)
+        data = dict(version=state["version"], view=view)
+        first = await self.call(action="publication_preview", heading="initial", **data)
+        second = await self.call(action="publication_preview", heading="updated", **data)
+        for channel in ("telegram", "max"):
+            self.assertNotEqual(first[channel].splitlines()[0], second[channel].splitlines()[0])
+        send = dict(action="publication_send", confirmation=second["confirmation"], **data)
+        with self.assertRaises(ValueError):
+            await self.call(heading="initial", **send)
+        with self.assertRaises(ValueError):
+            await self.call(**{**send, "view": dict(view, format="png")}, heading="updated")
+        with self.assertRaises(ValueError):
+            await self.call(action="publication_preview", version=data["version"], view={"format": "bad"})
+        self.assertFalse(self.bot.mock_calls)
+        self.assertEqual(self.case.call(), state)
+        with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value={}) as publish:
+            await self.call(heading="updated", **send)
+            self.assertEqual(publish.await_args.args[2]["_publication_heading"], "updated")
+            self.assertEqual(publish.await_args.kwargs["mode"], "text")
+        self.assertEqual(self.case.call(), state)
+
+    async def test_explicit_heading_signature_survives_partial_delivery(self):
+        from bot import schedule_plan
+        self.case.publish()
+        state = self.case.call()
+        data = dict(version=state["version"], heading="updated",
+                    view=dict(state["publication_view"], format="text", update="new", show_changes=True))
+        signatures = []
+        for automatic in (False, True):
+            with patch.object(schedule_plan, "publication_is_update", return_value=automatic), patch.object(
+                schedule_plan, "publish", new_callable=AsyncMock, return_value={},
+            ) as publish:
+                preview = await self.call(action="publication_preview", **data)
+                await self.call(action="publication_send", confirmation=preview["confirmation"], **data)
+                service = publish.await_args.args[2]
+                signatures.append(schedule_plan._publication_title_signature(service, fixture.MONTH, {}, ""))
+        self.assertTrue(signatures[0])
+        self.assertEqual(signatures[0], signatures[1])
+
+    async def test_note_position_is_confirmed_and_shared_by_both_channels(self):
+        registry = self.case.r
+        registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")
+        self.case.publish()
+        data = dict(version=self.case.call()["version"], extra="После графика <тест>")
+        before = await self.call(action="publication_preview", **data)
+        after = await self.call(action="publication_preview", extra_after=True, **data)
+        for channel in ("telegram", "max"):
+            self.assertFalse(before[channel].endswith(data["extra"]))
+            self.assertTrue(after[channel].endswith(data["extra"]), after[channel])
+            self.assertEqual(after[channel].count(data["extra"]), 1)
+        send = dict(action="publication_send", confirmation=after["confirmation"], **data)
+        with self.assertRaises(ValueError):
+            await self.call(**send)
+        self.assertFalse(self.bot.mock_calls)
+        with patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value={}) as publish:
+            await self.call(**send, extra_after=True)
+            self.assertTrue(publish.await_args.kwargs["extra_after"])
+            self.assertTrue(publish.await_args.kwargs["expected_text"].endswith(data["extra"]))
+
+    async def test_footer_keeps_caption_when_refreshing_a_retained_image(self):
+        registry = self.case.r
+        registry.redeem_max_link_code(registry.issue_max_link_code(fixture.ADMIN, "sound"), -901, "Команда")
+        self.case.publish()
+        data = dict(version=self.case.call()["version"], extra="После графика", extra_after=True)
+        with (patch("bot.schedule_plan.publication_modes", return_value=("text", "png")),
+              patch("bot.schedule_plan.plan_png", return_value=b"image"),
+              patch("bot.schedule_plan.publish", new_callable=AsyncMock, return_value={}) as publish):
+            preview = await self.call(action="publication_preview", **data)
+            for channel in ("telegram", "max"):
+                self.assertEqual(preview[channel].count(data["extra"]), 2, preview[channel])
+            await self.call(action="publication_send", confirmation=preview["confirmation"], **data)
+            self.assertIn(data["extra"], publish.await_args.kwargs["expected_png_title"])
+            self.assertTrue(publish.await_args.kwargs["expected_text"].endswith(data["extra"]))
+
+    async def test_invalid_position_or_image_rejects_footer(self):
+        self.case.publish()
+        data = dict(action="publication_preview", extra="Заметка")
+        with self.assertRaises(ValueError):
+            await self.call(**data, version=self.case.call()["version"], extra_after="true")
+        self.case.r.set_schedule_publication_format(fixture.ADMIN, "sound", "png")
+        with self.assertRaises(ValueError):
+            await self.call(**data, version=self.case.call()["version"], extra_after=True)
+        self.assertFalse(self.bot.mock_calls)

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import MenuButtonCommands, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
 
-from bot.preview_menu import PreviewMenu, preview_url
+from bot.preview_menu import PreviewMenu, preview_url, upgrade_test_buttons
 
 
 URL = "https://example.org/demo/index.html"
@@ -30,6 +30,29 @@ class PreviewMenuTest(unittest.IsolatedAsyncioTestCase):
     def set_button(self, chat_id, menu_button):
         self.menus[chat_id] = menu_button
         return True
+
+    @patch.dict(os.environ, REMINDER_TEST_PREVIEW_URL=URL, REMINDER_BOT_ENV="test")
+    async def test_upgrade_only_existing_test_buttons(self):
+        live = "https://example.org/reports/app"
+        old = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
+        disabled = MenuButtonCommands()
+        other = MenuButtonWebApp(text="Сайт", web_app=WebAppInfo(url=URL + "?other"))
+        self.menus.update({None: old, 1: old, 2: disabled, 3: other, 4: old})
+        for _ in range(2):
+            await upgrade_test_buttons(self.bot, self.registry, live, MagicMock())
+        self.assertEqual(self.bot.set_chat_menu_button.await_count, 2)
+        for uid in (None, 1):
+            self.assertEqual(self.menus[uid].web_app.url, live)
+            self.assertEqual(self.menus[uid].text, old.text)
+        self.assertIs(self.menus[2], disabled)
+        self.assertIs(self.menus[3], other)
+        self.assertIs(self.menus[4], old)
+
+    @patch.dict(os.environ, REMINDER_TEST_PREVIEW_URL=URL, REMINDER_BOT_ENV="prod")
+    async def test_no_production_upgrade(self):
+        await upgrade_test_buttons(self.bot, self.registry, "https://example.org/reports/app", MagicMock())
+        self.bot.get_chat_menu_button.assert_not_awaited()
+        self.bot.set_chat_menu_button.assert_not_awaited()
 
     async def test_private_grant_revoke_and_stale_buttons(self):
         _, keys = await self.menu.screen(1, "open")

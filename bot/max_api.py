@@ -26,6 +26,10 @@ class MaxAPIError(RuntimeError):
     pass
 
 
+class AttachmentNotReady(MaxAPIError):
+    """The API explicitly rejected a message while processing uploads."""
+
+
 class MaxHTTPError(MaxAPIError):
     def __init__(self, status: int):
         super().__init__(f"MAX HTTP {status}")
@@ -65,7 +69,28 @@ def schedule_message_parts(text: str) -> list[str]:
 
 def reminder_message_parts(text: str) -> list[str]:
     # Use the same boundaries when rendering a correction and leave room for its heading.
-    return screen_text_chunks(plain_text(text), limit=MAX_REMINDER_PART_UNITS)
+    from .ui import _line_tokens
+
+    result = []
+    for part in screen_text_chunks(plain_text(text, keep_web=True), limit=MAX_REMINDER_PART_UNITS):
+        if "\x00WEB:" not in part or visible_units(escape_rich_text(part)) <= MAX_REMINDER_PART_UNITS:
+            result.append(part)
+            continue
+        chunk = []
+        units = 0
+        for token in _line_tokens(part):
+            cost = visible_units(escape_rich_text(token))
+            if cost > MAX_REMINDER_PART_UNITS:
+                raise ValueError("Слишком длинная ссылка для MAX")
+            if units + cost > MAX_REMINDER_PART_UNITS:
+                result.append("".join(chunk))
+                chunk = []
+                units = 0
+            chunk.append(token)
+            units += cost
+        if chunk:
+            result.append("".join(chunk))
+    return result
 
 
 class MaxClient:
@@ -93,7 +118,7 @@ class MaxClient:
                         except (ClientError, ValueError):
                             error = None
                         if isinstance(error, dict) and error.get("code") == "attachment.not.ready":
-                            raise MaxAPIError("MAX обрабатывает вложение")
+                            raise AttachmentNotReady("MAX обрабатывает вложение")
                     raise MaxHTTPError(response.status)
                 result = await response.json()
                 if not isinstance(result, dict):
@@ -140,9 +165,34 @@ class MaxClient:
                     return token
         raise MaxAPIError("MAX не подтвердил загрузку изображения")
 
+    async def reading_attachment(self, png: bytes, filename: str, photos: bool) -> dict:
+        if photos:
+            return {"type": "image", "payload": {"token": await self.upload_image(png)}}
+        slot = await self.request("POST", "/uploads", params={"type": "file"})
+        url = slot.get("url")
+        if not isinstance(url, str):
+            raise MaxAPIError("MAX не вернул адрес загрузки")
+        target = urlsplit(url)
+        if (target.scheme != "https" or target.hostname not in {"fu.oneme.ru", "omu.okcdn.ru"}
+                or target.port not in (443, None) or target.username is not None):
+            raise MaxAPIError("Проверьте адрес загрузки MAX")
+        form = FormData()
+        form.add_field("data", png, filename=filename, content_type="image/png")
+        async with self._session.post(
+            url, data=form,
+            timeout=ClientTimeout(total=90), allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise MaxHTTPError(response.status)
+            data = await response.json(content_type=None)
+        token = data.get("token")
+        if not isinstance(token, str) or not token:
+            raise MaxAPIError("MAX не подтвердил загрузку файла")
+        return {"type": "file", "payload": {"token": token}}
+
     async def send_message(
         self, chat_id: int, text: str, *, is_current: Callable[[], bool], image_token: str | None = None,
-        html: bool = False,
+        html: bool = False, attachments: list[dict] | None = None,
     ) -> str | bool:
         loop = asyncio.get_running_loop()
         while (delay := self._next_send.get(chat_id, 0) - loop.time()) > 0:
@@ -151,13 +201,20 @@ class MaxClient:
             return False
         # MAX принимает до двух сообщений в секунду в один чат.
         self._next_send[chat_id] = loop.time() + 0.51
+        if not html and "\x00WEB:" in text:
+            text = escape_rich_text(plain_text(text, keep_web=True))
+            html = True
         body = {"text": text}
         if html:
             body["format"] = "html"
+        if attachments:
+            body["attachments"] = attachments
         if image_token:
             body["attachments"] = [{"type": "image", "payload": {"token": image_token}}]
         result = await self.request(
-            "POST", "/messages", params={"chat_id": str(chat_id)}, json=body,
+            "POST", "/messages",
+            params={"chat_id": str(chat_id), "disable_link_preview": "true"},
+            json=body,
         )
         if not isinstance(result.get("message"), dict):
             raise MaxAPIError("MAX не подтвердил отправку сообщения")

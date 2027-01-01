@@ -6,7 +6,7 @@ const hasMiniApp = Boolean(document.querySelector("script[data-mini-app]"));
 const teamEnabled = hasMiniApp && query.get("team") === "1";
 const service = query.get("service");
 const month = query.get("month");
-const expires = (Number(new URLSearchParams(tg?.initData).get("auth_date")) + 900) * 1000;
+const expires = (Number(new URLSearchParams(tg?.initData).get("auth_date")) + 3600) * 1000;
 const mobile = matchMedia("(max-width: 760px)");
 const byId = id => document.getElementById(id);
 const modal = byId("modal");
@@ -15,7 +15,14 @@ const footer = document.querySelector("footer");
 const palette = new Map();
 const assignmentNodes = new Map();
 const slotNodes = new Map();
+const shownDateHints = new Set();
+let hintsContext;
 let initialPanel = query.get("panel");
+const parentPage = hasMiniApp && ["form","settings","more"].includes(query.get("from")) ? query.get("from") : null;
+function returnToParent() {
+  if (!parentPage || formDrafts.size || publicationDraft.version || operations.length) return closeModal();
+  location.assign("app?"+new URLSearchParams({page:parentPage,service,month}));
+}
 let mostDaysFirst = true;
 let plan;
 let operations = [];
@@ -24,6 +31,8 @@ let request;
 let locked = false;
 let expiryTimer;
 let preferenceGuard;
+const formDrafts = new Map();
+let publicationDraft = {extra: "", after: false};
 
 function el(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -53,6 +62,39 @@ function closeButton(action) {
   return close;
 }
 
+// Both the footer and the header use the same return action, including dirty-form guards.
+function backButton(label, action, className = "") {
+  const control = button(label, action, className);
+  control.returnAction = action;
+  return control;
+}
+
+function returnAction(nodes) {
+  for (const node of nodes) {
+    if (node.returnAction) return node.returnAction;
+    const nested = node.children && returnAction(node.children);
+    if (nested) return nested;
+  }
+}
+
+function snapshotDialog() {
+  const nodes = [...modal.childNodes];
+  const scroll = modal.scrollTop;
+  const guard = preferenceGuard;
+  const focus = document.activeElement;
+  return () => {
+    modal.replaceChildren(...nodes);
+    preferenceGuard = guard;
+    if (!modal.open) modal.showModal();
+    if (focus && modal.contains(focus)) focus.focus({preventScroll: true});
+    modal.scrollTop = scroll;
+  };
+}
+
+function dismissDialog() {
+  (returnAction(modal.childNodes) || closeModal)();
+}
+
 function closeModal() {
   if (preferenceGuard) return leavePreference(closeModal);
   modal.close();
@@ -64,7 +106,7 @@ function dialog(title, ...items) {
   const row = el("div", "", "row dialog-title");
   const heading = el("h2", title);
   heading.id = "modal-heading";
-  const close = closeButton(closeModal);
+  const close = closeButton(dismissDialog);
   row.append(heading, close);
   modal.replaceChildren(row, ...items);
   if (!modal.open) modal.showModal();
@@ -74,6 +116,8 @@ function dialog(title, ...items) {
 
 function lock() {
   locked = true;
+  formDrafts.clear();
+  publicationDraft = {extra: "", after: false};
   request?.abort();
   clearTimeout(expiryTimer);
   operations = [];
@@ -87,7 +131,9 @@ function lock() {
   document.body.replaceChildren();
   const main = el("main");
   main.append(el("h1", "Редактор графика"),
-    el("p", "Доступ закрыт. Откройте редактор заново из личного чата с ботом под учётной записью администратора служения."));
+    el("p", expires > 0 && expires <= Date.now()
+      ? "Сеанс завершён через 60 минут. Откройте приложение заново из личного чата с ботом."
+      : "Доступ закрыт. Откройте редактор заново из личного чата с ботом и проверьте права администратора служения."));
   document.body.append(main);
 }
 
@@ -98,7 +144,7 @@ function active() {
     return false;
   }
   clearTimeout(expiryTimer);
-  expiryTimer = setTimeout(active, Math.min(900000, expires - Date.now()));
+  expiryTimer = setTimeout(active, Math.min(3600000, expires - Date.now()));
   return true;
 }
 
@@ -165,7 +211,7 @@ async function run(payload, accept, endpoint = "editor-api") {
       area.querySelector("[role=alert]")?.remove();
       const alert = el("p", message, "error");
       alert.setAttribute("role", "alert");
-      if (area === byId("dock") && mobile.matches) {
+      if (area === byId("dock") && (mobile.matches || area.hidden)) {
         dialog("Не удалось применить изменения", alert, button("Вернуться", closeModal));
       } else {
         area.prepend(alert);
@@ -195,17 +241,17 @@ function monthLabel(offset) {
   return value[0].toLocaleUpperCase("ru") + value.slice(1);
 }
 
-function datesFor(key, previous = false) {
-  const source = previous ? plan.previous_dates : plan.current_dates;
+function datesFor(key, previous = false, snapshot = plan) {
+  const source = previous ? snapshot.previous_dates : snapshot.current_dates;
   const list = source && Object.hasOwn(source, key) ? source[key] : [];
   return [...new Set(list)].sort();
 }
 
-function dateHints(key) {
-  const previous = datesFor(key, true).map(date).join(", ");
-  const current = datesFor(key).map(date).join(", ");
+function dateHints(key, snapshot = plan) {
+  const previous = datesFor(key, true, snapshot).map(date).join(", ");
+  const current = datesFor(key, false, snapshot).map(date).join(", ");
   const hints = el("span", "", "hints");
-  hints.append(el("small", "Ранее: " + (plan.previous_dates == null ? "Нет данных" : previous || "—")),
+  hints.append(el("small", "Ранее: " + (snapshot.previous_dates == null ? "Нет данных" : previous || "—")),
     el("small", "В " + shortMonths[Number(month.slice(5)) - 1] + ": " + (current || "—")));
   return hints;
 }
@@ -256,7 +302,7 @@ function workload() {
     for (const {key, name, previous, current} of rows) {
       const card = el("section", "", "panel workload");
       const title = el("div", "", "row");
-      title.append(el("b", name), el("span", daysLabel(current.length), "tag ok"));
+      title.append(initialsBadge(name),el("b", name), el("span", daysLabel(current.length), "tag ok"));
       const dates = el("div", "", "date-list");
       for (const day of current) {
         if (assignmentNodes.has(workKey(key, day))) {
@@ -276,9 +322,10 @@ function workload() {
   }
   sort.addEventListener("change", () => { mostDaysFirst = sort.value === "desc"; show(); });
   show();
-  dialog("Сводка · " + monthName(), sort,
+  dialog("Сводка по команде", el("h3", plan.service.name+" · "+monthName()), sort,
+    segmentsFor(sort,"Порядок",[["desc","Сначала больше"],["asc","Сначала меньше"]]),
     el("p", "Нажмите дату выбранного месяца, чтобы найти назначение. Две задачи в один день считаются одним днём.", "sub"),
-    list, button("К параметрам", settings, "wide"));
+    list, actions(backButton("К параметрам", settings, "wide")));
 }
 
 function journal() {
@@ -291,7 +338,7 @@ function journal() {
         const source = {auto: "Авто", excel: "Яндекс Диск", poll: "Опрос"}[plan.source];
         dialog("История · " + monthName(),
           el("p", (source ? "Источник · " + source + ". " : "") + "Только сохранённые события.", "sub"),
-          list, more, button("К параметрам", settings, "wide"));
+          list, more, backButton("К параметрам", settings, "wide"));
       }
       for (const event of result.items) {
         const item = el("li");
@@ -307,7 +354,7 @@ function journal() {
   page(0);
 }
 
-async function picture({png}) {
+async function picture({png, source, caption}, resume = null) {
   const bytes = Uint8Array.from(atob(png), char => char.charCodeAt(0));
   const blob = new Blob([bytes], {type: "image/png"});
   const bitmap = await createImageBitmap(blob);
@@ -323,10 +370,15 @@ async function picture({png}) {
     const zoom = button("Увеличить", () => {
       zoom.textContent = canvas.classList.toggle("zoomed") ? "Уместить" : "Увеличить";
     });
+    if (typeof resume === "function") {
+      dialog("Пример отправки", el("p", source, "sub"), viewport, el("p", caption, "note"),
+        actions(backButton("К настройкам", resume), zoom));
+      return;
+    }
     dialog("Картинка · " + monthName(),
       el("p", (plan.status === "draft" ? "Сохранённый черновик." : "Утверждённый график.") +
         (operations.length ? " Несохранённые правки не показаны." : "") + " В чаты ничего не отправлено.",
-      operations.length ? "warn" : "sub"), actions(button("К параметрам", settings), zoom), viewport);
+      operations.length ? "warn" : "sub"), actions(backButton("К параметрам", settings), zoom), viewport);
   } finally {
     bitmap.close();
   }
@@ -378,10 +430,27 @@ function comparison(day, task, before, after, from, to, format) {
 }
 
 function reviewAssignments() {
-  const log = el("div", "", "logs");
+  const log = el("div", "", "logs review-days");
+  const groups = new Map();
+  function addLine(day, line) {
+    if (!hasMiniApp) return log.append(line);
+    if (!groups.has(day)) {
+      const card = el("div", "", "review-day");
+      card.append(el("b",new Date(day+"T12:00:00Z").toLocaleDateString("ru-RU", {
+        day:"numeric",month:"long",timeZone:"UTC",
+      })));
+      groups.set(day, card);
+      log.append(card);
+    }
+    groups.get(day).append(line);
+  }
   if (!plan.has_approved) {
     for (const day of plan.dates) {
-      for (const {name: task} of plan.tasks) {
+      for (const {name: task, skip_dates} of plan.tasks) {
+        if (skip_dates?.includes(day)) {
+          addLine(day,el("p",date(day)+" · "+task+" — Нет"));
+          continue;
+        }
         const keys = assignments(plan.slots, day, task);
         const groups = new Map();
         for (const key of keys) {
@@ -391,13 +460,20 @@ function reviewAssignments() {
         }
         if (!keys.length) groups.set(plan.days?.[day]?.[task] || date(day), []);
         for (const [period, assigned] of groups) {
-          log.append(el("p", period + " · " + task + " — " + (assigned.length ? names(assigned) : "Свободное место")));
+          addLine(day,el("p", period + " · " + task + " — " + (assigned.length ? names(assigned) : "Свободное место")));
         }
       }
     }
     return [el("b", "Назначения"), log];
   }
-  if (!plan.changes.length) log.append(el("p", "Назначения без изменений.", "sub"));
+  for (const role of plan.tasks) {
+    for (const day of plan.dates) {
+      const omitted = !!role.skip_dates?.includes(day);
+      if (omitted !== !!role.approved_skip_dates?.includes(day))
+        addLine(day,el("p",date(day)+" · "+role.name+(omitted?" — Нет":" — Нужен ответственный")));
+    }
+  }
+  if (!plan.changes.length && !log.children.length) log.append(el("p", "Назначения без изменений.", "sub"));
   for (const {day, task, before, after, before_period: from, after_period: to} of plan.changes) {
     const added = after.filter(key => !before.includes(key));
     const removed = before.filter(key => !after.includes(key));
@@ -417,26 +493,34 @@ function reviewAssignments() {
         if (added.length) line.append("Добавлено: ", el("strong", label(added, current, periods)));
         if (removed.length) line.append((added.length ? ". " : "") + "Снято: " + label(removed, previous, periods));
       }
-      log.append(line);
+      addLine(day,line);
     }
     const oldOrder = before.filter(key => after.includes(key));
     const newOrder = after.filter(key => before.includes(key));
     for (const key of newOrder) {
       if (previous(key) === current(key)) continue;
-      log.append(el("p", prefix(current(key)) + nameOf(key) + " · вместо " + previous(key)));
+      addLine(day,el("p", prefix(current(key)) + nameOf(key) + " · вместо " + previous(key)));
     }
     if (newOrder.some((key, index) => key !== oldOrder[index])) {
       const periods = new Set(after.map(current));
-      log.append(el("p", heading(periods) + "Новый порядок: " + label(after, current, periods)));
+      addLine(day,el("p", heading(periods) + "Новый порядок: " + label(after, current, periods)));
     }
   }
   return [el("b", "Изменения к действующему графику"), log];
 }
 
+function issueLine(text, style) {
+  const line = el("p", "", style);
+  const prefix = text.match(/^(?:⚠️? )?(?:\d{4}-\d{2}-\d{2} · [^:]+:(?: (?:у )?«[^»]+»)?|\d{2}\.\d{2} · .+?(?= не входит в смену| назначен| · |$)|У «[^»]+»)/u);
+  if (!prefix) line.textContent = text;
+  else line.append(el("strong", prefix[0]), text.slice(prefix[0].length));
+  return line;
+}
+
 function checks() {
-  const log = el("div", "", "logs");
-  for (const error of plan.errors) log.append(el("p", error, "error"));
-  for (const warning of plan.warnings) log.append(el("p", warning, "warn"));
+  const log = el("div", "", "logs review-alerts");
+  for (const error of plan.errors) log.append(issueLine(error, "error"));
+  for (const warning of plan.warnings) log.append(issueLine(warning, "warn"));
   return log;
 }
 
@@ -480,8 +564,8 @@ function change(op) {
     const added = result.warnings.filter(item => !plan.warnings.includes(item));
     const note = op.new_person && qualificationNote(op.new_person, op.task);
     if ((added.length || note) && op.op !== "remove") {
-      dialog("Проверить назначение", ...added.map(item => el("p", item, "warn")), ...(note ? [note] : []),
-        actions(button("Назад", closeModal), button("Принять изменения", () => install(result, pending), "primary")));
+      dialog("Проверить назначение", ...added.map(item => issueLine(item, "warn")), ...(note ? [note] : []),
+        actions(backButton("Назад", closeModal), button("Принять изменения", () => install(result, pending), "primary")));
     } else {
       install(result, pending);
     }
@@ -493,25 +577,34 @@ function undo() {
   run({action: "preview", version: plan.version, operations: pending}, result => install(result, pending));
 }
 
-function template() {
+function template(saved) {
+  const parent = modal.open ? snapshotDialog() : closeModal;
   const label = el("label", "Текст шаблона");
   const text = el("textarea");
   text.maxLength = 800;
-  text.value = plan.template || "";
+  const draft = formDrafts.get("common");
+  text.value = (draft && draft.initial === plan.template ? draft.value : plan.template) ?? "";
   label.append(text);
   dialog("Общее сообщение", el("p", "Для всех месяцев служения «" + plan.service.name +
     "». Появится после заголовка в Telegram и MAX."), label,
     el("small", "Поля — {service_name} и {month}. Очистите поле, чтобы убрать общий текст."),
     el("p", "Изменятся только следующие публикации. Старые сообщения и черновик сохранятся.", "warn"),
-    actions(button("Отмена", closeModal), button("Сохранить шаблон", () => {
+    actions(backButton("Назад", () => {
+      if (text.value === (plan.template ?? "")) formDrafts.delete("common");
+      else formDrafts.set("common", {value: text.value, initial: plan.template});
+      parent();
+    }), button("Сохранить шаблон", () => {
       run({action: "template", template: text.value.trim(), version: plan.version}, result => {
+        formDrafts.delete("common");
         install({...plan, template: result.template, version: result.version}, operations,
           "Шаблон сохранён для всех месяцев. Черновик не изменён.");
+        if (typeof saved === "function") saved();
       });
     }, "primary")));
 }
 
 function transfer() {
+  const parent = modal.open ? snapshotDialog() : closeModal;
   const scope = el("select");
   scope.append(new Option("За весь месяц", ""));
   for (const day of new Set(plan.transfers.map(item => item.day))) scope.append(new Option(date(day), day));
@@ -554,7 +647,7 @@ function transfer() {
   rows.addEventListener("change", update);
   scope.addEventListener("change", list);
   list();
-  dialog("Замены в действующем графике", label, rows, actions(button("Назад", closeModal), apply));
+  dialog("Замены в действующем графике", label, rows, actions(backButton("Назад", parent), apply));
 }
 
 function clearSelection() {
@@ -600,7 +693,7 @@ function swap(day, task, person, selected) {
   if (!pairs.length || !people.get(person)?.in_roster || !roles.some(role => role.name === task)) {
     const reason = selected ? "Нет подходящего назначения для обмена с выбранным участником. Можно выбрать «Заменить»."
       : "Нет подходящих назначений для обмена.";
-    dialog(title, el("p", reason), button("Назад", closeModal));
+    dialog(title, el("p", reason), backButton("Назад", closeModal));
     return;
   }
   const same = preferenceCheck("Только эта задача в другие дни", false);
@@ -666,8 +759,13 @@ function swap(day, task, person, selected) {
   other.addEventListener("change", show);
   dialog(title, el("p", nameOf(person) + " · " + personPeriod(plan, day, task, person)),
     same.field, field, review, el("p", "Остальные задачи сохранятся.", "sub"),
-    actions(button("Назад", closeModal), confirm));
+    actions(backButton("Назад", closeModal), confirm));
   filter();
+}
+
+function canLeaveForms() {
+  return !(publicationDraft.version || formDrafts.size) ||
+    window.confirm("Выйти без сохранения данных отложенных форм?");
 }
 
 function openTeam(member) {
@@ -676,6 +774,7 @@ function openTeam(member) {
       button("К графику", closeModal, "wide"));
     return;
   }
+  if (!canLeaveForms()) return;
   try {
     const key = "editor:teamMember";
     if (member?.membership_id != null) {
@@ -715,7 +814,7 @@ function addMember(day, task, person) {
   const options = () => run({action: "create_options"}, result => memberForm(result, day, task, person), "team-api");
   if (!operations.length) return options();
   dialog("Сохранить правки?", el("p", "Добавление человека изменит состав служения. Сначала сохраните черновик. Утверждение и отправка не требуются."),
-    actions(button("Назад", closeModal), button("Сохранить и продолжить", () => {
+    actions(backButton("Назад", closeModal), button("Сохранить и продолжить", () => {
       run({action: "save", version: plan.version, operations}, async (result, signal) => {
         install(result, [], "Черновик сохранён.");
         const available = await post({action: "create_options"}, signal, "team-api");
@@ -725,11 +824,14 @@ function addMember(day, task, person) {
 }
 
 function memberForm(options, day, task, person, afterCreate) {
+  const parent = modal.open ? snapshotDialog() : closeModal;
   if (!options.tasks.length) {
     dialog("Добавить в служение", el("p", "В служении нет активных задач. Проверьте их в боте."),
-      button("Назад", closeModal));
+      backButton("Назад", parent));
     return;
   }
+  const draftKey = JSON.stringify(["member", day, task, person, Boolean(afterCreate)]);
+  const draft = formDrafts.get(draftKey);
   const existing = options.existing || [];
   const matchingMembers = new Map();
   for (const item of existing) {
@@ -751,19 +853,20 @@ function memberForm(options, day, task, person, afterCreate) {
     .replaceAll("( ", "(").replaceAll(" )", ")");
   let source;
   const selected = el("div", "", "member-selected");
+  function selectSource(item) {
+    source = item;
+    selected.replaceChildren(el("b", item.caption), el("p", item.service_name + " · " + item.tasks.join(", "), "sub"),
+      button("Выбрать другого", () => selectMode(true), "link"));
+    selected.hidden = false;
+    short.hidden = roles.hidden = limitField.hidden = false;
+    directory.hidden = true;
+    submitExisting.hidden = false;
+  }
   function filter() {
     matches.replaceChildren();
     for (const item of existing) {
       if (!normalized([item.local_name, item.service_name, ...item.tasks].join(" ")).includes(normalized(search.value))) continue;
-      const choose = button(item.caption, () => {
-        source = item;
-        selected.replaceChildren(el("b", item.caption), el("p", item.service_name + " · " + item.tasks.join(", "), "sub"),
-          button("Выбрать другого", () => selectMode(true), "link"));
-        selected.hidden = false;
-        short.hidden = roles.hidden = limitField.hidden = false;
-        directory.hidden = true;
-        submitExisting.hidden = false;
-      }, "wide");
+      const choose = button(item.caption, () => selectSource(item), "wide");
       choose.append(el("small", item.service_name + " · " + item.tasks.join(", ")));
       matches.append(choose);
     }
@@ -820,11 +923,7 @@ function memberForm(options, day, task, person, afterCreate) {
       return;
     }
     alert.hidden = true;
-    const previous = [...modal.childNodes];
-    const back = () => {
-      modal.replaceChildren(...previous);
-      modal.scrollTop = 0;
-    };
+    const back = snapshotDialog();
     const sameName = !source && (options.names || []).some(value => normalized(value) === normalized(fullName));
     const separate = el("input");
     separate.type = "checkbox";
@@ -833,7 +932,10 @@ function memberForm(options, day, task, person, afterCreate) {
     const confirm = button(source ? "Добавить" : "Записать", () => {
       if (sameName && !separate.checked) return;
       if (sameName) payload.separate = true;
-      run(payload, (result, signal) => memberCreated(result, bind, day, task, person, signal, afterCreate), "team-api");
+      run(payload, (result, signal) => {
+        formDrafts.delete(draftKey);
+        return memberCreated(result, bind, day, task, person, signal, afterCreate);
+      }, "team-api");
     }, "primary");
     confirm.disabled = sameName;
     separate.addEventListener("change", () => { confirm.disabled = !separate.checked; });
@@ -845,7 +947,7 @@ function memberForm(options, day, task, person, afterCreate) {
       el("p", source ? "Запись в служении «" + source.service_name + "» останется без изменений." :
         bind ? "После записи откроется личный чат бота. Нажмите «Выбрать пользователя» и подтвердите аккаунт. Одноразовая ссылка действует 10 минут только для вас."
         : "Участник будет записан без Telegram. Привязка доступна позже в «Команде».", "sub"),
-      actions(button("К форме", back), confirm));
+      actions(backButton("К форме", back), confirm));
   }
   const addNew = button("Записать нового", () => selectMode(false));
   const addExisting = button("Из служения", () => selectMode(true));
@@ -863,9 +965,32 @@ function memberForm(options, day, task, person, afterCreate) {
     if (other) filter();
   }
   selectMode(false);
+  if (draft && draft.version === plan.version && draft.roles === JSON.stringify(options.issue_ids || options.tasks)) {
+    search.value = draft.search;
+    name.value = draft.name;
+    if (draft.other && existing.length) {
+      selectMode(true);
+      const current = existing.find(item => draft.sourceId != null && item.membership_id === draft.sourceId
+        && item.revision === draft.revision);
+      if (current) selectSource(current);
+    }
+    if (!draft.other || source) {
+      alias.value = draft.alias;
+      limit.value = draft.limit;
+      items.forEach((item, index) => { item.checked = draft.checked[index]; });
+    }
+  }
+  const leave = () => {
+    formDrafts.set(draftKey, {version: plan.version, roles: JSON.stringify(options.issue_ids || options.tasks),
+      name: name.value, alias: alias.value, limit: limit.value, search: search.value,
+      sourceId: source?.membership_id, revision: source?.revision,
+      checked: items.map(item => item.checked), other: full.hidden});
+    parent();
+  };
   dialog("Добавить в служение", el("p", plan.service.name + " · " + date(day) + " · " + task, "sub"),
     ...(existing.length ? [actions(addNew, addExisting)] : [el("h3", "Записать нового")]),
-    directory, selected, full, short, roles, limitField, alert, prompt, decision, submitExisting);
+    directory, selected, full, short, roles, limitField, alert, prompt, decision, submitExisting,
+    backButton("Назад", leave, "wide"));
 }
 
 async function memberCreated(result, bind, day, task, person, signal, afterCreate) {
@@ -911,12 +1036,16 @@ function edit(target, day, role, person, candidate, seatNumber) {
   target.classList.add("chosen");
   const box = el("div", "", mobile.matches ? "" : "panel pad");
   const title = el("div", "", "row");
-  title.append(el("div", context, "label"), closeButton(clearSelection));
-  const field = el("label", add ? "Участник" : "Заменить на");
+  const pickerTitle = hasMiniApp ? task+" · "+new Date(day+"T12:00Z").toLocaleDateString("ru-RU",{
+    day:"numeric",month:"long",timeZone:"UTC",
+  }) : context;
+  title.append(el(hasMiniApp?"h2":"div", pickerTitle, hasMiniApp?"":"label"), closeButton(clearSelection));
+  const field = el("label", hasMiniApp ? "" : add ? "Участник" : "Заменить на");
   const search = el("input");
   search.type = "search";
   search.autocomplete = "off";
   search.placeholder = "Поиск по имени";
+  search.setAttribute("aria-label",search.placeholder);
   field.append(search);
   const choices = el("div", "", "choices");
   let selectedKey = candidate;
@@ -927,7 +1056,7 @@ function edit(target, day, role, person, candidate, seatNumber) {
     if (over) {
       dialog("Проверить назначение", el("p", context + " · " + nameOf(key)),
         el("p", "Будет " + (assigned.length + 1) + " при лимите " + role.max + ". Настройки задачи не изменятся.", "warn"),
-        actions(button("Назад", closeModal), button("Добавить сверх лимита", () =>
+        actions(backButton("Назад", closeModal), button("Добавить сверх лимита", () =>
           change({op: "add", day, task, new_person: key, over_limit: true}), "primary")));
     } else {
       change(add ? {op: "add", day, task, new_person: key} : {op: "replace", day, task, person, new_person: key});
@@ -953,7 +1082,7 @@ function edit(target, day, role, person, candidate, seatNumber) {
       const text = el("span", user.name);
       text.append(dateHints(user.key), el("small", (user.key === candidate ? "Добавлен · " : "") +
         candidateDetails(user, day, task) + (busy.has(user.key) ? " · уже занят" : "")));
-      label.append(option, text);
+      label.append(option, initialsBadge(user.name), text);
       groups[option.disabled ? 2 : user.tasks.includes(task) ? 0 : 1].append(label);
     }
     for (const group of groups) {
@@ -977,18 +1106,33 @@ function edit(target, day, role, person, candidate, seatNumber) {
     confirm.disabled = false;
   });
   filter();
-  box.append(title, el("h2", add ? "Выберите участника" : nameOf(person)));
+  box.append(title);
+  if (hasMiniApp && !add) {
+    const current = el("div","","selected-member");
+    const caption = el("b",nameOf(person));
+    caption.append(el("small","Сейчас в черновике"));
+    current.append(initialsBadge(nameOf(person)),caption);
+    box.append(current);
+  } else box.append(el("h2", add ? "Выберите участника" : nameOf(person)));
+  if (hasMiniApp) {
+    box.append(button("Изменить даты задачи", () => taskDates(task), "wide"));
+  }
   if (teamEnabled) {
     box.append(button("+ Добавить в служение", () => addMember(day, task, person), "wide link"));
   }
-  box.append(field, choices, confirm);
+  box.append(el("b",add ? "Кого назначить?" : "Кем заменить?"),field, choices, confirm);
   if (!add) {
     box.append(el("hr"), exchange,
       button("Снять с задачи", () => dialog("Снять с задачи?", el("p", context + " · " + nameOf(person)),
-        el("p", "Остальные назначения сохранятся."), actions(button("Назад", closeModal),
+        el("p", "Остальные назначения сохранятся."), actions(backButton("Назад", closeModal),
           button("Снять", () => change({op: "remove", day, task, person}), "danger"))), "link danger wide"));
   }
   if (mobile.matches) {
+    if (hasMiniApp) {
+      const footer = el("div","","selection-footer");
+      footer.append(button("Закрыть",clearSelection,"wide"),confirm);
+      box.append(footer);
+    }
     drawer.replaceChildren(box);
     drawer.showModal();
   } else {
@@ -1000,18 +1144,25 @@ function edit(target, day, role, person, candidate, seatNumber) {
 
 const slotKey = (day, task, person) => JSON.stringify([day, task, person]);
 
-function renderSheet(draft) {
+function renderSheet(draft, snapshot = plan) {
+  const labels = new Map(snapshot.people.map(person => [person.key,person.name]));
+  const context = JSON.stringify([service, snapshot.month, snapshot.status, draft]);
+  if (context !== hintsContext) {
+    shownDateHints.clear();
+    hintsContext = context;
+  }
   const sheet = byId("sheet");
   const dates = byId("dates");
+  byId("formation").replaceChildren();
   dates.replaceChildren();
   sheet.replaceChildren();
   assignmentNodes.clear();
   slotNodes.clear();
-  if (plan.status === "empty") {
+  if (snapshot.status === "empty") {
     const text = el("div", "", "panel pad");
     text.append(el("h2", "Графика на месяц пока нет"));
     if (hasMiniApp) {
-      text.append(el("p", plan.poll_open
+      text.append(el("p", snapshot.poll_open
         ? "Откройте опрос, чтобы проверить ответы и составить график."
         : "Составьте график по опросу, загрузите его с Яндекс Диска или выберите «Авто»."),
         button("Сформировать график", openFormation, "primary wide"));
@@ -1021,67 +1172,104 @@ function renderSheet(draft) {
     sheet.append(text);
     return;
   }
-  for (const role of plan.tasks) {
+  if (hasMiniApp && !snapshot.read_only) {
+    const form = button("Сформировать график", openFormation, "mini-form");
+    byId("formation").append(form);
+  }
+  for (const role of snapshot.tasks) {
     // Limit sheet accents to validated colours. No markup or inline styles.
     if (/^#[0-9a-f]{6}$/i.test(role.color)) {
       const color = role.color;
       const style = document.querySelector("link[rel=stylesheet]").sheet;
       if (style && !palette.has(color)) {
         const className = "accent-" + color.slice(1);
-        style.insertRule("." + className + " { box-shadow: inset 5px 0 " + color + " }");
+        style.insertRule("." + className + " { --task-color: " + color + "; box-shadow: inset 5px 0 " + color + " }");
         palette.set(color, className);
       }
     }
   }
-  for (const day of plan.dates) {
+  for (const day of snapshot.dates) {
     const section = el("section", "", "panel");
     const title = el("div", "", "row day");
-    const vacancies = plan.tasks.reduce((n, role) =>
-      n + Math.max(0, role.needed - assignments(plan.slots, day, role.name).length), 0);
-    title.append(el("b", "Вс · " + date(day)),
+    const vacancies = snapshot.tasks.reduce((n, role) =>
+      n + (role.skip_dates?.includes(day) ? 0 : Math.max(0, role.needed - assignments(snapshot.slots, day, role.name).length)), 0);
+    const hints = [];
+    const toggle = button("Даты", () => {
+      if (shownDateHints.has(day)) shownDateHints.delete(day);
+      else shownDateHints.add(day);
+      updateHints();
+    }, "date-toggle");
+    toggle.setAttribute("aria-label", "Даты назначений за " + date(day));
+    function updateHints() {
+      const hidden = !shownDateHints.has(day);
+      toggle.setAttribute("aria-pressed", String(!hidden));
+      for (const hint of hints) hint.hidden = hidden;
+    }
+    const heading = el("b",hasMiniApp ? new Date(day+"T12:00:00Z").toLocaleDateString("ru-RU", {
+      day:"numeric",month:"long",timeZone:"UTC",
+    }) : "Вс · " + date(day));
+    if (hasMiniApp) heading.append(el("small"," Вс"));
+    title.append(heading, toggle,
       el("span", vacancies ? "Не хватает · " + vacancies : "В сборе", vacancies ? "tag" : "tag ok"));
     section.append(title);
-    dates.append(button(date(day), () => section.scrollIntoView({block: "start"})));
-    for (const role of plan.tasks) {
+    dates.append(button(date(day), () => section.scrollIntoView({block: "start"}),
+      vacancies ? "gap-day" : ""));
+    for (const role of snapshot.tasks) {
       const task = role.name;
-      const keys = assignments(plan.slots, day, task);
+      if (role.skip_dates?.includes(day)) {
+        const omitted = el("div","","slot read");
+        omitted.append(el("div",task,"role"),el("span","Нет","sub"));
+        section.append(omitted);
+        continue;
+      }
+      const keys = assignments(snapshot.slots, day, task);
       const editable = draft && role.enabled !== false;
-      const row = el("div", "", editable ? "slot" : "slot read");
+      const viaDraft = hasMiniApp && !draft && plan.status==="approved" && !plan.read_only && role.enabled !== false;
+      function startDraft() {
+        dialog("Создать черновик?",el("p",task+" · "+when),
+          el("p","Изменения будут в черновике. Для напоминаний останется утверждённый график."),
+          actions(backButton("Назад",closeModal),button("Создать черновик",()=>createDraft(day,task),"primary")));
+      }
+      const row = el("div", "", editable || viaDraft ? "slot" : "slot read");
       const label = el("div", task, "role " + (palette.get(role.color) || ""));
       const multiple = role.max > 1 || role.needed > 1 || keys.length > 1;
+      if (!multiple && task.length > 9) row.classList.add("long-role");
       if (multiple) {
         row.classList.add("multiple");
         label.append(el("small", keys.length + (role.max == null ? "" : " из " + role.max) + " · минимум " + role.needed,
           keys.length < role.needed ? "tag" : "tag ok"));
       }
-      const when = actual(day, task);
+      const when = actual(day, task, snapshot);
       if (when !== "вс " + date(day)) label.append(el("small", when));
       if (draft && !editable) label.append(el("small", "Задача выключена или удалена"));
       const fields = el("div");
       function slot(person, optional = false) {
         const number = fields.childElementCount + 1;
         const empty = person === undefined;
-        const text = empty ? (optional ? "По необход." : "Свободно") : nameOf(person);
-        const item = editable ? button("", () => edit(item, day, role, person, undefined, number), "person") : el("div", "", "person");
-        const changed = draft && plan.has_approved && !assignments(plan.approved, day, task).includes(person);
+        const text = empty ? (optional ? "По необход." : "Свободно") : labels.get(person) || "Участник вне состава";
+        const item = editable ? button("", () => edit(item, day, role, person, undefined, number), "person") : viaDraft ? button("",startDraft,"person") : el("div", "", "person");
+        const changed = draft && snapshot.has_approved && !assignments(snapshot.approved, day, task).includes(person);
         const value = el("span", "", "person-value");
         if (multiple) item.append(el("span", String(number), "seat-number"));
         value.append(el("b", text, empty ? optional ? "change" : "danger" : changed ? "change" : ""));
         if (empty) {
-          if (editable) item.append(el("span", "+", "empty-icon"));
+          if (editable || viaDraft) item.append(el("span", "+", "empty-icon"));
           item.classList.add("vacancy");
+          if (!optional) item.classList.add("required-seat");
         } else {
-          value.append(dateHints(person));
-          const actualDay = plan.slot_dates?.[day]?.[task]?.[person] || day;
+          const hint = dateHints(person, snapshot);
+          hints.push(hint);
+          value.append(hint);
+          const actualDay = snapshot.slot_dates?.[day]?.[task]?.[person] || day;
           const key = workKey(person, actualDay);
           if (!assignmentNodes.has(key)) assignmentNodes.set(key, []);
           assignmentNodes.get(key).push(item);
-          if (!editable) item.tabIndex = -1;
+          if (!editable && !viaDraft) item.tabIndex = -1;
         }
         const key = slotKey(day, task, person);
         if (!slotNodes.has(key)) slotNodes.set(key, item);
         item.append(value);
-        if (editable) {
+        if (editable || viaDraft) {
           item.setAttribute("aria-label", when + " · " + task + (multiple ? " · " + number : "") + " · " + text);
           item.append(el("small", "⌄", "chevron"));
         }
@@ -1092,19 +1280,20 @@ function renderSheet(draft) {
       const capacity = Math.max(1, role.max || 0);
       while (fields.childElementCount < capacity) slot(undefined, true);
       row.append(label, fields);
-      if (editable) {
-        const plus = button("+", () => edit(plus, day, role), "add");
+      if (editable || viaDraft) {
+        const plus = button("+", viaDraft ? startDraft : () => edit(plus, day, role), "add");
         plus.setAttribute("aria-label", "Добавить участника · " + task + " · " + when);
         if (!slotNodes.has(slotKey(day, task))) slotNodes.set(slotKey(day, task), plus);
         row.append(plus);
       }
       section.append(row);
-      for (const issue of plan.issues || []) {
+      for (const issue of snapshot.issues || []) {
         if (issue.day === day && issue.task === task) {
           section.append(el("p", issue.text, issue.level === "error" ? "error" : "warn"));
         }
       }
     }
+    updateHints();
     sheet.append(section);
   }
 }
@@ -1127,7 +1316,7 @@ function openBot(url) {
 function goToBot(title, url) {
   const open = () => {
     if (!openBot(url)) dialog(title, el("p", "Не удалось открыть личный чат. Обновите редактор или перейдите в меню «График» в боте."),
-      button("К параметрам", settings));
+      backButton("К параметрам", settings));
   };
   if (!operations.length) return open();
   dialog("Перейти в Telegram?", el("p", title + " · " + plan.service.name + " · " + monthName()),
@@ -1140,20 +1329,30 @@ function leavePreference(next) {
   preferenceGuard = null;
   if (dirty?.resume) return dirty.resume();
   if (!dirty?.()) return next();
-  const original = [...modal.childNodes];
-  const scroll = modal.scrollTop;
-  const resume = () => {
-    modal.replaceChildren(...original);
-    modal.scrollTop = scroll;
-    preferenceGuard = dirty;
-  };
-  dialog("Отменить правки?", el("p", "Изменения в этой форме ещё не сохранены."),
-    actions(button("Продолжить правки", resume), button("Отменить правки", () => {
+  preferenceGuard = dirty;
+  const resume = snapshotDialog();
+  const keep = button("Оставить в форме", () => {
+    if (dirty.keep) dirty.keep();
+    else formDrafts.set("poll", {version: plan.version, resume});
+    preferenceGuard = null;
+    next();
+  }, "primary");
+  dialog("Выйти из формы?", el("p", "Правки можно оставить до обновления страницы. Настройки служения не изменятся."),
+    keep,
+    actions(backButton("Продолжить правки", resume), button("Отменить правки", () => {
       preferenceGuard = null;
       next();
     }, "danger")));
   // Esc and the close icon on the confirmation keep the draft, too.
   preferenceGuard = {resume};
+}
+
+function resumePreference(key) {
+  const draft = formDrafts.get(key);
+  formDrafts.delete(key);
+  if (!draft || draft.version !== plan.version) return false;
+  draft.resume();
+  return true;
 }
 
 function preferenceGroup(title, ...fields) {
@@ -1193,19 +1392,27 @@ function preferenceIntro(message = "") {
   return intro;
 }
 
-function textPreferences(data, message = "") {
+function textPreferences(data, message = "", publicationBack = null) {
   const group = (title, items) => preferenceGroup(title, ...items.map(item => {
-    const row = button("", () => editPreferenceText(data, item), "preference-row");
+    const row = button("", () => editPreferenceText(data, item, publicationBack), "preference-row");
     row.append(el("span", item.title), el("small", item.value == null ? "Встроенный" : "Свой текст"));
     return row;
   }));
-  const common = button("Общее сообщение", template, "wide");
+  const common = button("Общее сообщение", () => template(
+    () => textPreferences(data, "Общее сообщение сохранено.", publicationBack)), "wide");
   const schedule = group("График", data.texts.filter(item => ["pub", "pubupd"].includes(item.kind)));
   schedule.lastElementChild.append(common);
+  if (publicationBack) {
+    schedule.open = true;
+    dialog("Тексты публикации", preferenceIntro(message), schedule.lastElementChild,
+      group("Короткие фразы", data.texts.filter(item => item.kind.startsWith("ph."))),
+      actions(backButton("К публикации", publicationBack, "wide")));
+    return;
+  }
   dialog("Тексты служения", preferenceIntro(message),
     group("Опрос", data.texts.filter(item => ["intro", "q", "rem", "chat", "done"].includes(item.kind))),
     schedule, group("Короткие фразы", data.texts.filter(item => item.kind.startsWith("ph."))),
-    button("К параметрам", settings, "wide"));
+    backButton("К параметрам", settings, "wide"));
 }
 
 function preferenceForm(title, content, category, read, initial, back, saved, valid = () => true) {
@@ -1214,8 +1421,16 @@ function preferenceForm(title, content, category, read, initial, back, saved, va
   preview.setAttribute("role", "status");
   const payload = suffix => ({action: category + "_" + suffix, version: initialVersion, ...read()});
   const initialVersion = plan.version;
-  const show = button("Предпросмотр", () => {
+  const isView = category === "view";
+  const show = button(isView ? "Пример" : "Предпросмотр", () => {
     run(payload("preview"), result => {
+      if (isView && result.source) {
+        const resume = snapshotDialog();
+        const source = result.source + (operations.length ? " · Без несохранённых правок" : "");
+        if (result.png) return picture({...result, source}, resume);
+        return dialog("Пример отправки", el("p", source, "sub"), el("pre", result.sample, "note"),
+          actions(backButton("К настройкам", resume)));
+      }
       preview.replaceChildren(el("b", "Предпросмотр"), el("p", result.preview));
       preview.scrollIntoView({block: "nearest"});
     });
@@ -1234,14 +1449,20 @@ function preferenceForm(title, content, category, read, initial, back, saved, va
   };
   content.addEventListener("input", update);
   content.addEventListener("change", update);
-  dialog(title, preferenceIntro(), content, show, preview,
-    actions(button("Назад", () => leavePreference(back)), save));
+  const previous = backButton("Назад", () => leavePreference(back));
+  if (isView) {
+    const intro = el("div");
+    intro.append(el("h3", plan.service.name + " · " + monthName()),
+      el("small", "Общие настройки публикации", "sub"));
+    dialog(title, intro, content, preview, actions(previous, show, save));
+  } else dialog(title, preferenceIntro(), content, show, preview, actions(previous, save));
   preferenceGuard = dirty;
   update();
   return update;
 }
 
-function editPreferenceText(data, item) {
+function editPreferenceText(data, item, publicationBack) {
+  const parent = snapshotDialog();
   const content = el("div");
   const label = el("label", "Текст шаблона");
   const input = el("textarea");
@@ -1249,7 +1470,15 @@ function editPreferenceText(data, item) {
   label.append(input);
   const count = el("small");
   const tokens = el("div", "", "preference-tokens");
+  const initial = {kind: item.kind, value: item.value ?? null};
+  const draftKey = "text:" + item.kind;
+  const draft = formDrafts.get(draftKey);
   let builtin = item.value == null;
+  if (draft && draft.initial === initial.value) {
+    input.value = draft.text;
+    builtin = draft.builtin;
+  }
+  formDrafts.delete(draftKey);
   const read = () => ({kind: item.kind, value: builtin ? null : input.value.trim()});
   const valid = () => {
     const length = [...input.value].length;
@@ -1276,12 +1505,15 @@ function editPreferenceText(data, item) {
   }
   content.append(el("p", ["pub", "pubupd"].includes(item.kind)
     ? "Пример для графика на " + monthName() + "." : "Пример для ближайшего опроса.", "sub"));
-  const update = preferenceForm(item.title, content, "text", read, read(), () => textPreferences(data),
-    result => textPreferences(result, "Шаблон сохранён."), valid);
+  const update = preferenceForm(item.title, content, "text", read, initial, parent,
+    result => textPreferences(result, "Шаблон сохранён.", publicationBack), valid);
+  preferenceGuard.keep = () => formDrafts.set(draftKey, {text: input.value, builtin, initial: initial.value});
 }
 
-function viewPreferences(data, message = "") {
-  const view = data.view;
+function viewPreferences(data, message = "", publicationBack = null) {
+  const draft = formDrafts.get("view");
+  formDrafts.delete("view");
+  const view = draft && draft.version === plan.version ? draft.view : data.view;
   const content = el("div");
   const format = preferenceSelect("Формат", view.format, [["text", "Текст"], ["png", "Картинка"]]);
   const changes = preferenceCheck("Показывать изменения", view.show_changes);
@@ -1290,19 +1522,28 @@ function viewPreferences(data, message = "") {
   const change = preferenceSelect("При смене формата", view.switch,
     [["replace", "Заменить прежний формат"], ["add", "Оставить оба"]]);
   if (message) content.append(el("p", message, "change"));
-  content.append(format.field, changes.field, update.field, change.field,
-    el("p", "Сохранение параметров ничего не отправит в чаты.", "sub"));
+  content.className = "view-options";
+  format.field.hidden = true;
+  content.append(channelBadges(), format.field, segmentsFor(format.input,"Формат",[["text","Текст"],["png","Картинка"]]),
+    changes.field, update.field, change.field,
+    el("p", "Настройки применятся при следующей публикации. Сообщения в чатах не изменятся.", "note"));
   const read = () => ({view: {format: format.input.value, show_changes: changes.input.checked,
     update: update.input.value, switch: change.input.value}});
-  preferenceForm("Вид отправки", content, "view", read, read(), settings,
-    result => viewPreferences(result, "Вид отправки сохранён."));
+  preferenceForm("Вид отправки", content, "view", read, {view: data.view}, publicationBack || settings,
+    result => {
+      plan.publication_view = result.view;
+      plan.publication_format = result.view.format;
+      viewPreferences(result, "Вид отправки сохранён.", publicationBack);
+    });
+  preferenceGuard.keep = () => formDrafts.set("view", {version: plan.version, view: read().view});
 }
 
 function pollPreferences(data) {
+  if (resumePreference("poll")) return;
   const poll = data.poll;
   if (!poll) {
     dialog("Настройки опроса", el("p", "Обновите редактор, чтобы получить параметры опроса."),
-      button("К параметрам", settings));
+      backButton("К параметрам", settings));
     return;
   }
   const enabled = preferenceCheck("Автозапуск каждый месяц", poll.enabled);
@@ -1404,7 +1645,7 @@ function pollPreferences(data) {
   body.addEventListener("input", update);
   body.addEventListener("change", update);
   dialog("Настройки опроса", preferenceIntro(), body, dateWarning, warning,
-    actions(button("К параметрам", () => leavePreference(settings)), save));
+    actions(backButton("К параметрам", () => leavePreference(settings)), save));
   preferenceGuard = dirty;
   update();
 }
@@ -1450,7 +1691,7 @@ function replacementDates(data, selected) {
     ...(plan.transfers?.length ? [button("Перенести замены в черновик", transfer, "wide")] : []),
     dates, selectedDay ? el("h3", "Кого заменить · " + date(selectedDay)) :
       el("p", "В утверждённом графике нет доступных назначений для замены."),
-    body, button("К параметрам", settings, "wide"));
+    body, backButton("К параметрам", settings, "wide"));
 }
 
 function replacementPeople(data, slot, filter = "") {
@@ -1464,7 +1705,7 @@ function replacementPeople(data, slot, filter = "") {
   const add = button("+ Добавить в служение", () => {
     run({action: "create_options"}, result => memberForm(result, slot.day, slot.task, undefined, member => {
       dialog("Состав обновлён", el("p", member.local_name + " · " + plan.service.name),
-        button("К заменам", () => openReplacements(slot.day), "primary wide"));
+        backButton("К заменам", () => openReplacements(slot.day), "primary wide"));
     }), "team-api");
   }, "wide link");
   const normalize = value => value.toLocaleLowerCase("ru").replaceAll("ё", "е").trim();
@@ -1491,7 +1732,7 @@ function replacementPeople(data, slot, filter = "") {
   dialog("Кем заменить?", el("p", (slot.period || date(slot.day)) + " · " + slot.task + " · " + slot.name),
     el("p", "Действующий график", "sub"),
     button("Обмен датами", () => replacementExchange(data, slot, search.value), "wide"),
-    ...(teamEnabled ? [add] : []), search, list, button("К дате", back, "wide"));
+    ...(teamEnabled ? [add] : []), search, list, backButton("К дате", back, "wide"));
 }
 
 function replacementExchange(data, slot, search) {
@@ -1513,20 +1754,20 @@ function replacementExchange(data, slot, search) {
   if (!days.size) list.append(el("p", "Нет подходящих назначений для обмена.", "sub"));
   dialog("Поменять местами", el("p", slot.name + " · " + (slot.period || date(slot.day)) + " · " + slot.task),
     el("p", "Выберите вторую дату для этой задачи.", "sub"), list,
-    button("Назад", () => replacementPeople(data, slot, search), "wide"));
+    backButton("Назад", () => replacementPeople(data, slot, search), "wide"));
 }
 
 function replacementReview(data, slot, person, back) {
   const dates = [...new Set(data.options.map(option => option.swap_date).filter(day => day !== slot.day))]
     .sort((a, b) => (a || "").localeCompare(b || ""));
   if (!dates.length) {
-    dialog("Замена недоступна", el("p", "Нет подходящих вариантов. Выберите другого участника."), button("Назад", back));
+    dialog("Замена недоступна", el("p", "Нет подходящих вариантов. Выберите другого участника."), backButton("Назад", back));
     return;
   }
   const modes = preferenceSelect("Действие", dates.includes(null) ? null : dates[0],
     dates.map(day => [day, day ? "Обмен датами · " + (slot.period || date(slot.day)) + " и " + date(day) : "Только замена · " + (slot.period || date(slot.day))]));
   const body = el("div");
-  const buttons = actions(button("Назад", back));
+  const buttons = actions(backButton("Назад", back));
   const save = button("Подтвердить замену", () => {
     if (!selected?.token || selected.error || save.disabled) return;
     save.disabled = true;
@@ -1542,7 +1783,7 @@ function replacementReview(data, slot, person, back) {
       dialog("Замены сохранены", ...replacementChanges(selected),
         ...(fresh.status === "draft" ? [el("p", "Черновик не изменился. Перед утверждением сравните его с действующим графиком.", "warn")] : []),
         ...(fresh.transfers?.length ? [button("Сравнить и перенести замены", transfer, "wide")] : []),
-        actions(button("К заменам", () => openReplacements(slot.day)), button("К графику", closeModal, "primary")));
+        actions(backButton("К заменам", () => openReplacements(slot.day)), button("К графику", closeModal, "primary")));
     });
   }, "primary");
   buttons.append(save);
@@ -1590,6 +1831,7 @@ function openFormation() {
       button("К графику", closeModal, "wide"));
     return;
   }
+  if (!canLeaveForms()) return;
   location.href = "app?" + new URLSearchParams({service, month, page: "form"});
 }
 
@@ -1604,7 +1846,94 @@ function pollAlert(action) {
   return box;
 }
 
+const dateChoices = new Map();
+function taskDates(selected, loaded) {
+  const back = modal.open ? snapshotDialog() : parentPage && query.get("panel")==="dates" ? returnToParent : closeModal;
+  if (operations.length) {
+    dialog("Даты задач",el("p","Сначала сохраните правки графика."),actions(backButton("Назад",back)));
+    return;
+  }
+  if (!loaded) return run({action:"info"}, info=>taskDates(selected,info),"app-api");
+  showDates(loaded);
+  function showDates(info) {
+    if (info.editor_version !== plan.version) {
+      dialog("График изменился",el("p","Обновите график перед изменением дат."),actions(backButton("Назад",back)));
+      return;
+    }
+    const draft = plan.status!=="empty" && !plan.read_only && parentPage!=="form" && !info.poll?.open;
+    const dates = info.dates;
+    const tasks = info.tasks.filter(t=>t.enabled && (!selected || t.name===selected));
+    const list = el("div","","date-list");
+    for (const task of tasks) {
+      const role = plan.tasks.find(t=>t.name===task.name);
+      if (draft && !role) continue;
+      const initial = draft ? dates.filter(d=>!role.skip_dates?.includes(d)) : task.selected;
+      const summary = initial==null ? "Укажите даты" : initial.length===dates.length ?
+        "Каждый день служения" : initial.map(date).join(", ") || "Нет весь месяц";
+      const choice = button("",()=>editDates(task,initial,snapshotDialog()),"wide calendar-choice");
+      choice.append(el("b",task.name),el("small",summary));
+      list.append(choice);
+      if (selected) return editDates(task,initial,back);
+    }
+    dialog("Даты задач",el("h3",monthName()),el("p",draft?"Для черновика":"Для следующего расчёта","sub"),
+      list.children.length ? list : el("p","Нет активных задач."),actions(backButton("Назад",back)));
+
+    function editDates(task,initial,previous) {
+      const key = [info.version,task.key,draft].join(":");
+      const chosen = dateChoices.get(key) || new Set(initial || []);
+      dateChoices.set(key,chosen);
+      const grid = el("div","","date-list");
+      const check = button("Проверить изменения",review,"primary");
+      const occupants = day=>draft ? assignments(plan.slots,day,task.name) : [];
+      function update() {
+        check.disabled = initial!=null && initial.length===chosen.size && initial.every(d=>chosen.has(d));
+        for (const [i,item] of [...grid.children].entries()) {
+          const day = dates[i], on = chosen.has(day), keys = occupants(day);
+          const title = el("span",new Date(day+"T12:00Z").toLocaleDateString("ru-RU",{
+            day:"numeric",month:"long",timeZone:"UTC",
+          }));
+          title.append(el("small",on ? (keys.length ? names(keys) : draft ? "Свободно" : "Нужен ответственный")
+            : keys.length ? "Будет снято · "+names(keys) : "Задача не нужна"));
+          item.setAttribute("aria-pressed",String(on));
+          item.replaceChildren(title,el("span",on?"✓ Нужен":"Нет",on?"tag ok":"tag"));
+        }
+      }
+      for (const day of dates) grid.append(button("",()=>{
+        if (chosen.has(day)) chosen.delete(day); else chosen.add(day);
+        update();
+      },"wide calendar-choice"));
+      update();
+      dialog("Даты задачи",el("h3",task.name+" · "+monthName()),el("p","Выберите, когда нужен ответственный."),
+        grid,actions(button("Все даты",()=>{dates.forEach(d=>chosen.add(d));update();},"link"),
+          button("Снять все",()=>{chosen.clear();update();},"link")),
+        el("p",draft?"Изменения попадут в черновик. До утверждения действует прежний график.":
+          (task.frequency==="every" ? "Задача станет выборочной. Даты нужно будет указать для каждого месяца. " : "")+
+          "Даты применятся при следующем расчёте. Ответы опроса сохранятся.","note"),
+        actions(backButton("Назад",previous),check));
+      function review() {
+        const resume = snapshotDialog();
+        const selected = dates.filter(day=>chosen.has(day));
+        const removed = dates.filter(day=>!chosen.has(day) && occupants(day).length);
+        const confirm = button(!selected.length?"Не нужна весь месяц":removed.length?"Снять и сохранить":"Сохранить",()=>{
+          run({action:"calendar",key:task.key,version:info.version,frequency:"selected",selected,draft,
+            confirm_empty:!selected.length,confirm_remove:!!removed.length},async (_,signal)=>{
+            dateChoices.delete(key);
+            if (parentPage==="form") return returnToParent();
+            const updated = await post({action:"load"},signal);
+            if (active()) install(updated,[],draft?"Даты сохранены в черновике.":"Даты сохранены для расчёта.");
+          },"app-api");
+        },"primary");
+        dialog("Проверка дат",el("h3",task.name+" · "+monthName()),
+          el("p",selected.length?"Нужен ответственный · "+selected.map(date).join(", "):"Задача не нужна весь месяц."),
+          ...removed.map(day=>el("p",date(day)+" · Будет снято · "+names(occupants(day)),"warn")),
+          actions(backButton("Назад",resume),confirm));
+      }
+    }
+  }
+}
+
 function settings() {
+  if (parentPage && !formDrafts.size && ["texts","poll","view"].includes(query.get("panel")) && modal.open) return returnToParent();
   const grid = el("div", "", "settings-grid");
   const icons = {
     form: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18m-9 3v5m-2.5-2.5h5",
@@ -1637,7 +1966,19 @@ function settings() {
   tile("История", "history", "Кто что менял", journal);
   tile("Сводка", "workload", "Даты и нагрузка", workload);
   if (plan.version) {
-    if (hasMiniApp) tile("Сформировать график", "form", "Опрос, авто или файл", openFormation);
+    if (hasMiniApp) {
+      if (plan.status === "empty") tile("Сформировать график","form","Опрос, авто или файл",openFormation);
+      if (plan.status === "draft") tile("Архивировать черновик","history","Убрать из работы и сохранить в истории",()=>{
+        if (operations.length) {
+          dialog("Есть несохранённые правки",el("p","Сохраните изменения перед архивированием черновика."),
+            backButton("К параметрам",settings,"wide"));
+          return;
+        }
+        if (!canLeaveForms()) return;
+        location.assign("app?"+new URLSearchParams({service,month,page:"more",panel:"archive"}));
+      });
+      tile("Даты задач","form","Дни и назначения месяца",()=>taskDates());
+    }
     tile("Замены", "repl", plan.has_approved ? "В действующем графике" : "После утверждения графика",
       openReplacements, !!plan.has_approved);
   } else {
@@ -1667,11 +2008,49 @@ function settings() {
   } else {
     botTile("Публикация", "Предпросмотр в боте", "send");
   }
-  dialog("Информация и параметры", el("p", plan.service.name + " · " + monthName(), "sub"),
-    grid, button("К графику", closeModal, "wide"));
+  dialog("Информация и параметры", el("h3", plan.service.name + " · " + monthName()),
+    el("small",plan.status==="draft"?"Черновик":plan.status==="approved"?"Утверждённый график":"Пока нет графика"),
+    grid, actions(backButton(parentPage?"Назад":"К графику", returnToParent, "wide")));
 }
 
-function publicationForm(extra = "") {
+function segmented(label, choices, current, onSelect) {
+  const bar = el("div", "", "segments");
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", label);
+  const items = choices.map(([key,title]) => button(title, () => {
+    paint(key);
+    onSelect(key);
+  }));
+  function paint(value) {
+    items.forEach((item,i) => item.setAttribute("aria-pressed", String(choices[i][0] === value)));
+  }
+  bar.append(...items);
+  paint(current);
+  return bar;
+}
+
+function segmentsFor(input, label, options) {
+  input.hidden = true;
+  return segmented(label, options, input.value, value => {
+    input.value = value;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+  });
+}
+
+function channelBadges() {
+  const row = el("div", "", "destinations");
+  for (const [channel,title] of [["telegram","Telegram"],["max","MAX"]]) {
+    const status = plan.publication?.[channel];
+    if (status) row.append(el("span",title + " · " + plan.service.name,channel));
+  }
+  return row;
+}
+
+function initialsBadge(name) {
+  return el("span", name.trim().split(/\s+/).slice(0,2).map(p=>Array.from(p)[0]).join("").toUpperCase(),"initials");
+}
+
+function publicationForm(origin = modal.open ? snapshotDialog() : closeModal) {
   if (operations.length) {
     dialog("Есть несохранённые правки", el("p", "Сохраните черновик или отмените правки перед публикацией. В чат попадёт только утверждённая версия."),
       button("К графику", closeModal));
@@ -1680,13 +2059,80 @@ function publicationForm(extra = "") {
   const box = el("textarea");
   box.maxLength = 1000;
   box.rows = 4;
-  box.value = extra;
+  box.value = publicationDraft.extra;
+  const position = preferenceSelect("Разовый текст", publicationDraft.after ? "after" : "before",
+    [["before", "До графика"], ["after", "После графика"]]);
+  box.placeholder = "Например, встречаемся в 10 утра";
+  const initialView = plan.publication_view || {format:plan.publication_format || "text",show_changes:true,update:"edit",switch:"replace"};
+  const saved = publicationDraft.version === plan.version ? publicationDraft : {};
+  const view = {...(saved.view || initialView)};
+  let heading = saved.heading || plan.publication_heading ||
+    (Object.values(plan.publication || {}).some(v => v && v !== "Ещё не отправляли") && view.show_changes ? "updated" : "initial");
+  const headingBar = segmented("Статус в заголовке", [["initial","Подготовлен"],["updated","Обновлён"]],
+    heading, value => { heading = value; });
+  const positionBar = segmentsFor(position.input,"Разовый текст",[["before","До графика"],["after","После графика"]]);
+  const positionBox = el("div");
+  positionBox.append(position.field,el("b","Разовый текст"),positionBar);
+  const formatBox = el("div");
+  function formats() {
+    positionBox.hidden = view.format !== "text";
+    formatBox.replaceChildren(el("b","Формат отправки"),segmented("Формат отправки",
+      [["text","Текст"],["png","Картинка"]],view.format, value => {
+        view.format = value;
+        positionBox.hidden = value !== "text";
+      }));
+  }
+  formats();
+  const read = () => ({extra:box.value, after:position.input.value === "after", heading, view:{...view}});
+  const initial = JSON.stringify(read());
+  const changes = preferenceCheck("Показывать изменения", view.show_changes);
+  const update = preferenceSelect("При обновлении", view.update,
+    [["edit","Редактировать сообщение"],["new","Отправить новое и удалить старое"]]);
+  const change = preferenceSelect("При смене формата", view.switch,
+    [["replace","Заменить прежний формат"],["add","Оставить оба"]]);
+  changes.input.onchange = () => { view.show_changes = changes.input.checked; };
+  update.input.onchange = () => { view.update = update.input.value; };
+  change.input.onchange = () => { view.switch = change.input.value; };
+  const appearance = button("Формат и обновление публикации", () => {
+    const back = snapshotDialog();
+    const previous = plan.publication_view;
+    run({action: "settings", version: plan.version}, result => viewPreferences(result, "", () => {
+      if (plan.publication_view !== previous && plan.publication_view) {
+        Object.assign(view,plan.publication_view);
+        changes.input.checked = view.show_changes;
+        update.input.value = view.update;
+        change.input.value = view.switch;
+        formats();
+      }
+      back();
+    }));
+  }, "wide");
+  const texts = button("Заголовок и общее сообщение", () => {
+    const back = snapshotDialog();
+    run({action: "settings", version: plan.version}, result => textPreferences(result, "", back));
+  }, "wide");
+  const leave = () => {
+    const current = read();
+    if (JSON.stringify(current) === initial) return origin();
+    const resume = snapshotDialog();
+    dialog("Закрыть подготовку?", el("p", "Текст останется в этой вкладке до обновления страницы. Ничего не отправится."),
+      actions(backButton("Продолжить", resume), button("Сохранить и выйти", () => {
+        publicationDraft = {...current,version:plan.version};
+        origin();
+      }, "primary")));
+  };
   const label = el("label", "Свой текст только для этой отправки");
   label.append(box);
   const preview = button("Предпросмотр", () => {
-    const data = {version: plan.version, extra: box.value};
+    const data = {version:plan.version,extra:box.value};
+    if (plan.publication_view || view.format !== initialView.format) data.view = {...view};
+    if (plan.publication_heading || heading === "updated") data.heading = heading;
+    if (view.format === "text" && read().after && data.extra.trim()) data.extra_after = true;
+    const back = snapshotDialog();
     run({action: "publication_preview", ...data}, async result => {
-      const blocks = [el("p", result.action || "Утверждённый график", "sub")];
+      const blocks = [el("h3",plan.service.name+" · "+monthName()),
+        el("p", result.action || "Утверждённый график", "sub"), channelBadges(),
+        el("p","После подтверждения график будет опубликован во всех указанных каналах.","hint")];
       if (result.png) {
         const bytes = Uint8Array.from(atob(result.png), c => c.charCodeAt(0));
         const bitmap = await createImageBitmap(new Blob([bytes], {type: "image/png"}));
@@ -1701,12 +2147,22 @@ function publicationForm(extra = "") {
           blocks.push(viewport);
         } finally { bitmap.close(); }
       }
-      for (const [channel, title] of [["telegram", "Telegram"], ["max", "MAX"]]) {
-        if (channel in result) blocks.push(el("h3", title), el("p", result[channel], "channel-preview"));
+      const channels = [["telegram","Telegram"],["max","MAX"]].filter(([key]) => key in result);
+      const message = el("div","","channel-preview");
+      function display(key) {
+        const title = channels.find(([id])=>id===key)[1];
+        message.className = "channel-preview " + key;
+        message.replaceChildren(el("small",title+" · "+plan.service.name),el("p",result[key]));
+      }
+      if (channels.length) {
+        if (channels.length > 1) blocks.push(segmented("Канал предпросмотра",channels,channels[0][0],display));
+        display(channels[0][0]);
+        blocks.push(message);
       }
       const send = button("Подтвердить отправку", () => {
         send.disabled = true;
         run({action: "publication_send", ...data, confirmation: result.confirmation}, answer => {
+          publicationDraft = {extra: "", after: false};
           const lines = [];
           if (answer.channels.telegram) lines.push(el("p", "Telegram · " + answer.channels.telegram));
           if (answer.channels.max) lines.push(el("p", "MAX · " + answer.channels.max));
@@ -1719,12 +2175,21 @@ function publicationForm(extra = "") {
             run({action: "load"}, fresh => install(fresh)), "primary"));
         });
       }, "primary");
-      dialog("Предпросмотр · " + monthName(), ...blocks,
-        actions(button("Назад", () => publicationForm(data.extra)), send));
+      dialog("Предпросмотр отправки", ...blocks,
+        actions(backButton("К настройкам", back), send));
     });
   }, "primary");
-  dialog("Публикация · " + monthName(), el("p", plan.service.name + " · Только утверждённый график"),
-    publication(), label, actions(button("К параметрам", settings), preview));
+  const policy = preferenceGroup("Как обновлять публикацию",
+    ...(plan.publication_view ? [changes.field, update.field, change.field, el("small","Только для этой отправки")] : []),
+    appearance);
+  const clear = button("Убрать разовый текст",()=>{box.value="";box.focus();},"link");
+  const status = [...new Set(Object.values(plan.publication || {}).filter(Boolean))].join(" · ");
+  texts.className = "wide publication-texts";
+  texts.append(el("small",common() || "Заголовок графика и общий текст"));
+  dialog("Публикация", el("h3",plan.service.name+" · "+monthName()),el("p",status,"sub"),
+    channelBadges(), el("p","✓ Утверждённый график","tag ok"), formatBox, policy,
+    el("b","Статус в заголовке"), headingBar, texts, label, positionBox, clear,
+    actions(backButton("Назад", leave), preview));
 }
 
 function appendPublicationButton(buttons) {
@@ -1746,10 +2211,10 @@ function approve(stopPoll) {
       options.append(
         button("Утвердить и остановить опрос", () => approve(true), "primary wide"),
         button("Утвердить и оставить опрос открытым", () => approve(false), "wide"),
-        button("Назад к проверке", review, "link wide"));
+        backButton("Назад к проверке", snapshotDialog(), "link wide"));
       dialog("Остановить опрос?", el("p", plan.service.name + " · " + monthName(), "sub"), pollAlert(),
         el("p", "Если остановить опрос, все полученные ответы сохранятся. Если оставить его открытым, новые ответы не изменят утверждённый график."),
-        el("p", "В обоих случаях график будет утверждён без отправки в чат.", "sub"), options);
+        el("p", "Черновик станет действующим графиком без отправки в чат. Отдельного черновика не останется.", "sub"), options);
       return;
     }
     payload.stop_poll = stopPoll;
@@ -1773,8 +2238,15 @@ function review() {
   const buttons = actions(button("Вернуться к правкам", closeModal));
   if (!plan.errors.length) {
     const label = plan.poll_open ? (plan.warnings.length ? "Принять и продолжить" : "Продолжить")
-      : plan.warnings.length ? "Принять предупреждения и утвердить" : "Утвердить";
-    buttons.append(button(label, approve, "primary"));
+      : "К утверждению";
+    buttons.append(button(label, () => {
+      if (plan.poll_open) return approve();
+      const back = snapshotDialog();
+      dialog("Утвердить график?", el("p", plan.service.name + " · " + monthName()),
+        el("p", "Черновик станет действующим графиком для напоминаний. Отдельного черновика не останется. В чат ничего не отправится."),
+        actions(backButton("К проверке", back),
+          button(plan.warnings.length ? "Принять предупреждения и утвердить" : "Утвердить", approve, "primary")));
+    }, "primary"));
   }
   const poll = [];
   if (plan.poll_open) {
@@ -1782,14 +2254,57 @@ function review() {
     if (!plan.errors.length) alert.append(el("small", "На следующем шаге выберите, остановить ли опрос."));
     poll.push(alert);
   }
-  dialog("Проверка · " + monthName(), ...poll, checks(),
-    ...reviewAssignments(), note(),
+  dialog("Проверка графика", el("h3",monthName()), ...poll, checks(),
+    ...reviewAssignments(), ...(common() ? [note()] : []),
     el("p", plan.errors.length ? "Пока есть ошибки, можно сохранить черновик и исправить его позже."
       : "График станет действующим для напоминаний. Если включено автообновление, уже отправленные напоминания могут измениться. Публикации и закрепления останутся прежними."),
     buttons);
 }
 
+function createDraft(day, task) {
+  run({action:"create",version:plan.version}, result => {
+    closeModal();
+    install(result, [], "Черновик создан. Действующий график не изменился.");
+    if (day) slotNodes.get(slotKey(day,task))?.scrollIntoView({block:"center"});
+  });
+}
+
+function versionSelector(draft) {
+  const host = byId("versions");
+  host.replaceChildren();
+  host.hidden = !hasMiniApp || !draft || !plan.has_approved;
+  byId("status").hidden = !host.hidden;
+  if (host.hidden) return;
+  const hiddenWhileReading = ["publication","transfers","changes","dock","undo","settings","buttons","poll-status"];
+  const choose = (approved, snapshot) => {
+    clearSelection();
+    for (const id of hiddenWhileReading) {
+      byId(id).hidden = approved || previous[id];
+    }
+    byId("info").textContent = approved ? "Для напоминаний используется эта версия. Черновик сохранён в форме." : message;
+    approvedButton.setAttribute("aria-pressed",String(approved));
+    draftButton.setAttribute("aria-pressed",String(!approved));
+    renderSheet(!approved,snapshot);
+  };
+  const message = byId("info").textContent;
+  const previous = Object.fromEntries(hiddenWhileReading.map(id=>[id, byId(id).hidden]));
+  const approvedButton = button("Утверждён", () => {
+    if (approvedButton.getAttribute("aria-pressed") === "true") return;
+    run({action:"load", approved_view:true, version:plan.version}, result => {
+      if (result.version !== plan.version || result.status !== "approved") return conflict(result);
+      choose(true,result);
+    });
+  });
+  const draftButton = button("Черновик", () => {
+    if (draftButton.getAttribute("aria-pressed") !== "true") choose(false,plan);
+  });
+  approvedButton.setAttribute("aria-pressed","false");
+  draftButton.setAttribute("aria-pressed","true");
+  host.append(approvedButton,draftButton);
+}
+
 function render(message) {
+  for (const id of ["publication","transfers","settings","buttons"]) byId(id).hidden = false;
   const draft = plan.status === "draft";
   byId("workspace").hidden = false;
   byId("loading").hidden = true;
@@ -1831,14 +2346,26 @@ function render(message) {
     const save = button("Сохранить черновик", () => run({action: "save", version: plan.version, operations},
       result => install(result, [], "Черновик сохранён. В чаты ничего не отправлено.")));
     save.disabled = !operations.length;
-    buttons.append(save, button("Проверить и утвердить", review, "primary"));
+    if (!hasMiniApp || operations.length) buttons.append(save);
+    if (hasMiniApp) {
+      const selector = "#sheet button.required-seat";
+      const vacancies = document.querySelectorAll(selector).length;
+      if (vacancies) buttons.append(button("Заполнить места · " + vacancies + " →", () => {
+        const seat = document.querySelector(selector);
+        if (!seat) return;
+        seat.scrollIntoView({block:"center"});
+        seat.focus();
+        seat.click();
+      }, "link fill-seats"));
+    }
+    buttons.append(button("Проверить и утвердить", review, "primary"));
   } else if (plan.status === "approved") {
-    if (!plan.read_only) buttons.append(button("Создать черновик", () => run({action: "create", version: plan.version},
-      result => install(result, [], "Черновик создан. Действующий график не изменился."))));
+    if (!plan.read_only) buttons.append(button("Создать черновик", () => createDraft()));
     appendPublicationButton(buttons);
   }
   byId("info").textContent = message || (operations.length ? "Есть несохранённые правки"
     : draft ? "Черновик не используется для напоминаний" : "Напоминания используют утверждённый график");
+  versionSelector(draft);
   if (tg.isVersionAtLeast?.("6.2")) {
     if (operations.length) tg.enableClosingConfirmation?.();
     else tg.disableClosingConfirmation?.();
@@ -1851,6 +2378,14 @@ function refresh() {
     const panel = initialPanel;
     initialPanel = null;
     if (panel === "settings") settings();
+    if (panel === "dates") {
+      const info = await post({action:"info"},signal,"app-api");
+      if (active()) taskDates(null, info);
+    }
+    if (panel === "texts" || panel === "view") {
+      const data = await post({action:"settings",version:plan.version},signal);
+      if (active()) (panel==="texts" ? textPreferences : viewPreferences)(data);
+    }
     if (panel === "poll" && plan.version) {
       const data = await post({action: "settings", version: plan.version}, signal);
       if (active()) pollPreferences(data);
@@ -1873,10 +2408,10 @@ drawer.addEventListener("cancel", event => {
 });
 modal.addEventListener("cancel", event => {
   event.preventDefault();
-  if (!request && active()) closeModal();
+  if (!request && active()) dismissDialog();
 });
 mobile.addEventListener("change", () => {
-  if (active() && plan) clearSelection();
+  if (active() && plan && !byId("dock").hidden) clearSelection();
 });
 window.addEventListener("pageshow", active);
 document.addEventListener("visibilitychange", active);

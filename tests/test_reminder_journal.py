@@ -710,7 +710,7 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         url = f"/reports/api/{delivery}/body"
         headers = {"X-Telegram-Init-Data": signed()}
         async with TestClient(TestServer(create_app(self.path, "fixture", 1001, timezone.utc))) as client:
-            for raw in ("", signed(45), signed(age=1000)):
+            for raw in ("", signed(45), signed(age=3601)):
                 self.assertEqual((await client.post(url, headers={"X-Telegram-Init-Data": raw})).status, 403)
             result = await client.post(url, headers=headers)
             self.assertEqual((await result.json())["body"], "PRIVATE")
@@ -841,7 +841,7 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
         preview = endpoint + "?preview=" + "a" * 32
         async with client:
             for path in (endpoint, preview):
-                for raw in ("", signed(45), signed(age=1000)):
+                for raw in ("", signed(45), signed(age=3601)):
                     response = await client.post(path, headers={"X-Telegram-Init-Data": raw})
                     self.assertEqual(response.status, 403)
             headers = {"X-Telegram-Init-Data": signed()}
@@ -864,11 +864,11 @@ class JournalTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 200)
                 self.assertNotIn("fixture", await response.text())
             self.assertEqual((await client.get("/reports/report_server.py")).status, 404)
-            for raw in ("", signed(45), signed(age=1000), signed(age=-90),
+            for raw in ("", signed(45), signed(age=3601), signed(age=-90),
                         signed()+"&user=a", signed().replace("1001", "1002")):
                 response = await client.post("/reports/api", headers={"X-Telegram-Init-Data": raw})
                 self.assertEqual(response.status, 403)
-            headers = {"X-Telegram-Init-Data": signed()}
+            headers = {"X-Telegram-Init-Data": signed(age=1800)}
             response = await client.post("/reports/api?channel=max&service=sound", headers=headers)
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers["Cache-Control"], "no-store")

@@ -14,22 +14,34 @@ from .schedule_editor import EditorConflict, publication_status, require_editor_
 from .ui import plain_text
 
 
-def _render(registry, actor, sid, month, version, extra):
+def _render(registry, actor, sid, month, version, extra, extra_after, view, heading):
     require_editor_version(registry, actor, sid, month, version)
     service = registry.get_service(sid)
     plan = registry.get_schedule_plan(sid, month)
     settings = registry.get_readiness_settings(sid)
-    text = plans.approved_publication_preview(registry, service, plan, extra_text=extra)
-    mode = service["schedule_publication_format"]
-    modes = plans.publication_modes(service, plan, mode, approved_only=True)
+    # Per-send choices never change the service defaults.
+    if view is not None:
+        service = {**service, **{"schedule_publication_" + k: v for k, v in view.items()}}
     changes = service["schedule_publication_show_changes"]
     update = changes and plans.publication_is_update(registry, service, plan)
-    title = plans.publication_title(service, month, update, settings, extra_text=extra)
+    # A partial delivery changes the automatic heading on retry. Keep an
+    # explicit selection in the signature even when it matches that default.
+    if heading is not None:
+        service = {**service, "_publication_heading": heading}
+    mode = service["schedule_publication_format"]
+    if extra_after and mode != "text":
+        raise ValueError("Формат изменился. Обновите график перед публикацией.")
+    text = plans.approved_publication_preview(registry, service, plan, extra_text=extra, extra_after=extra_after)
+    modes = plans.publication_modes(service, plan, mode, approved_only=True)
+    title = plans.publication_title(service, month, update, settings, extra_text="" if extra_after else extra)
     notice = None
     if changes and all(plans.publication_edit_source(service, plan, item) for item in modes):
         notice = plans.approved_update_notice(registry, service, plan)
     png = None
+    png_title = title
     if "png" in modes:
+        if extra_after:
+            png_title = plans.publication_title(service, month, update, settings, extra_text=extra)
         png = plans.plan_png(registry, plan, working=False,
                              schedule_source_key=getattr(registry, "schedule_source_key", None))
     preview = {"format": list(modes), "action": plans.publication_preview_action(service, plan, modes)}
@@ -37,22 +49,22 @@ def _render(registry, actor, sid, month, version, extra):
         preview["png"] = base64.b64encode(png).decode("ascii")
     if service["group_chat_id"] is not None:
         preview["telegram"] = "\n\n".join(
-            [plain_text(text if item == "text" else title) for item in modes]
+            [plain_text(text if item == "text" else png_title) for item in modes]
             + ([plain_text(notice)] if notice else []))
     if service["max_chat_id"] is not None:
         delivery = plans._max_publication(
             registry, service, plan, approved_only=True, same_approval=True,
             people=registry.readiness_people(sid), settings=settings, modes=modes, png_data=png,
-            title=plain_text(title), extra_text=extra, previewed=True,
-            title_signature=plans._publication_title_signature(service, month, settings, extra),
+            title=plain_text(title), png_title=plain_text(png_title), extra_text=extra, extra_after=extra_after, previewed=True,
+            title_signature=plans._publication_title_signature(service, month, settings, extra, extra_after=extra_after),
             notes_by_day=plans._saved_schedule_notes(registry, sid),
         )
         preview["max"] = "\n\n".join(delivery.parts or []) or "Без изменений"
     require_editor_version(registry, actor, sid, month, version)
     target = [service.get(k) for k in ("group_chat_id", "group_thread_id", "max_chat_id")]
     digest = hashlib.sha256(json.dumps([target, preview, text, title, notice]).encode()).digest()
-    kwargs = dict(approved_only=True, mode=mode, expected_text=text, extra_text=extra,
-                  expected_notice=notice, png_data=png, expected_png_title=title if png else None)
+    kwargs = dict(approved_only=True, mode=mode, expected_text=text, extra_text=extra, extra_after=extra_after,
+                  expected_notice=notice, png_data=png, expected_png_title=png_title if png else None)
     return digest, preview, service, plan, kwargs
 
 
@@ -89,7 +101,18 @@ class Publications:
         if not isinstance(extra, str) or len(extra) > 1000 or payload.get("operations"):
             raise ValueError("Проверьте текст для отправки и сохраните правки отдельно.")
         version = payload.get("version")
-        args = actor, sid, month, version, extra.strip()
+        extra_after = payload.get("extra_after", False)
+        if not isinstance(extra_after, bool):
+            raise ValueError("Проверьте положение разового текста.")
+        view = payload.get("view")
+        if view is not None:
+            from .editor_settings import _validate_view
+            _validate_view(view)
+            view = {key: view[key] for key in sorted(view)}
+        heading = payload.get("heading")
+        if heading not in (None, "initial", "updated"):
+            raise ValueError("Проверьте статус заголовка.")
+        args = actor, sid, month, version, extra.strip(), extra_after, view, heading
         identity = hashlib.sha256(json.dumps(args).encode()).digest()
         if payload["action"] not in ("publication_send", "publication_preview"):
             raise ValueError("Неизвестная команда.")

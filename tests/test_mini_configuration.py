@@ -43,6 +43,15 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
         self.assertFalse(self.call()["can_launch"])
         self.assertIsNone(self.call()["poll"])
 
+    def test_report_template_invalidates_old_forms(self):
+        old = self.call()
+        self.save("report", body="Отчёт за неделю")
+        self.assertEqual(self.call()["report"], "Отчёт за неделю")
+        with self.assertRaises(ValueError):
+            self.call("report", version=old["version"], body=None)
+        self.save("report", body=None)
+        self.assertIsNone(self.call()["report"])
+
     def test_poll_counts_only_people_who_have_tasks(self):
         with self.registry._connection() as db:
             snapshot = mini_app._EditorSnapshot(self.registry, db, 2001, "kitchen", MONTH)
@@ -55,6 +64,11 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
         listing = mini_app.directory(self.registry, 2001, 1001, timezone.utc)
         self.assertEqual([s["id"] for s in listing["services"]], ["kitchen"])
         self.assertFalse(listing["journal"])
+        self.assertEqual(self.call()["task_builtin"], self.registry.resolve_group_text({"task": "A"}, {}))
+        self.assertIsNone(listing["system"])
+        self.assertEqual(self.call()["admins"], [])
+        self.assertTrue(self.call(actor=1001)["admins"])
+        self.assertEqual(mini_app.directory(self.registry, 1001, 1001, timezone.utc)["system"]["timezone"], "UTC")
         self.assertTrue(mini_app.directory(self.registry, 1001, 1001, timezone.utc)["journal"])
         with self.assertRaises(PermissionError):
             mini_app.directory(self.registry, 3001, 1001, timezone.utc)
@@ -184,7 +198,10 @@ class MiniConfigurationTest(TeamFixture, unittest.TestCase):
         data = dict(id=None, key=self.task()["key"], days=2, time="15:06", enabled=True,
                     body="{task} · {task_responsibles}", ttl=7)
         with self.assertRaises(ValueError):
-            self.save("group", **{**data, "enabled": False})
+            self.save("group", **{**data, "enabled": 0})
+        self.save("group", **{**data, "time": "15:05", "enabled": False})
+        added = next(row for row in self.call()["reminders"] if row["reminder_time"] == "15:05")
+        self.assertFalse(added["enabled"])
         self.save("group", **data)
         rule = next(row for row in self.call()["reminders"] if row["reminder_time"] == "15:06")
         self.assertEqual((rule["task"], rule["ttl_hours"]), ("A", 7))

@@ -77,6 +77,16 @@ def initialize(db):
 
 def visible_telegram_text(text):
     # The renderer escapes literal angle brackets before adding Telegram markup.
+    from .reminder_links import valid_address
+    from .ui import _encode_marker_value as encode
+
+    def preserve(match):
+        address, label = map(html.unescape, match.groups())
+        if valid_address(address):
+            return f"\x00WEB:{encode(address)}:{encode(label)}\x00"
+        return match.group()
+
+    text = re.sub(r'<a href="(https://[^"]+)">([^<]*)</a>', preserve, text, flags=re.I)
     return html.unescape(re.sub(r"<[^>]*>", "", text))
 
 

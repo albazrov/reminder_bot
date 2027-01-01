@@ -31,7 +31,7 @@ const press = (item, title) => {
   b.onclick();
 };
 
-function setup() {
+function setup(mini = true) {
   const ids = {}, calls = [];
   const get = id => ids[id] ??= node(id);
   const data = {
@@ -47,7 +47,7 @@ function setup() {
   const ctx = vm.createContext({
     window: {...node("window"), Telegram: {WebApp: {initData: "auth_date=" + Math.floor(Date.now() / 1000),
       ready() {}, expand() {}}}},
-    document: {...node("document"), getElementById: get, querySelector: get,
+    document: {...node("document"), getElementById: get, querySelector: selector => !mini && selector === "script[data-mini-app]" ? null : get(selector),
       createElement: node, createElementNS: (_, tag) => node(tag)},
     location: {search: "?service=kitchen&month=2027-01&team=1"}, URLSearchParams, data,
     matchMedia: () => node("mobile"), setTimeout() {}, clearTimeout() {},
@@ -79,7 +79,7 @@ test("view preview and save preserve pending schedule edits and advance version"
   const format = find(modal, "select");
   format.value = "png";
   modal.children[2].onchange();
-  press(modal, "Предпросмотр");
+  press(modal, "Пример");
   assert.match(text(modal), /<пример>/);
   press(modal, "Сохранить");
   assert.deepEqual(calls.map(c => c.action), ["view_preview", "view_save"]);
@@ -266,14 +266,18 @@ test("publication previews both channels and sends only the confirmed approved m
   press(modal, "Публикация");
   find(modal, "textarea").value = "Разово";
   press(modal, "Предпросмотр");
-  assert.match(text(modal), /Текст TG.*Текст MAX/);
+  assert.match(text(modal), /Текст TG/);
+  assert.doesNotMatch(text(modal), /Текст MAX/);
+  press(modal, "MAX");
+  assert.match(text(modal), /Текст MAX/);
+  assert.doesNotMatch(text(modal), /Текст TG/);
   assert.deepEqual(calls, [{action:"publication_preview", version:"v1", extra:"Разово"}]);
   press(modal, "Подтвердить отправку");
   assert.deepEqual(calls[1], {action:"publication_send", version:"v1", extra:"Разово", confirmation:"one-time"});
   assert.match(text(modal), /Telegram · Действующая версия.*MAX · В очереди.*закрепить.*Новая смена/);
 });
 
-test("explicit discard closes the dirty preferences without discarding schedule changes", () => {
+test("explicit discard returns to the previous menu without discarding schedule changes", () => {
   const {modal, calls, evaluate} = setup();
   press(modal, "Тексты");
   press(modal, "Вопрос");
@@ -283,7 +287,90 @@ test("explicit discard closes the dirty preferences without discarding schedule 
   modal.children[2].oninput();
   modal.oncancel({preventDefault() {}});
   press(modal, "Отменить правки");
-  assert.equal(modal.open, false);
+  assert.equal(modal.open, true);
+  assert.match(text(modal), /Тексты служения/);
   assert.equal(evaluate("operations.length"), 1);
   assert.deepEqual(calls.map(c => c.action), ["settings"]);
+});
+
+test("publication return preserves note and position and requires a fresh confirmation", () => {
+  const {modal, calls, evaluate} = setup();
+  evaluate(`
+    operations = [];
+    plan.has_approved = true;
+    plan.publication_format = "text";
+    plan.publication = {telegram: "Ещё не отправляли"};
+    let serial = 0;
+    run = (payload, accept) => {
+      capture(payload);
+      if (payload.action === "publication_preview")
+        accept({telegram:"План", confirmation:"preview-" + ++serial});
+      else accept({channels:{telegram:"Отправлено"}});
+    };
+    settings();
+  `);
+  press(modal, "Публикация");
+  find(modal, "textarea").value = "  Встреча в 9  ";
+  find(modal, "select").value = "after";
+  press(modal, "Предпросмотр");
+  press(modal, "×");
+  assert.equal(find(modal, "textarea").value, "  Встреча в 9  ");
+  assert.equal(find(modal, "select").value, "after");
+  press(modal, "×");
+  modal.oncancel({preventDefault() {}});
+  press(modal, "Назад");
+  press(modal, "Сохранить и выйти");
+  assert.match(text(modal), /Информация и параметры/);
+  press(modal, "Публикация");
+  assert.equal(find(modal, "select").value, "after");
+  press(modal, "Предпросмотр");
+  assert.deepEqual(calls.map(c => c.action), ["publication_preview", "publication_preview"]);
+  press(modal, "Подтвердить отправку");
+  assert.deepEqual(calls[2], {action:"publication_send", version:"v1", extra:"  Встреча в 9  ",
+    extra_after:true, confirmation:"preview-2"});
+  evaluate("settings()");
+  press(modal, "Публикация");
+  assert.equal(find(modal, "textarea").value, "");
+});
+
+test("unsaved settings can be resumed from the previous menu without a write", () => {
+  const {modal, calls} = setup();
+  press(modal, "Тексты");
+  press(modal, "Вопрос");
+  const input = find(modal, "textarea");
+  input.value = "Черновой вопрос";
+  input.oninput();
+  press(modal, "×");
+  press(modal, "Оставить в форме");
+  assert.match(text(modal), /Тексты служения/);
+  press(modal, "Вопрос");
+  assert.equal(find(modal, "textarea").value, "Черновой вопрос");
+  assert.deepEqual(calls.map(c => c.action), ["settings"]);
+});
+
+test("date-only changes suppress the unchanged message in standalone and Mini App reviews", () => {
+  for (const mini of [false, true]) {
+    const {evaluate} = setup(mini);
+    evaluate(`Object.assign(plan, {has_approved:true, dates:["2027-01-03"], changes:[],
+      tasks:[{name:"Смена", skip_dates:["2027-01-03"], approved_skip_dates:[]}]})`);
+    const log = () => text(evaluate("reviewAssignments()[1]"));
+    assert.match(log(), /Смена — Нет/);
+    assert.doesNotMatch(log(), /без изменений/);
+    evaluate("plan.tasks[0].approved_skip_dates = plan.dates");
+    assert.match(log(), /без изменений/);
+    evaluate("plan.tasks[0].skip_dates = []");
+    assert.match(log(), /Нужен ответственный/);
+    assert.doesNotMatch(log(), /без изменений/);
+  }
+});
+
+test("common text retains only actual edits on back", () => {
+  const {modal, evaluate} = setup();
+  evaluate('plan.template = "Исходный"');
+  for (const [value, changed] of [["Исходный", false], ["Новый", true], ["Исходный", false]]) {
+    evaluate("template()");
+    find(modal, "textarea").value = value;
+    press(modal, "Назад");
+    assert.equal(evaluate('formDrafts.has("common")'), changed);
+  }
 });

@@ -1,0 +1,20 @@
+[Unit]
+Description=Reminder Bot weekly assembly slide to Yandex Disk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=reminderbot-prod
+WorkingDirectory=/opt/reminderbot-posters
+LoadCredential=yandex:/etc/reminderbot-posters/yandex
+Environment="POSTER_FOLDER=Служение"
+ExecStart=/srv/reminderbot-production/prod/venv/bin/python -B -m posters.weekly --db /srv/reminderbot-production/prod/.runtime/reminder_bot.sqlite3 --root /opt/reminderbot-posters --folder ${POSTER_FOLDER} --scheduled
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=230M
+Nice=10
+TimeoutStartSec=5min

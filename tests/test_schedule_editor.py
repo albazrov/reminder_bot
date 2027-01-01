@@ -55,6 +55,20 @@ class ScheduleEditorTest(unittest.TestCase):
     def replace(name="C"):
         return {"op": "replace", "day": ONE, "task": ROLE, "person": "A", "new_person": name}
 
+    def test_approved_view_does_not_replace_the_draft(self):
+        self.publish()
+        self.slots[ONE][ROLE] = ["C"]
+        self.draft()
+        draft = self.call()
+        self.assertEqual(draft["status"], "draft")
+        approved = self.call(state=draft, approved_view=True)
+        self.assertTrue(approved["read_only"])
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["slots"][ONE][ROLE], ["A"])
+        self.assertEqual(self.call(), draft)
+        with self.assertRaises(EditorConflict):
+            self.call(state={"version": "old"}, approved_view=True)
+
     def test_dates_png_and_history_are_private_read_only_views(self):
         from bot import identity_catalog, identity_sync
         with self.r._connection() as db:
@@ -93,6 +107,55 @@ class ScheduleEditorTest(unittest.TestCase):
                                  tasks=schedule_plan.plan_tasks(self.r, "sound"),
                                  slots={day: {ROLE: ["A"], OTHER: ["A"]}}, days={})
         self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+
+    def test_migrated_excel_dates_require_a_matching_contact_at_approval(self):
+        from bot import identity_catalog, identity_sync
+
+        day = "2026-12-27"
+        self.r.import_excel_plan(ADMIN, "sound", "2026-12", dates=[day],
+                                 tasks=schedule_plan.plan_tasks(self.r, "sound"),
+                                 slots={day: {ROLE: ["A", "B", "C"], OTHER: ["A", "D"]}}, days={})
+        with self.r._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A second contact with the same spelling must block even a task-specific match.
+            db.execute("INSERT INTO responsible_contacts(service_id,task,name,telegram_id,updated_by,updated_at) "
+                       "VALUES ('sound',?,'C',999,?,'2020-01-01')", (OTHER, ADMIN))
+            db.execute("UPDATE responsible_contacts SET updated_at='2035-01-01' WHERE name='B'")
+            db.execute("UPDATE service_members SET updated_at='2035-01-01' WHERE name='D'")
+            identity_catalog.create_catalog(db)
+            identity_catalog.backfill_catalog(db)
+            identity_sync.prepare(db)
+        self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+        # A fresh poll draft must not remove dates from the still-approved Excel version.
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(self.r, "sound"),
+            slots={day: {ROLE: ["B"], OTHER: ["D"]}}, last_served={}, days={},
+        )
+        self.assertEqual(self.r.get_schedule_plan("sound", "2026-12")["source"], "poll")
+        self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+        with self.r._connection() as db:
+            self.assertEqual(schedule_plan.membership_calendar(db, "sound", "2026-12"), ({}, {}))
+        self.r.set_replacement("sound", day, ROLE, "A", "Гость", None, "", "admin", ADMIN)
+        self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+        self.r.set_replacement("sound", day, OTHER, "A", "Гость", None, "", "admin", ADMIN)
+        self.assertEqual(self.call()["previous_dates"], {})
+
+    def test_excel_import_after_migration_keeps_history_during_recalculation(self):
+        from bot import identity_catalog, identity_sync
+
+        with self.r._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            identity_catalog.create_catalog(db)
+            identity_catalog.backfill_catalog(db)
+            identity_sync.prepare(db)
+        day = "2026-12-27"
+        tasks = schedule_plan.plan_tasks(self.r, "sound")
+        self.r.import_excel_plan(ADMIN, "sound", "2026-12", dates=[day], tasks=tasks,
+                                 slots={day: {ROLE: ["A"], OTHER: ["D"]}}, days={})
+        self.assertEqual(self.call()["previous_dates"], {"A": [day], "D": [day]})
+        self.r.save_schedule_draft("sound", "2026-12", run_id=None, dates=[day], tasks=tasks,
+                                   slots={day: {ROLE: ["B"], OTHER: ["D"]}}, last_served={}, days={})
+        self.assertEqual(self.call()["previous_dates"], {"A": [day], "D": [day]})
 
     def test_calendar_load_includes_neighboring_approvals_and_ignores_external_substitute(self):
         day = "2026-12-27"
@@ -825,6 +888,13 @@ class ScheduleEditorTest(unittest.TestCase):
         loaded = self.call()
         self.assertEqual(loaded["slots"][ONE], {ROLE: [key], OTHER: [key]})
         self.assertEqual(loaded["days"][ONE], {ROLE: "31.12", OTHER: "02.01"})
+        before = self.stored()
+        with patch.object(schedule_plan, "publication_text", wraps=schedule_plan.publication_text) as render:
+            self.call("view_preview", loaded, view=self.call("settings", loaded)["view"])
+            shown = render.call_args.args[1]
+        self.assertEqual(shown["slots"][ONE], loaded["slots"][ONE])
+        self.assertEqual(shown["days"][ONE], {key: -1, task_day_key(key, ROLE): -3})
+        self.assertEqual(self.stored(), before)
         self.call("save", loaded)
         self.assertEqual(self.stored()["days"][ONE], {key: -1, task_day_key(key, ROLE): -3})
         self.r.set_responsible_contact(ADMIN, "sound", ROLE, "Other", 515)
@@ -966,6 +1036,20 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(result["version"], self.call()["version"])
         with self.assertRaises(EditorConflict):
             self.call("approve", draft)
+
+    def test_omitted_draft_date_rejects_replacement_from_approved_schedule(self):
+        self.publish()
+        self.slots[ONE][ROLE] = []
+        tasks = schedule_plan.plan_tasks(self.r, "sound")
+        next(task for task in tasks if task["name"] == ROLE)["skip_dates"] = [ONE]
+        self.draft(tasks=tasks)
+        self.r.set_replacement("sound", ONE, ROLE, "A", "C", 113, "", "admin", ADMIN)
+        draft = self.call()
+        self.assertEqual(draft["transfers"], [])
+        with self.assertRaises(ValueError):
+            self.call("save", draft, operations=[{"op": "transfer", "day": ONE}])
+        self.assertEqual(self.stored()["slots"][ONE][ROLE], [])
+        self.assertEqual(self.stored()["approved"][ONE][ROLE], ["A"])
 
     def test_transfer_distinguishes_same_person_on_two_dates(self):
         self.publish()

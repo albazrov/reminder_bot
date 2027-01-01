@@ -1882,6 +1882,8 @@ def _render_group_reminder(
     visible_task_labels: set[str] | None = None,
 ) -> str:
     """Текст группового напоминания; для задачи — только её ответственные."""
+    from .reminder_links import compile_links
+    template = compile_links(template)
     task = reminder.get("task") or ""
     task_names = _reminder_task_names(reminder, assignments)
     scoped = (
@@ -2806,7 +2808,8 @@ async def _process_service_reminder(
                     )
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
-                desired_parts = message_parts(max_text)
+                desired_parts = (reminder_message_parts(max_text) if "\x00WEB:" in max_text
+                                 else message_parts(max_text))
             elif layout == 1:
                 max_date = date_text
                 task = reminder.get("task")
@@ -3586,7 +3589,8 @@ async def _prepare_service_test_previews(
             datetime.now(tz).date(),
         )
         issues.extend(field_values.warnings)
-        group_text = effective_group_template.format_map(
+        from .reminder_links import compile_links
+        group_text = compile_links(effective_group_template).format_map(
             _TemplateValues(
                 service_name=service["name"],
                 sunday_date=sunday_str,
@@ -4865,6 +4869,9 @@ async def _run_locked(args: CliArgs) -> None:
             service_registry.web_context = context
         async with bot_web(service_registry, bot, credentials, tz, team_enabled=context.team_enabled) as report_url:
             context.report_url = report_url
+            if team_enabled and report_url and backup_manager.environment == "test":
+                from .preview_menu import upgrade_test_buttons
+                await upgrade_test_buttons(bot, service_registry, report_url + "app", debug_logger)
             await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;

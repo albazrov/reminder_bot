@@ -157,7 +157,7 @@ class MaxWebhookTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((method, url), ("POST", "https://platform-api2.max.ru/messages"))
         kwargs = self.session.request.call_args.kwargs
         self.assertEqual(kwargs["headers"], {"Authorization": "test-token"})
-        self.assertEqual(kwargs["params"], {"chat_id": "-9001"})
+        self.assertEqual(kwargs["params"], {"chat_id": "-9001", "disable_link_preview": "true"})
         self.assertIn("Чат назначен для служения", kwargs["json"]["text"])
         self.assertEqual(sum(call.args[0] == "POST" for call in self.session.request.call_args_list), 1)
 
@@ -269,7 +269,7 @@ class MaxWebhookTest(unittest.IsolatedAsyncioTestCase):
         wait.assert_awaited_once()
         self.session.request.assert_not_called()
         await self.client.deliver(self.registry, self.logger)
-        self.assertEqual(self.session.request.call_args.kwargs["params"], {"chat_id": "-9002"})
+        self.assertEqual(self.session.request.call_args.kwargs["params"], {"chat_id": "-9002", "disable_link_preview": "true"})
 
     async def test_permanent_rejection_does_not_block_same_chat(self):
         await self.command(self.registry.issue_max_link_code(2001, "sound"))

@@ -66,7 +66,8 @@ class EditorHttpTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await loaded.json())["status"], "empty")
 
     async def test_no_access_to_editor_data_without_valid_signature(self):
-        for raw in ("", None, signed(age=901), signed() + "&user=x", signed(-1)):
+        self.assertEqual((await self.post(init_data=signed(age=1800))).status, 503)
+        for raw in ("", None, signed(age=3601), signed() + "&user=x", signed(-1)):
             self.assertEqual((await self.post(init_data=raw)).status, 403)
         for args in ({"month": "2000-01"}, {"service": "../sound"}, {"payload": []}):
             self.assertEqual((await self.post(**args)).status, 400)

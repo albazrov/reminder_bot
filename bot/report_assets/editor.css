@@ -69,7 +69,17 @@ aside {
   overflow: auto;
 }
 .sheet section { scroll-margin-top: 12px; margin-bottom: 16px }
-.day { font-size: 18px; padding: 13px 15px }
+.day { font-size: 16px; padding: 6px 8px; gap: 4px }
+.day .date-toggle { min-width: 72px; padding: 6px; font-size: 13px; color: var(--green); border-color: currentColor }
+.day .date-toggle[aria-pressed=true] { color: white; background: var(--green) }
+.date-toggle::before { content: "＋ " }
+.date-toggle[aria-pressed=true]::before { content: "✓ " }
+.date-toggle:focus-visible { outline: 3px solid #853300; outline-offset: 1px }
+@media (max-width: 360px) {
+  .day .date-toggle { min-width: 44px; padding: 0 3px; border: 0; font-size: 12px; background: transparent; text-decoration: underline; text-underline-offset: 3px }
+  .day .date-toggle[aria-pressed=true] { background: linear-gradient(var(--green), var(--green)) center / 100% 28px no-repeat; text-decoration: none }
+  .day .date-toggle::before { content: none }
+}
 .slot { display: grid; grid-template-columns: 26% minmax(0, 1fr) 44px; border-top: 1px solid var(--line) }
 .slot.read { grid-template-columns: 26% minmax(0, 1fr) }
 .role { padding: 12px 10px 12px 14px; font-weight: 600; font-size: 14px; color: #465f57 }

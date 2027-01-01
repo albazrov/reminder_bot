@@ -2619,7 +2619,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 self.assertEqual(sum(m["event_key"].startswith("manual:") for m in batch), 1)
                 await client.deliver(self.registry, logging.getLogger(__name__))
                 call = session.request.call_args
-                self.assertEqual(call.kwargs["params"], {"chat_id": "-9001"})
+                self.assertEqual(call.kwargs["params"], {"chat_id": "-9001", "disable_link_preview": "true"})
                 self.assertEqual(call.kwargs["json"]["text"], "Ручное напоминание")
                 self.assertEqual(self.registry.pending_max_messages("sound"), [])
 

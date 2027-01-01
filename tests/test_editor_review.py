@@ -33,7 +33,13 @@ plan = {has_approved: false, dates: [day], tasks: [{name: task}, {name: "пир�
   changes: [{day, task, before: [], after: ["a"]}]};
 const text = node => typeof node === "string" ? node :
   node.textContent + (node.children || []).map(text).join("");
-const rows = () => reviewAssignments()[1].children;
+const rows = () => {
+  const groups = reviewAssignments()[1].children;
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].children[0].tag, "b");
+  assert.equal(text(groups[0].children[0]), "3 января");
+  return groups[0].children.slice(1);
+};
 assert.deepEqual(rows().map(text), ["03.01 · старший — Инна", "31.12 · старший — Мария",
   "02.01–04.01 · пироги — Свободное место"]);
 plan.has_approved = true;
