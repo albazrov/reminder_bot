@@ -721,7 +721,8 @@ function change(){
      if(e.field==="conflict")return conflict(e)
      notice(e.message,true)
      const telegram=e.field==="cid"||/тем[уаы]|чат|Telegram|получател/i.test(e.message)
-     deliveryState(c,telegram?e.message:"",telegram?"":e.message)
+     const disk=c.disk&&!telegram&&/папк|пут[ьи]|диск|имя файла|расширением \.png/i.test(e.message)
+     deliveryState(c,telegram?e.message:"",disk?e.message:"")
      if(e.field==="cid")for(const row of $("routes").children)if(!/^-[1-9]\d*$/.test(row.read().cid))row.report("",e.message)
    }
  },350)

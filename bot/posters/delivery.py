@@ -65,6 +65,13 @@ def scheduled(state, release):
     return slot
 
 
+def reopen_rejected(slot):
+    """An explicit approval can retry a rejection, never a successful or uncertain send."""
+    for key in list(slot):
+        if slot[key] == "rejected":
+            del slot[key]
+
+
 async def deliver(publisher, state, prepared, actor, *, approved=True, manual=None):
     release, paths, images, _, period = prepared
     c = state["config"]

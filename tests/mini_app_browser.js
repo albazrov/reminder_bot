@@ -117,6 +117,7 @@ async function smoke() {
     if(endpoint==="posters?action=configure")throw Error("Сбой сети");
     if(endpoint==="posters?action=draft"){
       const {config,revision}=JSON.parse(request.body);
+      if(!config.time)return {ok:false,status:400,json:async()=>({error:"Проверьте время публикации"})};
       if(config.file==="mine_{начало}.png"){
         if(revision===1){
           conflictSettings={...fixture("posters?action=settings"),revision:2,moscow:"2027-01-10T12:01",
@@ -470,6 +471,11 @@ async function smoke() {
       const cid=field("routes").querySelector("input"), info=field("routes").querySelector("output");
       cid.value="-1001234567890";
       const changed=node=>node.dispatchEvent(new Event("input",{bubbles:true}));
+      field("time").value="";changed(field("time"));
+      await new Promise(resolve=>setTimeout(resolve,600));
+      check(field("notice").textContent.includes("время публикации")&&
+            !field("diskState").classList.contains("error"),"schedule error attributed to Disk");
+      field("time").value="18:00";changed(field("time"));
       field("freq").selectedIndex=1;changed(field("freq"));
       check(field("examples").textContent.startsWith("15 января → 24 января"),"instant fortnight");
       field("freq").selectedIndex=2;changed(field("freq"));

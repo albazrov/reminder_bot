@@ -190,6 +190,22 @@ class ScheduleScenario(OfflineTelegram):
         await self.pub.tick(self.due)
         self.assertEqual(len(self.outbox), 1)
 
+    async def test_rescheduled_approval_only_reopens_rejected(self):
+        from bot.posters.preview import approve_card
+        await self.configure(False, total=3)
+        state = self.pub.read()
+        keys = [f"tg:-1001234567890:{i}" for i in range(45, 48)]
+        state["deliveries"] = {"2027-01-10": dict(zip(keys, ["rejected", "sent", "pending"]))}
+        self.pub.store(state, "Перенос")
+        with patch("bot.posters.preview.datetime") as clock:
+            clock.now.return_value = self.due - timedelta(minutes=5)
+            clock.fromisoformat = datetime.fromisoformat
+            await approve_card(self.pub, 1, state["preview_card"]["key"])
+        await self.pub.tick(self.due)
+        self.assertEqual([m.message_thread_id for m in self.outbox], [45])
+        slot = self.pub.read()["deliveries"]["2027-01-10"]
+        self.assertEqual([slot[k] for k in keys], ["sent", "sent", "pending"])
+
     async def test_twenty_route_approval_checks_every_destination(self):
         from bot.posters.preview import approve_card
         from bot.posters.recipient import RecipientError

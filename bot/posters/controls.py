@@ -8,7 +8,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .delivery import check_route, deliver, scheduled, disk_available
+from .delivery import check_route, deliver, scheduled, disk_available, reopen_rejected
 from .options import STANDARD, paths_for, upgrade, delivery_config
 from .recipient import RecipientError
 from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
@@ -170,9 +170,7 @@ async def controls(pub, state, actor, action, data):
                                  if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
         state["actor"] = actor
         state["checked"] = None
-        for key in list(slot):
-            if slot[key] == "rejected":
-                del slot[key]
+        reopen_rejected(slot)
         pub.store(state, "Выпуск одобрен · " + period, actor)
     elif action in ("now", "again"):
         if action == "again":

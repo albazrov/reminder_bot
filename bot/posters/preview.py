@@ -90,6 +90,7 @@ async def approve_card(pub, actor, key):
         pub.registry.require_active_service_editor(actor, "assembly")
         if datetime.now(MOSCOW) >= release.publish_at:
             return "Срок публикации прошёл."
+        delivery.reopen_rejected(delivery.scheduled(state, release))
         state.update(actor=actor, checked=None)
         state.setdefault("approvals", {})[release.start.isoformat()] = version
         pub.store(state, "Выпуск одобрен в Telegram · " + period, actor)
