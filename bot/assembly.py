@@ -172,15 +172,21 @@ def grant(db, actor, registry, payload):
     registry._audit(db, actor, "assembly_access", "assembly", {"member": member, "scopes": scopes})
 
 
-def suggest(registry, plan, run, programme, target, redo):
+def suggest(registry, plan, run, programme, target, redo, active=None):
     from dataclasses import replace
     from . import readiness, schedule_planner
 
     if any(t.get("requires_any") for t in plan["tasks"]):
         raise ValueError("Для связанных задач используйте полный пересчёт графика.")
+    if active is None:
+        active = {t["name"]: t["name"] for t in plan["tasks"]}
+    labels = {current: label for label, current in active.items()}
+    if len(labels) != len(active):
+        raise ValueError("Проверьте повторяющиеся задачи графика.")
+    frozen = [dict(t, name=active[t["name"]]) for t in plan["tasks"] if t["name"] in active]
     summary = readiness.summarize(
         registry, {**schedule_plan.plan_run(plan, run), "dates": plan["dates"]}, assume_free=plan["run_id"] is None,
-        frozen_tasks=plan["tasks"], with_together=False,
+        frozen_tasks=frozen, with_together=False,
         last_served={k: date.fromisoformat(v) for k, v in plan["last_served"].items() if v},
     )
     data = summary.plan_input
@@ -190,30 +196,46 @@ def suggest(registry, plan, run, programme, target, redo):
     blocked = {k: set(v) for k, v in data.unavailable.items()}
     skip = set(data.skipped)
     changes = []
+    fixed = {}
     for week in data.dates:
         day = week.isoformat()
         for role in data.needed:
             key = week, role
-            current = plan["slots"].get(day, {}).get(role, [])
-            if key not in skip and target in (None, role) and redo:
-                changes.extend(dict(op="remove", day=day, task=role, person=p) for p in current)
-                continue
-            if target not in (None, role) or len(current) >= data.needed[role]:
+            label = labels.get(role)
+            if label is None:
                 skip.add(key)
-            for person in current:
-                blocked.setdefault(person, set()).add(data.slot_dates.get((*key, person), week))
+                continue
+            current = plan["slots"].get(day, {}).get(label, [])
+            if key not in skip and target in (None, label) and redo:
+                changes.extend(dict(op="remove", day=day, task=label, person=p) for p in current)
+                continue
+            if target not in (None, label) or len(current) >= data.needed[role]:
+                skip.add(key)
+            elif current and key not in skip:
+                fixed[key] = frozenset(current)
+        for label, people in plan["slots"].get(day, {}).items():
+            role = active.get(label, label)
+            if redo and role in data.needed and (week, role) not in skip:
+                continue
+            for person in people:
+                blocked.setdefault(person, set()).add(data.slot_dates.get((week, role, person), week))
         names = {name for items in programme.get(day, {}).values() for _, name in items if name}
         for person in summary.people:
             if person["name"] in names:
                 blocked.setdefault(person["key"], set()).add(week)
-    proposed = schedule_planner.build_plan(replace(
-        data, skipped=frozenset(skip), extra={}, unavailable={k: frozenset(v) for k, v in blocked.items()},
-    ))
+    data = replace(data, skipped=frozenset(skip), extra={},
+                   unavailable={k: frozenset(v) for k, v in blocked.items()})
+    proposed = schedule_planner.build_plan(data)
+    if fixed:
+        # Keep the planner's preferred matches, then reroute overflow into other vacancies.
+        for key, occupants in fixed.items():
+            room = data.needed[key[1]] - len(occupants)
+            proposed.slots[key] = sorted(occupants) + proposed.slots[key][:room]
+        schedule_planner.repair_gaps(proposed, data, fixed=fixed)
     for (week, role), people in proposed.slots.items():
         day = week.isoformat()
-        if (week, role) in skip or target not in (None, role):
+        if (week, role) in skip:
             continue
-        count = 0 if redo else len(plan["slots"].get(day, {}).get(role, []))
-        changes.extend(dict(op="add", day=day, task=role, new_person=p)
-                       for p in people[:max(0, data.needed[role] - count)])
+        changes.extend(dict(op="add", day=day, task=labels[role], new_person=p)
+                       for p in people if p not in fixed.get((week, role), ()))
     return changes

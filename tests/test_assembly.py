@@ -38,6 +38,45 @@ class AssemblyTest(unittest.TestCase):
     def apply(self, action, actor=1001, **kw):
         self.state = self.call(action, actor, version=self.state["version"], **kw)
 
+    def test_partial_staffing(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from bot.schedule_planner import PlanInput
+        week = date.fromisoformat(DAYS[0])
+        data = PlanInput(dates=(week,), needed={"X": 2, "Y": 1},
+                         tasks={k: frozenset("XY") for k in "ABC"},
+                         free={k: frozenset({week}) for k in "ABC"})
+        plan = dict(run_id=None, month=MONTH, service_id="assembly", dates=DAYS[:1], last_served={},
+                    tasks=[{"name": k} for k in "XY"], slots={DAYS[0]: {"X": ["A"]}})
+        with patch("bot.readiness.summarize", return_value=SimpleNamespace(plan_input=data, people=[])):
+            ops = assembly.suggest(self.r, plan, None, {}, None, False)
+        self.assertCountEqual([op["task"] for op in ops], ["X", "Y"])
+        self.assertCountEqual([op["new_person"] for op in ops], ["B", "C"])
+
+    def test_pending_programme_after_recalculation(self):
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op="programme", day=DAYS[0], task=assembly.MAIN,
+                                           items=[["Причастие", ""]])])
+        with self.r._connection() as db:
+            db.execute("UPDATE schedule_plans SET editor_draft=0")
+        state = self.call("load")
+        self.assertEqual(state["status"], "draft")
+        self.assertEqual(state["programme"][DAYS[0]][assembly.MAIN], [["Причастие", ""]])
+
+    def test_delegate_draft_spelling(self):
+        from unittest.mock import patch
+        from bot.schedule_editor import _active_tasks
+        mid = next(p["membership_id"] for p in self.state["people"] if p["name"] == "A")
+        self.apply("grant", member=mid, scopes=[ROLE])
+        with patch("bot.assembly.allowed", return_value=[ROLE.upper()]), patch(
+            "bot.schedule_editor._active_tasks",
+            side_effect=lambda *args: {**_active_tasks(*args), ROLE: ROLE.upper()},
+        ):
+            self.state = self.call("load", 501)
+            self.assertEqual(self.state["scopes"], [ROLE])
+            self.apply("save", 501, operations=[dict(op="remove", day=DAYS[0], task=ROLE, person="A")])
+
     def test_programme(self):
         ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
                dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]

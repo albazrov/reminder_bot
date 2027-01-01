@@ -89,7 +89,7 @@
     const a = el("a",label);
     a.dataset.target = target;
     a.href = url(target);
-    if (target === here || (main && target === (page === "services" ? page : page==="form" ? "editor" : "more"))) a.setAttribute("aria-current","page");
+    if (target === here || (main && target === (page === "services" || current.scoped ? "services" : page==="form" ? "editor" : "more"))) a.setAttribute("aria-current","page");
     nav.append(a);
   }
   function canLeave() {
@@ -334,6 +334,11 @@
   hero.append(heading);
   main.replaceChildren(hero);
   const journal = () => row("Журнал напоминаний","История и ближайшие 7 дней","./?"+new URLSearchParams({service:sid,month}));
+  if (current.scoped && page !== "services") {
+    main.replaceChildren(el("p","Вам доступно назначение на выбранные задачи."),
+      row("Открыть график",current.caption,url("editor")));
+    return;
+  }
   if(page==="poster"){
     await window.mountPoster(main,app.initData,catalog.super_admin);
     return;

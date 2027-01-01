@@ -188,6 +188,17 @@ class ScheduleScenario(OfflineTelegram):
             await restarted.tick(self.due + timedelta(minutes=20))
             self.assertEqual(len(self.outbox), 1)
 
+    async def test_resave_after_loss_of_admin_rights(self):
+        version = await self.configure(False)
+        def require(uid, service):
+            if uid == 1:
+                raise PermissionError
+        self.registry.require_active_service_editor.side_effect = require
+        await controls(self.pub, self.pub.read(), 2, "configure", {"fingerprint": version})
+        self.assertEqual(self.pub.read()["actor"], 2)
+        await self.pub.tick(self.due)
+        self.assertEqual([msg.chat_id for msg in self.outbox], [2])
+
     async def test_changed_settings_cancel_old_card(self):
         from bot.posters.preview import approve_card
         await self.configure(False)

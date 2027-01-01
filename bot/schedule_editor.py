@@ -865,6 +865,12 @@ def _execute(registry, db, actor, service_id, month, payload):
         plan = approved
 
     active_tasks = _active_tasks(plan, catalog, service)
+    if scopes is not None:
+        scopes = ([label for label, current in active_tasks.items() if current in scopes]
+                  + [part for part in (assembly.MAIN, assembly.SECOND) if part in scopes])
+        if not scopes:
+            raise PermissionError
+        result["scopes"] = scopes
     programme = assembly.read(registry, db, plan, draft) if service_id == "assembly" else {}
     modified = set()
     for operation in operations:
@@ -889,7 +895,7 @@ def _execute(registry, db, actor, service_id, month, payload):
         if target is not None and target not in active_tasks:
             raise ValueError("Выберите активную задачу.")
         return {"operations": assembly.suggest(registry, plan, run, programme, target,
-                                               payload.get("redo") is True)}
+                                               payload.get("redo") is True, active_tasks)}
     if summary and summary.reverse_poll and run["options"]:
         weeks = tuple(map(date.fromisoformat, plan["dates"]))
         # Manual assignments can include tasks outside the person's qualifications.
@@ -992,6 +998,7 @@ def _execute(registry, db, actor, service_id, month, payload):
         result["programme"] = programme
         result["options"], result["guests"] = assembly.catalogue(db, programme)
         if scopes is None:
+            result["access_tasks"] = list(dict.fromkeys(active_tasks.values()))
             result["grants"] = {str(mid): tasks for mid, (_, tasks) in assembly.permissions(db).items()}
         else:
             result.update(transfers=[], template="", publication={})

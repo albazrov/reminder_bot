@@ -11255,7 +11255,9 @@ class ServiceRegistry:
         )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["draft_changed"] = rules_changed or bool(plan.get("editor_draft") or plan.get("republish")) or (
+        plan["draft_changed"] = rules_changed or bool(
+            plan.get("editor_draft") or plan.get("programme_draft_json") or plan.get("republish")
+        ) or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None

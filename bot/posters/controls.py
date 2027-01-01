@@ -195,6 +195,11 @@ async def controls(pub, state, actor, action, data):
         state.update(config=c, anchor=anchor.isoformat(), checked=None)
         if changed or not state.get("actor") or (late and send):
             state["actor"] = actor
+        elif state["actor"] != actor:
+            try:
+                pub.registry.require_active_service_editor(state["actor"], "assembly")
+            except PermissionError:
+                state["actor"] = actor
         detail = " · пауза" if c["paused"] else ""
         if late:
             detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"

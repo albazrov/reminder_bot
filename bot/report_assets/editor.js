@@ -1230,7 +1230,7 @@ function accessForm() {
   const list = el("div");
   const draw = () => {
     const chosen = plan.grants[select.input.value];
-    list.replaceChildren(...[...plan.tasks.filter(r => r.enabled).map(r => r.name), mainPart, secondPart].map(name => {
+    list.replaceChildren(...[...plan.access_tasks, mainPart, secondPart].map(name => {
       const field = preferenceCheck(name, chosen.includes(name));
       field.input.value = name;
       return field.field;
@@ -1546,7 +1546,8 @@ function renderSheet(draft, snapshot = plan) {
     if (assembly && filterTask && historyOpen) for (const hint of hints) hint.hidden = false;
     sheet.append(section);
   }
-  if (assembly && draft && filterTask && allowed(filterTask) && ![mainPart,secondPart].includes(filterTask))
+  if (assembly && draft && filterTask && allowed(filterTask) &&
+      snapshot.tasks.some(t => t.name === filterTask && t.enabled !== false))
     sheet.append(button("Автоматически", () => propose(), "primary wide"));
 }
 

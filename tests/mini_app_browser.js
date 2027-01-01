@@ -11,6 +11,7 @@ const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/M
 
 async function smoke() {
   const calls = [];
+  const schedules = new Map();
   const services = ["left", "right"].map(id => ({id, name:"Кухня", enabled:true}));
   const months = ["2026-12", "2027-01", "2027-02"];
   const tasks = ["101", "202"].map(key => ({key, name:"Смена", enabled:true, people_needed:1,
@@ -52,14 +53,16 @@ async function smoke() {
     if (endpoint === "editor-api" && service === "assembly") {
       const day = month+"-03", role = "Ответственный по ХКЦ";
       if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
-      const parts = {"Дополнительные служения":[], "Вторая часть":[]};
-      const slots = {[role]:[]};
+      const {parts,slots} = structuredClone(schedules.get(month) || {
+        parts:{"Дополнительные служения":[], "Вторая часть":[]}, slots:{[role]:[]}
+      });
       for (const op of payload.operations || []) {
         if (op.op === "programme") parts[op.task] = op.items;
         if (op.op === "add") slots[role].push(op.new_person);
       }
+      if (action === "save") schedules.set(month,{parts,slots});
       return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
-        tasks:[{name:role,needed:1,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
+        tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
         programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
         slots:{[day]:slots},approved:{},days:{},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
@@ -170,7 +173,8 @@ async function smoke() {
     for (const node of all("dialog[open], .mini-nav, main, .linkrow, .mini-nav a")) {
       if (node.offsetWidth) check(node.scrollWidth <= node.clientWidth + 1, "overflow " + node.outerHTML.slice(0, 100));
     }
-    check(all(".mini-nav a").length === 4 && all(".mini-nav [aria-current]").length === 1,
+    const scoped = services.find(s => s.id === "assembly")?.scoped;
+    check(all(".mini-nav a").length === (scoped ? 2 : 4) && all(".mini-nav [aria-current]").length === 1,
       "navigation " + doc().body.innerText.slice(0, 100));
     check(all(".mini-nav a").every(a => a.offsetHeight >= 44), "small navigation target");
     check(!one("[role=alert]"), "unexpected UI error");
@@ -600,6 +604,14 @@ async function smoke() {
     check(one("#sheet .suggestion").innerText==="Анна","new assignment");
     await press("#buttons button","Проверить и утвердить");
     check(one("#modal .review-day").innerText.includes("Анна"),"review");
+    await navigate(()=>frame.contentWindow.location.reload());
+    check(one(".programme-row").innerText.includes("Причастие") && one("#sheet").innerText.includes("Анна"), "lost edits");
+    await press(".task-month","Архив");
+    check(!one("#sheet").innerText.includes("Автоматически"), "disabled suggestion");
+    schedules.clear();
+    services.at(-1).scoped = true;
+    await navigate(()=>{frame.src="/reports/app?page=more&service=assembly&month=2027-01";});
+    check(one("main a").href.includes("editor?service=assembly"), "stale admin link");
     services.pop();
   }
 }
