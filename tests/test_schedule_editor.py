@@ -126,12 +126,36 @@ class ScheduleEditorTest(unittest.TestCase):
             identity_catalog.backfill_catalog(db)
             identity_sync.prepare(db)
         self.assertEqual(self.call()["previous_dates"], {"A": [day]})
+        # A fresh poll draft must not remove dates from the still-approved Excel version.
+        self.r.save_schedule_draft(
+            "sound", "2026-12", run_id=None, dates=[day], tasks=schedule_plan.plan_tasks(self.r, "sound"),
+            slots={day: {ROLE: ["B"], OTHER: ["D"]}}, last_served={}, days={},
+        )
+        self.assertEqual(self.r.get_schedule_plan("sound", "2026-12")["source"], "poll")
+        self.assertEqual(self.call()["previous_dates"], {"A": [day]})
         with self.r._connection() as db:
             self.assertEqual(schedule_plan.membership_calendar(db, "sound", "2026-12"), ({}, {}))
         self.r.set_replacement("sound", day, ROLE, "A", "Гость", None, "", "admin", ADMIN)
         self.assertEqual(self.call()["previous_dates"], {"A": [day]})
         self.r.set_replacement("sound", day, OTHER, "A", "Гость", None, "", "admin", ADMIN)
         self.assertEqual(self.call()["previous_dates"], {})
+
+    def test_excel_import_after_migration_keeps_history_during_recalculation(self):
+        from bot import identity_catalog, identity_sync
+
+        with self.r._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            identity_catalog.create_catalog(db)
+            identity_catalog.backfill_catalog(db)
+            identity_sync.prepare(db)
+        day = "2026-12-27"
+        tasks = schedule_plan.plan_tasks(self.r, "sound")
+        self.r.import_excel_plan(ADMIN, "sound", "2026-12", dates=[day], tasks=tasks,
+                                 slots={day: {ROLE: ["A"], OTHER: ["D"]}}, days={})
+        self.assertEqual(self.call()["previous_dates"], {"A": [day], "D": [day]})
+        self.r.save_schedule_draft("sound", "2026-12", run_id=None, dates=[day], tasks=tasks,
+                                   slots={day: {ROLE: ["B"], OTHER: ["D"]}}, last_served={}, days={})
+        self.assertEqual(self.call()["previous_dates"], {"A": [day], "D": [day]})
 
     def test_calendar_load_includes_neighboring_approvals_and_ignores_external_substitute(self):
         day = "2026-12-27"

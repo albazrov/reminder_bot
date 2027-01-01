@@ -549,7 +549,8 @@ def _excel_calendar(db, service_id, month):
         SELECT m.membership_id, a.starts_on
         FROM plans p JOIN plan_heads h USING(plan_id)
         JOIN assignments a ON a.version_id=h.version_id AND a.service_id=p.service_id
-        JOIN schedule_plans s ON s.service_id=p.service_id AND s.month=p.month
+        JOIN plan_versions v ON v.version_id=h.version_id
+        JOIN identity_operations op ON op.operation_id=v.operation_id
         JOIN service_members b ON b.service_id=p.service_id AND b.name=a.person_key
         JOIN responsible_contacts c ON c.service_id=b.service_id AND c.name=b.name
           AND c.telegram_id=b.telegram_id AND c.task=a.task_name AND c.issue_id=a.issue_id
@@ -559,11 +560,17 @@ def _excel_calendar(db, service_id, month):
           AND m.local_name=b.name AND m.state='active'
         JOIN membership_issues l ON l.service_id=m.service_id AND l.membership_id=m.membership_id
           AND l.issue_id=a.issue_id AND l.origin='contact'
-        WHERE p.service_id=? AND h.kind='approved' AND s.source='excel'
+        WHERE p.service_id=? AND h.kind='approved'
+          -- Later recalculations can change the working source without replacing the approval.
+          AND (op.origin='excel' OR (v.baseline=1 AND EXISTS (
+              SELECT 1 FROM plan_versions d
+              WHERE d.operation_id=v.operation_id AND d.plan_id=p.plan_id AND d.kind='draft'
+                AND json_extract(d.source_json,'$.source')='excel'
+          )))
           AND a.starts_on BETWEEN ? || '-01' AND ? || '-31'
           AND a.resolution='review' AND a.telegram_id IS NULL AND a.exceptions_json IS NULL
-          AND julianday(b.updated_at)<=julianday(s.approved_at)
-          AND julianday(c.updated_at)<=julianday(s.approved_at)
+          AND julianday(b.updated_at)<=julianday(json_extract(v.source_json,'$.approved_at'))
+          AND julianday(c.updated_at)<=julianday(json_extract(v.source_json,'$.approved_at'))
           AND NOT EXISTS (
               SELECT 1 FROM identity_sources x WHERE x.service_id=p.service_id
                 AND x.source_table IN ('service_members','responsible_contacts')
