@@ -148,6 +148,36 @@ const slot=el("slot")
 slot.name=editor.slot="caption"
 editor.replaceWith(slot)
 host.append(editor)
+// The editable is slotted into the shadow tree. Use composed order, including
+// the slot, so the browser cannot tab into Telegram outside the iframe.
+function dialogKeys(event){
+ const path=event.composedPath()
+ const top=dialog.open?dialog:$('edit')
+ if(!top.open||!path.includes(top)||event.defaultPrevented)return
+ if(event.key==='Escape'){
+   event.preventDefault()
+   event.stopPropagation()
+   top.close()
+   if(top===dialog){
+     restore()
+     if(!anchor)$('rTools').querySelector('[data-c=link]').focus()
+   }else $(editingReading?'readingCaption':'editCaption').focus()
+   return
+ }
+ if(event.key!=='Tab'||event.altKey||event.ctrlKey||event.metaKey)return
+ const fields=[...top.querySelectorAll('button,input,select,textarea,slot,a[href],[tabindex]')]
+   .map(node=>node.tagName==='SLOT'?editor:node)
+   .filter(node=>(node===editor||node.tabIndex>=0)&&!node.matches(':disabled')&&!node.closest('[inert],[hidden]')&&
+     node.getClientRects().length&&getComputedStyle(node).visibility==='visible')
+ if(!fields.length)return
+ const pos=fields.indexOf(path[0])
+ if(path[0]===editor)remember()
+ if(pos<0||(event.shiftKey?pos===0:pos===fields.length-1)){
+   event.preventDefault()
+   fields[event.shiftKey?fields.length-1:0].focus()
+ }
+}
+root.addEventListener('keydown',dialogKeys)
 let range,anchor
 const cloneNodes=node=>Array.from(node.childNodes,n=>n.cloneNode(true))
 let savedCaption=cloneNodes(editor)
@@ -358,7 +388,10 @@ async function requestReading(action){
  }
  const seq=++readingRequest
  const preview=action==='reading-preview'
- if(!preview)$('reading').inert=true
+ if(preview){
+  $('rTiles').replaceChildren()
+  text('rStatus','Нет проверки')
+ }else $('reading').inert=true
  text('rMessage',preview?'Проверяем файлы…':'')
  $('checkReading').disabled=true
  try{
@@ -536,7 +569,11 @@ function folderPath(value){
  return trimmed.split("/").map(part=>part.trim()).join("/").replace(/\/+$/,"")
 }
 function tokens(input){
+ const box=el('details','','variables')
+ const summary=el('summary','Вставить переменную')
  const bar=el('div','','tokens')
+ box.append(summary,bar)
+ summary.onmousedown=e=>e.preventDefault()
  for(const name of ['год','месяц','папка месяца','дата','начало','конец','формат']){
    const b=el('button')
    b.dataset.insert=name
@@ -548,7 +585,7 @@ function tokens(input){
    }
    bar.append(b)
  }
- input.closest('label').after(bar)
+ input.closest('label').after(box)
 }
 tokens($('file'))
 function addFolder(path=stored.standard){
@@ -736,15 +773,27 @@ function conflict(error){
    const seq=sequence
    lock()
    try{
-     const fresh=await api("settings")
+     const fresh=await loadSettings()
      if(seq!==sequence)return
      stored=fresh
      change()
    }catch(e){if(seq===sequence)conflict(e)}
  }
 }
+async function loadSettings(){
+ for(let attempt=0;attempt<300;attempt++){
+   try{return await api("settings")}
+   catch(e){
+     if(e.field!=="dispatch")throw e
+     notice(e.message)
+     await new Promise(resolve=>setTimeout(resolve,1500))
+     if(!host.isConnected)throw e
+   }
+ }
+ throw Error("Доставка ещё не подтверждена. Проверьте историю позже.")
+}
 async function load(message){
- const data=await api("settings")
+ const data=await loadSettings()
  stored=data
  const c=data.config
  for(const k of indexed)$(k).selectedIndex=c[k]
@@ -826,10 +875,18 @@ $("cancel").onclick=()=>$("confirm").close()
 $("ok").onclick=()=>submit(action)
 $("reset").onclick=()=>location.reload()
 $("addChat").onclick=()=>{addChat();change()}
+$("folderHelp").onclick=()=>{
+ const hint=$("folderHint")
+ hint.hidden=!hint.hidden
+ $("folderHelp").setAttribute("aria-expanded",String(!hint.hidden))
+}
 $("addFolder").onclick=()=>{addFolder("");$("folders").lastChild.querySelector("textarea").focus();change()}
 for(const [i,button] of [...$("tabs").children].entries())button.onclick=()=>{
  for(const b of $("tabs").children)b.classList.toggle("active",b===button)
  root.querySelectorAll(".panel").forEach((panel,j)=>panel.hidden=i!==j)
+ const grid=root.querySelector(".grid")
+ grid.style.scrollMarginTop=($("tabs").offsetHeight+12)+"px"
+ grid.scrollIntoView({block:"start",behavior:"instant",container:"nearest"})
 }
 for(const button of [$("wide"),$("square")])button.onclick=()=>{
  wide=button===$("wide")

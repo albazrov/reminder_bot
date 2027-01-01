@@ -9,6 +9,10 @@ from PIL import Image
 FILES = ("Светлый.png", "Тёмный.png", "Облака.png")
 
 
+class ReadingImageError(ValueError):
+    """Validation message containing only a fixed local filename."""
+
+
 def reading_album(
     chat_id: int | str, files: Mapping[str, bytes], period: str, *, as_photos: bool = False,
     html_caption: str | None = None,
@@ -19,13 +23,13 @@ def reading_album(
     album = []
     for name in FILES:
         data = files.get(name)
-        if not data:
-            raise ValueError(f"Нет файла «{name}»")
+        if data is None:
+            raise ReadingImageError(f"Нет файла «{name}»")
         try:
             with Image.open(BytesIO(data), formats=["PNG"]) as image:
                 image.load()
-        except (OSError, ValueError, Image.DecompressionBombError) as exc:
-            raise ValueError(f"Не удалось прочитать «{name}»") from exc
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+            raise ReadingImageError(f"Не удалось прочитать «{name}»") from exc
         album.append(media(
             media=BufferedInputFile(data, filename=name),
             caption=None if album else caption or None,

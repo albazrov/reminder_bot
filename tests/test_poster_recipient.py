@@ -30,6 +30,7 @@ class PosterRecipient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.lookup(), "Команда · Группа")
         with self.assertRaisesRegex(RecipientError, "Бот reminder.*файлы"):
             await self.lookup(True)
+        self.assertEqual(await self.lookup(False), "Команда · Группа")
         self.members[42] = Record(status="administrator")
         self.assertEqual(await self.lookup(True), "Команда · Группа")
         self.members[25] = Record(status="member")
