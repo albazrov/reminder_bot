@@ -68,9 +68,16 @@ class ReadingError(Exception):
     """Only locally constructed, safe messages may reach the UI."""
 
 
-def incident(stage):
+def incident(stage, exc):
     code = secrets.token_hex(5)
-    LOG.error("План чтения · код %s · этап %s", code, stage)
+    # Record only source locations. Exception messages may contain signed URLs.
+    trace = exc.__traceback__
+    locations = []
+    while trace:
+        locations.append(f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}")
+        trace = trace.tb_next
+    LOG.error("План чтения · код %s · этап %s · %s · %s",
+              code, stage, type(exc).__name__, " → ".join(locations[-4:]))
     return ReadingError(f"Не удалось проверить план. Повторите проверку или передайте администратору код {code}.")
 
 
@@ -244,13 +251,13 @@ class ReadingPlan:
                         files = await download(folder)
                     except ReadingError as exc:
                         reply["warning"] = str(exc)
-                    except Exception:
-                        reply["warning"] = str(incident("скачивание"))
+                    except Exception as exc:
+                        reply["warning"] = str(incident("скачивание", exc))
                     else:
                         try:
                             reply["images"] = await asyncio.to_thread(thumbnails, files)
-                        except Exception:
-                            reply["warning"] = "Не удалось создать миниатюры. " + str(incident("миниатюры"))
+                        except Exception as exc:
+                            reply["warning"] = "Не удалось создать миниатюры. " + str(incident("миниатюры", exc))
         self.registry.require_active_service_editor(actor, "assembly")
         return reply
 
@@ -277,7 +284,7 @@ class ReadingPlan:
                 text = options.caption(c, period)
             except Exception as exc:
                 ledger["blocked"] = True
-                reason = str(exc) if isinstance(exc, ReadingError) else str(incident("подготовка"))
+                reason = str(exc) if isinstance(exc, ReadingError) else str(incident("подготовка", exc))
                 await self.warn(state, actor, key + " · Выпуск остановлен. " + reason)
                 return
             for dest in pending:

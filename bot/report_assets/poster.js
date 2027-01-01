@@ -773,18 +773,19 @@ function conflict(error){
    const seq=sequence
    lock()
    try{
-     const fresh=await loadSettings()
+     const fresh=await loadSettings(seq)
      if(seq!==sequence)return
      stored=fresh
      change()
    }catch(e){if(seq===sequence)conflict(e)}
  }
 }
-async function loadSettings(){
+async function loadSettings(seq=sequence){
  for(let attempt=0;attempt<300;attempt++){
+   if(seq!==sequence)throw Error("Черновик изменился.")
    try{return await api("settings")}
    catch(e){
-     if(e.field!=="dispatch")throw e
+     if(seq!==sequence||e.field!=="dispatch")throw e
      notice(e.message)
      await new Promise(resolve=>setTimeout(resolve,1500))
      if(!host.isConnected)throw e

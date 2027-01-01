@@ -17,6 +17,7 @@ const settings={images:{slide:pixel,tg:pixel},moscow:"2027-01-01T19:00",savedDat
 async function run(browser,width){
  const page=await browser.newPage({viewport:{width:width+40,height:950}});
  page.setDefaultTimeout(4000);
+ let conflict=false,requests=0;
  let failure=false,pending=width===320;
  await page.route("**/*",route=>{
    const url=new URL(route.request().url()),path=url.pathname;
@@ -26,7 +27,9 @@ async function run(browser,width){
      readFileSync(join(assets,"app.html"),"utf8").replace(/<script defer src="(?!poster.js).*?<\/script>/g,"")});
    if(path==="/posters"){
      const action=url.searchParams.get("action");
-     if(action==="settings"&&pending){
+     if(conflict&&action==="draft")return route.fulfill({status:409,json:{field:"conflict",error:"Изменена версия"}});
+     if(conflict&&action==="settings")requests++;
+     if(action==="settings"&&(pending||conflict)){
        pending=false;
        return route.fulfill({status:409,json:{field:"dispatch",error:"Проверяем доставку."}});
      }
@@ -90,6 +93,20 @@ async function run(browser,width){
    assert.equal(await input.inputValue(),initial.slice(0,1)+"{год}"+initial.slice(3));
    await input.fill(initial);
    await box.locator("summary").click();
+ }
+ if(width===390){
+   conflict=true;
+   await loc("#file").fill("draft_{формат}.png");
+   await loc("#save").filter({hasText:"Проверить мой вариант"}).waitFor();
+   page.once("dialog",dialog=>dialog.accept());
+   await loc("#save").click();
+   await loc("#notice").filter({hasText:"Проверяем доставку"}).waitFor();
+   await loc("#file").fill("new_{формат}.png");
+   await loc("#notice").filter({hasText:"Изменена версия"}).waitFor();
+   await page.waitForTimeout(1650);
+   assert.equal(requests,1);
+   assert.match(await loc("#notice").textContent(),/Изменена версия/);
+   conflict=false;
  }
  for(const opener of ["#editCaption","#readingCaption"]){
    if(opener==="#readingCaption"){

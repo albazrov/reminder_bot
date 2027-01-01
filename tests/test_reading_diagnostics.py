@@ -154,6 +154,10 @@ class ReadingDiagnostics(unittest.IsolatedAsyncioTestCase):
             with patch.object(service, "thumbnails", side_effect=ValueError(SECRET)):
                 await self.check_warning("миниатюры")
         self.assertIn(code, logs.output[0])
+        self.assertIn("RuntimeError", logs.output[0])
+        self.assertIn("ValueError", logs.output[1])
+        self.assertRegex(logs.output[0], r"test_reading_diagnostics\.py:\d+")
+        self.assertNotIn("https://", str(logs.output))
         self.assertNotIn(SECRET, str(logs.output))
 
     async def test_missing_file_stops_week_once(self):
