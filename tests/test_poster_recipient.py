@@ -19,9 +19,18 @@ class PosterRecipient(unittest.IsolatedAsyncioTestCase):
         self.bot.id = 42
         self.chat = Record(id=-12345, type="group", title="Команда",
                            permissions=Record(can_send_photos=True, can_send_documents=False))
-        self.bot.get_chat.return_value = self.chat
+        def chat(cid):
+            self.assertEqual(cid, self.chat.id)
+            return self.chat
+
+        self.bot.get_chat.side_effect = chat
         self.members = {42: Record(status="member"), 25: Record(status="administrator")}
-        self.bot.get_chat_member.side_effect = lambda cid, uid: self.members[uid]
+
+        def member(cid, uid):
+            self.assertEqual(cid, self.chat.id)
+            return self.members[uid]
+
+        self.bot.get_chat_member.side_effect = member
 
     async def lookup(self, document=False):
         return await resolve(self.bot, str(self.chat.id), 25, document=document)

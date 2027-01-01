@@ -3042,7 +3042,8 @@ function noticeLinks(input,initial,update){
   }
   function edit(link){
     const start=link?.start??input.selectionStart,end=link?.end??input.selectionEnd;
-    if(start===end||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
+    const prefix=input.value.slice(0,start).replace(/\{\{|\}\}/g,"");
+    if(start===end||prefix.lastIndexOf("{")>prefix.lastIndexOf("}")||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
       $('noticeError').textContent='Выделите слова в тексте без переменных и переносов строки.';return;
     }
     const overlaps=links.filter(l=>start<l.end&&end>l.start);

@@ -37,13 +37,20 @@ def directory(registry, actor):
     return result
 
 
-def calendar(c, now, anchor):
-    release = occurrence(c, now, anchor)
+def calendar(c, now, anchor, *, delivery=False):
+    release = occurrence(c, now, anchor, delivery=delivery)
     return dict(publish=release.publish_at.strftime("%d.%m.%Y · %H:%M мск"),
                 prepare=release.prepare_at.strftime("%d.%m.%Y · %H:%M мск"),
                 date=release.publish_at.date().isoformat(), start=release.start.isoformat(),
                 canSkip=not c["paused"] and c["freq"] != 2 and now < release.publish_at,
                 paths=list(paths_for(release, c, FORMATS[c["formats"]]).values()))
+
+
+def delivery_keys(c, paths):
+    keys = {"disk:" + path for path in paths}
+    if c["tg"]:
+        keys.update(f'tg:{r["cid"]}:{r["topic"]}' for r in c["routes"])
+    return keys
 
 
 async def controls(pub, state, actor, action, data):
@@ -64,8 +71,22 @@ async def controls(pub, state, actor, action, data):
         anchor = now.replace(second=0, microsecond=0)
     if c["freq"] == 2:
         anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    release = occurrence(c, now, anchor)
-    info = calendar(c, now, anchor)
+    # A long lead can open the next preview while the previous delivery is still active.
+    retry_start = None
+    if not c["paused"] and c["freq"] != 2 and c == saved and "weeks" in state["config"]:
+        active = occurrence(c, now, anchor, delivery=True)
+        if active != occurrence(c, now, anchor):
+            key = active.start.isoformat()
+            current = state.get("deliveries", {}).get(key, {})
+            paths = paths_for(active, c, FORMATS[c["formats"]]).values()
+            if any(current.get(k) in ("failed", "rejected") for k in delivery_keys(c, paths)):
+                retry_start = key
+    targeting = data.get("retryStart") is not None
+    if targeting and (action not in ("draft", "approve") or data["retryStart"] != retry_start):
+        raise ValueError("Выпуск для повтора изменился. Обновите страницу.")
+    release = occurrence(c, now, anchor, delivery=targeting)
+    info = calendar(c, now, anchor, delivery=targeting)
+    info.update(retryStart=retry_start, retryView=targeting)
     late = not c["paused"] and c["freq"] != 2 and release.prepare_at <= now < release.publish_at
     info["askPreview"] = late
     info["repeatPreview"] = state.get("preview_sent_for") == release.publish_at.isoformat()
@@ -104,7 +125,8 @@ async def controls(pub, state, actor, action, data):
                 result["errors"].append("")
     if not pausing:
         try:
-            prepared = await asyncio.to_thread(build, pub.root, pub.registry, c, now, anchor)
+            prepared = await asyncio.to_thread(build, pub.root, pub.registry, c, now, anchor,
+                                               delivery=targeting)
         except (ValueError, FileNotFoundError) as exc:
             if not reading:
                 raise
@@ -114,9 +136,7 @@ async def controls(pub, state, actor, action, data):
             raise ValueError("Выпуск изменился. Откройте свежий предпросмотр.")
     slot = scheduled(state, release)
     manual = state.get("manual", {})
-    active_keys = {"disk:" + path for path in info["paths"]}
-    if c["tg"]:
-        active_keys.update(f'tg:{r["cid"]}:{r["topic"]}' for r in c["routes"])
+    active_keys = delivery_keys(c, info["paths"])
     statuses = {slot.get(key) for key in active_keys}
     uncertain = "pending" in statuses or bool(active_keys.intersection(slot.get("unconfirmed", [])))
     same = manual.get("fingerprint") == fingerprint if not pausing else False

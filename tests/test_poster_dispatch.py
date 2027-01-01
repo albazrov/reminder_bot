@@ -87,8 +87,10 @@ class DispatchIntegration(unittest.IsolatedAsyncioTestCase):
         other.assert_not_awaited()
         self.assertCountEqual([(call.kwargs["chat_id"], call.kwargs.get("message_thread_id"))
                                for call in sent.await_args_list], [(-1001, None), (-1002, 2), (-1002, 3)])
-        self.assertEqual(disk.publish.await_count, 4)
-        self.assertEqual(len({call.args[0] for call in disk.publish.await_args_list}), 4)
+        self.assertCountEqual([call.args for call in disk.publish.await_args_list], [
+            (path, b"slide" if fmt == "16x9" else b"tg", True)
+            for (_, fmt), path in paths.items()
+        ])
         events = [entry.get("event") for entry in pub.read()["history"]]
         self.assertEqual(events.count("Отправлено в Telegram"), 3)
         self.assertEqual(events.count("Загружено на Диск"), 4)

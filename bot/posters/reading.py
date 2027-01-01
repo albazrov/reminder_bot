@@ -6,6 +6,8 @@ from aiogram.methods import SendMediaGroup
 from aiogram.types import BufferedInputFile, InputMediaDocument, InputMediaPhoto
 from PIL import Image
 
+from ..schedule_png import fits_telegram_photo
+
 FILES = ("Светлый.png", "Тёмный.png", "Облака.png")
 
 
@@ -30,6 +32,8 @@ def reading_album(
                 image.load()
         except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
             raise ReadingImageError(f"Не удалось прочитать «{name}»") from exc
+        if as_photos and not fits_telegram_photo(data):
+            raise ReadingImageError(f"«{name}» не подходит для фото Telegram. Выберите «Файлы».")
         album.append(media(
             media=BufferedInputFile(data, filename=name),
             caption=None if album else caption or None,

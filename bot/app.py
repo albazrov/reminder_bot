@@ -2808,7 +2808,8 @@ async def _process_service_reminder(
                     )
                 if max_date not in max_text:
                     max_text = f"🗓 {max_date}\n\n{max_text}"
-                desired_parts = message_parts(max_text)
+                desired_parts = (reminder_message_parts(max_text) if "\x00WEB:" in max_text
+                                 else message_parts(max_text))
             elif layout == 1:
                 max_date = date_text
                 task = reminder.get("task")
