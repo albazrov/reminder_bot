@@ -1,0 +1,108 @@
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+from bot import assembly, draft_archive, schedule_plan
+from bot.identity_rehearsal import prepare_test_catalog
+from bot.posters import schedule
+from bot.schedule_editor import execute, EditorConflict
+from bot.service_registry import ServiceRegistry
+
+MONTH = "2027-02"
+DAYS = ["2027-02-07", "2027-02-14", "2027-02-21", "2027-02-28"]
+ROLE = "Проповедь"
+
+
+class AssemblyTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.r = ServiceRegistry(Path(temp.name) / "registry.sqlite3")
+        self.r.initialize(1001, -10001)
+        self.r.schedule_source_key = "active"
+        self.tasks = schedule_plan.plan_tasks(self.r, "assembly")
+        for i, name in enumerate("ABCD", 501):
+            self.r.bind_service_member(1001, "assembly", name, i, tasks=[t["name"] for t in self.tasks])
+        prepare_test_catalog(self.r)
+        self.before = [["assembly", "2027-03-07", "* 2-я часть", "Встреча"]]
+        self.r.save_schedule_notes("active", "file", self.before)
+        self.r.save_schedule_draft("assembly", MONTH, run_id=None, dates=DAYS, tasks=self.tasks,
+                                   slots={d: {t["name"]: [n] for t, n in zip(self.tasks, "ABC")} for d in DAYS},
+                                   last_served={})
+        self.state = self.call("load")
+
+    def call(self, action, actor=1001, **kw):
+        return execute(self.r, actor, "assembly", MONTH, dict(action=action, **kw))
+
+    def apply(self, action, actor=1001, **kw):
+        self.state = self.call(action, actor, version=self.state["version"], **kw)
+
+    def test_programme(self):
+        ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
+               dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]
+        self.apply("save", operations=ops)
+        self.assertEqual(self.r.get_schedule_notes("active"), self.before)
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.r.save_schedule_notes("active", "updated", self.before)
+        def poster():
+            return list(schedule(self.r, date(2027, 2, 7)).values())
+        self.assertEqual(poster(), ["причастие", "членское, молитва", "", "", "встреча"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[]) for op in ops])
+        _, request = draft_archive.prepare(self.r, 1001, "assembly", MONTH)
+        draft_archive.commit(self.r, 1001, "assembly", MONTH, **request)
+        self.assertEqual(poster()[0], "причастие")
+        self.state = self.call("load")
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[]) for op in ops])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.assertEqual(poster(), ["", "", "", "", "встреча"])
+
+    def test_delegate(self):
+        mid = next(p["membership_id"] for p in self.state["people"] if p["name"] == "A")
+        self.apply("grant", member=mid, scopes=[ROLE])
+        self.state = self.call("load", 501)
+        for action in ("approve", "grant", "history", "template"):
+            with self.assertRaises(PermissionError):
+                self.apply(action, 501)
+        with self.assertRaises(PermissionError):
+            self.apply("save", 501, operations=[dict(op="remove", day=DAYS[0], task="Ведущий", person="B")])
+        self.apply("save", 501, operations=[dict(op="remove", day=DAYS[0], task=ROLE, person="A")])
+        proposal = self.call("suggest", 501, version=self.state["version"], task=ROLE)
+        self.assertEqual(len(proposal["operations"]), 1)
+        self.apply("save", 501, operations=proposal["operations"])
+        self.apply("grant", member=mid, scopes=[])
+        with self.assertRaises(PermissionError):
+            self.call("load", 501)
+
+    def test_partial_fill_and_stale_preview(self):
+        removed = [dict(op="remove", day=day, task=ROLE, person="A") for day in DAYS]
+        self.apply("save", operations=removed)
+        ops = self.call("suggest", version=self.state["version"], task=ROLE)["operations"]
+        self.assertEqual(len(ops), 4)
+        self.assertEqual({op["task"] for op in ops}, {ROLE})
+        self.assertTrue(all(op["new_person"] in ("A", "D") for op in ops))
+        original = self.state["slots"]
+        self.assertEqual(self.call("load")["slots"], original)
+        self.r.save_schedule_notes("active", "new", self.before + [["assembly", DAYS[0], "* Причастие", ""]])
+        with self.assertRaises(EditorConflict):
+            self.apply("save", operations=ops)
+
+    def test_excel_and_weekly(self):
+        from datetime import datetime, timezone
+        from bot.posters import Release
+        from bot.posters.weekly import read_rows
+        self.r.save_schedule_notes("active", "file", self.before + [
+            ["assembly", DAYS[0], "* Причастие", ""], ["assembly", DAYS[0], "* 2-я часть", "Членское"]])
+        self.state = self.call("load")
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        release = Release(datetime(2027, 2, 5, 18, tzinfo=timezone.utc))
+        expected = schedule(self.r, release.start)
+        self.assertEqual(expected[release.start], "причастие, членское")
+        self.assertEqual(read_rows(self.r.path, release), expected)
+        self.r.initialize(1001, -10001)
+        with self.r._connection() as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        self.assertEqual(schedule(self.r, release.start), expected)

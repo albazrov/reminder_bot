@@ -714,14 +714,14 @@ async function show(data,message){
  const disconnected=c.disk&&data.diskAvailable===false
  const ready=!disconnected&&!error&&!dirty&&!data.legacy
  const retry=data.failed||data.rejected
- text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
+ text("status",dirty?"Черновик":c.paused?"Пауза":manual?"Вручную":data.expired?"Срок прошёл":retry?"Частично":data.approved||c.mode?"Запланирован":"Ждёт одобрения")
  $("save").onclick=saveSettings
  text("save","Сохранить настройки")
  $("save").disabled=busy||(!dirty&&!data.legacy)||!!error&&!c.paused
  $("retryWindow").hidden=dirty||!data.retryStart
  $("retryWindow").disabled=busy||dirty
  if(data.retryStart)text("retryWindow",data.retryView?"Вернуться к следующему выпуску":"Неудачные отправки · выпуск с "+fmt(dateOf(data.retryStart)))
- $("approve").hidden=manual||c.paused||!retry&&(c.mode||data.approved)
+ $("approve").hidden=manual||c.paused||data.expired||!retry&&(c.mode||data.approved)
  $("approve").disabled=busy||!ready
  text("approve",retry?"Повторить неудачные":"Одобрить выпуск")
  $("now").disabled=busy||data.retryView||!ready||data.uncertain&&!data.retry
@@ -729,7 +729,7 @@ async function show(data,message){
  $("ok").disabled=busy
  notice(error||(disconnected&&!dirty&&!message?"Яндекс Диск не подключён. Для отправки только в Telegram снимите отметку Диска.":dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
    data.uncertain?"Результат неизвестен. Проверьте чат.":data.retry||retry?"Часть получателей не получила афишу.":message||
-   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.expired?"Срок прошёл. Проверьте историю перед ручной отправкой.":data.approved&&data.approvalAuthor?"Одобрено · "+data.approvalAuthor:data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
 }
 function change(){
  if(busy)return
@@ -817,8 +817,10 @@ function confirmAction(next){
  action=next
  const direct=next==="now"||next==="again"
  $("catchup").hidden=next!=="configure"||!current.askPreview
- $("catchChoice").selectedIndex=0
- text("catchInfo",current.prepare+" · "+val("owner")+(current.repeatPreview?" · Предпросмотр уже отправлялся. Вы получите его повторно.":""))
+ $("catchChoice").selectedIndex=current.stalePreview?1:0
+ text("catchInfo",current.prepare+" · "+val("owner")+(current.stalePreview?
+   " · Выпуск изменился. Старая кнопка одобрения перестанет работать. Чтобы одобрить в Telegram, запросите новый предпросмотр.":
+   current.repeatPreview?" · При сохранении без изменений прежняя кнопка или одобрение сохранятся.":""))
  text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
    direct?"Отправить афишу сейчас?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
  text("reviewTime",direct?"Сейчас":current.retryView?"При ближайшей проверке":current.publish)

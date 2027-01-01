@@ -135,6 +135,8 @@ def install(app, registry, bot, token):
             if not registry.is_super_admin(actor):
                 raise PermissionError
             state.update(config={**state["config"], "paused": True}, approved=None, approvals={}, checked=None, published=None)
+            for field in ("preview", "preview_card", "preview_choice"):
+                state.pop(field, None)
             publisher.store(state, "Шаблоны обновлены. Проверьте выпуск перед возобновлением.", actor, settings=True)
             os.replace(path, target)
             return web.json_response({"saved": True})

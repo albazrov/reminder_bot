@@ -1264,17 +1264,10 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             return None
         return registry
 
-    from .preview_menu import PreviewMenu, preview_url
-    preview_address = getattr(context, "mini_app_url", None) or preview_url()
-    preview = (PreviewMenu(context.bot, context.admin_id, service_registry, preview_address)
-               if preview_address else None)
-
-    async def revoke_preview(telegram_id):
-        if preview is not None:
-            try:
-                await preview.revoke_if_removed(telegram_id)
-            except (TelegramAPIError, sqlite3.Error):
-                debug.warning("Не удалось восстановить меню после снятия прав администратора.")
+    async def sync_app_menu(telegram_id, *, removed=False):
+        menu = getattr(context, "app_menu", None)
+        if menu is not None:
+            await menu.sync(telegram_id, removed=removed)
 
     def is_service_admin(actor_id: int, service_id: str) -> bool:
         registry = service_registry()
@@ -15032,7 +15025,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
         await run_registry_command(message, remove_admin)
         if removed:
-            await revoke_preview(removed[0])
+            await sync_app_menu(removed[0], removed=True)
         if raw_telegram_id.isdecimal():
             await refresh_user_commands(int(raw_telegram_id))
 
@@ -15319,10 +15312,6 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                  InlineKeyboardButton(text="? Справка", callback_data="menu:system_info_help")],
             ]
             report_url = getattr(context, "report_url", None)
-            if preview and preview.allowed(actor_id):
-                rows.insert(0, [InlineKeyboardButton(
-                    text="⚙️ Доступ к приложению", callback_data="preview:open",
-                )])
             if report_url and actor_id == context.admin_id:
                 rows.insert(0, [InlineKeyboardButton(
                     text="📊 Журнал напоминаний", web_app=WebAppInfo(url=report_url),
@@ -15430,11 +15419,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             await open_editor_publication(message, payload[1])
             return
         await show_start(message, message.from_user)
-        if preview and getattr(context, "mini_app_url", None) and preview.allowed(message.from_user.id):
-            try:
-                await preview.ensure_owner()
-            except TelegramAPIError:
-                debug.warning("Не удалось обновить кнопку приложения.")
+        await sync_app_menu(message.from_user.id)
 
     binding_expired = "Выбор устарел. Откройте карточку участника в «Команде» заново."
 
@@ -15611,12 +15596,25 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         # После перезапуска бота нижняя клавиатура могла остаться у
         # клиента: /start убирает её, даже если бот о ней не знает.
         nav_state.setdefault(actor_id, {"shown": True, "helpers": []})
+        keyboard = start_menu_keyboard(
+            operations, service_name=services[0]["name"] if len(services) == 1 else None, team_url=team_url,
+        )
+        if (message.chat.type == ChatType.PRIVATE and getattr(context, "team_enabled", False)
+                and getattr(context, "report_url", None) and service_registry() is not None):
+            from .assembly import allowed
+            with service_registry()._connection(notify=False) as db:
+                if allowed(db, actor_id):
+                    link = context.report_url + "editor?" + urlencode({
+                        "service": "assembly", "month": datetime.now(context.timezone).strftime("%Y-%m"),
+                    })
+                    keyboard = keyboard or InlineKeyboardMarkup(inline_keyboard=[])
+                    keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                        text="График · Собрание", web_app=WebAppInfo(url=link),
+                    )])
         await _send_dialog(
             message,
             text,
-            reply_markup=start_menu_keyboard(
-                operations, service_name=services[0]["name"] if len(services) == 1 else None, team_url=team_url,
-            ),
+            reply_markup=keyboard,
             _dialog_keyboard_limit=max(6, len(operations)),
         )
         # Меню без кнопок (_send_dialog скрывает навигацию только у экранов
@@ -15626,42 +15624,33 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
 
     @admin_router.callback_query(F.data.startswith("poster:"))
     async def on_poster_approve(callback: CallbackQuery) -> None:
-        from .posters.preview import approve_card
+        from .posters.preview import callback_result
         pub = getattr(getattr(context, "service_registry", None), "poster_publisher", None)
         message = callback.message
-        if (not pub or not message or message.chat.type != ChatType.PRIVATE
-                or message.chat.id != callback.from_user.id):
+        if not message or message.chat.type != ChatType.PRIVATE or message.chat.id != callback.from_user.id:
             await _answer_callback(callback, "Нет доступа.")
             return
+        result = (await callback_result(pub, callback.from_user.id, callback.data.partition(":")[2])
+                  if pub else "Афиша временно недоступна.")
         try:
-            async with asyncio.timeout(7):
-                result = await approve_card(pub, callback.from_user.id, callback.data.partition(":")[2])
-        except PermissionError:
-            result = "Нет прав на одобрение выпуска."
-        except (OSError, ValueError, RuntimeError, sqlite3.Error):
-            result = "Проверьте выпуск в Афише."
-        await _answer_callback(callback, result[:190], show_alert=True)
+            await _answer_callback(callback, result[:190], show_alert=True)
+        except (TelegramAPIError, OSError, asyncio.TimeoutError):
+            try:
+                await message.answer(result, parse_mode=None)
+            except (TelegramAPIError, OSError, asyncio.TimeoutError):
+                debug.warning("Не удалось ответить на запрос одобрения")
+        if result.startswith(("Одобрено", "Уже одобрено")):
+            try:
+                caption = (message.caption or "").split("\n✅")[0]
+                await message.edit_caption(caption=caption[:370] + "\n✅ " + result,
+                                           parse_mode=None, reply_markup=None)
+            except Exception:
+                debug.warning("Не удалось обновить карточку одобренной афиши")
 
     @admin_router.callback_query(F.data.startswith("preview:"))
     async def on_preview_menu(callback: CallbackQuery) -> None:
-        message = callback.message
-        actor = callback.from_user
-        if (not preview or not actor or not message or message.chat.type != ChatType.PRIVATE
-                or message.chat.id != actor.id or not preview.allowed(actor.id)):
-            await _answer_callback(callback, "Нет доступа.")
-            return
-        await _answer_callback(callback)
-        guard = lambda: preview.allowed(actor.id)
-        try:
-            text, markup = await preview.screen(actor.id, callback.data.partition(":")[2])
-        except (ValueError, PermissionError, sqlite3.Error):
-            text, markup = "Откройте настройки доступа заново.", preview.back()
-        if text is None:
-            await show_system_info(message, actor.id, owns_screen=guard)
-            return
-        await _send_dialog(message, text, reply_markup=markup, parse_mode=None,
-                           _dialog_add_button_icons=False, _dialog_keep_rows=True,
-                           _dialog_guard=guard)
+        # Old inline keyboards can remain in Telegram after the manual menu is retired.
+        await _answer_callback(callback, "Настройка больше не нужна. Кнопка появляется автоматически.")
 
     @admin_router.callback_query(F.data.startswith("menu:"))
     async def on_start_menu(callback: CallbackQuery) -> None:
@@ -16661,6 +16650,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             assignment_saved = True
             display_name = selected_display_name or f"Пользователь {user_id}"
             if operation == "service_admin_add":
+                await sync_app_menu(user_id)
                 await refresh_user_commands(user_id)
                 response = (
                     f"{display_name}"
@@ -20196,7 +20186,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
                 registry.remove_service_admin(
                     message.from_user.id, service_id, int(text)
                 )
-                await revoke_preview(int(text))
+                await sync_app_menu(int(text), removed=True)
                 await refresh_user_commands(int(text))
                 response = "Администратор служения снят."
             elif operation == "service_chat":

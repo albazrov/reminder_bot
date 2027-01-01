@@ -85,6 +85,7 @@
   nav.setAttribute("aria-label","Разделы приложения");
   const here = location.pathname.split("/").pop();
   for (const [label,target] of [["Служения","services"],["График","editor"],["Команда","team"],["Ещё","more"]]) {
+    if (current.scoped && !["services", "editor"].includes(target)) continue;
     const a = el("a",label);
     a.dataset.target = target;
     a.href = url(target);
@@ -144,7 +145,7 @@
   const mark = el("span",null,"mini-mark");
   mark.append(icon("schedule"));
   mark.setAttribute("aria-hidden","true");
-  brand.append(mark,el("strong","Служения"),el("span",catalog.super_admin ? "Суперадмин" : "Админ","mini-role"));
+  brand.append(mark,el("strong","Служения"),el("span",catalog.super_admin ? "Суперадмин" : current.scoped ? "Ответственный" : "Админ","mini-role"));
   const reload = el("button",null,"mini-refresh");
   reload.append(icon("reset"));
   reload.type = "button";
@@ -353,7 +354,7 @@
   }
   if (!current.enabled && page !== "services") { main.append(el("p","Служение выключено.")); return; }
   let info;
-  if (current.enabled) {
+  if (current.enabled && !current.scoped) {
     try { info = await api({action:"info"}); } catch (e) {
       fail(e);
       if (page !== "services") return;
@@ -377,7 +378,7 @@
     if (alternatives.length) {
       const items = alternatives.map(s => {
         const item = row(s.caption,s.enabled ? "Выбрать служение" : "Служение выключено",
-          url(s.enabled ? "services" : "team",{service:s.id}));
+          url(s.scoped ? "editor" : s.enabled ? "services" : "team",{service:s.id}));
         item.classList.add("service-row");
         item.prepend(serviceIcon(s.id));
         return item;

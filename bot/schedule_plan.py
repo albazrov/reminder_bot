@@ -3169,7 +3169,7 @@ def month_overview(
     return "\n".join(lines)
 
 
-def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude_source=None):
+def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude_source=None, by_issue=None):
     """Use only the current heads and their verified owners, including the last link of a swap."""
     from .personal_delivery import delivery_chains
 
@@ -3184,7 +3184,7 @@ def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude
         SELECT m.membership_id, IFNULL(r.event_date, a.starts_on) AS moment, h.kind,
                CASE WHEN r.replacement_id IS NULL THEN a.telegram_id
                     ELSE json_extract(r.source_json, '$.telegram_id') END,
-               CAST(u.external_id AS INTEGER)
+               CAST(u.external_id AS INTEGER), a.issue_id
         FROM plans p JOIN plan_heads h USING(plan_id)
         JOIN assignments a ON a.service_id=p.service_id AND a.version_id=h.version_id
         LEFT JOIN replacements r ON r.replacement_id=(
@@ -3205,12 +3205,14 @@ def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude
                OR (r.replacement_id IS NOT NULL AND r.review_reason IS NULL))
     """, {"service": service_id, "month": month, "draft": draft, "last": last.isoformat(),
           "exclude": exclude_source})
-    for membership, raw, kind, saved, current in rows:
+    for membership, raw, kind, saved, current, issue in rows:
         if saved is not None and saved not in chains.get(current, (current,)):
             continue
         day = date.fromisoformat(raw)
         if first <= day <= last:
             dates.setdefault(membership, set()).add(day)
+            if by_issue is not None:
+                by_issue.setdefault((membership, issue), set()).add(raw)
         elif day < first and kind == "approved":
             previous[membership] = max(previous.get(membership, day), day)
     return dates, previous
@@ -3413,6 +3415,15 @@ def plan_png(
 
     service_id = plan["service_id"]
     notes_by_day = _saved_schedule_notes(registry, service_id, source_key=schedule_source_key)
+
+    if service_id == "assembly" and (plan.get("programme_json") or working and plan.get("programme_draft_json")):
+        from .assembly import programme_notes
+        import json
+        saved = json.loads(plan.get("programme_json") or "{}")
+        source = schedule_source_key or getattr(registry, "schedule_source_key", None)
+        days = saved.get("days", {}) if saved.get("source") == source else {}
+        changes = json.loads(plan.get("programme_draft_json") or "{}") if working else {}
+        programme_notes(notes_by_day, {**days, **changes}, days, display=True)
 
     def note_rows(moment: date, sunday: date, span: int):
         # Two Sunday blocks can share an actual assignment date.
@@ -4408,6 +4419,8 @@ async def publish(
     правится — новая публикация, закреплённая. ValueError — публиковать
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
+    if not approved_only and plan.get("programme_draft_json"):
+        raise ValueError("Сначала утвердите мероприятия в редакторе графика.")
     extra_text = extra_text.strip() if approved_only else ""
     chat_id = _publication_chat(service)
     if not approved_only and isinstance(registry, ServiceRegistry):

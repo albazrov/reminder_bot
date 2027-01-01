@@ -49,6 +49,20 @@ async function smoke() {
         other_services:[], additions:[]};
       if (action === "save") return {saved:true};
     }
+    if (endpoint === "editor-api" && service === "assembly") {
+      const day = month+"-03", role = "Ответственный по ХКЦ";
+      if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
+      const parts = {"Дополнительные служения":[], "Вторая часть":[]};
+      const slots = {[role]:[]};
+      for (const op of payload.operations || []) {
+        if (op.op === "programme") parts[op.task] = op.items;
+        if (op.op === "add") slots[role].push(op.new_person);
+      }
+      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
+        tasks:[{name:role,needed:1,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
+        programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
+        slots:{[day]:slots},approved:{},days:{},warnings:[],errors:[],issues:[],changes:[],grants:{}};
+    }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
         const approved = payload.approved_view === true;
@@ -420,10 +434,22 @@ async function smoke() {
     compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
     services.push({id:"assembly",enabled:true,name:"Собрание"});
-    await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
+    // 1.3. Enter from another service and follow the actual back link.
+    await navigate(()=>{frame.src="/reports/app?page=services&service=left&month=2027-01";});
+    await go("main .service-row","Кухня");
+    await tab("Ещё");
+    check(one("main h1").innerText.includes("Кухня"),"wrong starting service");
     await go("main .linkrow","Афиша");
-    check(one(".mini-parent").textContent.includes("Ещё") && !doc().querySelector(".mini-parent svg") &&
-          new URL(one(".mini-parent").href).searchParams.get("page")==="more","poster parent");
+    const parentLink=one(".mini-parent");
+    check(parentLink.innerText.replace(/\s+/g," ").trim()==="‹ Ещё" &&
+          !parentLink.querySelector("svg,img") && one("main h1").innerText==="Афиша","poster parent");
+    const posterRoot=one("#mini-main > div:last-child").shadowRoot;
+    check(posterRoot.querySelector("header").innerText.includes("График «Собрание»"),"poster source");
+    await go(".mini-parent","Ещё");
+    const returned=new URL(frame.contentWindow.location.href).searchParams;
+    check(returned.get("page")==="more" && returned.get("service")==="right" &&
+          one("main h1").innerText.includes("Кухня"),"poster return to service");
+    await go("main .linkrow","Афиша");
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
@@ -559,6 +585,21 @@ async function smoke() {
       check(!field("save").disabled&&field("save").textContent==="Сохранить настройки"&&freshDraft(),"validated draft");
       conflictSettings=undefined;
     }
+    await navigate(()=>{frame.src="/reports/editor?service=assembly&month=2027-01&team=1";});
+    await press("#dates button","03.01");
+    check(one(".assembly section[aria-current]"),"highlight day");
+    await press("#dates button","03.01");
+    check(!one(".assembly section[aria-current]"),"unhighlight day");
+    await press(".extra-service","Служение");
+    one(".programme-item input").click();
+    await press("#modal button","Сохранить в черновик");
+    check(one(".programme-row").innerText.includes("Причастие"),"communion");
+    await press(".task-month","Ответственный по ХКЦ");
+    await press("#sheet button","Автоматически");
+    await press("#modal button","Применить к черновику");
+    check(one("#sheet .suggestion").innerText==="Анна","new assignment");
+    await press("#buttons button","Проверить и утвердить");
+    check(one("#modal .review-day").innerText.includes("Анна"),"review");
     services.pop();
   }
 }

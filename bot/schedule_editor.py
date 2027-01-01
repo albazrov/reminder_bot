@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
-from . import editor_settings, readiness, schedule_plan, together_approval, task_calendar
+from . import assembly, editor_settings, readiness, schedule_plan, together_approval, task_calendar
 from .assignment_fields import AssignmentFieldResolutionError
 from .services import normalized_name, split_day_key, task_day_key
 from .task_rules import EditorQualificationWarning
@@ -600,7 +600,13 @@ def _calendar_load(registry, db, service_id, month, people, plan, cards, *, draf
         prev_month = previous.strftime("%Y-%m")
         snapshot = registry.get_schedule_plan(service_id, prev_month, connection=db)
         known = snapshot is not None and snapshot["approved"] is not None
-        earlier, _ = schedule_plan.membership_calendar(db, service_id, prev_month)
+        history = {}
+        earlier, _ = schedule_plan.membership_calendar(db, service_id, prev_month, by_issue=history)
+        if service_id == "assembly" and assembly.has_issue_ids(db):
+            roles = db.execute("SELECT name,issue_id FROM service_tasks WHERE service_id=?", (service_id,)).fetchall()
+            for card in cards:
+                card["task_history"] = {name: sorted(history.get((card.get("membership_id"), issue), ()))
+                                        for name, issue in roles}
         for mid, raw in _excel_calendar(db, service_id, prev_month):
             earlier.setdefault(mid, set()).add(date.fromisoformat(raw))
         shifted, _ = schedule_plan.membership_calendar(db, service_id, month, exclude_source=month)
@@ -683,8 +689,18 @@ def _attach_memberships(db, service_id, cards, by_key):
 class _EditorSnapshot:
     """Inputs for one editor revision, read under the caller's transaction."""
 
-    def __init__(self, registry, db, actor, service_id, month):
-        registry.require_active_service_editor(actor, service_id, connection=db)
+    def __init__(self, registry, db, actor, service_id, month, *, scoped=False):
+        self.scopes = None
+        try:
+            registry.require_active_service_editor(actor, service_id, connection=db)
+        except PermissionError:
+            if not scoped or service_id != "assembly" or not db.execute(
+                "SELECT 1 FROM services WHERE id='assembly' AND enabled=1 AND archived=0"
+            ).fetchone():
+                raise
+            self.scopes = assembly.allowed(db, actor)
+            if not self.scopes:
+                raise
         self.registry, self.db, self.month = registry, db, month
         self.service = registry.editor_service(db, service_id)
         self.settings = registry.get_readiness_settings(service_id, connection=db)
@@ -717,6 +733,9 @@ class _EditorSnapshot:
         poll = {key: value for key, value in self.run.items()
                 if key not in ("poll_stopped", "result_sent", "closed_announced")} if self.run else None
         return registry.schedule_plan_version({
+            **({"programme": (assembly.permissions(db), getattr(registry, "schedule_source_key", None),
+                               schedule_plan._saved_schedule_notes(registry, service_id, connection=db))}
+               if service_id == "assembly" else {}),
             "calendar": task_calendar.revision(db, service_id), "owners": owners,
             "service": self.service, "month": month, "settings": self.settings, "plan": self.stored,
             "people": self.people, "catalog": self.catalog, "poll": poll,
@@ -755,13 +774,20 @@ def _execute(registry, db, actor, service_id, month, payload):
         from .editor_history import history
         registry.require_active_service_editor(actor, service_id, connection=db)
         return history(db, service_id, month, payload.get("before", 0))
-    snapshot = _EditorSnapshot(registry, db, actor, service_id, month)
+    snapshot = _EditorSnapshot(registry, db, actor, service_id, month,
+                               scoped=action in ("load", "preview", "save", "suggest"))
+    scopes = snapshot.scopes
     service, settings, stored = snapshot.service, snapshot.settings, snapshot.stored
     people, run, summary, catalog = snapshot.people, snapshot.run, snapshot.summary, snapshot.catalog
     token = snapshot.version()
     approved_view = action == "load" and payload.get("approved_view") is True
     if (action != "load" or approved_view) and payload.get("version") != token:
         raise EditorConflict("График изменился. Обновите данные и сравните правки.")
+    if action in ("grant", "suggest") and service_id != "assembly":
+        raise PermissionError
+    if action == "grant":
+        assembly.grant(db, actor, registry, payload)
+        return _execute(registry, db, actor, service_id, month, {"action": "load"})
     poll_open = bool(run and run["status"] == "open")
     if "stop_poll" in payload and (action != "approve" or not poll_open):
         raise ValueError("Остановить опрос можно при утверждении графика с открытым опросом.")
@@ -790,6 +816,8 @@ def _execute(registry, db, actor, service_id, month, payload):
         "publication": publication_status(registry, service, month, stored, connection=db),
         "poll_open": poll_open,
     }
+    if service_id == "assembly":
+        result["scopes"] = scopes
     result["publication_view"]["show_changes"] = bool(service["schedule_publication_show_changes"])
     result["publication_heading"] = (
         "updated" if schedule_plan.publication_is_update(registry, service, stored, connection=db) else "initial"
@@ -837,12 +865,31 @@ def _execute(registry, db, actor, service_id, month, payload):
         plan = approved
 
     active_tasks = _active_tasks(plan, catalog, service)
+    programme = assembly.read(registry, db, plan, draft) if service_id == "assembly" else {}
+    modified = set()
     for operation in operations:
-        if operation.get("op") == "transfer":
+        if scopes is not None and (operation.get("op") not in ("add", "remove", "replace", "programme")
+                                   or operation.get("task") not in scopes):
+            raise PermissionError
+        if operation.get("op") == "programme":
+            day, section = operation.get("day"), operation.get("task")
+            if not draft or day not in programme or section not in (assembly.MAIN, assembly.SECOND):
+                raise ValueError("Выберите дату и раздел черновика.")
+            programme[day][section] = assembly.entries(operation.get("items"), section, active_tasks)
+            modified.add(day)
+        elif operation.get("op") == "transfer":
             _transfer(plan, _options(registry, db, plan), operation)
         else:
             _edit(plan, operation, by_key, active_tasks)
 
+    if action == "suggest":
+        target = payload.get("task")
+        if not draft or (scopes is not None and target not in scopes):
+            raise PermissionError
+        if target is not None and target not in active_tasks:
+            raise ValueError("Выберите активную задачу.")
+        return {"operations": assembly.suggest(registry, plan, run, programme, target,
+                                               payload.get("redo") is True)}
     if summary and summary.reverse_poll and run["options"]:
         weeks = tuple(map(date.fromisoformat, plan["dates"]))
         # Manual assignments can include tasks outside the person's qualifications.
@@ -880,9 +927,15 @@ def _execute(registry, db, actor, service_id, month, payload):
             raise ValueError("Проверьте и подтвердите все предупреждения.")
 
     if action in ("create", "save", "approve"):
+        if modified:
+            changes = json.loads(plan.get("programme_draft_json") or "{}")
+            changes.update({day: programme[day] for day in modified})
+            db.execute("UPDATE schedule_plans SET programme_draft_json=? WHERE service_id=? AND month=?",
+                       (json.dumps(changes, ensure_ascii=False), service_id, month))
         registry.save_editor_draft(db, plan, people, edited=action != "approve" or bool(operations))
         registry._audit(db, actor, "schedule_editor_" + action, service_id, {
             "month": month, "source": "web", "origin": schedule_plan.plan_source_mode(plan),
+            **({"programme_dates": sorted(modified)} if modified else {}),
             "changes": _changes(stored["slots"], plan["slots"]),
             "before_days": stored["days"], "after_days": plan["days"],
         })
@@ -935,6 +988,13 @@ def _execute(registry, db, actor, service_id, month, payload):
         changes=_changes(approved["slots"], plan["slots"], approved_days, days),
         transfers=_transfers(plan, _options(registry, db, plan)) if draft else [],
     )
+    if service_id == "assembly":
+        result["programme"] = programme
+        result["options"], result["guests"] = assembly.catalogue(db, programme)
+        if scopes is None:
+            result["grants"] = {str(mid): tasks for mid, (_, tasks) in assembly.permissions(db).items()}
+        else:
+            result.update(transfers=[], template="", publication={})
     return result
 
 
@@ -946,8 +1006,8 @@ def execute(registry, actor: int, service_id: str, month: str, payload: dict) ->
         raise ValueError("Проверьте параметры графика.")
     date.fromisoformat(month + "-01")
     action = payload.get("action")
-    reads = ("load", "preview", "picture", "history", *editor_settings.READS)
-    if action not in (*reads, "create", "save", "approve", "template", *editor_settings.WRITES):
+    reads = ("load", "preview", "suggest", "picture", "history", *editor_settings.READS)
+    if action not in (*reads, "grant", "create", "save", "approve", "template", *editor_settings.WRITES):
         raise ValueError("Неизвестное действие редактора.")
     write = action not in reads
     with registry._connection(notify=False, actor=actor, origin="web_" + action) as db:

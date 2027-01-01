@@ -25,6 +25,12 @@ def png(color):
 
 
 class OfflineTelegram(unittest.IsolatedAsyncioTestCase):
+    if not hasattr(unittest.TestCase, "enterContext"):
+        def enterContext(self, context):
+            result = context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+            return result
+
     def setUp(self):
         self.outbox = []
         session = AsyncMock()
@@ -137,12 +143,17 @@ class ScheduleScenario(OfflineTelegram):
         self.assertEqual([m.chat_id for m in self.outbox], [1, 1])
         self.outbox.clear()
         await self.pub.tick(self.due)
-        self.assertEqual(self.outbox, [])
+        self.assertEqual(len(self.outbox), 1)
+        self.assertIn("нет одобрения", self.outbox[0].text)
 
     async def test_unapproved_release_stays_private(self):
         await self.configure(False)
         await self.pub.tick(self.due)
-        self.assertEqual(self.outbox, [])
+        self.assertEqual(len(self.outbox), 1)
+        self.assertIn("нет одобрения", self.outbox[0].text)
+        self.assertEqual(self.outbox[0].chat_id, 1)
+        await self.pub.tick(self.due + timedelta(minutes=16))
+        self.assertEqual(len(self.outbox), 1)
 
 
     async def test_skip_default_survives_restart_and_expires(self):
@@ -150,9 +161,44 @@ class ScheduleScenario(OfflineTelegram):
         pub = Publisher(self.root, self.registry, self.bot)
         await pub.tick(self.due - timedelta(minutes=10))
         await pub.tick(self.due)
-        self.assertFalse(self.outbox)
+        self.assertEqual(len(self.outbox), 1)
+        self.outbox.clear()
         await pub.tick(self.due + timedelta(days=6))
         self.assertEqual(len(self.outbox), 2)
+
+    async def test_resave_and_double_approval(self):
+        from bot.posters.preview import approve_card
+        fingerprint = await self.configure(False)
+        state = self.pub.read()
+        key = state["preview_card"]["key"]
+        state["preview_card"]["users"].append(2)
+        await controls(self.pub, state, 1, "configure", {"fingerprint": fingerprint})
+        with patch("bot.posters.preview.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.due - timedelta(minutes=5)
+            answers = await asyncio.gather(*(approve_card(self.pub, uid, key) for uid in (1, 2)))
+            self.assertIn("Одобрено", answers[0])
+            self.assertIn("Уже одобрено · Анна", answers[1])
+            await controls(self.pub, self.pub.read(), 1, "configure", {"fingerprint": fingerprint})
+            restarted = Publisher(self.root, self.registry, self.bot)
+            current = await controls(restarted, restarted.read(), 1, "settings", {})
+            self.assertTrue(current["approved"])
+            self.assertEqual(current["approvalAuthor"], "Анна")
+            self.assertEqual(sum(row["text"].startswith("Выпуск одобрен") for row in current["history"]), 1)
+            await restarted.tick(self.due)
+            await restarted.tick(self.due + timedelta(minutes=20))
+            self.assertEqual(len(self.outbox), 1)
+
+    async def test_changed_settings_cancel_old_card(self):
+        from bot.posters.preview import approve_card
+        await self.configure(False)
+        state = self.pub.read()
+        key = state["preview_card"]["key"]
+        config = dict(state["config"], time="19:00")
+        draft = await controls(self.pub, state, 1, "draft", {"config": config})
+        self.assertTrue(draft["stalePreview"])
+        await controls(self.pub, state, 1, "configure", dict(config=config, fingerprint=draft["fingerprint"]))
+        self.assertIn("изменился", await approve_card(self.pub, 1, key))
+        self.assertFalse(self.pub.read()["approvals"])
 
     async def test_concurrent_personal_approval(self):
         from bot.posters.preview import approve_card

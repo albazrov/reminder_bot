@@ -132,9 +132,11 @@ async def editor_handler(registry, bot, tz=None):
                         await asyncio.to_thread(editor_accents, worker, service, month, result["tasks"])
                     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                         logger.warning("Оформление редактора недоступно (%s)", type(exc).__name__)
-                await asyncio.to_thread(worker.require_active_service_editor, actor, service)
+                if not result.get("scopes"):
+                    await asyncio.to_thread(worker.require_active_service_editor, actor, service)
             else:
-                await asyncio.to_thread(worker.require_active_service_editor, actor, service)
+                if service != "assembly" or payload["action"] not in ("save", "suggest"):
+                    await asyncio.to_thread(worker.require_active_service_editor, actor, service)
                 lock = service_lock(service)
                 if lock.locked():
                     return error(409, "График обновляется. Повторите после завершения отправки.")

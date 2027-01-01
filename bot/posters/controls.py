@@ -145,6 +145,10 @@ async def controls(pub, state, actor, action, data):
     if reading:
         pub.registry.require_active_service_editor(actor, "assembly")
         result["imageKey"] = hashlib.sha256(b"".join(hashlib.sha256(v).digest() for v in images.values())).hexdigest()
+        card = state.get("preview_card")
+        result["stalePreview"] = bool(card and card["version"] != fingerprint)
+        result["expired"] = now >= release.publish_at and not c["mode"] and not statuses.intersection({"failed", "rejected"}) and approved_for(state, release) != fingerprint
+        result["approvalAuthor"] = state.get("approval_authors", {}).get(fingerprint)
         result.update(period=period, fingerprint=fingerprint,
                       approved=approved_for(state, release) == fingerprint,
                       retry=retry,
@@ -166,32 +170,48 @@ async def controls(pub, state, actor, action, data):
                 if status in ("pending", "sent"):
                     old_slot = state.setdefault("deliveries", {}).setdefault(day, {})
                     old_slot["tg:" + previous["cid"] + ":0"] = status
-        if c != saved:
+        card = state.get("preview_card")
+        changed = current_routes != previous_routes or "weeks" not in previous
+        outdated = card and (pausing or card["version"] != fingerprint)
+        if changed:
             state.pop("tg_error", None)
-        state.pop("preview_card", None)
-        state.pop("preview_choice", None)
+            state.update(approved=None, approvals={}, published=None, failed=None)
+            state.pop("preview_choice", None)
+            state.pop("preview", None)
+        if outdated:
+            state.pop("preview_card", None)
+        if not pausing:
+            approvals = state.setdefault("approvals", {})
+            if approved_for(state, release) != fingerprint:
+                approvals.pop(release.start.isoformat(), None)
+                state["approved"] = None
         if late:
             send = data.get("sendPreview") is True
-            state["preview_choice"] = dict(at=release.publish_at.isoformat(), send=send)
+            state["preview_choice"] = dict(at=release.publish_at.isoformat(), send=send, version=fingerprint)
             if send:
                 state.pop("preview", None)
             else:
                 state["preview"] = fingerprint
-        state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
-                     approved=None, approvals={}, published=None, failed=None)
+        state.update(config=c, anchor=anchor.isoformat(), checked=None)
+        if changed or not state.get("actor") or (late and send):
+            state["actor"] = actor
         detail = " · пауза" if c["paused"] else ""
         if late:
             detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"
+        if outdated:
+            detail += " · предыдущий предпросмотр утратил актуальность"
         pub.store(state, "Настройки сохранены" + detail, actor, settings=True)
     elif action == "approve":
         if c["paused"] or c["freq"] == 2:
             raise ValueError("Нет активного расписания")
+        if not targeting and now >= release.publish_at and not statuses.intersection({"failed", "rejected"}):
+            raise ValueError("Срок публикации прошёл. Для ручной отправки выберите «Отправить сейчас».")
         state["approvals"] = {**{k:v for k,v in state.get("approvals", {}).items()
                                  if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
         state["actor"] = actor
         state["checked"] = None
         reopen_rejected(slot)
-        pub.store(state, "Выпуск одобрен · " + period, actor)
+        pub.store(state, "Выпуск одобрен · " + period, actor, approval=fingerprint)
     elif action in ("now", "again"):
         if action == "again":
             if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:

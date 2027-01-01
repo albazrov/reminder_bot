@@ -684,6 +684,28 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             answer=AsyncMock(),
         )
 
+    def test_poster_callback(self):
+        async def run():
+            callback = SimpleNamespace(message=self.message(1001, ""), from_user=SimpleNamespace(id=1001),
+                                       data="poster:test", answer=AsyncMock())
+            callback.message.caption = "Предпросмотр"
+            callback.message.edit_caption = AsyncMock(side_effect=TelegramAPIError(MagicMock(), "failed"))
+            handler = self.callback_handler("on_poster_approve")
+            self.registry.poster_publisher = MagicMock()
+            with patch("bot.posters.preview.approve_card", new_callable=AsyncMock) as approve:
+                approve.return_value = "Одобрено · публикация 01.01.2027 в 19:00 мск"
+                await handler(callback)
+                callback.message.edit_caption.assert_awaited_once()
+                for error, text in [(asyncio.TimeoutError(), "ожидания"), (PermissionError(), "прав"),
+                                    (RuntimeError(), "Техническая")]:
+                    approve.side_effect = error
+                    await handler(callback)
+                    self.assertIn(text, callback.answer.await_args.args[0])
+                callback.answer.side_effect = TelegramAPIError(MagicMock(), "failed")
+                await handler(callback)
+                callback.message.answer.assert_awaited_once()
+        asyncio.run(run())
+
     def callback_handler(self, name):
         return next(
             handler.callback
@@ -5311,6 +5333,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
     def test_direct_admin_add_requires_explicit_confirmation(self):
         async def run():
+            self.context.app_menu = AsyncMock()
             message = self.message(
                 67890, "/service_admin_add sound 12345 @target_user"
             )
@@ -5339,6 +5362,7 @@ class ServiceManagementHandlerTest(unittest.TestCase):
                 callback
             )
 
+            self.context.app_menu.sync.assert_awaited_once_with(12345, removed=False)
             self.assertEqual(
                 self.registry.list_service_admin_details("sound"),
                 [{"telegram_id": 12345, "username": "target_user"}],
@@ -6129,29 +6153,26 @@ class ServiceManagementHandlerTest(unittest.TestCase):
             "release": {"repository": "albazrov/reminder_bot", "sha": "b" * 40, "branch": "test", "pr": 165, "issues": [162]},
         }
 
-    def test_test_app_button_only_in_private_owner_menu(self):
-        from aiogram.types import MenuButtonDefault
-
+    def test_app_menu_is_automatic_and_old_buttons_cannot_change_it(self):
         async def run():
             self.registry.add_service_admin(67890, "sound", 24680)
-            self.context.bot.get_chat_menu_button = AsyncMock(return_value=MenuButtonDefault())
+            self.context.app_menu = AsyncMock()
             self.context.system_info = SimpleNamespace(snapshot=MagicMock(return_value=self.system_info_fixture()))
-            with patch("bot.preview_menu.preview_url", return_value="https://example.org/index.html"):
-                register(self.dispatcher, self.context)
-            self.admin_router = self.dispatcher.include_router.call_args_list[-2].args[0]
             callback = SimpleNamespace(data="menu:system_info", from_user=SimpleNamespace(id=67890),
                                        message=self.message(67890, ""), answer=AsyncMock())
             await self.callback_handler("on_start_menu")(callback)
-            self.assertIn("⚙️ Доступ к приложению", self.inline_labels(callback.message))
-            callback.data = "preview:open"
-            for uid, chat_type in [(24680, "private"), (67890, "group"), (67890, "private")]:
-                callback.message = self.message(uid, "", chat_type)
-                callback.from_user.id = uid
+            self.assertNotIn("⚙️ Доступ к приложению", self.inline_labels(callback.message))
+            callback.message.answer.reset_mock()
+            for data in ("preview:open", "preview:old:save"):
+                callback.data = data
                 await self.callback_handler("on_preview_menu")(callback)
-                if uid != 67890 or chat_type != "private":
-                    self.context.bot.get_chat_menu_button.assert_not_awaited()
-            self.assertEqual(self.context.bot.get_chat_menu_button.await_args_list, [call(chat_id=24680), call()])
-            self.assertTrue(any("Звук" in name for name in self.inline_labels(callback.message)))
+            callback.message.answer.assert_not_awaited()
+            self.context.app_menu.sync.assert_not_awaited()
+            await self.message_handler("on_start")(self.start_message(24680))
+            self.context.app_menu.sync.assert_awaited_once_with(24680, removed=False)
+            await self.message_handler("on_service_admin_remove")(
+                self.message(67890, "/service_admin_remove sound 24680"))
+            self.context.app_menu.sync.assert_awaited_with(24680, removed=True)
 
         asyncio.run(run())
 

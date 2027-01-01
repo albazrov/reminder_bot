@@ -1,4 +1,5 @@
 """One durable result per destination, including individual forum topics."""
+import asyncio
 import hashlib
 import os
 import time
@@ -150,7 +151,7 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                 else:
                     record(key, "failed" if direct else "rejected",
                            label + " · Telegram отклонил отправку. Проверьте чат и тему.")
-            except (TelegramAPIError, TimeoutError, OSError):
+            except (TelegramAPIError, TimeoutError, asyncio.TimeoutError, OSError):
                 record(key, "pending", label + " · результат неизвестен. Проверьте чат.")
             else:
                 record(key, "sent", label + " · отправлено", event="Отправлено в Telegram")
@@ -180,14 +181,14 @@ async def deliver(publisher, state, prepared, actor, *, approved=True, manual=No
                     if results.get(key) != "superseded":
                         record(key, "superseded", "Яндекс Диск · более новый выпуск уже занимает " + target)
                     continue
-            except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError):
+            except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError):
                 if results.get(key) != "failed":
                     record(key, "failed", "Яндекс Диск · не удалось открыть путь · " + path)
                 continue
             publisher.registry.require_active_service_editor(actor, "assembly")
             try:
                 outcome = await disk.publish(target, image, True)
-            except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError):
+            except (OSError, aiohttp.ClientError, KeyError, RuntimeError, ValueError, TimeoutError, asyncio.TimeoutError):
                 if results.get(key) != "failed":
                     record(key, "failed", "Яндекс Диск · ошибка загрузки · " + path)
             else:

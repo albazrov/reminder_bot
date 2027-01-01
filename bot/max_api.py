@@ -124,7 +124,7 @@ class MaxClient:
                 if not isinstance(result, dict):
                     raise MaxAPIError("Некорректный ответ MAX")
                 return result
-        except (ClientError, TimeoutError, ValueError):
+        except (ClientError, TimeoutError, asyncio.TimeoutError, ValueError):
             raise MaxAPIError("Ошибка запроса к MAX") from None
 
     async def upload_image(self, png: bytes) -> str:
@@ -155,7 +155,7 @@ class MaxClient:
                 if not 200 <= response.status < 300:
                     raise MaxHTTPError(response.status)
                 result = await response.json(content_type=None)
-        except (ClientError, TimeoutError, ValueError):
+        except (ClientError, TimeoutError, asyncio.TimeoutError, ValueError):
             raise MaxAPIError("Не удалось загрузить изображение в MAX") from None
         photos = result.get("photos") if isinstance(result, dict) else None
         if isinstance(photos, dict):
