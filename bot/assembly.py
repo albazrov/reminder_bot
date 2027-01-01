@@ -1,6 +1,6 @@
 """Assembly programme. Display labels are never account identifiers."""
 import json
-from datetime import date
+from datetime import date, timedelta
 
 from . import schedule_plan
 
@@ -172,6 +172,17 @@ def grant(db, actor, registry, payload):
     registry._audit(db, actor, "assembly_access", "assembly", {"member": member, "scopes": scopes})
 
 
+def person_labels(people):
+    """Use exactly the editor's numbered labels for the current roster snapshot."""
+    counts = {}
+    labels = {}
+    for person in people:
+        name, key = person["name"], person["key"]
+        counts[name] = counts.get(name, 0) + 1
+        labels[key] = name if key == name else f"{name} · №{counts[name]}"
+    return labels
+
+
 def suggest(registry, plan, run, programme, target, redo, active=None):
     from dataclasses import replace
     from . import readiness, schedule_planner
@@ -197,6 +208,9 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
     skip = set(data.skipped)
     changes = []
     fixed = {}
+    roster = {p["key"]: p for p in summary.people}
+    display = person_labels(summary.people)
+    actual = dict(data.slot_dates)
     for week in data.dates:
         day = week.isoformat()
         for role in data.needed:
@@ -218,12 +232,17 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
             if redo and role in data.needed and (week, role) not in skip:
                 continue
             for person in people:
-                blocked.setdefault(person, set()).add(data.slot_dates.get((week, role, person), week))
+                member = roster.get(person, {"key": person})
+                offset = schedule_plan.slot_offset(plan, member, day, label)
+                slot = week, role, person
+                occupied = actual.get(slot, week) if offset is None else week + timedelta(days=offset)
+                actual[slot] = occupied
+                blocked.setdefault(person, set()).add(occupied)
         names = {name for items in programme.get(day, {}).values() for _, name in items if name}
-        for person in summary.people:
-            if person["name"] in names:
-                blocked.setdefault(person["key"], set()).add(week)
-    data = replace(data, skipped=frozenset(skip), extra={},
+        for key, name in display.items():
+            if name in names:
+                blocked.setdefault(key, set()).add(week)
+    data = replace(data, slot_dates=actual, skipped=frozenset(skip), extra={},
                    unavailable={k: frozenset(v) for k, v in blocked.items()})
     proposed = schedule_planner.build_plan(data)
     if fixed:

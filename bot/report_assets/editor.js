@@ -452,7 +452,17 @@ function reviewAssignments() {
         if (role.skip_dates?.includes(day)) continue;
         const row = el("div", "", "programme-row");
         const keys = assignments(plan.slots, day, role.name);
-        row.append(el("span",role.name),el("b", keys.length ? names(keys) : "Свободно"));
+        const assigned = el("div");
+        const fallback = plan.days?.[day]?.[role.name] || date(day);
+        for (const key of keys) {
+          const period = plan.person_periods?.[day]?.[role.name]?.[key] || fallback;
+          const item = el("div");
+          item.append(el("b", nameOf(key)));
+          if (period !== date(day)) item.append(el("small", " · " + period));
+          assigned.append(item);
+        }
+        if (!keys.length) assigned.append(el("small", fallback === date(day) ? "Свободно" : "Свободно · " + fallback));
+        row.append(el("span",role.name), assigned);
         addLine(day,row);
       }
       addLine(day,programmeRows(plan,day,mainPart));
@@ -809,7 +819,7 @@ function qualificationNote(key, task) {
   const member = people.get(key);
   if (!member?.in_roster || member.tasks.includes(task)) return;
   const note = el("p", member.name + " · «" + task + "». Разовое назначение не изменит задачи участника. ");
-  if (teamEnabled) {
+  if (teamEnabled && !plan.scopes) {
     note.append("Постоянное назначение можно настроить в ",
       button("параметрах команды", () => openTeam(member), "link"), ".");
   }

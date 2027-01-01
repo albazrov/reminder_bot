@@ -64,7 +64,7 @@ async function smoke() {
       return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
         tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
         programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
-        slots:{[day]:slots},approved:{},days:{},warnings:[],errors:[],issues:[],changes:[],grants:{}};
+        slots:{[day]:slots},approved:{},days:{},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
@@ -603,7 +603,8 @@ async function smoke() {
     await press("#modal button","Применить к черновику");
     check(one("#sheet .suggestion").innerText==="Анна","new assignment");
     await press("#buttons button","Проверить и утвердить");
-    check(one("#modal .review-day").innerText.includes("Анна"),"review");
+    check(one("#modal .review-day").innerText.includes("Анна") &&
+          one("#modal .review-day").innerText.includes("05.01"), "review with actual date");
     await navigate(()=>frame.contentWindow.location.reload());
     check(one(".programme-row").innerText.includes("Причастие") && one("#sheet").innerText.includes("Анна"), "lost edits");
     await press(".task-month","Архив");

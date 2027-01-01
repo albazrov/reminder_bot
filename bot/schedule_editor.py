@@ -486,7 +486,7 @@ def _validate(registry, db, plan, people, summary, bundles, settings, served, na
 
 def _people(plan, people, summary, served):
     result = []
-    counts = {}
+    labels = assembly.person_labels(people)
     tasks = [role["name"] for role in plan["tasks"]]
     for person in people:
         answers = {}
@@ -498,10 +498,7 @@ def _people(plan, people, summary, served):
             if values:
                 answers[day] = (next(iter(values.values())) if len(set(values.values())) == 1
                                 else ", ".join(f"{task} — {answer.lower()}" for task, answer in values.items()))
-        name = person["name"]
-        counts[name] = counts.get(name, 0) + 1
-        if person["key"] != name:
-            name = f"{name} · №{counts[name]}"
+        name = labels[person["key"]]
         result.append({"key": person["key"], "name": name, "tasks": person["tasks"],
                        "in_roster": person["in_roster"], "load": len(served.get(person["key"], ())),
                        "answers": answers, "answers_by_task": answers_by_task})

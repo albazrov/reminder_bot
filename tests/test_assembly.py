@@ -38,6 +38,27 @@ class AssemblyTest(unittest.TestCase):
     def apply(self, action, actor=1001, **kw):
         self.state = self.call(action, actor, version=self.state["version"], **kw)
 
+    def test_occupied_day_and_namesakes(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from bot.schedule_planner import PlanInput
+        week = date.fromisoformat(DAYS[0])
+        data = PlanInput(dates=(week,), needed={"X": 1, "Y": 1},
+                         tasks={k: frozenset("XY") for k in "AB"},
+                         free={k: frozenset({week}) for k in "AB"})
+        plan = dict(run_id=None, month=MONTH, service_id="assembly", dates=DAYS[:1], last_served={},
+                    tasks=[{"name":"X", "day":-6}, {"name":"Y"}], slots={DAYS[0]: {"X": ["A"]}})
+        summary = SimpleNamespace(plan_input=data, people=[dict(name="Анна", key=k) for k in "AB"])
+        programme = {DAYS[0]: {assembly.MAIN: [["Причастие", "Анна · №2"]]}}
+        with patch("bot.readiness.summarize", return_value=summary):
+            def suggest():
+                return assembly.suggest(self.r, plan, None, programme, "Y", False)
+            self.assertEqual([op["new_person"] for op in suggest()], ["A"])
+            plan["days"] = {DAYS[0]: {"A": 0}}
+            self.assertEqual(suggest(), [])
+            programme.clear()
+            self.assertEqual([op["new_person"] for op in suggest()], ["B"])
+
     def test_partial_staffing(self):
         from unittest.mock import patch
         from types import SimpleNamespace
