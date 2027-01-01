@@ -133,6 +133,26 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1 из 3", self.plan.read()["status"])
         self.assertEqual(self.plan.read()["sent"]["2027-01-04"]["max"], "pending")
 
+    async def test_photo_dimensions(self):
+        buf = BytesIO()
+        Image.new("RGB", (21, 1)).save(buf, "PNG")
+        self.fetch.return_value[FILES[1]] = buf.getvalue()
+        self.c.update(photos=True)
+        preview = await self.plan.handle("reading-preview", 1, dict(config=self.c, revision=0), self.now)
+        self.assertIn(FILES[1], preview["warning"])
+        self.assertNotIn("images", preview)
+        self.c.update(photos=False)
+        await self.save()
+        await self.plan.tick(self.now)
+        self.assertEqual(self.bot.await_args.args[0].media[1].media.data, buf.getvalue())
+
+    def test_max_html_length(self):
+        run = dict(text="A", marks="", url="https://example.org/" + "a"*1400)
+        self.c.update(caption="AAA", rich=[run]*3)
+        self.plan.validate(self.c)
+        with self.assertRaisesRegex(ValueError, "4000"):
+            self.plan.validate(dict(self.c, max="-123"))
+
     def test_longest_period(self):
         text = "а" * 995 + "{период}"
         with self.assertRaises(ValueError):

@@ -190,6 +190,29 @@ class ScheduleScenario(OfflineTelegram):
         await self.pub.tick(self.due)
         self.assertEqual(len(self.outbox), 1)
 
+    async def test_retry_previous_during_next_preview(self):
+        state = self.pub.read()
+        c = upgrade(dict(DEFAULT, day=0, lead=48, paused=False, disk=False, tg=True, cid="-1001"))
+        key = "tg:-1001:0"
+        state.update(config=c, anchor=self.due.isoformat(), actor=1,
+                     deliveries={"2027-01-10": {key: "rejected"}})
+        with patch("bot.posters.controls.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2027, 1, 9, 19, tzinfo=MOSCOW)
+            upcoming = await controls(self.pub, state, 1, "settings", {})
+            self.assertEqual(upcoming["start"], "2027-01-17")
+            self.assertEqual(upcoming["retryStart"], "2027-01-10")
+            args = dict(retryStart=upcoming["retryStart"])
+            current = await controls(self.pub, state, 1, "draft", args)
+            self.assertEqual(current["start"], "2027-01-10")
+            self.assertTrue(current["rejected"])
+            with self.assertRaises(ValueError):
+                await controls(self.pub, state, 1, "approve", dict(args, fingerprint=upcoming["fingerprint"]))
+            await controls(self.pub, state, 1, "approve", dict(args, fingerprint=current["fingerprint"]))
+            self.assertNotIn(key, state["deliveries"]["2027-01-10"])
+            self.assertNotIn("2027-01-17", state["approvals"])
+            with self.assertRaises(ValueError):
+                await controls(self.pub, state, 1, "approve", dict(args, fingerprint=current["fingerprint"]))
+
     async def test_rescheduled_approval_only_reopens_rejected(self):
         from bot.posters.preview import approve_card
         await self.configure(False, total=3)

@@ -17,7 +17,7 @@ const settings={images:{slide:pixel,tg:pixel},moscow:"2027-01-01T19:00",savedDat
 async function run(browser,width){
  const page=await browser.newPage({viewport:{width:width+40,height:950}});
  page.setDefaultTimeout(4000);
- let conflict=false,requests=0;
+ let conflict=false,requests=0,retryPayload;
  let failure=false,pending=width===320;
  await page.route("**/*",route=>{
    const url=new URL(route.request().url()),path=url.pathname;
@@ -33,7 +33,13 @@ async function run(browser,width){
        pending=false;
        return route.fulfill({status:409,json:{field:"dispatch",error:"Проверяем доставку."}});
      }
-     if(!action.startsWith("reading"))return route.fulfill({json:settings});
+     if(action==="approve")retryPayload=route.request().postDataJSON();
+     if(action==="draft"&&route.request().postDataJSON().retryStart){
+       return route.fulfill({json:{...settings,config:{...config,paused:false},retryView:true,
+         rejected:true,retryStart:"2027-01-03",start:"2027-01-03",period:"3 января",fingerprint:"old"}});
+     }
+     if(!action.startsWith("reading"))return route.fulfill({json:{...settings,
+       retryStart:retryPayload?null:"2027-01-03",config:retryPayload?config:{...config,paused:false}}});
      if(failure)return route.abort();
      return route.fulfill({json:{config:{root:"/TEST/ПЛАН ЧТЕНИЯ/2027/png",time:"18:00",day:6,tg:"",max:"",rich},
        folder:"02 нед 04.01-10.01",period:"4–10 января",due:"03.01.2027",images:[pixel,pixel,pixel]}});
@@ -49,6 +55,17 @@ async function run(browser,width){
    assert.ok(await loc(".grid").evaluate(node=>node.inert));
  }
  await mounting;
+ await loc("#retryWindow").click();
+ await loc("#retryWindow").filter({hasText:"Вернуться"}).waitFor();
+ assert.ok(await loc("#now").isDisabled());
+ await loc("#retryWindow").click();
+ await loc("#retryWindow").filter({hasText:"Неудачные"}).click();
+ await loc("#approve").filter({hasText:"Повторить"}).click();
+ assert.equal(await loc("#reviewPeriod").innerText(),"3 января");
+ await loc("#ok").click();
+ await loc("#retryWindow").waitFor({state:"hidden"});
+ assert.equal(retryPayload.retryStart,"2027-01-03");
+ assert.equal(retryPayload.fingerprint,"old");
  const press=key=>page.keyboard.press(key);
  async function focused(selector){
    assert.equal(await page.evaluate(()=>document.activeElement.tagName),"IFRAME",width+" focus escaped");

@@ -3042,7 +3042,7 @@ function noticeLinks(input,initial,update){
   }
   function edit(link){
     const start=link?.start??input.selectionStart,end=link?.end??input.selectionEnd;
-    if(start===end||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
+    if(start===end||input.value.lastIndexOf("{",start-1)>input.value.lastIndexOf("}",start-1)||!input.value.slice(start,end).trim()||/[{}\n]/.test(input.value.slice(start,end))){
       $('noticeError').textContent='Выделите слова в тексте без переменных и переносов строки.';return;
     }
     const overlaps=links.filter(l=>start<l.end&&end>l.start);

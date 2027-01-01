@@ -661,7 +661,7 @@ function deliveryState(c,tgError='',diskError=''){
  }
 }
 function lock(){
- for(const id of ["save","now","approve","ok"])$(id).disabled=true
+ for(const id of ["save","now","approve","retryWindow","ok"])$(id).disabled=true
 }
 async function show(data,message){
  const seq=sequence
@@ -718,10 +718,13 @@ async function show(data,message){
  $("save").onclick=saveSettings
  text("save","Сохранить настройки")
  $("save").disabled=busy||(!dirty&&!data.legacy)||!!error&&!c.paused
+ $("retryWindow").hidden=dirty||!data.retryStart
+ $("retryWindow").disabled=busy||dirty
+ if(data.retryStart)text("retryWindow",data.retryView?"Вернуться к следующему выпуску":"Неудачные отправки · выпуск с "+fmt(dateOf(data.retryStart)))
  $("approve").hidden=manual||c.paused||!retry&&(c.mode||data.approved)
  $("approve").disabled=busy||!ready
  text("approve",retry?"Повторить неудачные":"Одобрить выпуск")
- $("now").disabled=busy||!ready||data.uncertain&&!data.retry
+ $("now").disabled=busy||data.retryView||!ready||data.uncertain&&!data.retry
  text("now",data.retry?"Повторить неудачные отправки":"Отправить сейчас")
  $("ok").disabled=busy
  notice(error||(disconnected&&!dirty&&!message?"Яндекс Диск не подключён. Для отправки только в Telegram снимите отметку Диска.":dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
@@ -816,8 +819,8 @@ function confirmAction(next){
  $("catchChoice").selectedIndex=0
  text("catchInfo",current.prepare+" · "+val("owner")+(current.repeatPreview?" · Предпросмотр уже отправлялся. Вы получите его повторно.":""))
  text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
-   direct?"Отправить афишу сейчас?":"Одобрить выпуск?")
- text("reviewTime",direct?"Сейчас":current.publish)
+   direct?"Отправить афишу сейчас?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
+ text("reviewTime",direct?"Сейчас":current.retryView?"При ближайшей проверке":current.publish)
  $("choice").hidden=next!=="now"||!current.canSkip
  $("choice").firstChild.textContent="Что сделать с отправкой "+current.publish+"?"
  $("skip").selectedIndex=0
@@ -849,6 +852,7 @@ async function submit(next){
    const payload={config:current.config,revision:current.revision,fingerprint:current.fingerprint,
      sendPreview:next==="configure"&&current.askPreview&&$("catchChoice").selectedIndex===1,
      automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1}
+   if(next==="approve"&&current.retryView)payload.retryStart=current.retryStart
    if(next==="now"||next==="again"){
      const outcome=await sendAndTrack(next,payload)
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
@@ -871,6 +875,15 @@ async function submit(next){
 const saveSettings=()=>(current.config.mode||current.askPreview)&&!current.config.paused&&current.config.freq!==2?confirmAction("configure"):submit("configure")
 $("save").onclick=saveSettings
 $("now").onclick=()=>confirmAction(current.retry?"again":"now")
+$("retryWindow").onclick=async()=>{
+ if(busy||dirty)return
+ const seq=++sequence
+ lock()
+ try{
+   const data=current.retryView?await loadSettings(seq):await api("draft",{revision:current.revision,config:current.config,retryStart:current.retryStart})
+   if(seq===sequence)await show(data)
+ }catch(e){if(seq===sequence){await show(current);notice(e.message,true)}}
+}
 $("approve").onclick=()=>confirmAction("approve")
 $("cancel").onclick=()=>$("confirm").close()
 $("ok").onclick=()=>submit(action)

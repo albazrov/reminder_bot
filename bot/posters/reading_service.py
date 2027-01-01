@@ -27,6 +27,13 @@ ROOT = "/ПЛАН ЧТЕНИЯ/2027/png"
 TITLE = "План чтения · {период}"
 
 
+def album_caption(c, period):
+    text = options.caption(c, period)
+    if c["max"] and len(text) > 4000:
+        raise ValueError("Сократите подпись и ссылки для MAX до 4000 символов с учётом разметки.")
+    return text
+
+
 def week(day, root):
     """Match the archive's Jan 1 numbering, not ISO week numbers."""
     monday = day + timedelta(days=7 - day.weekday())
@@ -190,7 +197,7 @@ class ReadingPlan:
             raise ValueError("Укажите хотя бы один канал.")
         if c["caption"].count("{период}") > 1 or re.search("[{}]", c["caption"].replace("{период}", "")):
             raise ValueError("Проверьте подстановку периода.")
-        options.caption(c, "20 сентября — 26 сентября 2027")
+        album_caption(c, "20 сентября — 26 сентября 2027")
 
     def authorize(self, actor, c):
         self.registry.require_active_service_editor(actor, "assembly")
@@ -249,7 +256,9 @@ class ReadingPlan:
                     self.registry.require_active_service_editor(actor, "assembly")
                     try:
                         files = await download(folder)
-                    except ReadingError as exc:
+                        if c["tg"] and c["photos"]:
+                            await asyncio.to_thread(reading_album, 0, files, period, as_photos=True)
+                    except (ReadingError, ReadingImageError) as exc:
                         reply["warning"] = str(exc)
                     except Exception as exc:
                         reply["warning"] = str(incident("скачивание", exc))
@@ -281,7 +290,7 @@ class ReadingPlan:
                 self.registry.require_active_service_editor(actor, "assembly")
                 _, folder, period = week(now.date(), c["root"])
                 files = await download(folder)
-                text = options.caption(c, period)
+                text = album_caption(c, period)
             except Exception as exc:
                 ledger["blocked"] = True
                 reason = str(exc) if isinstance(exc, ReadingError) else str(incident("подготовка", exc))
