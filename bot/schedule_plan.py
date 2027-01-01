@@ -996,7 +996,9 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         return label
 
     if len(plan["tasks"]) == 1 and day in plan["tasks"][0].get("skip_dates", ()):
-        return [f"🗓 {_short(day)}", "  " + plan["tasks"][0]["name"] + " · Нет",
+        name = plan["tasks"][0]["name"]
+        return [f"🗓 {_short(day)}",
+                *schedule_task_lines(name, [], show_label=_show_task_label(plan, name), empty="Нет"),
                 *_note_lines(plan.get("schedule_notes"), day, emitted=emitted_note_days)]
     if len(plan["tasks"]) == 1 and plan.get("service_id") == "office_cleaning":
         return [
@@ -1056,7 +1058,10 @@ def plan_day_lines(plan: dict, day: str, by_key: dict, names: dict,
         for task in tasks:
             name = task["name"]
             if day in task.get("skip_dates", ()):
-                lines.append(("    " if label else "  ") + name + " · Нет")
+                lines += schedule_task_lines(
+                    name, [], show_label=_show_task_label(plan, name),
+                    indent="    " if label else "  ", empty="Нет",
+                )
                 continue
             people = []
             for key in plan["slots"].get(day, {}).get(name, []):
@@ -2316,7 +2321,7 @@ def draft_replacement_options(registry, plan: dict, *, connection=None, source_d
         if source_day is not None and day != source_day:
             continue
         for task, original in tasks.items():
-            if normalized_name(task) in hidden:
+            if normalized_name(task) in hidden or day in draft_tasks.get(task, {}).get("skip_dates", ()):
                 continue
             moments = task_moments(published, by_key, day, task, approved=True)
             rows = {}

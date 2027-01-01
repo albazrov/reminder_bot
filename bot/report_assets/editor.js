@@ -590,7 +590,8 @@ function template(saved) {
     el("small", "Поля — {service_name} и {month}. Очистите поле, чтобы убрать общий текст."),
     el("p", "Изменятся только следующие публикации. Старые сообщения и черновик сохранятся.", "warn"),
     actions(backButton("Назад", () => {
-      formDrafts.set("common", {value: text.value, initial: plan.template});
+      if (text.value === (plan.template ?? "")) formDrafts.delete("common");
+      else formDrafts.set("common", {value: text.value, initial: plan.template});
       parent();
     }), button("Сохранить шаблон", () => {
       run({action: "template", template: text.value.trim(), version: plan.version}, result => {

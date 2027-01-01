@@ -363,3 +363,14 @@ test("date-only changes suppress the unchanged message in standalone and Mini Ap
     assert.doesNotMatch(log(), /без изменений/);
   }
 });
+
+test("common text retains only actual edits on back", () => {
+  const {modal, evaluate} = setup();
+  evaluate('plan.template = "Исходный"');
+  for (const [value, changed] of [["Исходный", false], ["Новый", true], ["Исходный", false]]) {
+    evaluate("template()");
+    find(modal, "textarea").value = value;
+    press(modal, "Назад");
+    assert.equal(evaluate('formDrafts.has("common")'), changed);
+  }
+});

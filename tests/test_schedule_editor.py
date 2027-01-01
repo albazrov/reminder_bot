@@ -888,6 +888,13 @@ class ScheduleEditorTest(unittest.TestCase):
         loaded = self.call()
         self.assertEqual(loaded["slots"][ONE], {ROLE: [key], OTHER: [key]})
         self.assertEqual(loaded["days"][ONE], {ROLE: "31.12", OTHER: "02.01"})
+        before = self.stored()
+        with patch.object(schedule_plan, "publication_text", wraps=schedule_plan.publication_text) as render:
+            self.call("view_preview", loaded, view=self.call("settings", loaded)["view"])
+            shown = render.call_args.args[1]
+        self.assertEqual(shown["slots"][ONE], loaded["slots"][ONE])
+        self.assertEqual(shown["days"][ONE], {key: -1, task_day_key(key, ROLE): -3})
+        self.assertEqual(self.stored(), before)
         self.call("save", loaded)
         self.assertEqual(self.stored()["days"][ONE], {key: -1, task_day_key(key, ROLE): -3})
         self.r.set_responsible_contact(ADMIN, "sound", ROLE, "Other", 515)
@@ -1029,6 +1036,20 @@ class ScheduleEditorTest(unittest.TestCase):
         self.assertEqual(result["version"], self.call()["version"])
         with self.assertRaises(EditorConflict):
             self.call("approve", draft)
+
+    def test_omitted_draft_date_rejects_replacement_from_approved_schedule(self):
+        self.publish()
+        self.slots[ONE][ROLE] = []
+        tasks = schedule_plan.plan_tasks(self.r, "sound")
+        next(task for task in tasks if task["name"] == ROLE)["skip_dates"] = [ONE]
+        self.draft(tasks=tasks)
+        self.r.set_replacement("sound", ONE, ROLE, "A", "C", 113, "", "admin", ADMIN)
+        draft = self.call()
+        self.assertEqual(draft["transfers"], [])
+        with self.assertRaises(ValueError):
+            self.call("save", draft, operations=[{"op": "transfer", "day": ONE}])
+        self.assertEqual(self.stored()["slots"][ONE][ROLE], [])
+        self.assertEqual(self.stored()["approved"][ONE][ROLE], ["A"])
 
     def test_transfer_distinguishes_same_person_on_two_dates(self):
         self.publish()
