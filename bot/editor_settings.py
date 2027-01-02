@@ -134,7 +134,7 @@ def _example(registry, service, month, stored, settings, people, view):
                 registry, proposed, stored, people=people))
         else:
             shown = schedule_plan.draft_display(stored, people) if working else stored
-            visible = schedule_plan.visible_schedule(registry, shown)
+            visible = schedule_plan.visible_schedule(registry, shown, working=working)
             result["sample"] = plain_text(schedule_plan.publication_text(
                 proposed, visible, people, (settings["day_from"], settings["day_to"]), settings, update=update))
     if view["format"] == "png":

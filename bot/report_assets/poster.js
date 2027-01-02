@@ -664,6 +664,34 @@ function deliveryState(c,tgError='',diskError=''){
 function lock(){
  for(const id of ["save","now","approve","retryWindow","ok"])$(id).disabled=true
 }
+// This local reminder never grants permission to resend. Store only a revision,
+// scoped to the viewer and this release, never Telegram credentials or error text.
+const dismissRepeat=el("button","Историю проверил · скрыть предупреждение")
+dismissRepeat.hidden=true
+$("releaseHistory").append(dismissRepeat)
+function repeatStorage(data,revision){
+ try{
+   const viewer=window.Telegram?.WebApp?.initDataUnsafe?.user?.id
+   const storage=viewer?localStorage:sessionStorage
+   const key=["poster-repeat",viewer||"session",data.start,data.at,data.fingerprint].join(":")
+   const saved=storage.getItem(key)
+   if(revision===undefined){
+     if(saved!==null&&/^\d+$/.test(saved)&&Number.isSafeInteger(+saved))return +saved
+   }else if(revision===null){
+     if(saved!==null&&+saved<=data.pendingRepeat?.revision)storage.removeItem(key)
+   }else storage.setItem(key,String(Math.max(revision,Number(saved)||0)))
+ }catch{} // Some WebViews disable browser storage. Retain the in-memory warning.
+}
+function clearRepeat(data){
+ repeatStorage(data,null)
+ delete data.pendingRepeat
+ dismissRepeat.hidden=true
+}
+dismissRepeat.onclick=()=>{
+ if(!current?.pendingRepeat||dirty||busy)return
+ clearRepeat(current)
+ displayDelivery(current,current.delivery)
+}
 let deliveryTimer,deliveryRequest
 function stopTracking(){
  clearTimeout(deliveryTimer)
@@ -723,11 +751,15 @@ function displayDelivery(data,live){
    phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
    phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
  notice(data.warning||chatError||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
+ dismissRepeat.hidden=true
  if(data.pendingRepeat){
-   if(phase==="done"&&items.some(item=>!(item.receiptRevision>data.pendingRepeat.revision))){
+   if(items.length&&items.every(item=>item.status==="done"&&item.receiptRevision>data.pendingRepeat.revision)){
+     clearRepeat(data)
+   }else if(phase==="done"){
      text("status","Повтор не подтверждён")
      notice(data.pendingRepeat.message,true)
-   }else if(!automatic)delete data.pendingRepeat
+     dismissRepeat.hidden=false
+   }
  }
  data.approved=approved
  data.retry=live.manualRetry&&failed
@@ -834,6 +866,11 @@ async function show(data,message){
    }
  }
  current=data
+ dismissRepeat.hidden=true
+ if(data.delivery&&!dirty&&!data.pendingRepeat){
+   const revision=repeatStorage(data)
+   if(revision!==undefined)data.pendingRepeat={revision,message:"Результат повтора не подтверждён. Проверьте историю."}
+ }
  $("diskWarning").hidden=!data.config.disk||data.diskAvailable!==false
  const c=data.config,manual=c.freq===2
  calendar(data)
@@ -1022,7 +1059,7 @@ async function submit(next){
        notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)
        return
      }
-     delete current.pendingRepeat
+     clearRepeat(current)
      if(current.delivery){await syncDelivery();return}
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
      return
@@ -1039,7 +1076,10 @@ async function submit(next){
    if(next!=="configure"&&current.delivery){
      const previous=current.revision
      const message=e.message+" Проверьте результат перед повтором."
-     if(next==="now"&&confirmedRepeat)current.pendingRepeat={revision:confirmedRevision,message}
+     if(next==="now"&&confirmedRepeat&&current.delivery){
+       current.pendingRepeat={revision:confirmedRevision,message}
+       repeatStorage(current,confirmedRevision)
+     }
      if(await syncDelivery()&&current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)&&!$("status").textContent.includes("изменился"))
        notice(message,true)
      return

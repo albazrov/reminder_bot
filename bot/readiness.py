@@ -1835,7 +1835,7 @@ async def finish_run(
             )
             settings = registry.get_readiness_settings(service["id"])
             text = plan_text(
-                service["name"], visible_schedule(registry, plan), summary, tz,
+                service["name"], visible_schedule(registry, plan, working=True), summary, tz,
                 (settings["day_from"], settings["day_to"]), empty=phrase(settings, "empty"),
             )
     except Exception:  # noqa: BLE001

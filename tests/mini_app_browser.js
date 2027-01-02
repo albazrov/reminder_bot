@@ -651,6 +651,12 @@ async function smoke() {
       for(let i=0;i<80&&!ui("notice").textContent.includes("не подтверждён");i++)await settle();
       check(ui("notice").textContent.includes("не подтверждён"),"old receipt masks lost repeat");
       lostRepeat=false;
+      const reloadRelease=async()=>{
+        await navigate(()=>frame.contentWindow.location.reload());
+        for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      };
+      await reloadRelease();
+      check(ui("status").textContent==="Повтор не подтверждён","reload lost repeat warning");
       ui("now").click();ui("ok").click();await settle();
       check(ui("notice").textContent.includes("Повтор не выполнен"),"stale response after lost request");
       await resume();
@@ -662,6 +668,17 @@ async function smoke() {
       for(const item of live.items)item.receiptRevision=live.revision;
       await resume();
       check(ui("status").textContent==="Выпуск отправлен","fresh receipts did not clear warning");
+      await reloadRelease();
+      check(ui("status").textContent==="Выпуск отправлен","resolved warning returned after reload");
+      lostRepeat=true;
+      ui("now").click();ui("ok").click();
+      for(let i=0;i<80&&ui("status").textContent!=="Повтор не подтверждён";i++)await settle();
+      lostRepeat=false;
+      ui("releaseHistory").open=true;
+      const dismiss=ui("releaseHistory").querySelector("button");
+      check(dismiss&&!dismiss.hidden,"missing repeat dismissal");
+      dismiss.click();await reloadRelease();
+      check(ui("status").textContent==="Выпуск отправлен","dismissed warning returned");
       ui("rPlan").click();const before=polls;await resume();
       check(polls===before,"hidden schedule still polling");
       ui("rSchedule").click();await settle();

@@ -276,7 +276,7 @@ def _display_notes(registry, plan, notes, *, source_key=None, working=False):
     return shown
 
 
-def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None, inline_notes=True) -> dict:
+def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None, inline_notes=True, working=False) -> dict:
     """Apply live display settings without changing saved assignments."""
     catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = disabled_schedule_tasks(catalog)
@@ -286,7 +286,7 @@ def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None
     elif plan["service_id"] == "assembly":
         if notes_by_day is None:
             notes_by_day = _saved_schedule_notes(registry, plan["service_id"], connection=connection)
-        result["schedule_notes"] = _display_notes(registry, plan, notes_by_day)
+        result["schedule_notes"] = _display_notes(registry, plan, notes_by_day, working=working)
     if not hidden:
         return result
 
@@ -3098,7 +3098,7 @@ def month_overview(
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
                 plan = {**plan, "approved_one_off": _telegram_identities(plan, people)}
-            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
+            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day, working=draft)
             notes_by_day = plan.get("schedule_notes", notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]

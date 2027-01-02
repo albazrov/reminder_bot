@@ -158,6 +158,27 @@ class AssemblyTest(unittest.TestCase):
         self.assertEqual(str(blocks).count("Причастие"), 1, blocks)
         self.assertIn("Иван", str(blocks))
 
+    def test_working_text_sample_preserves_approved_programme(self):
+        from bot import editor_settings
+        from bot.ui import plain_text
+        op = dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"]])
+        self.apply("save", operations=[op])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[["Членское", "Олег"], ["Молитва", ""]])])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        service = self.r.get_service("assembly")
+        sample = editor_settings._example(
+            self.r, service, MONTH, plan, self.r.get_readiness_settings("assembly"),
+            self.r.readiness_people("assembly"), dict(editor_settings._view(service), format="text")
+        )["sample"]
+        self.assertIn("Членское — Олег", sample)
+        self.assertIn("Молитва", sample)
+        self.assertNotIn("Членское — Иван", sample)
+        approved = plain_text(schedule_plan.approved_publication_preview(self.r, service, plan))
+        self.assertIn("Членское — Иван", approved)
+        self.assertNotIn("Молитва", approved)
+
     def test_programme(self):
         ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
                dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]
