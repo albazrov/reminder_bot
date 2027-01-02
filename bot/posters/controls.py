@@ -169,6 +169,7 @@ async def controls(pub, state, actor, action, data):
         result["stalePreview"] = bool(card and card["version"] != fingerprint)
         if "weeks" in state["config"] and c == saved:
             result["delivery"] = snapshot(pub, state, release, fingerprint, now)
+            retry = result["delivery"]["manualRetry"]
             result["stamp"] = getattr(images, "stamp", None)
             result["at"] = release.publish_at.isoformat()
         result["approvalAuthor"] = state.get("approval_authors", {}).get(fingerprint)
@@ -251,7 +252,7 @@ async def controls(pub, state, actor, action, data):
         live = snapshot(pub, state, release, fingerprint, datetime.now(MOSCOW))
         retry = live["manualRetry"]
         if action == "again":
-            if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:
+            if same and manual.get("skip") and now < release.publish_at <= datetime.now(MOSCOW):
                 raise ValueError("Наступило время плановой отправки. Обновите выпуск и проверьте историю.")
             if not retry:
                 raise ValueError("Нет неудачных отправок для повтора")

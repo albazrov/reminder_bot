@@ -6121,6 +6121,16 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_start_survives_assembly_lookup_failure(self):
+        self.context.team_enabled = True
+        self.context.report_url = "https://example.org/reports/"
+        message = self.start_message(5555)
+        with patch("bot.assembly.allowed", side_effect=sqlite3.OperationalError("locked")) as lookup:
+            asyncio.run(self.message_handler("on_start")(message))
+        lookup.assert_called_once()
+        self.assertIn("<code>5555</code>", message.answer.await_args.args[0])
+        self.assertNotIn("График · Собрание", str(message.answer.await_args.kwargs))
+
     def test_start_menu_button_opens_service_selection(self):
         async def run():
             self.registry.add_service_admin(67890, "sound", 24680)

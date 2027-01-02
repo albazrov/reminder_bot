@@ -22,19 +22,25 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
-  let readingStage="scheduled", readingSends=0, holdPreview, holdRetry, newerReading, failReadingPoll=false;
+  let readingStage="scheduled", readingSends=0, readingSerial=0, holdPreview, holdRetry, newerReading, failReadingPoll=false;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
       const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
         rich:[{text:'План чтения · {период}',marks:'',url:''}]};
-      if(endpoint.endsWith('reading-send')||endpoint.endsWith('reading-retry')){
+      const expected={scheduled:'reading-send',failed:'reading-retry',pending:'reading-resolve'}[readingStage];
+      if(/reading-(send|retry|resolve)$/.test(endpoint)){
         const body=JSON.parse(request.body);
-        if(!body.confirm||body.week!=='2027-01-04'||body.routes.join()!=='tg')throw Error('invalid reading confirmation');
-        readingStage=++readingSends===1?'pending':'sent';
+        if(!expected||!endpoint.endsWith(expected)||body.confirm!==true||body.week!=='2027-01-04'||
+           body.revision!==1||body.serial!==readingSerial||JSON.stringify(body.routes)!=='["tg"]')
+          throw Error('invalid reading confirmation');
+        if(expected==='reading-resolve'){
+          if(body.dest!=='tg'||body.received!==0)throw Error('invalid reconciliation');
+          readingStage='failed';
+        }else readingStage=++readingSends===1?'pending':'sent';
+        readingSerial++;
       }
-      if(endpoint.endsWith('reading-resolve')&&JSON.parse(request.body).received===0)readingStage='failed';
       const action={scheduled:'reading-send',failed:'reading-retry'}[readingStage];
-      const release={week:'2027-01-04',serial:readingSends,busy:readingStage==='sending',phase:readingStage,action,
+      const release={week:'2027-01-04',serial:readingSerial,busy:readingStage==='sending',phase:readingStage,action,
         files:{'Светлый.png':'✓','Тёмный.png':'✓','Облака.png':'✓'},history:[],
         rows:[{dest:'tg',channel:'Telegram',recipient:config.tg,state:readingStage,label:readingStage}]};
       return {config,release,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
@@ -123,7 +129,7 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let live,lostRepeat=false,offline=false,polls=0,loads=0,diskAvailable=true;
+  let live,detachRepeat=false,lostRepeat=false,offline=false,polls=0,loads=0,diskAvailable=true;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
     if(live&&endpoint.startsWith("posters?action=")){
@@ -135,6 +141,7 @@ async function smoke() {
         info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
         return answer({...info,diskAvailable,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
       }
+      if(detachRepeat&&endpoint.endsWith("dispatch"))return answer({outcome:"running"});
       if(lostRepeat&&endpoint.endsWith("dispatch"))throw Error("offline");
       if(lostRepeat&&endpoint.endsWith("progress"))return answer({outcome:"unknown"});
       if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
@@ -194,7 +201,9 @@ async function smoke() {
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
     if(endpoint==="posters?action=reading-status"&&failReadingPoll)throw Error('offline');
     const data = fixture(endpoint, request);
-    if(endpoint==="posters?action=reading-retry"&&holdRetry)await holdRetry;
+    if(endpoint==="posters?action=reading-retry"&&holdRetry==="timeout"){
+      await new Promise((_,reject)=>request.signal.addEventListener("abort",()=>{holdRetry="aborted";reject(Error("timeout"))}));
+    }else if(endpoint==="posters?action=reading-retry"&&holdRetry)await holdRetry;
     else if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
       throw Error('lost response');
     if(endpoint==="posters?action=reading-preview"&&holdPreview)await holdPreview;
@@ -503,7 +512,7 @@ async function smoke() {
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
-    readingStage='scheduled';readingSends=0;
+    readingStage='scheduled';readingSends=0;readingSerial=0;
     firstLoad=true;reading('rPlan').click();
     for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rSave').disabled&&reading('rRoot').disabled&&!reading('rRetry').hidden,'reading initial failure');
@@ -574,6 +583,15 @@ async function smoke() {
       check(reading('rSave').disabled&&reading('rRelease').textContent===newerReading.week,'late command after newer settings');
       failReadingPoll=false;
       holdRetry=newerReading=null;
+    }else if(width===320){
+      holdRetry="timeout";
+      const win=frame.contentWindow, original=win.setTimeout;
+      win.setTimeout=(fn,ms,...args)=>original(fn,ms===45000?20:ms,...args);
+      try{
+        await reading('rOK').onclick();
+        check(holdRetry==="aborted","command request aborted");
+      }finally{win.setTimeout=original;holdRetry=null}
+      check(!reading('rSave').disabled&&!reading('checkReading').disabled,'timeout unlocks controls');
     }else reading('rOK').click();
     await settleReading('sent');
     check(!reading('reading').textContent.includes('Не отправляйте повторно'),'confirmed send clears caution');
@@ -754,6 +772,14 @@ async function smoke() {
       check(ui("notice").textContent.includes("Повтор не выполнен"),"stale response after lost request");
       await resume();
       check(ui("status").textContent==="Повтор не подтверждён","stale repeat cleared previous warning");
+      detachRepeat=true;
+      const view=one("#mini-main > div:last-child"), parent=view.parentNode;
+      ui("now").click();ui("ok").click();await settle();
+      view.remove();
+      await new Promise(resolve=>setTimeout(resolve,1600));
+      parent.append(view);detachRepeat=false;
+      await reloadRelease();
+      check(ui("status").textContent==="Повтор не подтверждён","detached repeat cleared warning");
       live.revision++;
       await resume();
       check(ui("status").textContent==="Повтор не подтверждён","unrelated revision lost repeat warning");

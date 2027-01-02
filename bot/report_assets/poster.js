@@ -513,8 +513,10 @@ $('rOK').onclick=async()=>{
  text('rPhase','Проверяем результат…')
  text('rMessage','')
  planReadingPoll()
+ const controller=new AbortController()
+ const timeout=setTimeout(()=>controller.abort(),45000)
  try{
-   const data=await api(action,body)
+   const data=await api(action,body,undefined,undefined,undefined,controller.signal)
    const currentRelease=readingView.release
    if(data.revision===readingView.revision&&data.release.week===currentRelease.week&&
       data.release.serial>=currentRelease.serial){
@@ -528,6 +530,7 @@ $('rOK').onclick=async()=>{
      text('rUncertain','Проверяем результат. Не отправляйте повторно.')
    }
  }finally{
+   clearTimeout(timeout)
    readingBusy=false
    readingActions()
    if(readingView)text('rPhase',readingView.release.phase)
@@ -1252,6 +1255,7 @@ async function submit(next){
      if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
        settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
+     if(!outcome)return
      if(outcome==="stale_repeat"){
        await syncDelivery()
        notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)

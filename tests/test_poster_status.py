@@ -230,6 +230,31 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(item["time"], "18:28:27")
         self.assertEqual(self.bot.send_photo.await_count, 2)
 
+    async def test_failed_repeat_over_earlier_success_after_deadline(self):
+        await self.check_failed_repeat(skip=False)
+
+    async def test_failed_repeat_with_skip_after_deadline(self):
+        await self.check_failed_repeat(skip=True)
+
+    async def check_failed_repeat(self, skip):
+        self.set_time(self.time.replace(hour=17))
+        state = self.pub.read()
+        state["config"].update(disk=False, routes=[dict(cid="-1001", topic=i) for i in [3, 5]])
+        self.pub.store(state, "topics", settings=True)
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=True))
+        self.bot.send_photo.side_effect = [None, TelegramBadRequest(Mock(), "closed"), None]
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, repeat=True, skip=skip))
+        self.set_time(self.time)
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "partial")
+        self.assertEqual(live["retryKeys"], ["tg:-1001:5"])
+        self.assertTrue((await controls(self.pub, self.pub.read(), 1, "settings", {}))["retry"])
+        await controls(self.pub, self.pub.read(), 1, "again", await self.open())
+        self.assertEqual([x.kwargs["message_thread_id"] for x in self.bot.send_photo.await_args_list],
+                         [3, 5, 3, 5, 5])
+        self.assertEqual(status.read(self.pub, body, self.time)["phase"], "done")
+
     async def test_manual_receipt_without_scheduled_result(self):
         self.set_time(self.time.replace(hour=18))
         body = await self.open()

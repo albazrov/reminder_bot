@@ -17,7 +17,7 @@ def snapshot(pub, state, release, version, now):
     sending = active is not None and active[0] == start
     # Older manual records carry results but no per-recipient revision.
     manual_open = now < release.publish_at or not (manual.get("skip") or manual.get("before_due"))
-    same_manual = manual.get("fingerprint") == version and manual_open
+    same_manual = manual.get("fingerprint") == version
     manual_keys = set()
     earlier = set()
     pending = slot.get("unconfirmed", [])
@@ -26,7 +26,11 @@ def snapshot(pub, state, release, version, now):
     def add(key, kind, fmt):
         manual_revision = manual.get("revisions", {}).get(key, manual.get("last_revision", 0))
         slot_revision = receipts.get("revisions", {}).get(key, -1)
-        direct = (same_manual and key in manual["results"] and
+        # A fulfilled slot will not run again at the deadline. Keep a newer
+        # failed repeat visible until this recipient has a newer receipt.
+        failed_repeat = (manual.get("results", {}).get(key) == "failed"
+                         and slot.get(key) not in (None, "failed", "rejected", "pending", "superseded"))
+        direct = (same_manual and (manual_open or failed_repeat) and key in manual["results"] and
                   (key not in slot or manual_revision > slot_revision))
         if direct:
             manual_keys.add(key)
