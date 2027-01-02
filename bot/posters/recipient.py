@@ -1,4 +1,5 @@
 """Resolve a Telegram poster destination without posting a test message."""
+import asyncio
 import re
 
 from aiogram.exceptions import (
@@ -72,6 +73,6 @@ async def resolve(bot, value, actor, *, document, topic=0):
         if "chat not found" in exc.message.lower():
             raise RecipientError("Чат не найден. Проверьте ID и добавьте бота reminder в чат.") from exc
         raise RecipientError("Не удалось проверить участников. Проверьте ID и права бота на просмотр участников.") from exc
-    except (TelegramAPIError, TimeoutError, OSError) as exc:
+    except (TelegramAPIError, TimeoutError, asyncio.TimeoutError, OSError) as exc:
         raise RecipientError("Telegram не ответил. Повторите проверку позже.") from exc
     return f"{chat.title} · {kind}"

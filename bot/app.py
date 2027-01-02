@@ -3960,6 +3960,7 @@ async def _run_locked(args: CliArgs) -> None:
     schedule_refresh_task: asyncio.Task | None = None
     storage_check_task: asyncio.Task | None = None
     commands_task: asyncio.Task | None = None
+    app_menu_task: asyncio.Task | None = None
     pid_created = False
     active_jobs: set[asyncio.Task[None]] = set()
     shutdown_started = False
@@ -4872,6 +4873,10 @@ async def _run_locked(args: CliArgs) -> None:
             if team_enabled and report_url and backup_manager.environment == "test":
                 from .preview_menu import upgrade_test_buttons
                 await upgrade_test_buttons(bot, service_registry, report_url + "app", debug_logger)
+            if team_enabled and report_url and service_registry is not None:
+                from .preview_menu import AdminAppMenu
+                context.app_menu = AdminAppMenu(bot, service_registry, report_url + "app")
+                app_menu_task = asyncio.create_task(context.app_menu.sync_all(), name="admin-app-menu")
             await dp.start_polling(bot, close_bot_session=False)
     finally:
         # Bound work/cancellation to 20/30 seconds. Resource closure follows;
@@ -4880,7 +4885,7 @@ async def _run_locked(args: CliArgs) -> None:
         shutdown_started = True
         scheduler_paused = False
         background_tasks = [task for task in (
-            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task,
+            nightly_backup_task, schedule_refresh_task, storage_check_task, commands_task, app_menu_task,
             max_delivery_task, max_reminder_retry_task,
         ) if task is not None]
         try:

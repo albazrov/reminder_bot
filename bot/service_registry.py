@@ -332,6 +332,11 @@ class ServiceRegistry:
         with self._connection(origin="startup") as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS assembly_editors (
+                    membership_id INTEGER PRIMARY KEY,
+                    scopes_json TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS schedule_notes (
                     source_key TEXT PRIMARY KEY,
                     digest TEXT NOT NULL,
@@ -1452,6 +1457,8 @@ class ServiceRegistry:
                 ("max_messages", "schedule_approved_at", "TEXT"),
                 ("max_messages", "schedule_notes_stale", "INTEGER NOT NULL DEFAULT 0"),
                 ("max_messages", "schedule_note_days_json", "TEXT"),
+                ("schedule_plans", "programme_draft_json", "TEXT"),
+                ("schedule_plans", "programme_json", "TEXT"),
                 ("schedule_plans", "editor_draft", "INTEGER NOT NULL DEFAULT 0"),
                 ("schedule_plans", "editor_owners_json", "TEXT"),
                 ("schedule_plans", "approved_one_off_json", "TEXT"),
@@ -11248,7 +11255,9 @@ class ServiceRegistry:
         )
         # republish — после утверждения сменились дни служения (окно или
         # личный день): опубликованные даты устарели.
-        plan["draft_changed"] = rules_changed or bool(plan.get("editor_draft") or plan.get("republish")) or (
+        plan["draft_changed"] = rules_changed or bool(
+            plan.get("editor_draft") or plan.get("programme_draft_json") or plan.get("republish")
+        ) or (
             normal(plan["approved"]) != normal(plan["slots"])
         ) or (
             plan["approved"] is not None
@@ -11963,6 +11972,10 @@ class ServiceRegistry:
                 "SELECT digest, notes_json FROM schedule_notes WHERE source_key=?",
                 (source_key,),
             ).fetchone()
+            if previous:
+                from .assembly import protect
+                notes = protect(connection, source_key, json.loads(previous["notes_json"]), notes)
+                payload = json.dumps(notes, ensure_ascii=False)
             changed = previous is None or (
                 previous["digest"] != digest or previous["notes_json"] != payload
             )
@@ -12266,6 +12279,9 @@ class ServiceRegistry:
                     for task in snapshot
                 ]
 
+            if service_id == "assembly" and excel_schedule_notes is not None:
+                connection.execute("UPDATE schedule_plans SET programme_json=NULL,programme_draft_json=NULL "
+                                   "WHERE service_id='assembly' AND month=?", (month,))
             if (service_id == "assembly" and excel_schedule_notes is not None
                     and self._import_assembly_notes(connection, month, excel_schedule_notes)):
                 # Keep the format-specific invalidation from the notes update.
@@ -12462,6 +12478,8 @@ class ServiceRegistry:
                  json.dumps(warnings, ensure_ascii=False), one_off,
                  json.dumps(snapshot, ensure_ascii=False) if snapshot else None, service_id, month),
             )
+            from .assembly import publish
+            publish(self, db, plan)
             self._refresh_replaced_reminders(db, service_id, month)
             self._audit(db, actor_id, "schedule_plan_approved", service_id, {
                 "month": month, "warnings": warnings, "publication": False,
@@ -12563,6 +12581,8 @@ class ServiceRegistry:
             )
             if cursor.rowcount == 0:
                 raise ValueError("График не найден — откройте его заново.")
+            if previous and previous.get("programme_draft_json"):
+                raise ValueError("Сначала утвердите мероприятия в редакторе графика.")
             if message_id is not None and not telegram_pending:
                 connection.execute(
                     "UPDATE schedule_plans SET telegram_approved_at=approved_at WHERE service_id=? AND month=?",

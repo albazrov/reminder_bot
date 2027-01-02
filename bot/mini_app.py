@@ -8,7 +8,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import draft_archive, editor_bridge, readiness, schedule_plan, task_calendar
+from . import assembly, draft_archive, editor_bridge, readiness, schedule_plan, task_calendar
 from .notifier import TELEGRAM_TEXT_LIMIT
 from .service_registry import ServiceRegistry, DEFAULT_GROUP_TEMPLATE, DEFAULT_ADMIN_REPORT_TEMPLATE, DEFAULT_TASK_TEMPLATE
 from .ui import plain_text
@@ -30,6 +30,9 @@ def directory(registry, actor, owner, tz):
             "EXISTS (SELECT 1 FROM service_admins WHERE service_id=s.id AND telegram_id=?)) "
             "ORDER BY name,id", (actor, actor),
         ).fetchall()
+        if not any(r["id"] == "assembly" for r in rows) and assembly.allowed(db, actor):
+            rows.extend(db.execute("SELECT id,name,enabled,1 AS scoped FROM services "
+                                   "WHERE id='assembly' AND enabled=1 AND archived=0"))
         if not rows:
             raise PermissionError
         super_admin = db.execute("SELECT 1 FROM super_admins WHERE telegram_id=?", (actor,)).fetchone()
@@ -242,7 +245,8 @@ async def prepare(registry, actor, sid, month, kind, tz):
                       expected_roster_changes=changes, expected_catalog=registry.list_service_tasks(sid),
                       expected_together=together.revisions)
         return plain_text("\n".join([*lines, *warnings, *together.warnings])), (params, source.get("digest"))
-    if kind != "calculate":
+    manual = kind == "manual" and sid == "assembly" and not stored
+    if not manual and kind != "calculate":
         raise ValueError("Действие недоступно.")
     run = current if current and current["status"] != "skipped" else schedule_plan.free_run(sid, year, number)
     if loader is not None:
@@ -254,6 +258,10 @@ async def prepare(registry, actor, sid, month, kind, tz):
     params.update(expected_updated_at=stored["updated_at"] if stored else None, expected_people=summary.people)
     if summary.together_checked:
         params["expected_together"] = summary.together_revision
+    if manual:
+        params.update(slots={day: {task["name"]: [] for task in plan["tasks"]} for day in plan["dates"]},
+                      days={}, note=None)
+        return "Пустой черновик на месяц", params
     return plain_text(text), params
 
 

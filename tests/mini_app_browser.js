@@ -11,6 +11,7 @@ const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/M
 
 async function smoke() {
   const calls = [];
+  const schedules = new Map();
   const services = ["left", "right"].map(id => ({id, name:"Кухня", enabled:true}));
   const months = ["2026-12", "2027-01", "2027-02"];
   const tasks = ["101", "202"].map(key => ({key, name:"Смена", enabled:true, people_needed:1,
@@ -48,6 +49,22 @@ async function smoke() {
         choices:tasks.map(t => ({issue_id:+t.key, name:t.name})), peers:[], peer_id:null, can_exclude:true}],
         other_services:[], additions:[]};
       if (action === "save") return {saved:true};
+    }
+    if (endpoint === "editor-api" && service === "assembly") {
+      const day = month+"-03", role = "Ответственный по ХКЦ";
+      if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
+      const {parts,slots} = structuredClone(schedules.get(month) || {
+        parts:{"Дополнительные служения":[], "Вторая часть":[]}, slots:{[role]:[]}
+      });
+      for (const op of payload.operations || []) {
+        if (op.op === "programme") parts[op.task] = op.items;
+        if (op.op === "add") slots[role].push(op.new_person);
+      }
+      if (action === "save") schedules.set(month,{parts,slots});
+      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
+        tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
+        programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
+        slots:{[day]:slots},approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
@@ -93,8 +110,29 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
+  let live,offline=false,polls=0,loads=0,diskAvailable=true;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
+    if(live&&endpoint.startsWith("posters?action=")){
+      const answer=value=>({ok:true,status:200,json:async()=>structuredClone(value)});
+      if(endpoint.endsWith("settings")){
+        loads++;
+        const info=fixture(endpoint);
+        info.config.tg=true;
+        info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
+        return answer({...info,diskAvailable,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
+      }
+      if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
+      if(endpoint.endsWith("approve")){
+        Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
+        return answer({saved:true});
+      }
+      if(endpoint.endsWith("delivery")){
+        polls++;
+        if(offline)throw Error("Сбой сети");
+        return answer(live);
+      }
+    }
     if(endpoint==="posters?action=settings"&&conflictSettings)
       return {ok:true,status:200,json:async()=>structuredClone(conflictSettings)};
     if(endpoint==="posters?action=reading"&&firstLoad){
@@ -156,7 +194,8 @@ async function smoke() {
     for (const node of all("dialog[open], .mini-nav, main, .linkrow, .mini-nav a")) {
       if (node.offsetWidth) check(node.scrollWidth <= node.clientWidth + 1, "overflow " + node.outerHTML.slice(0, 100));
     }
-    check(all(".mini-nav a").length === 4 && all(".mini-nav [aria-current]").length === 1,
+    const scoped = services.find(s => s.id === "assembly")?.scoped;
+    check(all(".mini-nav a").length === (scoped ? 2 : 4) && all(".mini-nav [aria-current]").length === 1,
       "navigation " + doc().body.innerText.slice(0, 100));
     check(all(".mini-nav a").every(a => a.offsetHeight >= 44), "small navigation target");
     check(!one("[role=alert]"), "unexpected UI error");
@@ -420,10 +459,22 @@ async function smoke() {
     compareVersions = false;
     check(calls.every(c => c.service === "right" && c.month === months[1]), "service/month changed");
     services.push({id:"assembly",enabled:true,name:"Собрание"});
-    await navigate(()=>{frame.src="/reports/app?page=more&service=right&month=2027-01";});
+    // 1.3. Enter from another service and follow the actual back link.
+    await navigate(()=>{frame.src="/reports/app?page=services&service=left&month=2027-01";});
+    await go("main .service-row","Кухня");
+    await tab("Ещё");
+    check(one("main h1").innerText.includes("Кухня"),"wrong starting service");
     await go("main .linkrow","Афиша");
-    check(one(".mini-parent").textContent.includes("Ещё") && !doc().querySelector(".mini-parent svg") &&
-          new URL(one(".mini-parent").href).searchParams.get("page")==="more","poster parent");
+    const parentLink=one(".mini-parent");
+    check(parentLink.innerText.replace(/\s+/g," ").trim()==="‹ Ещё" &&
+          !parentLink.querySelector("svg,img") && one("main h1").innerText==="Афиша","poster parent");
+    const posterRoot=one("#mini-main > div:last-child").shadowRoot;
+    check(posterRoot.querySelector("header").innerText.includes("График «Собрание»"),"poster source");
+    await go(".mini-parent","Ещё");
+    const returned=new URL(frame.contentWindow.location.href).searchParams;
+    check(returned.get("page")==="more" && returned.get("service")==="right" &&
+          one("main h1").innerText.includes("Кухня"),"poster return to service");
+    await go("main .linkrow","Афиша");
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
@@ -558,7 +609,83 @@ async function smoke() {
       for(let i=0;i<80&&field("save").disabled;i++)await new Promise(resolve=>setTimeout(resolve,20));
       check(!field("save").disabled&&field("save").textContent==="Сохранить настройки"&&freshDraft(),"validated draft");
       conflictSettings=undefined;
+      live={phase:"approval",approved:false,revision:1,settingsRevision:1,due:-10,history:[],
+        items:[{kind:"tg",status:"waiting"},{kind:"disk",format:"16x9",status:"waiting"}]};
+      await go(".mini-parent","Ещё");
+      await go("main .linkrow","Афиша");
+      const ui=id=>one("#mini-main > div:last-child").shadowRoot.getElementById(id);
+      const settle=()=>new Promise(resolve=>setTimeout(resolve,30));
+      const resume=async()=>{frame.contentWindow.dispatchEvent(new Event("online"));await settle()};
+      for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      check(!ui("approve").disabled&&ui("tgName").textContent.includes("PNG"),"live preview");
+      ui("approve").click();ui("ok").click();await settle();
+      check(ui("approve").hidden&&ui("now").disabled&&ui("notice").textContent.includes("20:28:27"),"approval receipt");
+      Object.assign(live,{phase:"sending",revision:3,history:[{text:"Telegram получил файл"}]});
+      Object.assign(live.items[0],{status:"done",time:"20:28:49"});
+      live.items[1].status="sending";
+      await resume();
+      check(ui("tgName").textContent.includes("20:28:49")&&ui("diskName").textContent.includes("Отправляется")&&
+        !ui("releaseHistory").open&&ui("log").textContent.includes("получил"),"partial progress");
+      offline=true;await resume();
+      check(ui("now").disabled&&ui("notice").textContent.includes("Не повторяйте"),"offline lock");
+      offline=false;live.phase="superseded";live.items[1].status="superseded";await resume();
+      check(ui("now").disabled&&ui("notice").textContent.includes("другой путь"),"newer slide protected");
+      live.phase="partial";live.revision++;live.items[1].status="failed";await resume();
+      check(ui("now").disabled&&ui("approve").textContent.includes("неудачные"),"retry failed only");
+      live.manualRetry=true;live.retryKeys=["disk:file"];live.items[1].key="disk:file";await resume();
+      check(!ui("now").disabled&&ui("approve").hidden&&ui("now").textContent.includes("неудачные"),"paused retry");
+      live.manualRetry=false;
+      live.phase="done";live.revision++;Object.assign(live.items[1],{status:"done",time:"20:28:58"});
+      await resume();
+      check(ui("status").textContent==="Выпуск отправлен"&&ui("diskName").textContent.includes("20:28:58")&&loads===1,"live final");
+      ui("now").click();
+      check(ui("confirm").open&&ui("confirmTitle").textContent.includes("ещё раз"),"repeat confirmation");
+      ui("ok").click();await settle();
+      check(ui("notice").textContent.includes("Повтор не выполнен"),"stale repeat shown as done");
+      ui("rPlan").click();const before=polls;await resume();
+      check(polls===before,"hidden schedule still polling");
+      ui("rSchedule").click();await settle();
+      check(polls===before+1,"resume schedule");
+      ui("file").value="my_new_file.png";changed(ui("file"));
+      live.revision++;live.history.unshift({text:"Новая запись"});await resume();
+      check(ui("file").value==="my_new_file.png"&&ui("log").textContent.includes("Новая запись")&&
+            !ui("releaseHistory").open,"dirty delivery refresh");
+      live.changed=true;await resume();
+      check(ui("file").value==="my_new_file.png"&&ui("save").textContent==="Проверить мой вариант","stale form");
+      live.changed=false;diskAvailable=false;
+      live.phase="partial";live.manualRetry=true;live.retryKeys=["tg:chat"];
+      Object.assign(live.items[0],{key:"tg:chat",status:"failed"});
+      await go(".mini-parent","Ещё");
+      await go("main .linkrow","Афиша");
+      for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      check(!ui("now").disabled&&ui("now").textContent.includes("неудачные"),"unrelated disk blocks retry");
+      diskAvailable=true;live=undefined;
     }
+    await navigate(()=>{frame.src="/reports/editor?service=assembly&month=2027-01&team=1";});
+    await press("#dates button","03.01");
+    check(one(".assembly section[aria-current]"),"highlight day");
+    await press("#dates button","03.01");
+    check(!one(".assembly section[aria-current]"),"unhighlight day");
+    await press(".extra-service","Служение");
+    one(".programme-item input").click();
+    await press("#modal button","Сохранить в черновик");
+    check(one(".programme-row").innerText.includes("Причастие"),"communion");
+    await press(".task-month","Ответственный по ХКЦ");
+    check(one(".focused-task").innerText.includes("05.01"), "actual task date after filter");
+    await press("#sheet button","Автоматически");
+    await press("#modal button","Применить к черновику");
+    check(one("#sheet .suggestion").innerText==="Анна","new assignment");
+    await press("#buttons button","Проверить и утвердить");
+    check(one("#modal .review-day").innerText.includes("Анна") &&
+          one("#modal .review-day").innerText.includes("05.01"), "review with actual date");
+    await navigate(()=>frame.contentWindow.location.reload());
+    check(one(".programme-row").innerText.includes("Причастие") && one("#sheet").innerText.includes("Анна"), "lost edits");
+    await press(".task-month","Архив");
+    check(!one("#sheet").innerText.includes("Автоматически"), "disabled suggestion");
+    schedules.clear();
+    services.at(-1).scoped = true;
+    await navigate(()=>{frame.src="/reports/app?page=more&service=assembly&month=2027-01";});
+    check(one("main a").href.includes("editor?service=assembly"), "stale admin link");
     services.pop();
   }
 }

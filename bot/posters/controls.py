@@ -9,6 +9,7 @@ from io import BytesIO
 from PIL import Image
 
 from .delivery import check_route, deliver, scheduled, disk_available, reopen_rejected
+from .status import snapshot
 from .options import STANDARD, paths_for, upgrade, delivery_config
 from .recipient import RecipientError
 from .runtime import FORMATS, MOSCOW, approved_for, build, occurrence, validate
@@ -51,6 +52,19 @@ def delivery_keys(c, paths):
     if c["tg"]:
         keys.update(f'tg:{r["cid"]}:{r["topic"]}' for r in c["routes"])
     return keys
+
+
+def ensure_actor(pub, state, actor):
+    """Keep the original delivery actor while authorized, otherwise use the current editor."""
+    previous = state.get("actor")
+    if previous:
+        try:
+            pub.registry.require_active_service_editor(previous, "assembly")
+            return False
+        except PermissionError:
+            pass
+    state.update(actor=actor, checked=None)
+    return True
 
 
 async def controls(pub, state, actor, action, data):
@@ -145,6 +159,13 @@ async def controls(pub, state, actor, action, data):
     if reading:
         pub.registry.require_active_service_editor(actor, "assembly")
         result["imageKey"] = hashlib.sha256(b"".join(hashlib.sha256(v).digest() for v in images.values())).hexdigest()
+        card = state.get("preview_card")
+        result["stalePreview"] = bool(card and card["version"] != fingerprint)
+        if "weeks" in state["config"] and c == saved:
+            result["delivery"] = snapshot(pub, state, release, fingerprint, now)
+            result["stamp"] = getattr(images, "stamp", None)
+            result["at"] = release.publish_at.isoformat()
+        result["approvalAuthor"] = state.get("approval_authors", {}).get(fingerprint)
         result.update(period=period, fingerprint=fingerprint,
                       approved=approved_for(state, release) == fingerprint,
                       retry=retry,
@@ -166,38 +187,74 @@ async def controls(pub, state, actor, action, data):
                 if status in ("pending", "sent"):
                     old_slot = state.setdefault("deliveries", {}).setdefault(day, {})
                     old_slot["tg:" + previous["cid"] + ":0"] = status
-        if c != saved:
+        card = state.get("preview_card")
+        changed = current_routes != previous_routes or "weeks" not in previous
+        outdated = card and (pausing or card["version"] != fingerprint)
+        if changed:
             state.pop("tg_error", None)
-        state.pop("preview_card", None)
-        state.pop("preview_choice", None)
+            state.update(approved=None, approvals={}, published=None, failed=None)
+            state.pop("preview_choice", None)
+            state.pop("preview", None)
+        if outdated:
+            state.pop("preview_card", None)
+        if not pausing:
+            approvals = state.setdefault("approvals", {})
+            if approved_for(state, release) != fingerprint:
+                approvals.pop(release.start.isoformat(), None)
+                state["approved"] = None
         if late:
             send = data.get("sendPreview") is True
-            state["preview_choice"] = dict(at=release.publish_at.isoformat(), send=send)
+            state["preview_choice"] = dict(at=release.publish_at.isoformat(), send=send, version=fingerprint)
             if send:
                 state.pop("preview", None)
             else:
                 state["preview"] = fingerprint
-        state.update(config=c, actor=actor, anchor=anchor.isoformat(), checked=None,
-                     approved=None, approvals={}, published=None, failed=None)
+        settings_changed = c != previous or state.get("anchor") != anchor.isoformat()
+        state.update(config=c, anchor=anchor.isoformat(), checked=None)
+        if changed or not state.get("actor") or (late and send):
+            state["actor"] = actor
+        elif state["actor"] != actor:
+            ensure_actor(pub, state, actor)
         detail = " · пауза" if c["paused"] else ""
         if late:
             detail = " · запрошен предпросмотр" if send else " · без дополнительного предпросмотра"
-        pub.store(state, "Настройки сохранены" + detail, actor, settings=True)
+        if outdated:
+            detail += " · предыдущий предпросмотр утратил актуальность"
+        pub.store(state, "Настройки сохранены" + detail, actor, settings=settings_changed)
     elif action == "approve":
         if c["paused"] or c["freq"] == 2:
             raise ValueError("Нет активного расписания")
+        already = approved_for(state, release) == fingerprint
+        if already and not statuses.intersection({"failed", "rejected"}):
+            if ensure_actor(pub, state, actor):
+                pub.store(state, "Обновлён администратор доставки · " + period, actor)
+            return {"saved": True}
+        checked = datetime.now(MOSCOW)
+        if checked >= release.publish_at and occurrence(c, checked, anchor, delivery=True) != release:
+            raise ValueError("Окно доставки изменилось. Обновите выпуск.")
         state["approvals"] = {**{k:v for k,v in state.get("approvals", {}).items()
                                  if k >= now.date().isoformat()}, release.start.isoformat(): fingerprint}
         state["actor"] = actor
         state["checked"] = None
         reopen_rejected(slot)
-        pub.store(state, "Выпуск одобрен · " + period, actor)
+        if already:
+            pub.store(state, "Запрошен повтор неудачных отправок · " + period, actor)
+        else:
+            pub.store(state, "Выпуск одобрен · " + period, actor, approval=fingerprint)
     elif action in ("now", "again"):
+        live = snapshot(pub, state, release, fingerprint, datetime.now(MOSCOW))
+        retry = live["manualRetry"]
         if action == "again":
             if same and manual.get("skip") and datetime.now(MOSCOW) >= release.publish_at:
                 raise ValueError("Наступило время плановой отправки. Обновите выпуск и проверьте историю.")
             if not retry:
                 raise ValueError("Нет неудачных отправок для повтора")
+            if not same:
+                manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=False)
+            # Derive the allowlist from durable state, never from client input.
+            manual["retry_keys"] = live["retryKeys"]
+            for key in live["retryKeys"]:
+                manual["results"][key] = "failed"
         else:
             if retry:
                 raise ValueError("Повторите только неудачные отправки")
@@ -207,7 +264,12 @@ async def controls(pub, state, actor, action, data):
                 raise ValueError("Время отправки изменилось. Обновите выпуск.")
             if uncertain:
                 raise ValueError("Проверьте чат. Результат прошлой отправки неизвестен.")
-            manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"])
+            if live["phase"] in ("preparing", "sending", "unknown", "superseded", "partial", "failed"):
+                raise ValueError("Проверьте состояние доставки перед отправкой.")
+            if live["requiresRepeat"] and data.get("repeat") is not True:
+                raise ValueError("Выпуск уже отправлен. Подтвердите повтор отдельно.")
+            manual = state["manual"] = dict(fingerprint=fingerprint, results={}, skip=data["skip"],
+                                            before_due=info["canSkip"])
         pub.store(state, ("Повтор доставки" if action=="again" else "Отправить сейчас") +
                   (" · пропустить ближайшую для успешно доставленных" if manual["skip"] else ""), actor)
         await deliver(pub, state, prepared, actor, manual=manual)

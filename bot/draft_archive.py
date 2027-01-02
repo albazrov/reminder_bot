@@ -52,7 +52,7 @@ def capture(db, plan, actor, reason, *, launch_id=None):
     # The immutable version is the authority for assignment identities. A
     # pre-migration archive remains readable but cannot be restored by label.
     snapshot = {key: plan.get(key) for key in (
-        "dates", "tasks", "slots", "days", "last_served", "source", "run_id", "note", "editor_owners",
+        "dates", "tasks", "slots", "days", "last_served", "source", "run_id", "note", "editor_owners", "programme_draft_json",
     )}
     label = _author(db, sid, actor, None, actor is None)
     if actor is not None and label == "Автор неизвестен":
@@ -73,7 +73,7 @@ def retire(db, plan):
         db.execute("DELETE FROM schedule_plans WHERE service_id=? AND month=?", key)
         return
     db.execute(
-        "UPDATE schedule_plans SET dates_json=?,tasks_json=COALESCE(approved_tasks_json,tasks_json),"
+        "UPDATE schedule_plans SET programme_draft_json=NULL,dates_json=?,tasks_json=COALESCE(approved_tasks_json,tasks_json),"
         "slots_json=approved_json,days_json=COALESCE(approved_days_json,'{}'),"
         "last_served_json='{}',note=NULL,edited=0,editor_draft=0,editor_owners_json=NULL,"
         "publication_stale=CASE WHEN republish THEN 1 ELSE publication_stale END,"
@@ -209,6 +209,7 @@ def _restore(snapshot, archive_id):
             if field in saved:
                 role[field] = saved[field]
     return {"dates": archived["dates"], "slots": slots, "tasks": tasks, "days": days,
+            "programme": archived.get("programme_draft_json"),
             "last_served": served, "note": archived["note"], "source": archived["source"], "owners": owners}, removed
 
 
@@ -270,6 +271,8 @@ def commit(registry, actor, sid, month, *, archive_id, version):
                  _json(plan["slots"]), _json(plan["days"]), _json(plan["last_served"]), plan["note"],
                  _json(plan["owners"]), _now()),
             )
+            db.execute("UPDATE schedule_plans SET programme_draft_json=? WHERE service_id=? AND month=?",
+                       (plan["programme"], sid, month))
         registry._audit(db, actor, "draft_archive" if plan is None else "draft_restore", sid,
                         {"month": month, "archived": saved, "restored": archive_id})
     return {"saved": True}

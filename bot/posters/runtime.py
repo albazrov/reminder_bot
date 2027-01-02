@@ -84,15 +84,30 @@ def atomic(path, data):
     os.replace(out.name, path)
 
 
-def poster_images(root, rows):
-    """Read schedule on every request but only render changed artwork."""
+def asset_versions(root):
     assets = (root / "templates/nbc-layers.json", root / "fonts/Kraskario.ttf",
               root / "fonts/Kraskario_italic.ttf")
     versions = []
     for path in assets:
         info = path.stat()
         versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return dict(_render_pair(root, tuple(sorted(rows.items())), tuple(versions)))
+    return tuple(versions)
+
+
+def source_stamp(rows, versions):
+    return hashlib.sha256(repr((sorted(rows.items()), versions)).encode()).hexdigest()
+
+
+class Artwork(dict):
+    stamp: str
+
+
+def poster_images(root, rows):
+    """Read schedule on every request but only render changed artwork."""
+    versions = asset_versions(root)
+    images = Artwork(_render_pair(root, tuple(sorted(rows.items())), versions))
+    images.stamp = source_stamp(rows, versions)
+    return images
 
 
 @lru_cache(maxsize=2)
@@ -130,19 +145,29 @@ class Publisher:
         self.app_url = None
         self.path = root / "release.json"
         self.lock = asyncio.Lock()
+        self.active_delivery = None
 
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else dict(config=DEFAULT, revision=0, log=[])
 
-    def store(self, state, message, actor=None, *, settings=False, event=None):
+    def store(self, state, message, actor=None, *, settings=False, event=None, approval=None):
         author = "Бот reminder"
         if actor is not None:
             name = self.registry.service_admin_display_names("assembly").get(actor)
             author = name if isinstance(name, str) and name else f"Администратор {actor}"
         stamp = datetime.now(MOSCOW).strftime("%d.%m.%Y · %H:%M:%S мск")
         entry = dict(time=stamp, author=author, text=message)
-        if actor and message.startswith("Выпуск одобрен") and state.get("preview_card"):
-            state["preview_card"]["author"] = author
+        if approval:
+            authors = state.setdefault("approval_authors", {})
+            authors[approval] = author
+            times = state.setdefault("approval_times", {})
+            times[approval] = stamp
+            if len(authors) > 24:
+                oldest = next(iter(authors))
+                del authors[oldest]
+                times.pop(oldest, None)
+            if state.get("preview_card", {}).get("version") == approval:
+                state["preview_card"]["author"] = author
         if event:
             entry["event"] = event
         state["history"] = [entry,
@@ -218,7 +243,8 @@ class Publisher:
             if prepared:
                 _, _, images, fingerprint, period = prepared
             choice = state.get("preview_choice", {})
-            skipped = choice.get("at") == upcoming.publish_at.isoformat() and not choice.get("send")
+            skipped = (choice.get("at") == upcoming.publish_at.isoformat() and not choice.get("send")
+                       and (not prepared or choice.get("version", fingerprint) == fingerprint))
             if (prepared and not skipped and now < upcoming.publish_at
                     and state.get("preview") != fingerprint and state.get("published") != upcoming.start.isoformat()):
                 from .preview import notify
@@ -233,7 +259,7 @@ class Publisher:
                             for kind, png in images.items():
                                 await self.bot.send_photo(uid, BufferedInputFile(png, filename=kind+".png"),
                                                           caption="Предпросмотр · "+period, parse_mode=None)
-                        except (TelegramAPIError, PermissionError, TimeoutError):
+                        except (TelegramAPIError, PermissionError, TimeoutError, asyncio.TimeoutError):
                             failed = True
                 state["preview"] = fingerprint
                 self.store(state, ("Не всем доставлен предпросмотр · " if failed
@@ -249,7 +275,10 @@ class Publisher:
                 return
             approved = c["mode"] or approved_for(state, release) == fingerprint
             if "weeks" in c:
-                from .delivery import deliver
+                from .delivery import deliver, scheduled
+                if not approved:
+                    from .preview import missed
+                    await missed(self, state, scheduled(state, release), actor, release)
                 await deliver(self, state, prepared, actor, approved=approved)
                 state["checked"] = now.isoformat()
                 atomic(self.path, json.dumps(state, ensure_ascii=False).encode())
@@ -304,7 +333,7 @@ class Publisher:
                     del state["sent"][key]
                     state["rejected"] = fingerprint
                     self.store(state, "Telegram отклонил публикацию. Проверьте чат и одобрите повтор · "+period)
-                except (TelegramAPIError, TimeoutError, OSError):
+                except (TelegramAPIError, TimeoutError, asyncio.TimeoutError, OSError):
                     self.store(state, "Telegram · результат неизвестен. Проверьте чат · "+period)
                 else:
                     state["sent"][key] = "sent"

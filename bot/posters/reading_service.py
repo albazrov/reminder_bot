@@ -133,7 +133,7 @@ async def fetch_png(session, disk, folder, name):
             429: "Превышен лимит запросов (429). Повторите позже.",
         }.get(exc.status, f"Ошибка скачивания (HTTP {exc.status}). Повторите позже.")
         raise ReadingError(f"«{name}». {reason}") from None
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         raise ReadingError(f"Истекло время ожидания «{name}». Повторите проверку.") from None
     except aiohttp.ClientError:
         raise ReadingError(f"Не удалось скачать «{name}». Проверьте соединение и повторите.") from None

@@ -4,28 +4,22 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import MenuButtonCommands, MenuButtonDefault, MenuButtonWebApp, WebAppInfo
 
-from bot.preview_menu import PreviewMenu, preview_url, upgrade_test_buttons
+from bot.preview_menu import AdminAppMenu, preview_url, upgrade_test_buttons
 
 
 URL = "https://example.org/demo/index.html"
 
 
-class PreviewMenuTest(unittest.IsolatedAsyncioTestCase):
+class AdminAppMenuTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bot = AsyncMock()
         self.roles = {1: True, 2: False, 3: False}
         self.registry = MagicMock()
         self.registry.list_admin_ids.return_value = self.roles
-        self.registry.is_super_admin.side_effect = lambda uid: self.roles.get(uid) is True
-        self.registry.list_services.return_value = [
-            {"id": "a", "name": "Кухня"}, {"id": "b", "name": "Звук"}]
-        self.registry.service_admin_display_names.return_value = {2: "Иван", 3: "Ольга"}
-        self.registry.list_service_admin_details.side_effect = lambda sid: [
-            {"telegram_id": i} for i in ([1, 2, 3] if sid == "a" else [2])]
         self.menus = {}
         self.bot.get_chat_menu_button.side_effect = lambda chat_id=None: self.menus.get(chat_id, MenuButtonDefault())
         self.bot.set_chat_menu_button.side_effect = self.set_button
-        self.menu = PreviewMenu(self.bot, 1, lambda: self.registry, URL)
+        self.menu = AdminAppMenu(self.bot, self.registry, URL)
 
     def set_button(self, chat_id, menu_button):
         self.menus[chat_id] = menu_button
@@ -54,83 +48,75 @@ class PreviewMenuTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_chat_menu_button.assert_not_awaited()
         self.bot.set_chat_menu_button.assert_not_awaited()
 
-    async def test_private_grant_revoke_and_stale_buttons(self):
-        _, keys = await self.menu.screen(1, "open")
-        self.assertIn("Иван · Кухня, Звук", keys.inline_keyboard[0][0].text)
-        old = self.menu.token
-        await self.menu.screen(1, old + ":0")
-        with self.assertRaises(ValueError):
-            await self.menu.screen(1, old + ":save")
-        self.bot.set_chat_menu_button.assert_not_awaited()
-        await self.menu.screen(1, self.menu.token + ":save")
-        self.assertEqual(list(self.menus), [2])
-        self.assertEqual(self.menus[2].web_app.url, URL)
-        await self.menu.revoke_if_removed(2)
-        self.assertIsInstance(self.menus[2], MenuButtonWebApp)
-        del self.roles[2]
-        await self.menu.revoke_if_removed(2)
-        self.assertIsInstance(self.menus[2], MenuButtonDefault)
+    async def test_startup_enables_disabled_and_new_admins_only_once(self):
+        self.menus[2] = MenuButtonCommands()
+        for _ in range(2):
+            await self.menu.sync_all()
+        self.assertEqual(self.bot.set_chat_menu_button.await_count, 3)
+        self.assertEqual(set(self.menus), {1, 2, 3})
+        for button in self.menus.values():
+            self.assertEqual(button.text, "Открыть")
+            self.assertEqual(button.web_app.url, URL)
 
-    async def toggle_first(self):
-        await self.menu.screen(1, "open")
-        await self.menu.screen(1, self.menu.token + ":0")
-        message, _ = await self.menu.screen(1, self.menu.token + ":save")
-        return message
-
-    async def test_uncheck_overrides_matching_default_and_can_be_reversed(self):
-        default = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
-        self.menus[None] = self.menus[2] = default
-        self.assertIn("сохранены", await self.toggle_first())
-        self.assertIsInstance(self.menus[2], MenuButtonCommands)
-        self.assertIs(await self.menu.state(2), False)
-        self.assertIn("сохранены", await self.toggle_first())
-        self.assertIs(await self.menu.state(2), True)
-        self.assertIs(self.menus[None], default)
-
-    async def test_revoke_inherited_app_without_a_personal_override(self):
-        self.menus[None] = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
-        self.assertIs(await self.menu.state(2), True)
-        del self.roles[2]
-        await self.menu.revoke_if_removed(2)
-        self.assertIsInstance(self.menus[2], MenuButtonCommands)
-        self.assertIs(await self.menu.state(2), False)
-        self.assertIs(await self.menu.state(3), True)
-
-    async def test_remove_access_checks_default_and_verifies_chat(self):
-        self.menus[None] = self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
-        del self.roles[2]
-        await self.menu.revoke_if_removed(2)
-        self.assertIsInstance(self.menus[2], MenuButtonCommands)
-        self.bot.get_chat_menu_button.assert_awaited_with(chat_id=2)
-        self.assertIsInstance(self.menus[None], MenuButtonWebApp)
-
-    async def test_uncheck_restores_unrelated_default_and_detects_failed_readback(self):
-        self.menus[None] = MenuButtonWebApp(text="Сайт", web_app=WebAppInfo(url=URL + "?other"))
-        self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
-        self.assertIn("сохранены", await self.toggle_first())
-        self.assertIsInstance(self.menus[2], MenuButtonDefault)
-        self.menus[2] = MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=URL))
-        self.bot.set_chat_menu_button.side_effect = lambda **kwargs: True
-        self.assertIn("Не удалось", await self.toggle_first())
-        del self.roles[2]
+    async def test_unreachable_chat_does_not_block_others_and_start_retries(self):
+        from aiogram.exceptions import TelegramBadRequest
+        get = self.bot.get_chat_menu_button.side_effect
+        def unavailable(chat_id=None):
+            if chat_id == 2:
+                raise TelegramBadRequest(method=MagicMock(), message="chat not found")
+            return get(chat_id)
+        self.bot.get_chat_menu_button.side_effect = unavailable
         with self.assertLogs("bot.preview_menu", level="WARNING"):
-            await self.menu.revoke_if_removed(2)
+            await self.menu.sync_all()
+        self.assertEqual(set(self.menus), {1, 3})
+        self.bot.get_chat_menu_button.side_effect = get
+        await self.menu.sync(2)
+        self.assertEqual(self.menus[2].web_app.url, URL)
 
-    async def test_owner_and_current_role_required(self):
-        with self.assertRaises(PermissionError):
-            await self.menu.screen(2, "open")
-        await self.menu.screen(1, "open")
-        await self.menu.screen(1, self.menu.token + ":0")
+    async def test_non_admin_and_loss_of_role_during_lookup(self):
+        await self.menu.sync(4)
+        self.bot.get_chat_menu_button.assert_not_awaited()
+        def remove(chat_id):
+            del self.roles[chat_id]
+            return MenuButtonCommands()
+        self.bot.get_chat_menu_button.side_effect = remove
+        await self.menu.sync(2)
+        self.bot.set_chat_menu_button.assert_not_awaited()
+
+    async def test_revoke_only_after_last_role_and_allow_reassignment(self):
+        self.menus[None] = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
+        await self.menu.sync(2, removed=True)
+        self.assertEqual(self.menus[2].text, "Открыть")
         del self.roles[2]
-        await self.menu.screen(1, self.menu.token + ":save")
+        await self.menu.sync(2, removed=True)
+        self.assertIsInstance(self.menus[2], MenuButtonCommands)
+        self.roles[2] = False
+        await self.menu.sync(2)
+        self.assertIsInstance(self.menus[2], MenuButtonWebApp)
+        self.assertEqual(self.menus[None].text, "Приложение")
+
+    async def test_refresh_old_label_only_for_admin(self):
+        old = MenuButtonWebApp(text="Приложение", web_app=WebAppInfo(url=URL))
+        self.menus[1] = self.menus[2] = old
+        await self.menu.sync(1)
+        self.assertEqual(self.menus[1].text, "Открыть")
+        del self.roles[2]
+        await self.menu.sync(2, removed=True)
+        self.assertIsInstance(self.menus[2], MenuButtonDefault)
+
+    async def test_preserve_other_personal_menu(self):
+        self.menus[2] = MenuButtonWebApp(text="Другое", web_app=WebAppInfo(url=URL+"?other"))
+        await self.menu.sync(2)
         self.bot.set_chat_menu_button.assert_not_awaited()
 
-    async def test_preserve_other_menu(self):
-        self.menus[2] = MenuButtonWebApp(text="Другое", web_app=WebAppInfo(url=URL+"?other"))
-        await self.menu.screen(1, "open")
-        await self.menu.screen(1, self.menu.token + ":0")
-        await self.menu.screen(1, self.menu.token + ":save")
-        self.bot.set_chat_menu_button.assert_not_awaited()
+    async def test_revoke_restores_default_and_checks_readback(self):
+        await self.menu.sync(2)
+        del self.roles[2]
+        await self.menu.sync(2, removed=True)
+        self.assertIsInstance(self.menus[2], MenuButtonDefault)
+        self.bot.set_chat_menu_button.side_effect = lambda **kwargs: True
+        with self.assertLogs("bot.preview_menu", level="WARNING"):
+            await self.menu.sync(3)
 
     def test_only_test_https(self):
         with patch.dict(os.environ, REMINDER_TEST_PREVIEW_URL=URL, REMINDER_BOT_ENV="prod"):
