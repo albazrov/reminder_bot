@@ -179,6 +179,32 @@ class AssemblyTest(unittest.TestCase):
         self.assertIn("Членское — Иван", approved)
         self.assertNotIn("Молитва", approved)
 
+    def test_finish_run_reports_working_programme(self):
+        import asyncio
+        from datetime import timezone
+        from unittest.mock import AsyncMock, Mock, patch
+        from bot import readiness
+
+        op = dict(op="programme", day=DAYS[0], task=assembly.SECOND, items=[["Прежний текст", ""]])
+        self.apply("save", operations=[op])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[["Текст черновика", ""]])])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        run = dict(id=19, service_id="assembly", month=MONTH, poll_stopped=True,
+                   closed_announced=True, result_sent=False)
+        notify = AsyncMock(return_value=False)
+        with patch.object(schedule_plan, "ensure_plan", return_value=plan), patch.object(
+            readiness, "notify_admins", notify
+        ):
+            asyncio.run(readiness.finish_run(
+                AsyncMock(), self.r, run, self.r.get_service("assembly"), timezone.utc, 1001, Mock(), 4096
+            ))
+        from bot.ui import plain_text
+        message = plain_text(notify.await_args.args[4])
+        self.assertIn("Текст черновика", message)
+        self.assertNotIn("Прежний текст", message)
+
     def test_programme(self):
         ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
                dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]

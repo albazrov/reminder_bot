@@ -22,7 +22,7 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
-  let readingStage="scheduled", readingSends=0;
+  let readingStage="scheduled", readingSends=0, holdPreview, newerReading;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
       const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
@@ -193,6 +193,12 @@ async function smoke() {
     }
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
     const data = fixture(endpoint, request);
+    if(endpoint==="posters?action=reading-preview"&&holdPreview)await holdPreview;
+    if(endpoint==="posters?action=reading-status"&&newerReading){
+      data.revision=newerReading.revision;
+      data.release.week=newerReading.week;
+      data.period=newerReading.week;
+    }
     return {ok:true, status:200, json:async () => structuredClone(data)};
   };
   const frame = document.querySelector("iframe");
@@ -519,6 +525,7 @@ async function smoke() {
     check(reading('rChecks').textContent.includes('3 из 3'),'reading files');
     reading('rNow').click();
     check(reading('rConfirm').open&&reading('rDestinations').textContent.includes('Telegram'),'reading confirmation');
+    check(getComputedStyle(reading('rReviewCaption')).whiteSpace==='pre-wrap','reading caption line breaks');
     reading('rBack').click();
     check(!readingSends,'reading cancel');
     reading('rTime').value='13:45';
@@ -546,6 +553,22 @@ async function smoke() {
     reading('rNow').click();reading('rOK').click();
     await settleReading('sent');
     check(readingSends===2&&reading('rNow').hidden,'confirmed reading delivery');
+    if(width===390){
+      for(const revision of [1,2]){
+        let release;
+        holdPreview=new Promise(resolve=>{release=resolve});
+        reading('checkReading').click();
+        newerReading={revision,week:'2027-01-11'};
+        reading('rRefresh').click();
+        await new Promise(resolve=>setTimeout(resolve,30));
+        release();
+        await new Promise(resolve=>setTimeout(resolve,30));
+        check(reading('rRelease').textContent===newerReading.week&&!reading('rTiles').childElementCount,
+              'stale reading preview');
+        if(revision===2)check(reading('rSave').disabled,'stale reading settings');
+        holdPreview=newerReading=null;
+      }
+    }
     reading('rSchedule').click();
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
     check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&

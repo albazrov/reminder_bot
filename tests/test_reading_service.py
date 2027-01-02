@@ -364,3 +364,47 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone((await self.status())["action"])
         self.bot.assert_not_awaited()
         self.client.send_message.assert_not_awaited()
+
+    async def test_restart_before_send(self):
+        self.c.update(max="-123")
+        await self.save()
+        self.fetch.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.plan.tick(self.now)
+        self.fetch.side_effect = None
+        self.client.request.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await ReadingPlan(self.root, self.registry, self.bot).tick(self.now + timedelta(seconds=30))
+        self.client.request.side_effect = None
+        await ReadingPlan(self.root, self.registry, self.bot).tick(self.now + timedelta(minutes=1))
+        self.bot.assert_awaited_once()
+        self.assertEqual(self.client.send_message.await_count, 3)
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"], dict(tg="sent", max="sent"))
+
+    async def test_repeated_interruptions_are_bounded(self):
+        await self.save()
+        self.fetch.side_effect = asyncio.CancelledError
+        for i in range(3):
+            with self.assertRaises(asyncio.CancelledError):
+                await ReadingPlan(self.root, self.registry, self.bot).tick(self.now + timedelta(minutes=i))
+        for i in (3, 4):
+            await ReadingPlan(self.root, self.registry, self.bot).tick(self.now + timedelta(minutes=i))
+        self.assertEqual(self.fetch.await_count, 3)
+        self.bot.send_message.assert_awaited_once()
+        self.assertEqual((await self.status())["action"], "reading-retry")
+
+    async def test_retry_after_spans_week_boundary(self):
+        from aiogram.exceptions import TelegramRetryAfter
+
+        self.now = self.now.replace(hour=23, minute=59)
+        self.c.update(day=0, time="00:00")
+        await self.save()
+        self.bot.side_effect = [TelegramRetryAfter(method=MagicMock(), message="limit", retry_after=121), [1, 2, 3]]
+        await self.command("reading-send")
+        self.now += timedelta(minutes=1)
+        self.plan = ReadingPlan(self.root, self.registry, self.bot)
+        self.assertIsNone((await self.status())["action"])
+        await self.plan.tick(self.now)
+        self.bot.assert_awaited_once()
+        await self.plan.tick(self.now + timedelta(seconds=61))
+        self.assertEqual(self.bot.await_count, 2)

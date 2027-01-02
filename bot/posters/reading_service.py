@@ -456,16 +456,31 @@ class ReadingPlan:
                 if detail.get("confirmed") and (detail.get("recipient") != c[dest]
                                                 or detail.get("photos") != c["photos"]):
                     continue
-                if detail.get("limited") and datetime.fromisoformat(detail["limited"]) > now:
+                until = rs.cooldown(state, dest, detail)
+                if until and now < until:
                     continue
                 if detail.get("due") == due.isoformat():
-                    if not detail.get("retryAt") or datetime.fromisoformat(detail["retryAt"]) > now:
+                    if detail.get("preparing"):
+                        if detail["attempt"] >= 3:
+                            await self.interrupted(state, now, key, dest, detail)
+                            continue
+                    elif not detail.get("retryAt") or datetime.fromisoformat(detail["retryAt"]) > now:
                         continue
                 elif not detail and slot.get("blocked"):
                     continue
                 pending.append(dest)
             if pending:
                 await self.execute(state, state["actor"], now, pending, due, deadline)
+
+    async def interrupted(self, state, now, key, dest, detail):
+        detail.pop("preparing")
+        run = rs.run_for(state, key)
+        run["serial"] += 1
+        state["sent"][key][dest] = "failed"
+        exc = ReadingError("Подготовка прервана. Повторите вручную.", stage="Подготовка файлов")
+        rs.diagnose(state, now, key, dest, exc, exc.stage, False, detail, detail["attempt"],
+                    reading_error=ReadingError)
+        await self.warn(state, state["actor"], state["status"])
 
     async def execute(self, state, actor, now, routes, due=None, deadline=None):
         self.running = True
@@ -507,13 +522,14 @@ class ReadingPlan:
                 detail.update(due=scheduled, attempt=previous+1)
             else:
                 detail["manualAttempt"] = detail.get("manualAttempt", 0) + 1
-            detail.update(recipient=c[dest], photos=c["photos"])
+            detail.update(recipient=c[dest], photos=c["photos"], preparing=bool(due))
             for field in ("retryAt", "limited", "reason"):
                 detail.pop(field, None)
         self.store(state)
 
         async def fail(dest, exc, stage, sending=False, blocked=False):
             detail = run[dest]
+            detail.pop("preparing", None)
             attempt = detail["attempt" if due else "manualAttempt"]
             value, temporary, delay = rs.diagnose(
                 state, clock(), key, dest, exc, stage, sending, detail, attempt, reading_error=ReadingError)
@@ -565,6 +581,7 @@ class ReadingPlan:
                 stage = "Права администратора"
                 authorize(route)
                 run["phase"] = "sending"
+                detail.pop("preparing", None)
                 slot[dest] = "pending"
                 state["status"] = f'{key} · {rs.CHANNELS[dest]} · результат неизвестен, проверьте канал.'
                 self.store(state)

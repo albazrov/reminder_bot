@@ -90,7 +90,7 @@ a{color:#087565;text-decoration:underline}
 .richLabel{white-space:pre-wrap;overflow-wrap:anywhere;width:100%;text-align:left;padding:12px;font-weight:400}
 .richLabel:after{content:'Редактировать';display:block;color:#155d4c;font-weight:600;font-size:14px;margin-top:8px}
 .richLabel a,#rPreview a{color:#155d4c;text-decoration:underline}
-#rPreview{white-space:pre-wrap;overflow-wrap:anywhere}
+#rPreview,#rReviewCaption{white-space:pre-wrap;overflow-wrap:anywhere}
 #reading h2{font-size:18px}
 #reading .row{flex-wrap:wrap}
 #rPicture{padding:10px;width:min(94vw,400px);max-height:96dvh}

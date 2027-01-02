@@ -556,6 +556,12 @@ async function requestReading(action){
  try{
   const result=await api(action,readingState?{revision:readingState.revision,config:readingConfig()}: {})
   if(seq!==readingRequest)return
+  if(preview&&result.release&&(result.revision!==readingView?.revision||
+     result.release.week!==readingView.release?.week||result.release.serial!==readingView.release?.serial||
+     readingView.release?.busy)){
+    if(result.revision===readingView?.revision)text('rMessage','Выпуск изменился. Проверьте файлы ещё раз.')
+    return
+  }
   const c=result.config
   if(!preview){
    readingState=result
@@ -571,8 +577,8 @@ async function requestReading(action){
   text('rPeriod',result.period||'Следующая неделя')
   text('rPath',result.folder||'Проверьте год и папку')
   text('rDue',readingDirty()?'Предпросмотр без сохранения':c.enabled?'Следующий запуск · '+result.due:'Автопубликация выключена')
-  if(!preview||(!readingDirty()&&result.release?.serial===readingView?.release?.serial&&!readingView?.release?.busy))readingDelivery(result)
-  if(result.images&&(!result.release||readingDirty()||result.release.serial===readingView?.release?.serial)){
+  if(!preview||!readingDirty())readingDelivery(result)
+  if(result.images){
    text('rStatus','3 из 3 PNG')
    result.images.forEach((src,i)=>{
     const name=['Светлый','Тёмный','Облака'][i]

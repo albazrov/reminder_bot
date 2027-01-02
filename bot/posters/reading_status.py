@@ -98,6 +98,13 @@ def failure(exc, stage, sending):
     return status, reason, temporary, delay, code
 
 
+def cooldown(state, dest, detail):
+    # Telegram may carry a RetryAfter across the Moscow week boundary.
+    until = state.get("telegramLimit") if dest == "tg" else None
+    until = until or detail.get("limited")
+    return datetime.fromisoformat(until) if until else None
+
+
 def snapshot(state, now, busy):
     c = state["config"]
     key = week_key(now)
@@ -111,8 +118,8 @@ def snapshot(state, now, busy):
         count = 3 if value == "sent" else detail.get("confirmed", 0)
         if busy and run.get("active") == dest:
             value = run.get("phase", "waiting")
-        until = detail.get("limited")
-        limited = until and now < datetime.fromisoformat(until)
+        until = cooldown(state, dest, detail)
+        limited = until and now < until
         conflict = ((value == "pending" or count) and value != "sent" and
                     (detail.get("recipient", c[dest]) != c[dest] or
                      detail.get("photos", c["photos"]) != c["photos"]))
@@ -120,7 +127,7 @@ def snapshot(state, now, busy):
         if conflict:
             reason = "Восстановите прежнего получателя и формат для завершения отправки."
         elif limited:
-            reason = "Лимит запросов до " + stamp(datetime.fromisoformat(until))
+            reason = "Лимит запросов до " + stamp(until)
         elif value == "pending" and not reason:
             reason = "Сначала проверьте, что уже есть в канале."
         elif value == "sent" and detail.get("recipient", c[dest]) != c[dest]:
@@ -166,6 +173,8 @@ def diagnose(state, now, key, dest, exc, stage, sending, detail, attempt, *, rea
     kind = type(exc.__cause__ or exc).__name__
     if delay:
         detail["limited"] = (now + timedelta(seconds=delay)).isoformat()
+        if dest == "tg":
+            state["telegramLimit"] = detail["limited"]
     detail.update(reason=f"{stage}. {reason} Код {diagnostic}.", time=stamp(now))
     if detail.get("confirmed"):
         detail["reason"] += f' Подтверждено {detail["confirmed"]} из 3.'

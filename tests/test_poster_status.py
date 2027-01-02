@@ -80,6 +80,13 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                     response = await client.post(url + action, json={**body, **kw})
                     return await response.json()
 
+                async def outcome(operation):
+                    while True:
+                        result = await post("progress", operation=operation)
+                        if result["outcome"] != "running":
+                            return result["outcome"]
+                        await asyncio.sleep(.01)
+
                 self.pub.store(self.pub.read(), "Фоновая запись")
                 self.assertTrue((await post("approve"))["saved"])
                 self.assertEqual((await post("delivery"))["phase"], "preparing")
@@ -100,7 +107,8 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                 finally:
                     finish.set()
                     await task
-                self.assertEqual((await post("progress", operation=op))["outcome"], "done")
+                # The manual job acquires the lock only after tick has released it.
+                self.assertEqual(await asyncio.wait_for(outcome(op), 3), "done")
                 done = await post("delivery")
                 self.assertEqual(done["phase"], "done")
                 self.assertEqual([x["time"] for x in done["items"]], ["20:28:49", "20:28:58"])
@@ -109,12 +117,7 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await post("delivery"))["phase"], "done")
                 self.assertIn("error", await post("now", revision=done["revision"], confirm=True, skip=False))
                 await post("dispatch", command="now", operation="2"*32, confirm=True, repeat=True, skip=False)
-                for _ in range(10):
-                    repeat = await post("progress", operation="2"*32)
-                    if repeat.get("outcome") != "running":
-                        break
-                    await asyncio.sleep(.01)
-                self.assertEqual(repeat.get("outcome"), "stale_repeat")
+                self.assertEqual(await asyncio.wait_for(outcome("2"*32), 3), "stale_repeat")
                 await self.pub.tick(self.time + timedelta(minutes=16))
                 self.bot.send_photo.assert_awaited_once()
                 self.disk.publish.assert_awaited_once()
