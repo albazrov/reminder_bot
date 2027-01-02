@@ -6121,6 +6121,19 @@ class ServiceManagementHandlerTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_start_opens_assembly_for_delegate(self):
+        self.context.team_enabled = True
+        self.context.report_url = "https://example.org/reports/"
+        message = self.start_message(5555)
+        with patch("bot.assembly.allowed", return_value={"Проповедь"}), patch(
+            "bot.handlers.datetime", wraps=datetime,
+        ) as clock:
+            clock.now.return_value = datetime(2027, 2, 1, tzinfo=self.context.timezone)
+            asyncio.run(self.message_handler("on_start")(message))
+        link = message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertIn("График · Собрание", link.text)
+        self.assertEqual(link.web_app.url, self.context.report_url + "editor?service=assembly&month=2027-02")
+
     def test_start_survives_assembly_lookup_failure(self):
         self.context.team_enabled = True
         self.context.report_url = "https://example.org/reports/"

@@ -1276,14 +1276,21 @@ async function submit(next){
      {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
  }catch(e){
    if(next!=="configure"&&current.delivery){
+     const wasApproved=current.delivery.approved
      const previous=current.revision
      const message=e.message+" Проверьте результат перед повтором."
      if(next==="now"&&confirmedRepeat&&current.delivery){
        current.pendingRepeat={revision:confirmedRevision,message}
        repeatStorage(current,confirmedRevision)
      }
-     if(await syncDelivery()&&current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)&&!$("status").textContent.includes("изменился"))
-       notice(message,true)
+     if(await syncDelivery()&&!$("status").textContent.includes("изменился")){
+       // An earlier manual delivery says nothing about approval of the scheduled release.
+       if(next==="approve"){
+         if(wasApproved||!current.delivery.approved)notice(message,true)
+       }else if(current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)){
+         notice(message,true)
+       }
+     }
      return
    }
    if(e.field==="conflict")return conflict(e)
