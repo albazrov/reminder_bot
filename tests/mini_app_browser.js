@@ -22,7 +22,7 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
-  let readingStage="scheduled", readingSends=0, holdPreview, newerReading;
+  let readingStage="scheduled", readingSends=0, holdPreview, newerReading, failReadingPoll=false;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
       const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
@@ -192,7 +192,10 @@ async function smoke() {
         errors:[error],labels:[error?"":"Музыка · Супергруппа"]})};
     }
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
+    if(endpoint==="posters?action=reading-status"&&failReadingPoll)throw Error('offline');
     const data = fixture(endpoint, request);
+    if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
+      throw Error('lost response');
     if(endpoint==="posters?action=reading-preview"&&holdPreview)await holdPreview;
     if(endpoint==="posters?action=reading-status"&&newerReading){
       data.revision=newerReading.revision;
@@ -531,9 +534,15 @@ async function smoke() {
     reading('rTime').value='13:45';
     reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
     reading('rLog').open=true;
+    failReadingPoll=true;
+    await reading('rRefresh').onclick();
+    check(reading('reading').textContent.includes('Не удалось обновить статус'),'reading poll error');
+    failReadingPoll=false;
     readingStage='sending';
     reading('rRefresh').click();
     await settleReading('sending');
+    check(!reading('reading').textContent.includes('Не удалось обновить статус')
+          &&reading('rMessage').textContent.includes('не сохранены'),'poll recovery preserves edits');
     check(reading('rTime').value==='13:45'&&reading('rLog').open&&reading('rSave').disabled,'preserve reading changes');
     reading('rTime').value='18:00';
     reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
@@ -543,6 +552,7 @@ async function smoke() {
     reading('rNow').click();
     reading('rOK').click();reading('rOK').click();
     await settleReading('pending');
+    check(reading('reading').textContent.includes('Не отправляйте повторно'),'pending caution');
     check(readingSends===1&&reading('rNow').hidden,'prevent duplicates');
     reading('rRoutes').querySelector('button').click();
     check(reading('rOK').disabled,'pending requires channel check');
@@ -552,17 +562,17 @@ async function smoke() {
     check(readingSends===1&&reading('rNow').textContent.includes('Повторить'),'separate reading retry');
     reading('rNow').click();reading('rOK').click();
     await settleReading('sent');
+    check(!reading('reading').textContent.includes('Не отправляйте повторно'),'confirmed send clears caution');
     check(readingSends===2&&reading('rNow').hidden,'confirmed reading delivery');
     if(width===390){
       for(const revision of [1,2]){
         let release;
         holdPreview=new Promise(resolve=>{release=resolve});
         reading('checkReading').click();
-        newerReading={revision,week:'2027-01-11'};
-        reading('rRefresh').click();
-        await new Promise(resolve=>setTimeout(resolve,30));
+        newerReading={revision,week:revision===1?'2027-01-11':'2027-01-04'};
+        await reading('rRefresh').onclick();
         release();
-        await new Promise(resolve=>setTimeout(resolve,30));
+        for(let i=0;i<50&&reading('checkReading').disabled;i++)await new Promise(r=>setTimeout(r,20));
         check(reading('rRelease').textContent===newerReading.week&&!reading('rTiles').childElementCount,
               'stale reading preview');
         if(revision===2)check(reading('rSave').disabled,'stale reading settings');

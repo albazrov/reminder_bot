@@ -95,7 +95,7 @@ a{color:#087565;text-decoration:underline}
 #reading .row{flex-wrap:wrap}
 #rPicture{padding:10px;width:min(94vw,400px);max-height:96dvh}
 #rPicture img{display:block;max-height:78dvh;max-width:100%;margin:auto auto 8px}
-#reading #rMessage:empty{display:none}
+#reading :is(#rMessage,#rConnection,#rUncertain):empty{display:none}
 #rNav{margin-bottom:16px}
 #rNav button{padding-inline:6px}
 @media(max-width:730px){#reading{grid-template-columns:1fr}#reading .tiles{gap:7px}#reading section{padding:14px}}

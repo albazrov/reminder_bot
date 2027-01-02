@@ -362,6 +362,7 @@ function readingConfig(){
  return {root:val('rRoot').replace(/\/+$/,''),tg:val('rId'),max:val('rMax'),day:$('rDay').selectedIndex,
    time:val('rTime'),photos:on('rPhotos'),enabled:on('rEnabled'),rich,caption:rich.map(r=>r.text).join('')}
 }
+let readingUnconfirmed
 let readingTimer,readingPoll,readingBusy=false,readingChecking=false,readingClean='',readingView,readingCommand
 function stopReading(){
  clearTimeout(readingTimer)
@@ -390,6 +391,16 @@ function readingDelivery(data){
    text('rStatus','Нет просмотра')
  }
  readingView=data
+ text('rConnection','')
+ if(readingUnconfirmed&&!r.busy){
+   const {week,serial,routes,revision}=readingUnconfirmed
+   if(week!==r.week||revision!==data.revision||
+      (r.serial>serial&&routes.every(dest=>r.rows.some(row=>row.dest===dest&&row.state!=='pending')))){
+     readingUnconfirmed=null
+   }
+ }
+ text('rUncertain',readingUnconfirmed||r.rows.some(row=>row.state==='pending')?
+      'Проверьте результат в канале. Не отправляйте повторно.':'')
  $('rDelivery').hidden=false
  text('rRelease',data.period||r.week)
  text('rPhase',readingBusy&&!r.busy?'Проверяем результат…':r.phase)
@@ -452,7 +463,7 @@ async function refreshReading(){
      data.checks=readingView.checks
    readingDelivery(data)
  }catch(e){
-   if(readingPoll===controller)text('rMessage','Не удалось обновить статус. Проверьте соединение и историю.')
+   if(readingPoll===controller)text('rConnection','Не удалось обновить статус. Проверьте соединение и историю.')
  }finally{
    clearTimeout(timeout)
    if(controller===readingPoll){readingPoll=null;planReadingPoll()}
@@ -507,7 +518,11 @@ $('rOK').onclick=async()=>{
    stopReading()
    readingDelivery(data)
  }catch(e){
-   text('rMessage',e.status&&e.status<500?e.message:'Проверяем результат. Не отправляйте повторно.')
+   if(e.status&&e.status<500)text('rMessage',e.message)
+   else{
+     readingUnconfirmed=body
+     text('rUncertain','Проверяем результат. Не отправляйте повторно.')
+   }
  }finally{
    readingBusy=false
    readingActions()
