@@ -9,7 +9,7 @@ const {join, resolve} = require("node:path");
 const {once} = require("node:events");
 const chrome = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
-async function smoke() {
+async function smoke(visual) {
   const calls = [];
   const schedules = new Map();
   const services = ["left", "right"].map(id => ({id, name:"Кухня", enabled:true}));
@@ -208,7 +208,7 @@ async function smoke() {
     if(endpoint==="posters?action=reading-status"&&failReadingPoll)throw Error('offline');
     const data = fixture(endpoint, request);
     if(endpoint==="posters?action=reading-retry"&&holdRetry==="timeout"){
-      await new Promise((_,reject)=>request.signal.addEventListener("abort",()=>{holdRetry="aborted";reject(Error("timeout"))}));
+      await new Promise((_,reject)=>request.signal?.addEventListener("abort",()=>{holdRetry="aborted";reject(Error("timeout"))}));
     }else if(endpoint==="posters?action=reading-retry"&&holdRetry)await holdRetry;
     else if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
       throw Error('lost response');
@@ -263,6 +263,36 @@ async function smoke() {
   const go = (selector, label, index) => navigate(() => click(selector, label, index));
   const tab = label => go(".mini-nav a", label);
   const more = async label => { await tab("Ещё"); await go("main .linkrow", label); };
+  if (visual) {
+    frame.width = innerWidth;
+    frame.height = innerHeight;
+    draft = true;
+    archive = [];
+    firstLoad = false;
+    services.push({id:"assembly",enabled:true,name:"Собрание"});
+    const shot = async (name, node) => {
+      node?.scrollIntoView({block:"center", behavior:"instant"});
+      await doc().fonts.ready;
+      await window.capture(name);
+    };
+    const poster = id => one("#mini-main > div:last-child").shadowRoot.getElementById(id);
+    return visual({
+      shot, one, go, tab, press, poster, frame, navigate,
+      open: path => navigate(() => { frame.src = "/reports/" + path; }),
+      retry() {
+        readingStage = "failed";
+        readingSends = 1;
+        holdRetry = "timeout";
+      },
+      delivered() {
+        live = {phase:"done",approved:true,revision:5,settingsRevision:1,due:-10,history:[],
+          items:[{kind:"tg",status:"done",time:"20:28:49"},
+                 {kind:"disk",format:"16x9",status:"done",time:"20:28:58"}]};
+        lostRepeat = true;
+      },
+      detach() { lostRepeat = false; detachRepeat = true; }
+    });
+  }
   for (const width of [319, 320, 390, 395, 1280]) {
     frame.width = width;
     poll = null;
@@ -923,4 +953,5 @@ async function run() {
     rmSync(profile, {recursive:true, force:true, maxRetries:3});
   }
 }
-run().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = smoke;
+if (require.main === module) run().catch(error => { console.error(error); process.exitCode = 1; });
