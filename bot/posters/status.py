@@ -54,6 +54,7 @@ def snapshot(pub, state, release, version, now):
         else:
             status = "waiting"
         items.append(dict(key=key, kind=kind, format=fmt, status=status, time=ledger.get("times", {}).get(key),
+                          receiptRevision=ledger.get("revisions", {}).get(key, 0),
                           verified=ledger.get("verified", {}).get(key, False)))
 
     if c["tg"]:

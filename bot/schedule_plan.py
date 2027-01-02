@@ -261,16 +261,30 @@ def _note_lines(notes_by_day, day: str | None, *additional: str, emitted: set[st
     return [italic(", ".join(notes))] if notes else []
 
 
+def _display_notes(registry, plan, notes, *, source_key=None, working=False):
+    if plan["service_id"] != "assembly" or not (
+        plan.get("programme_json") or working and plan.get("programme_draft_json")
+    ):
+        return notes
+    from .assembly import programme_notes
+    saved = json.loads(plan.get("programme_json") or "{}")
+    source = source_key or getattr(registry, "schedule_source_key", None)
+    days = saved.get("days", {}) if saved.get("source") == source else {}
+    changes = json.loads(plan.get("programme_draft_json") or "{}") if working else {}
+    shown = notes.copy()
+    programme_notes(shown, {**days, **changes}, days, display=True)
+    return shown
+
+
 def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None) -> dict:
     """Apply live display settings without changing saved assignments."""
     catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = disabled_schedule_tasks(catalog)
     result = {**plan, "schedule_labels": _schedule_labels(catalog)}
     if plan["service_id"] == "assembly":
-        result["schedule_notes"] = (
-            _saved_schedule_notes(registry, plan["service_id"], connection=connection)
-            if notes_by_day is None else notes_by_day
-        )
+        if notes_by_day is None:
+            notes_by_day = _saved_schedule_notes(registry, plan["service_id"], connection=connection)
+        result["schedule_notes"] = _display_notes(registry, plan, notes_by_day)
     if not hidden:
         return result
 
@@ -3083,6 +3097,7 @@ def month_overview(
                 # one-off after the person qualified and later left the roster.
                 plan = {**plan, "approved_one_off": _telegram_identities(plan, people)}
             plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
+            notes_by_day = plan.get("schedule_notes", notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]
             if not ranged:
@@ -3416,14 +3431,7 @@ def plan_png(
     service_id = plan["service_id"]
     notes_by_day = _saved_schedule_notes(registry, service_id, source_key=schedule_source_key)
 
-    if service_id == "assembly" and (plan.get("programme_json") or working and plan.get("programme_draft_json")):
-        from .assembly import programme_notes
-        import json
-        saved = json.loads(plan.get("programme_json") or "{}")
-        source = schedule_source_key or getattr(registry, "schedule_source_key", None)
-        days = saved.get("days", {}) if saved.get("source") == source else {}
-        changes = json.loads(plan.get("programme_draft_json") or "{}") if working else {}
-        programme_notes(notes_by_day, {**days, **changes}, days, display=True)
+    notes_by_day = _display_notes(registry, plan, notes_by_day, source_key=schedule_source_key, working=working)
 
     def note_rows(moment: date, sunday: date, span: int):
         # Two Sunday blocks can share an actual assignment date.
@@ -4073,6 +4081,7 @@ def max_publication_payload(
         plan = registry.get_schedule_plan(service_id, month)
         if plan:
             plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
+            notes_by_day = plan.get("schedule_notes", notes_by_day)
         text = max_assignment_body(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),

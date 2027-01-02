@@ -92,6 +92,7 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                         running = await asyncio.wait_for(post("delivery"), 1)
                         self.assertEqual(running["phase"], "sending")
                         self.assertEqual(running["items"][0]["time"], "20:28:49")
+                        self.assertGreater(running["items"][0]["receiptRevision"], body["revision"])
                         self.assertEqual(running["items"][1]["status"], "sending")
                     self.assertEqual(seen, (self.draw.call_count, [lookup.call_count for lookup in self.lookups]))
                     op = "1" * 32
@@ -277,6 +278,24 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         await self.pub.tick(self.time)
         self.assertEqual(self.bot.send_photo.await_count, 2)
         self.assertEqual(status.read(self.pub, body, self.time)["phase"], "done")
+
+    async def test_delivery_actor_lost_destination_only(self):
+        from bot.posters.recipient import RecipientError
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "approve", body)
+
+        def lookup(bot, route, actor, config):
+            if actor == 1:
+                raise RecipientError("Нет доступа к чату")
+            return "Чат"
+
+        for check in self.lookups:
+            check.side_effect = lookup
+        await controls(self.pub, self.pub.read(), 2, "approve", body)
+        self.assertEqual(self.pub.read()["actor"], 2)
+        self.assertEqual(status.read(self.pub, body, self.time)["author"], "Анна")
+        await self.pub.tick(self.time)
+        self.bot.send_photo.assert_awaited_once()
 
     async def test_old_approval_retains_author_after_access_loss(self):
         body = await self.open()

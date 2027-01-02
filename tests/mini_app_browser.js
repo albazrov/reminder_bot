@@ -53,18 +53,20 @@ async function smoke() {
     if (endpoint === "editor-api" && service === "assembly") {
       const day = month+"-03", role = "Ответственный по ХКЦ";
       if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
+      const dates = [day, month+"-10"];
       const {parts,slots} = structuredClone(schedules.get(month) || {
-        parts:{"Дополнительные служения":[], "Вторая часть":[]}, slots:{[role]:[]}
+        parts:Object.fromEntries(dates.map(d=>[d,{"Дополнительные служения":[], "Вторая часть":[]}])),
+        slots:Object.fromEntries(dates.map(d=>[d,{[role]:[]}]))
       });
       for (const op of payload.operations || []) {
-        if (op.op === "programme") parts[op.task] = op.items;
-        if (op.op === "add") slots[role].push(op.new_person);
+        if (op.op === "programme") parts[op.day][op.task] = op.items;
+        if (op.op === "add") slots[op.day][op.task].push(op.new_person);
       }
       if (action === "save") schedules.set(month,{parts,slots});
-      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
+      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates,
         tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
-        programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
-        slots:{[day]:slots},approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
+        programme:parts, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
+        slots,approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
@@ -110,7 +112,7 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let live,offline=false,polls=0,loads=0,diskAvailable=true;
+  let live,lostRepeat=false,offline=false,polls=0,loads=0,diskAvailable=true;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
     if(live&&endpoint.startsWith("posters?action=")){
@@ -122,6 +124,8 @@ async function smoke() {
         info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
         return answer({...info,diskAvailable,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
       }
+      if(lostRepeat&&endpoint.endsWith("dispatch"))throw Error("offline");
+      if(lostRepeat&&endpoint.endsWith("progress"))return answer({outcome:"unknown"});
       if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
       if(endpoint.endsWith("approve")){
         Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
@@ -642,6 +646,18 @@ async function smoke() {
       check(ui("confirm").open&&ui("confirmTitle").textContent.includes("ещё раз"),"repeat confirmation");
       ui("ok").click();await settle();
       check(ui("notice").textContent.includes("Повтор не выполнен"),"stale repeat shown as done");
+      lostRepeat=true;
+      ui("now").click();ui("ok").click();
+      for(let i=0;i<80&&!ui("notice").textContent.includes("не подтверждён");i++)await settle();
+      check(ui("notice").textContent.includes("не подтверждён"),"old receipt masks lost repeat");
+      lostRepeat=false;
+      live.revision++;
+      await resume();
+      check(ui("status").textContent==="Повтор не подтверждён","unrelated revision lost repeat warning");
+      live.revision++;
+      for(const item of live.items)item.receiptRevision=live.revision;
+      await resume();
+      check(ui("status").textContent==="Выпуск отправлен","fresh receipts did not clear warning");
       ui("rPlan").click();const before=polls;await resume();
       check(polls===before,"hidden schedule still polling");
       ui("rSchedule").click();await settle();
@@ -680,6 +696,9 @@ async function smoke() {
           one("#modal .review-day").innerText.includes("05.01"), "review with actual date");
     await navigate(()=>frame.contentWindow.location.reload());
     check(one(".programme-row").innerText.includes("Причастие") && one("#sheet").innerText.includes("Анна"), "lost edits");
+    const secondDay = all(".assembly section")[1];
+    check(secondDay && !secondDay.innerText.includes("Анна") && !secondDay.innerText.includes("Причастие"),
+      "first date edits leaked to second date");
     await press(".task-month","Архив");
     check(!one("#sheet").innerText.includes("Автоматически"), "disabled suggestion");
     schedules.clear();

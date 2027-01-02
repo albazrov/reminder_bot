@@ -723,6 +723,12 @@ function displayDelivery(data,live){
    phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
    phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
  notice(data.warning||chatError||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
+ if(data.pendingRepeat){
+   if(phase==="done"&&items.some(item=>!(item.receiptRevision>data.pendingRepeat.revision))){
+     text("status","Повтор не подтверждён")
+     notice(data.pendingRepeat.message,true)
+   }else if(!automatic)delete data.pendingRepeat
+ }
  data.approved=approved
  data.retry=live.manualRetry&&failed
  data.repeat=!data.retry&&(live.requiresRepeat??(phase==="done"||phase==="previous"))
@@ -1011,6 +1017,7 @@ async function submit(next){
      if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
        settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
+     delete current.pendingRepeat
      if(outcome==="stale_repeat"){
        await syncDelivery()
        notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)
@@ -1031,8 +1038,10 @@ async function submit(next){
  }catch(e){
    if(next!=="configure"&&current.delivery){
      const previous=current.revision
+     const message=e.message+" Проверьте результат перед повтором."
+     if(next==="now"&&confirmedRepeat)current.pendingRepeat={revision:confirmedRevision,message}
      if(await syncDelivery()&&current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)&&!$("status").textContent.includes("изменился"))
-       notice(e.message+" Проверьте результат перед повтором.",true)
+       notice(message,true)
      return
    }
    if(e.field==="conflict")return conflict(e)
