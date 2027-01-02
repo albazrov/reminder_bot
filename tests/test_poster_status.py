@@ -195,11 +195,16 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.read(self.pub, body, self.time)["phase"], "approval")
         for key in ("revisions", "times", "versions", "verified", "before_due"):
             state["manual"].pop(key)
+        state.pop("receipts", None)
         self.pub.store(state, "reopen")
         live = status.read(self.pub, body, now)
         self.assertEqual(live["phase"], "done")
         self.assertTrue(live["planned"])
         self.assertIsNone(live["items"][0]["time"])
+        overdue = status.read(self.pub, body, self.time)
+        self.assertTrue(overdue["planned"])
+        self.assertTrue(overdue["requiresRepeat"])
+        self.assertEqual(overdue["phase"], "approval")
         with self.assertRaisesRegex(ValueError, "повтор"):
             await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
         self.bot.send_photo.assert_awaited_once()

@@ -65,7 +65,8 @@ def snapshot(pub, state, release, version, now):
     due = (release.publish_at - now).total_seconds()
     retry_keys = [item["key"] for item in items if item["status"] == "failed"
                   and (not scheduled or item["key"] in manual_keys)]
-    if due > 0 and not manual.get("skip"):
+    # Legacy manual sends never consumed the scheduled slot unless skip was set.
+    if not manual.get("skip") and (due > 0 or "before_due" not in manual):
         earlier.update(manual_keys)
     planned = scheduled and any(
         key not in pending and slot.get(key) in (None, "failed", "rejected") for key in earlier

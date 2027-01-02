@@ -718,6 +718,7 @@ function displayDelivery(data,live){
    "Отправлено вручную. Плановая публикация "+data.publish+(approved||c.mode?" остаётся в расписании.":" ждёт одобрения."):
    phase==="scheduled"?"Публикация "+data.publish:
    phase==="preparing"?"Ожидаем ближайшего запуска планировщика.":
+   phase==="approval"&&live.planned&&live.requiresRepeat?"Ручная доставка уже была. Одобрение запустит оставшуюся плановую отправку.":
    phase==="approval"&&live.due<=0?"После одобрения выпуск уйдёт при ближайшем запуске планировщика.":
    phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
    phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
@@ -967,7 +968,8 @@ function confirmAction(next){
    " · Выпуск изменился. Старая кнопка одобрения перестанет работать. Чтобы одобрить в Telegram, запросите новый предпросмотр.":
    current.repeatPreview?" · При сохранении без изменений прежняя кнопка или одобрение сохранятся.":""))
  text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
-   direct?(current.repeat?"Отправить выпуск ещё раз всем получателям?":"Отправить афишу сейчас?"):current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
+   direct?(current.repeat?"Отправить выпуск ещё раз всем получателям?":"Отправить афишу сейчас?"):
+   current.delivery?.planned&&current.delivery.requiresRepeat&&!current.retryView?"Одобрить плановую отправку после ручной?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
  text("reviewTime",direct?"Сейчас":current.retryView||current.delivery?.due<=0&&next==="approve"?"При ближайшей проверке":current.publish)
  $("choice").hidden=next!=="now"||!current.canSkip
  $("choice").firstChild.textContent="Что сделать с отправкой "+current.publish+"?"
