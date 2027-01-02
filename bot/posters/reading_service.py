@@ -519,18 +519,19 @@ class ReadingPlan:
             scheduled = due.isoformat() if due else None
             previous = detail.get("attempt", 0) if detail.get("due") == scheduled else 0
             if due:
-                detail.update(due=scheduled, attempt=previous+1)
+                detail.update(due=scheduled, attempt=previous+1, preparing=True)
                 detail.pop("retryAt", None)
             else:
                 detail["manualAttempt"] = detail.get("manualAttempt", 0) + 1
-            detail.update(recipient=c[dest], photos=c["photos"], preparing=bool(due))
+            detail.update(recipient=c[dest], photos=c["photos"])
             for field in ("limited", "reason"):
                 detail.pop(field, None)
         self.store(state)
 
         async def fail(dest, exc, stage, sending=False, blocked=False):
             detail = run[dest]
-            detail.pop("preparing", None)
+            if due:
+                detail.pop("preparing", None)
             attempt = detail["attempt" if due else "manualAttempt"]
             value, temporary, delay = rs.diagnose(
                 state, clock(), key, dest, exc, stage, sending, detail, attempt, reading_error=ReadingError)

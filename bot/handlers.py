@@ -15602,15 +15602,20 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if (message.chat.type == ChatType.PRIVATE and getattr(context, "team_enabled", False)
                 and getattr(context, "report_url", None) and service_registry() is not None):
             from .assembly import allowed
-            with service_registry()._connection(notify=False) as db:
-                if allowed(db, actor_id):
-                    link = context.report_url + "editor?" + urlencode({
-                        "service": "assembly", "month": datetime.now(context.timezone).strftime("%Y-%m"),
-                    })
-                    keyboard = keyboard or InlineKeyboardMarkup(inline_keyboard=[])
-                    keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
-                        text="График · Собрание", web_app=WebAppInfo(url=link),
-                    )])
+            try:
+                with service_registry()._connection(notify=False) as db:
+                    can_open = allowed(db, actor_id)
+            except sqlite3.Error:
+                debug.exception("Ошибка при проверке доступа к графику в /start")
+                can_open = False
+            if can_open:
+                link = context.report_url + "editor?" + urlencode({
+                    "service": "assembly", "month": datetime.now(context.timezone).strftime("%Y-%m"),
+                })
+                keyboard = keyboard or InlineKeyboardMarkup(inline_keyboard=[])
+                keyboard.inline_keyboard.insert(0, [InlineKeyboardButton(
+                    text="График · Собрание", web_app=WebAppInfo(url=link),
+                )])
         await _send_dialog(
             message,
             text,

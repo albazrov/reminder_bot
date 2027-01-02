@@ -381,6 +381,19 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.send_message.await_count, 3)
         self.assertEqual(self.plan.read()["sent"]["2027-01-04"], dict(tg="sent", max="sent"))
 
+    async def test_manual_preflight_after_interrupted_download(self):
+        await self.save()
+        self.fetch.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.plan.tick(self.now)
+        self.plan = ReadingPlan(self.root, self.registry, self.bot)
+        self.fetch.side_effect = TimeoutError
+        await self.command("reading-send")
+        self.fetch.side_effect = None
+        await self.plan.tick(self.now + timedelta(minutes=1))
+        self.bot.assert_awaited_once()
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"]["tg"], "sent")
+
     async def test_repeated_interruptions_are_bounded(self):
         await self.save()
         self.fetch.side_effect = asyncio.CancelledError
