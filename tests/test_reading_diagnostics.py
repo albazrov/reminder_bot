@@ -5,7 +5,7 @@ import os
 import tempfile
 import unicodedata
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -23,6 +23,7 @@ URL = "https://downloader.disk.yandex.ru/download?sig=" + SECRET
 
 class Response:
     def __init__(self, status, value):
+        self.headers = {}
         self.status = status
         self.value = value
         self.content = self
@@ -49,6 +50,7 @@ class ReadingDiagnostics(unittest.IsolatedAsyncioTestCase):
         self.plan = service.ReadingPlan(root, Mock(), AsyncMock())
         self.now = datetime(2027, 1, 3, 18, tzinfo=service.MOSCOW)
         self.config = self.plan.read()["config"]
+        self.pause = self.enterContext(patch.object(service.asyncio, "sleep", new_callable=AsyncMock))
         self.paths = []
         self.failure = None
         self.href = URL
@@ -60,7 +62,7 @@ class ReadingDiagnostics(unittest.IsolatedAsyncioTestCase):
         Image.new("RGB", (4, 8), "blue").save(buf, "PNG")
         self.data = buf.getvalue()
         client = self.enterContext(patch.object(service.aiohttp, "ClientSession"))
-        session = client.return_value.__aenter__.return_value = Mock()
+        self.session = session = client.return_value.__aenter__.return_value = Mock()
         session.request.side_effect = self.request
         session.get.side_effect = self.get
 
@@ -83,7 +85,7 @@ class ReadingDiagnostics(unittest.IsolatedAsyncioTestCase):
         return Response(200 if self.metadata else 404, {"type": "file"})
 
     def get(self, url, **kwargs):
-        self.assertEqual(url, URL)
+        self.assertEqual(str(url), URL)
         self.assertEqual(kwargs, {"allow_redirects": False})
         return Response(self.status, self.data)
 
@@ -168,5 +170,67 @@ class ReadingDiagnostics(unittest.IsolatedAsyncioTestCase):
         await self.plan.tick(self.now)
         await self.plan.tick(self.now)
         self.plan.bot.assert_not_awaited()
-        self.plan.bot.send_message.assert_awaited_once()
+        self.plan.bot.send_message.assert_not_awaited()
         self.assertIn("Облака.png", self.plan.read()["status"])
+        for minutes in (1, 4, 5):
+            await self.plan.tick(self.now + timedelta(minutes=minutes))
+        self.plan.bot.send_message.assert_awaited_once()
+
+    @staticmethod
+    def redirect(status, location):
+        response = Response(status, b"")
+        response.headers = {"Location": location}
+        return response
+
+    async def test_redirects_and_no_credentials(self):
+        target = "https://mds.storage.yandex.net/object?secret=%2F" + SECRET
+        for status in (301, 302, 303, 307, 308):
+            self.session.get.reset_mock()
+            self.session.get.side_effect = [
+                self.redirect(status, target), Response(200, self.data),
+                self.redirect(302, "/a"), self.redirect(307, target), Response(200, self.data),
+                Response(200, self.data),
+            ]
+            self.assertEqual(len((await self.preview())["images"]), 3)
+            calls = self.session.get.call_args_list
+            self.assertEqual(str(calls[1].args[0]), target)
+            self.assertTrue(all(call.kwargs == {"allow_redirects": False} for call in calls))
+
+    async def test_bad_redirects_never_followed(self):
+        for location in ("https://mds.storage.yandex.net.example.com/a", "//evil.invalid/a",
+                         "http://mds.storage.yandex.net/a", "https://mds.storage.yandex.net:8080/a",
+                         "https://user:pw@mds.storage.yandex.net/a", "https://@mds.storage.yandex.net/a",
+                         "https://[bad", "file:///etc", " "):
+            self.session.get.reset_mock()
+            self.session.get.side_effect = [self.redirect(302, location)]
+            await self.check_warning("Недопустимый адрес")
+            self.session.get.assert_called_once()
+        self.session.get.side_effect = [self.redirect(302, "/a"), self.redirect(302, URL)]
+        await self.check_warning("Циклическое")
+        self.session.get.side_effect = [self.redirect(308, f"/{n}") for n in range(4)]
+        await self.check_warning("Слишком много")
+
+    async def test_retry_and_truncation(self):
+        self.session.get.side_effect = [TimeoutError(SECRET), Response(503, b"")] + [Response(200, self.data)]*3
+        self.assertEqual(len((await self.preview())["images"]), 3)
+        self.assertEqual([x.args[0] for x in self.pause.await_args_list], [1, 2])
+        self.session.get.side_effect = [Response(200, self.data[:-2]), Response(200, self.data), Response(200, self.data)]
+        result = await self.preview()
+        self.assertEqual(list(result["checks"].values()), ["Ошибка", "✓", "✓"])
+
+    async def test_missing_file_recovers(self):
+        self.config.update(enabled=True, tg="-100123456789")
+        self.plan.bot.return_value = [1, 2, 3]
+        with patch.object(self.plan, "resolve", new_callable=AsyncMock):
+            await self.plan.handle("reading-save", 1, dict(config=self.config, revision=0), self.now)
+            self.missing = {FOLDER + "/Облака.png"}
+            await self.plan.tick(self.now)
+            entry = self.plan.read()["history"][0]
+            self.assertEqual((entry["stage"], entry["attempt"], entry["http"]), ("Наличие файла", 1, 404))
+            self.assertNotIn(SECRET, json.dumps(entry))
+            self.missing.clear()
+            await self.plan.tick(self.now + timedelta(seconds=59))
+            self.plan.bot.assert_not_awaited()
+            await self.plan.tick(self.now + timedelta(minutes=1))
+            self.plan.bot.assert_awaited_once()
+            self.plan.bot.send_message.assert_not_awaited()

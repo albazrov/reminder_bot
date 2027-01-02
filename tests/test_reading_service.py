@@ -63,6 +63,9 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         self.fetch.side_effect = OSError
         await self.plan.tick(self.now)
         await self.plan.tick(self.now)
+        self.bot.send_message.assert_not_awaited()
+        await self.plan.tick(self.now+timedelta(minutes=1))
+        await self.plan.tick(self.now+timedelta(minutes=4))
         self.bot.send_message.assert_awaited_once()
         self.registry.require_active_service_editor.side_effect = PermissionError
         with self.assertRaises(PermissionError):
@@ -191,3 +194,173 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             await self.save()
         self.client.request.assert_not_awaited()
+
+    async def status(self):
+        return (await self.plan.handle("reading-status", 1, {}, self.now))["release"]
+
+    async def command(self, action, **kw):
+        release = await self.status()
+        body = dict(week=release["week"], serial=release["serial"], revision=self.plan.read()["revision"], confirm=True)
+        body["routes"] = [row["dest"] for row in release["rows"]
+                          if not row["locked"] and row["state"] not in ("sent", "pending")]
+        return (await self.plan.handle(action, 1, {**body, **kw}, self.now))["release"]
+
+    async def test_reschedule_old_failed_and_sent(self):
+        self.now = self.now.replace(hour=7, minute=15)
+        self.c.update(time="07:15")
+        await self.save()
+        old = self.plan.read()
+        old["sent"]["2027-01-04"] = {"tg": "failed"}
+        self.plan.store(old)
+        self.c.update(time="07:30")
+        await self.save(1)
+        await self.plan.tick(self.now)
+        self.bot.assert_not_awaited()
+        await self.plan.tick(self.now.replace(minute=30))
+        self.c.update(time="07:45", tg="-100123456788")
+        await self.save(2)
+        await ReadingPlan(self.root, self.registry, self.bot).tick(self.now.replace(minute=45))
+        self.bot.assert_awaited_once()
+        self.assertIsNone((await self.status())["action"])
+        with self.assertRaises(ValueError):
+            await self.command("reading-send")
+
+    async def test_unknown_reconcile_and_explicit_retry(self):
+        self.c.update(max="-123")
+        await self.save()
+        self.client.send_message.side_effect = [True, TimeoutError()]
+        r = await self.command("reading-send")
+        self.assertEqual(r["rows"][1]["confirmed"], 1)
+        self.assertIsNone(r["action"])
+        self.plan = ReadingPlan(self.root, self.registry, self.bot)
+        await self.plan.tick(self.now)
+        with self.assertRaises(ValueError):
+            await self.command("reading-resolve", dest="max", received=0)
+        r = await self.command("reading-resolve", dest="max", received=2)
+        await self.plan.tick(self.now)
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.client.send_message.side_effect = [True]
+        self.assertEqual(r["action"], "reading-retry")
+        result = await self.command("reading-retry")
+        self.assertEqual([x["state"] for x in result["rows"]], ["sent", "sent"])
+        self.assertEqual(self.client.reading_attachment.await_count, 4)
+        self.assertEqual(self.client.reading_attachment.await_args.args[1], FILES[2])
+        self.assertEqual(self.client.send_message.await_args.args[1], "")
+        self.bot.assert_awaited_once()
+        self.assertEqual(self.plan.read()["config"], self.c)
+
+    async def test_rejection_preflight_and_retry(self):
+        from aiogram.exceptions import TelegramForbiddenError
+        from bot.posters.recipient import RecipientError
+
+        self.c.update(enabled=False)
+        await self.save()
+        self.resolve.side_effect = RecipientError("Дайте боту право публикации.")
+        r = await self.command("reading-send")
+        self.bot.assert_not_awaited()
+        self.assertEqual(r["rows"][0]["state"], "failed")
+        self.assertEqual(r["history"][0]["stage"], "Права бота")
+        self.resolve.side_effect = None
+        self.bot.side_effect = TelegramForbiddenError(method=MagicMock(), message="secret")
+        r = await self.command("reading-retry")
+        self.assertEqual(r["rows"][0]["state"], "rejected")
+        self.assertNotIn("secret", str(r))
+        self.bot.side_effect = None
+        r = await self.command("reading-retry")
+        self.assertEqual(r["rows"][0]["state"], "sent")
+        self.assertFalse(self.plan.read()["config"]["enabled"])
+
+    async def test_retry_after(self):
+        from aiogram.exceptions import TelegramRetryAfter
+
+        await self.save()
+        self.bot.side_effect = [TelegramRetryAfter(method=MagicMock(), message="limit", retry_after=121), [1, 2, 3]]
+        await self.plan.tick(self.now)
+        self.assertIsNone((await self.status())["action"])
+        await self.plan.tick(self.now + timedelta(seconds=120))
+        self.bot.assert_awaited_once()
+        await self.plan.tick(self.now + timedelta(seconds=121))
+        self.assertEqual(self.bot.await_count, 2)
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_busy_and_crash(self):
+        await self.save()
+        started = asyncio.Event()
+
+        async def hold(album):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.bot.side_effect = hold
+        sending = asyncio.create_task(self.command("reading-send"))
+        await asyncio.wait_for(started.wait(), 2)
+        self.assertTrue((await self.status())["busy"])
+        await self.plan.tick(self.now)
+        with self.assertRaises(ValueError):
+            await self.command("reading-send")
+        sending.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await sending
+        self.plan = ReadingPlan(self.root, self.registry, self.bot)
+        await self.plan.tick(self.now)
+        self.assertEqual((await self.status())["rows"][0]["state"], "pending")
+        await self.command("reading-resolve", dest="tg", received=3)
+        await self.plan.tick(self.now)
+        self.bot.assert_awaited_once()
+
+    async def test_stale_confirmation_and_midnight(self):
+        self.now = self.now.replace(hour=23, minute=59)
+        self.c.update(time="23:59")
+        await self.save()
+        for change in (dict(week="2026-12-28"), dict(confirm=False), dict(serial=1), dict(revision=0)):
+            with self.assertRaises(ValueError):
+                await self.command("reading-send", **change)
+        self.fetch.side_effect = TimeoutError
+        await self.plan.tick(self.now)
+        self.fetch.side_effect = None
+        await self.plan.tick(self.now + timedelta(minutes=1))
+        self.fetch.assert_awaited_once()
+        self.bot.assert_not_awaited()
+        self.now = datetime(2026, 12, 31, 23, 59, tzinfo=MOSCOW)
+        self.assertEqual((await self.status())["week"], "2027-01-04")
+        self.now += timedelta(minutes=1)
+        self.assertEqual((await self.status())["week"], "2027-01-04")
+
+    async def test_confirmation_does_not_expand_after_limit(self):
+        from aiogram.exceptions import TelegramRetryAfter
+        from bot.max_api import MaxHTTPError
+
+        self.c.update(max="-123", enabled=False)
+        await self.save()
+        self.bot.side_effect = TelegramRetryAfter(method=MagicMock(), message="limit", retry_after=60)
+        self.client.send_message.side_effect = MaxHTTPError(403)
+        result = await self.command("reading-send")
+        self.assertTrue(result["rows"][0]["locked"])
+        self.assertEqual(result["rows"][1]["state"], "rejected")
+        self.now += timedelta(minutes=2)
+        with self.assertRaisesRegex(ValueError, "получателей"):
+            await self.command("reading-retry", routes=["max"])
+        self.bot.assert_awaited_once()
+        self.client.send_message.assert_awaited_once()
+
+    async def test_legacy_receipts(self):
+        self.c.update(max="-123")
+        await self.save()
+        state = self.plan.read()
+        state["sent"]["2027-01-04"] = {"tg": "sent", "max": "pending"}
+        self.plan.store(state)
+        await self.plan.tick(self.now)
+        self.fetch.assert_not_awaited()
+        self.c.update(max="-124")
+        self.client.request.return_value["chat_id"] = -124
+        await self.save(1)
+        self.assertTrue((await self.status())["rows"][1]["locked"])
+        with self.assertRaises(ValueError):
+            await self.command("reading-resolve", dest="max", received=0)
+        self.c.update(max="-123")
+        self.client.request.return_value["chat_id"] = -123
+        await self.save(2)
+        await self.command("reading-resolve", dest="max", received=3)
+        self.assertIsNone((await self.status())["action"])
+        self.bot.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()

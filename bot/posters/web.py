@@ -167,7 +167,8 @@ def install(app, registry, bot, token):
                 result = await asyncio.to_thread(delivery_status, publisher, body, datetime.now(MOSCOW))
                 registry.require_active_service_editor(actor, "assembly")
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
-            if action in {"reading", "reading-preview", "reading-save"}:
+            if action in {"reading", "reading-preview", "reading-save", "reading-status",
+                          "reading-send", "reading-retry", "reading-resolve"}:
                 body = {} if action == "reading" else await request.json()
                 if not isinstance(body, dict):
                     raise ValueError("Проверьте параметры плана.")

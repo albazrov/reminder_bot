@@ -22,11 +22,22 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
+  let readingStage="scheduled", readingSends=0;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
-      const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'',max:'',day:6,time:'18:00',enabled:false,photos:false,
+      const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
         rich:[{text:'План чтения · {период}',marks:'',url:''}]};
-      return {config,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
+      if(endpoint.endsWith('reading-send')||endpoint.endsWith('reading-retry')){
+        const body=JSON.parse(request.body);
+        if(!body.confirm||body.week!=='2027-01-04'||body.routes.join()!=='tg')throw Error('invalid reading confirmation');
+        readingStage=++readingSends===1?'pending':'sent';
+      }
+      if(endpoint.endsWith('reading-resolve')&&JSON.parse(request.body).received===0)readingStage='failed';
+      const action={scheduled:'reading-send',failed:'reading-retry'}[readingStage];
+      const release={week:'2027-01-04',serial:readingSends,busy:readingStage==='sending',phase:readingStage,action,
+        files:{'Светлый.png':'✓','Тёмный.png':'✓','Облака.png':'✓'},history:[],
+        rows:[{dest:'tg',channel:'Telegram',recipient:config.tg,state:readingStage,label:readingStage}]};
+      return {config,release,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
         images:endpoint.endsWith('preview')?Array(3).fill(fixture("posters?action=settings").images.tg):undefined};
     }
     if (endpoint === "posters?action=settings") return {
@@ -482,6 +493,7 @@ async function smoke() {
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
+    readingStage='scheduled';readingSends=0;
     firstLoad=true;reading('rPlan').click();
     for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rSave').disabled&&reading('rRoot').disabled&&!reading('rRetry').hidden,'reading initial failure');
@@ -500,6 +512,40 @@ async function smoke() {
     reading('rSave').click();
     for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rMessage').textContent.includes('сохранены'),'save reading');
+    const settleReading=async phase=>{
+      for(let i=0;i<50&&reading('rPhase').textContent!==phase;i++)await new Promise(r=>setTimeout(r,20));
+      check(reading('rPhase').textContent===phase,'reading status '+phase);
+    };
+    check(reading('rChecks').textContent.includes('3 из 3'),'reading files');
+    reading('rNow').click();
+    check(reading('rConfirm').open&&reading('rDestinations').textContent.includes('Telegram'),'reading confirmation');
+    reading('rBack').click();
+    check(!readingSends,'reading cancel');
+    reading('rTime').value='13:45';
+    reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
+    reading('rLog').open=true;
+    readingStage='sending';
+    reading('rRefresh').click();
+    await settleReading('sending');
+    check(reading('rTime').value==='13:45'&&reading('rLog').open&&reading('rSave').disabled,'preserve reading changes');
+    reading('rTime').value='18:00';
+    reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
+    readingStage='scheduled';
+    frame.contentWindow.dispatchEvent(new Event('online'));
+    await settleReading('scheduled');
+    reading('rNow').click();
+    reading('rOK').click();reading('rOK').click();
+    await settleReading('pending');
+    check(readingSends===1&&reading('rNow').hidden,'prevent duplicates');
+    reading('rRoutes').querySelector('button').click();
+    check(reading('rOK').disabled,'pending requires channel check');
+    reading('rCount').value='0';reading('rCount').dispatchEvent(new Event('change'));
+    reading('rOK').click();
+    await settleReading('failed');
+    check(readingSends===1&&reading('rNow').textContent.includes('Повторить'),'separate reading retry');
+    reading('rNow').click();reading('rOK').click();
+    await settleReading('sent');
+    check(readingSends===2&&reading('rNow').hidden,'confirmed reading delivery');
     reading('rSchedule').click();
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
     check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&
