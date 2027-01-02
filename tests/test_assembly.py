@@ -38,6 +38,26 @@ class AssemblyTest(unittest.TestCase):
     def apply(self, action, actor=1001, **kw):
         self.state = self.call(action, actor, version=self.state["version"], **kw)
 
+    def test_retained_load_and_intervals(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from bot.schedule_planner import PlanInput
+        weeks = tuple(map(date.fromisoformat, DAYS))
+        data = PlanInput(dates=weeks, needed={"X": 1, "Y": 1},
+                         tasks={k: frozenset("XY") for k in "AB"},
+                         free={k: frozenset(weeks) for k in "AB"},
+                         skipped=frozenset((week, "Y") for week in weeks[:-1]))
+        plan = dict(run_id=None, month=MONTH, service_id="assembly", dates=DAYS, last_served={},
+                    tasks=[{"name":"X"}, {"name":"Y"}], slots={d: {"X": ["A"]} for d in DAYS[:-1]})
+        summary = SimpleNamespace(plan_input=data, people=[dict(name=k, key=k) for k in "AB"])
+        with patch("bot.readiness.summarize", return_value=summary):
+            for first, last, expected in (("A", "A", "B"), ("B", "A", "B"), ("A", "B", "A")):
+                plan["slots"][DAYS[0]]["X"] = [first]
+                plan["slots"][DAYS[2]]["X"] = [last]
+                ops = assembly.suggest(self.r, plan, None, {}, "Y", False)
+                self.assertEqual(ops, [dict(op="add", day=DAYS[3], task="Y", new_person=expected)])
+                plan["slots"].pop(DAYS[1], None)
+
     def test_occupied_day_and_namesakes(self):
         from unittest.mock import patch
         from types import SimpleNamespace
@@ -124,6 +144,67 @@ class AssemblyTest(unittest.TestCase):
             self.assertEqual(self.state["scopes"], [ROLE])
             self.apply("save", 501, operations=[dict(op="remove", day=DAYS[0], task=ROLE, person="A")])
 
+    def test_range_png_renders_programme_once(self):
+        from unittest.mock import patch
+        self.apply("save", operations=[dict(op="programme", day=DAYS[0], task=assembly.MAIN,
+                                            items=[["Причастие", "Иван"]])])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        plan["tasks"] = plan["approved_tasks"] = [dict(name=ROLE, needed=1, max=1, window=[-1, 0])]
+        plan["slots"] = plan["approved"] = {d: {ROLE: ["A"]} for d in DAYS}
+        with patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.plan_png(self.r, plan)
+        blocks = render.call_args.args[2]
+        self.assertEqual(str(blocks).count("Причастие"), 1, blocks)
+        self.assertIn("Иван", str(blocks))
+
+    def test_working_text_sample_preserves_approved_programme(self):
+        from bot import editor_settings
+        from bot.ui import plain_text
+        op = dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"]])
+        self.apply("save", operations=[op])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[["Членское", "Олег"], ["Молитва", ""]])])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        service = self.r.get_service("assembly")
+        sample = editor_settings._example(
+            self.r, service, MONTH, plan, self.r.get_readiness_settings("assembly"),
+            self.r.readiness_people("assembly"), dict(editor_settings._view(service), format="text")
+        )["sample"]
+        self.assertIn("Членское — Олег", sample)
+        self.assertIn("Молитва", sample)
+        self.assertNotIn("Членское — Иван", sample)
+        approved = plain_text(schedule_plan.approved_publication_preview(self.r, service, plan))
+        self.assertIn("Членское — Иван", approved)
+        self.assertNotIn("Молитва", approved)
+
+    def test_finish_run_reports_working_programme(self):
+        import asyncio
+        from datetime import timezone
+        from unittest.mock import AsyncMock, Mock, patch
+        from bot import readiness
+
+        op = dict(op="programme", day=DAYS[0], task=assembly.SECOND, items=[["Прежний текст", ""]])
+        self.apply("save", operations=[op])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        self.apply("create")
+        self.apply("save", operations=[dict(op, items=[["Текст черновика", ""]])])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        run = dict(id=19, service_id="assembly", month=MONTH, poll_stopped=True,
+                   closed_announced=True, result_sent=False)
+        notify = AsyncMock(return_value=False)
+        with patch.object(schedule_plan, "ensure_plan", return_value=plan), patch.object(
+            readiness, "notify_admins", notify
+        ):
+            asyncio.run(readiness.finish_run(
+                AsyncMock(), self.r, run, self.r.get_service("assembly"), timezone.utc, 1001, Mock(), 4096
+            ))
+        from bot.ui import plain_text
+        message = plain_text(notify.await_args.args[4])
+        self.assertIn("Текст черновика", message)
+        self.assertNotIn("Прежний текст", message)
+
     def test_programme(self):
         ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
                dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]
@@ -133,6 +214,12 @@ class AssemblyTest(unittest.TestCase):
         self.r.save_schedule_notes("active", "updated", self.before)
         def poster():
             return list(schedule(self.r, date(2027, 2, 7)).values())
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        text = schedule_plan.approved_publication_preview(self.r, self.r.get_service("assembly"), plan)
+        from bot.ui import plain_text
+        text = plain_text(text)
+        self.assertIn("Членское — Иван", text)
+        self.assertEqual(text.count("Членское"), 1)
         self.assertEqual(poster(), ["причастие", "членское, молитва", "", "", "встреча"])
         self.apply("create")
         self.apply("save", operations=[dict(op, items=[]) for op in ops])
@@ -144,6 +231,14 @@ class AssemblyTest(unittest.TestCase):
         self.apply("save", operations=[dict(op, items=[]) for op in ops])
         self.apply("approve", acknowledged_warnings=self.state["warnings"])
         self.assertEqual(poster(), ["", "", "", "", "встреча"])
+
+    def test_disabled_delegate(self):
+        mid = next(p["membership_id"] for p in self.state["people"] if p["name"] == "A")
+        self.apply("grant", member=mid, scopes=[ROLE])
+        with self.r._connection(notify=False) as db:
+            self.assertEqual(assembly.allowed(db, 501), [ROLE])
+            db.execute("UPDATE services SET enabled=0 WHERE id='assembly'")
+            self.assertEqual(assembly.allowed(db, 501), [])
 
     def test_delegate(self):
         mid = next(p["membership_id"] for p in self.state["people"] if p["name"] == "A")

@@ -155,6 +155,8 @@ def permissions(db):
 
 
 def allowed(db, actor):
+    if not db.execute("SELECT 1 FROM services WHERE id='assembly' AND enabled=1 AND archived=0").fetchone():
+        return []
     return [scope for uid, roles in permissions(db).values() if uid == actor for scope in roles]
 
 
@@ -204,6 +206,7 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
     if not data:
         raise ValueError("Нет участников для расчёта.")
     # Reserve existing assignments before invoking the same monthly planner.
+    retained = {}
     blocked = {k: set(v) for k, v in data.unavailable.items()}
     skip = set(data.skipped)
     changes = []
@@ -258,12 +261,15 @@ def suggest(registry, plan, run, programme, target, redo, active=None):
                 slot = week, role, person
                 occupied = actual.get(slot, week) if offset is None else week + timedelta(days=offset)
                 actual[slot] = occupied
+                retained.setdefault(person, set()).add((week, role))
                 blocked.setdefault(person, set()).add(occupied)
         names = {name for items in programme.get(day, {}).values() for _, name in items if name}
         for key, name in display.items():
             if name in names:
+                retained.setdefault(key, set()).add((week, None))
                 blocked.setdefault(key, set()).add(week)
     data = replace(data, slot_dates=actual, skipped=frozenset(skip), extra={},
+                   retained={k: frozenset(v) for k, v in retained.items()},
                    unavailable={k: frozenset(v) for k, v in blocked.items()})
     proposed = schedule_planner.build_plan(data)
     if fixed:

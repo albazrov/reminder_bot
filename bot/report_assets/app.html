@@ -41,9 +41,31 @@
 <div id="rSummary" class="where"></div>
 <button id="rSave" class="primary">Сохранить</button>
 <output id="rMessage" aria-live="polite"></output>
-<div class="sep"><b>Защита от повторов</b><p>Один выпуск в неделю. При неполном наборе бот остановит отправку и уведомит администратора.</p></div>
+<div id="rDelivery" class="sep" hidden>
+<h2>Состояние выпуска</h2>
+<b id="rRelease"></b>
+<div id="rPhase" role="status"></div>
+<output id="rConnection" aria-live="polite"></output>
+<output id="rUncertain" aria-live="polite"></output>
+<div class="where" id="rChecks"></div>
+<div id="rRoutes"></div>
+<small id="rAttempt"></small><small id="rLast"></small><small id="rNext"></small>
+<button id="rRefresh">Обновить статус</button>
+<button id="rNow" class="primary" hidden>Отправить сейчас</button>
+<details id="rLog"><summary>История публикаций</summary><ol id="rHistory"></ol></details>
+</div>
 </section>
 </div>
+<dialog id="rConfirm" aria-labelledby="rTitle">
+<h2 id="rTitle"></h2>
+<div id="rDetails">
+<div class="timing"><b id="rWhen"></b><small id="rSource"></small></div>
+<div class="route"><b id="rDestinations"></b><div id="rReviewCaption"></div></div>
+<label id="rCountLabel" hidden>Сколько файлов уже есть в канале?<select data-popover id="rCount"></select></label>
+</div>
+<div class="actions"><small id="rCaution"></small>
+<div class="pair"><button id="rBack" autofocus>Назад</button><button class="primary" id="rOK">Подтвердить</button></div></div>
+</dialog>
 <dialog id="rPicture"><img alt="План чтения"><button class="full" id="rClose">Закрыть</button></dialog>
 <header><b>График «Собрание»</b></header>
 

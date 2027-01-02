@@ -22,11 +22,22 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
+  let readingStage="scheduled", readingSends=0, holdPreview, holdRetry, newerReading, failReadingPoll=false;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
-      const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'',max:'',day:6,time:'18:00',enabled:false,photos:false,
+      const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
         rich:[{text:'План чтения · {период}',marks:'',url:''}]};
-      return {config,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
+      if(endpoint.endsWith('reading-send')||endpoint.endsWith('reading-retry')){
+        const body=JSON.parse(request.body);
+        if(!body.confirm||body.week!=='2027-01-04'||body.routes.join()!=='tg')throw Error('invalid reading confirmation');
+        readingStage=++readingSends===1?'pending':'sent';
+      }
+      if(endpoint.endsWith('reading-resolve')&&JSON.parse(request.body).received===0)readingStage='failed';
+      const action={scheduled:'reading-send',failed:'reading-retry'}[readingStage];
+      const release={week:'2027-01-04',serial:readingSends,busy:readingStage==='sending',phase:readingStage,action,
+        files:{'Светлый.png':'✓','Тёмный.png':'✓','Облака.png':'✓'},history:[],
+        rows:[{dest:'tg',channel:'Telegram',recipient:config.tg,state:readingStage,label:readingStage}]};
+      return {config,release,revision:1,period:'4–10 января 2027',folder:config.root+'/02 нед 04.01-10.01',due:'03.01.2027 · 18:00 мск',
         images:endpoint.endsWith('preview')?Array(3).fill(fixture("posters?action=settings").images.tg):undefined};
     }
     if (endpoint === "posters?action=settings") return {
@@ -53,18 +64,20 @@ async function smoke() {
     if (endpoint === "editor-api" && service === "assembly") {
       const day = month+"-03", role = "Ответственный по ХКЦ";
       if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
+      const dates = [day, month+"-10"];
       const {parts,slots} = structuredClone(schedules.get(month) || {
-        parts:{"Дополнительные служения":[], "Вторая часть":[]}, slots:{[role]:[]}
+        parts:Object.fromEntries(dates.map(d=>[d,{"Дополнительные служения":[], "Вторая часть":[]}])),
+        slots:Object.fromEntries(dates.map(d=>[d,{[role]:[]}]))
       });
       for (const op of payload.operations || []) {
-        if (op.op === "programme") parts[op.task] = op.items;
-        if (op.op === "add") slots[role].push(op.new_person);
+        if (op.op === "programme") parts[op.day][op.task] = op.items;
+        if (op.op === "add") slots[op.day][op.task].push(op.new_person);
       }
       if (action === "save") schedules.set(month,{parts,slots});
-      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates:[day],
+      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates,
         tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
-        programme:{[day]:parts}, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
-        slots:{[day]:slots},approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
+        programme:parts, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
+        slots,approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
     }
     if (endpoint === "editor-api") {
       if (action === "load" && compareVersions) {
@@ -110,7 +123,7 @@ async function smoke() {
     }
     throw Error("Unexpected request " + endpoint + " " + action);
   }
-  let live,offline=false,polls=0,loads=0,diskAvailable=true;
+  let live,lostRepeat=false,offline=false,polls=0,loads=0,diskAvailable=true;
   let conflictSettings,operation,attempts=0,firstLoad=true,partialBody=true;
   window.mockFetch = async (endpoint, request) => {
     if(live&&endpoint.startsWith("posters?action=")){
@@ -122,6 +135,8 @@ async function smoke() {
         info.config.routes=[{cid:"-1001",topic:4,sendAs:1,name:"Дизайн"}];
         return answer({...info,diskAvailable,delivery:live,labels:["Медиа · Дизайн"],at:"2027-01-01",stamp:"v"});
       }
+      if(lostRepeat&&endpoint.endsWith("dispatch"))throw Error("offline");
+      if(lostRepeat&&endpoint.endsWith("progress"))return answer({outcome:"unknown"});
       if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
       if(endpoint.endsWith("approve")){
         Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
@@ -177,7 +192,17 @@ async function smoke() {
         errors:[error],labels:[error?"":"Музыка · Супергруппа"]})};
     }
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
+    if(endpoint==="posters?action=reading-status"&&failReadingPoll)throw Error('offline');
     const data = fixture(endpoint, request);
+    if(endpoint==="posters?action=reading-retry"&&holdRetry)await holdRetry;
+    else if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
+      throw Error('lost response');
+    if(endpoint==="posters?action=reading-preview"&&holdPreview)await holdPreview;
+    if(endpoint==="posters?action=reading-status"&&newerReading){
+      data.revision=newerReading.revision;
+      data.release.week=newerReading.week;
+      data.period=newerReading.week;
+    }
     return {ok:true, status:200, json:async () => structuredClone(data)};
   };
   const frame = document.querySelector("iframe");
@@ -478,6 +503,7 @@ async function smoke() {
     const poster=one("#mini-main > div:last-child").shadowRoot;
     for(let i=0;i<50&&!poster.getElementById("art").childElementCount;i++)await new Promise(r=>setTimeout(r,20));
     const reading=id=>poster.getElementById(id);
+    readingStage='scheduled';readingSends=0;
     firstLoad=true;reading('rPlan').click();
     for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rSave').disabled&&reading('rRoot').disabled&&!reading('rRetry').hidden,'reading initial failure');
@@ -496,6 +522,77 @@ async function smoke() {
     reading('rSave').click();
     for(let i=0;i<30&&reading('reading').inert;i++)await new Promise(r=>setTimeout(r,20));
     check(reading('rMessage').textContent.includes('сохранены'),'save reading');
+    const settleReading=async phase=>{
+      for(let i=0;i<50&&reading('rPhase').textContent!==phase;i++)await new Promise(r=>setTimeout(r,20));
+      check(reading('rPhase').textContent===phase,'reading status '+phase);
+    };
+    check(reading('rChecks').textContent.includes('3 из 3'),'reading files');
+    reading('rNow').click();
+    check(reading('rConfirm').open&&reading('rDestinations').textContent.includes('Telegram'),'reading confirmation');
+    check(getComputedStyle(reading('rReviewCaption')).whiteSpace==='pre-wrap','reading caption line breaks');
+    reading('rBack').click();
+    check(!readingSends,'reading cancel');
+    reading('rTime').value='13:45';
+    reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
+    reading('rLog').open=true;
+    failReadingPoll=true;
+    await reading('rRefresh').onclick();
+    check(reading('reading').textContent.includes('Не удалось обновить статус'),'reading poll error');
+    failReadingPoll=false;
+    readingStage='sending';
+    reading('rRefresh').click();
+    await settleReading('sending');
+    check(!reading('reading').textContent.includes('Не удалось обновить статус')
+          &&reading('rMessage').textContent.includes('не сохранены'),'poll recovery preserves edits');
+    check(reading('rTime').value==='13:45'&&reading('rLog').open&&reading('rSave').disabled,'preserve reading changes');
+    reading('rTime').value='18:00';
+    reading('rTime').dispatchEvent(new Event('input',{bubbles:true}));
+    readingStage='scheduled';
+    frame.contentWindow.dispatchEvent(new Event('online'));
+    await settleReading('scheduled');
+    reading('rNow').click();
+    reading('rOK').click();reading('rOK').click();
+    await settleReading('pending');
+    check(reading('reading').textContent.includes('Не отправляйте повторно'),'pending caution');
+    check(readingSends===1&&reading('rNow').hidden,'prevent duplicates');
+    reading('rRoutes').querySelector('button').click();
+    check(reading('rOK').disabled,'pending requires channel check');
+    reading('rCount').value='0';reading('rCount').dispatchEvent(new Event('change'));
+    reading('rOK').click();
+    await settleReading('failed');
+    check(readingSends===1&&reading('rNow').textContent.includes('Повторить'),'separate reading retry');
+    reading('rNow').click();
+    if(width===395){
+      let release;
+      holdRetry=new Promise(resolve=>{release=resolve});
+      const command=reading('rOK').onclick();
+      newerReading={revision:2,week:'2027-01-04'};
+      await reading('rRefresh').onclick();
+      failReadingPoll=true;
+      release();
+      await command;
+      check(reading('rSave').disabled&&reading('rRelease').textContent===newerReading.week,'late command after newer settings');
+      failReadingPoll=false;
+      holdRetry=newerReading=null;
+    }else reading('rOK').click();
+    await settleReading('sent');
+    check(!reading('reading').textContent.includes('Не отправляйте повторно'),'confirmed send clears caution');
+    check(readingSends===2&&reading('rNow').hidden,'confirmed reading delivery');
+    if(width===390){
+      for(const revision of [1,2]){
+        let release;
+        holdPreview=new Promise(resolve=>{release=resolve});
+        reading('checkReading').click();
+        newerReading={revision,week:revision===1?'2027-01-11':'2027-01-04'};
+        await reading('rRefresh').onclick();
+        release();
+        for(let i=0;i<50&&reading('checkReading').disabled;i++)await new Promise(r=>setTimeout(r,20));
+        check(reading('rRelease').textContent===newerReading.week&&!reading('rTiles').childElementCount,
+              'stale reading preview');
+        if(revision===2)check(reading('rSave').disabled,'stale reading settings');
+        holdPreview=newerReading=null;
+      }
+    }
     reading('rSchedule').click();
     check(poster.querySelector("#art img")?.naturalWidth,"artwork unavailable");
     check(poster.getElementById("log").textContent.includes("Загружено на Диск · 31.12.2026 · 17:39:05 мск · Анна") &&
@@ -642,6 +739,39 @@ async function smoke() {
       check(ui("confirm").open&&ui("confirmTitle").textContent.includes("ещё раз"),"repeat confirmation");
       ui("ok").click();await settle();
       check(ui("notice").textContent.includes("Повтор не выполнен"),"stale repeat shown as done");
+      lostRepeat=true;
+      ui("now").click();ui("ok").click();
+      for(let i=0;i<80&&!ui("notice").textContent.includes("не подтверждён");i++)await settle();
+      check(ui("notice").textContent.includes("не подтверждён"),"old receipt masks lost repeat");
+      lostRepeat=false;
+      const reloadRelease=async()=>{
+        await navigate(()=>frame.contentWindow.location.reload());
+        for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
+      };
+      await reloadRelease();
+      check(ui("status").textContent==="Повтор не подтверждён","reload lost repeat warning");
+      ui("now").click();ui("ok").click();await settle();
+      check(ui("notice").textContent.includes("Повтор не выполнен"),"stale response after lost request");
+      await resume();
+      check(ui("status").textContent==="Повтор не подтверждён","stale repeat cleared previous warning");
+      live.revision++;
+      await resume();
+      check(ui("status").textContent==="Повтор не подтверждён","unrelated revision lost repeat warning");
+      live.revision++;
+      for(const item of live.items)item.receiptRevision=live.revision;
+      await resume();
+      check(ui("status").textContent==="Выпуск отправлен","fresh receipts did not clear warning");
+      await reloadRelease();
+      check(ui("status").textContent==="Выпуск отправлен","resolved warning returned after reload");
+      lostRepeat=true;
+      ui("now").click();ui("ok").click();
+      for(let i=0;i<80&&ui("status").textContent!=="Повтор не подтверждён";i++)await settle();
+      lostRepeat=false;
+      ui("releaseHistory").open=true;
+      const dismiss=ui("releaseHistory").querySelector("button");
+      check(dismiss&&!dismiss.hidden,"missing repeat dismissal");
+      dismiss.click();await reloadRelease();
+      check(ui("status").textContent==="Выпуск отправлен","dismissed warning returned");
       ui("rPlan").click();const before=polls;await resume();
       check(polls===before,"hidden schedule still polling");
       ui("rSchedule").click();await settle();
@@ -680,6 +810,9 @@ async function smoke() {
           one("#modal .review-day").innerText.includes("05.01"), "review with actual date");
     await navigate(()=>frame.contentWindow.location.reload());
     check(one(".programme-row").innerText.includes("Причастие") && one("#sheet").innerText.includes("Анна"), "lost edits");
+    const secondDay = all(".assembly section")[1];
+    check(secondDay && !secondDay.innerText.includes("Анна") && !secondDay.innerText.includes("Причастие"),
+      "first date edits leaked to second date");
     await press(".task-month","Архив");
     check(!one("#sheet").innerText.includes("Автоматически"), "disabled suggestion");
     schedules.clear();

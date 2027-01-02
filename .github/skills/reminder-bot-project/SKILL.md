@@ -286,6 +286,17 @@ Deployed environments:
    and goes to the background. Documentation-only changes need no tests unless
    documentation tests exist.
 
+## Reading plan delivery checks
+
+- Exercise the shared PNG downloader with mock Disk redirects. Never pass OAuth
+  to signed URLs or log response bodies. Check all three thumbnails in TEST.
+- Check legacy sent, pending, failed and blocked entries after restart and edits.
+  Require a fresh confirmation for manual delivery, channel reconciliation and
+  retry. Never auto-retry an unknown outcome. Resume MAX at the first unconfirmed
+  document. Use the existing bot and keep the weekly schedule intact.
+- Test publication only with synthetic APIs unless a separate closed-channel
+  test release is authorized. Check the installed TEST version before promotion.
+
 ## Assembly and poster release checks
 
 - Test monthly assignments as both a scoped assignee and an administrator.

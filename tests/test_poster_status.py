@@ -80,6 +80,13 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                     response = await client.post(url + action, json={**body, **kw})
                     return await response.json()
 
+                async def outcome(operation):
+                    while True:
+                        result = await post("progress", operation=operation)
+                        if result["outcome"] != "running":
+                            return result["outcome"]
+                        await asyncio.sleep(.01)
+
                 self.pub.store(self.pub.read(), "Фоновая запись")
                 self.assertTrue((await post("approve"))["saved"])
                 self.assertEqual((await post("delivery"))["phase"], "preparing")
@@ -92,6 +99,7 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                         running = await asyncio.wait_for(post("delivery"), 1)
                         self.assertEqual(running["phase"], "sending")
                         self.assertEqual(running["items"][0]["time"], "20:28:49")
+                        self.assertGreater(running["items"][0]["receiptRevision"], body["revision"])
                         self.assertEqual(running["items"][1]["status"], "sending")
                     self.assertEqual(seen, (self.draw.call_count, [lookup.call_count for lookup in self.lookups]))
                     op = "1" * 32
@@ -99,7 +107,8 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                 finally:
                     finish.set()
                     await task
-                self.assertEqual((await post("progress", operation=op))["outcome"], "done")
+                # The manual job acquires the lock only after tick has released it.
+                self.assertEqual(await asyncio.wait_for(outcome(op), 3), "done")
                 done = await post("delivery")
                 self.assertEqual(done["phase"], "done")
                 self.assertEqual([x["time"] for x in done["items"]], ["20:28:49", "20:28:58"])
@@ -108,12 +117,7 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await post("delivery"))["phase"], "done")
                 self.assertIn("error", await post("now", revision=done["revision"], confirm=True, skip=False))
                 await post("dispatch", command="now", operation="2"*32, confirm=True, repeat=True, skip=False)
-                for _ in range(10):
-                    repeat = await post("progress", operation="2"*32)
-                    if repeat.get("outcome") != "running":
-                        break
-                    await asyncio.sleep(.01)
-                self.assertEqual(repeat.get("outcome"), "stale_repeat")
+                self.assertEqual(await asyncio.wait_for(outcome("2"*32), 3), "stale_repeat")
                 await self.pub.tick(self.time + timedelta(minutes=16))
                 self.bot.send_photo.assert_awaited_once()
                 self.disk.publish.assert_awaited_once()
@@ -209,6 +213,32 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
             await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
         self.bot.send_photo.assert_awaited_once()
 
+    async def test_repeat_receipt_after_scheduled_time(self):
+        self.set_time(self.time.replace(hour=17))
+        state = self.pub.read()
+        state["config"]["disk"] = False
+        self.pub.store(state, "Telegram only", settings=True)
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=True))
+        before = self.pub.read()["revision"]
+        self.set_time(self.time.replace(hour=18))
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, repeat=True, skip=False))
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "done")
+        for item in live["items"]:
+            self.assertGreater(item["receiptRevision"], before)
+            self.assertEqual(item["time"], "18:28:27")
+        self.assertEqual(self.bot.send_photo.await_count, 2)
+
+    async def test_manual_receipt_without_scheduled_result(self):
+        self.set_time(self.time.replace(hour=18))
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "approval")
+        for item in live["items"]:
+            self.assertGreater(item["receiptRevision"], body["revision"])
+
     async def test_disk_verification_keeps_manual_chat_receipt(self):
         body = await self.open()
         await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
@@ -277,6 +307,24 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
         await self.pub.tick(self.time)
         self.assertEqual(self.bot.send_photo.await_count, 2)
         self.assertEqual(status.read(self.pub, body, self.time)["phase"], "done")
+
+    async def test_delivery_actor_lost_destination_only(self):
+        from bot.posters.recipient import RecipientError
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "approve", body)
+
+        def lookup(bot, route, actor, config):
+            if actor == 1:
+                raise RecipientError("Нет доступа к чату")
+            return "Чат"
+
+        for check in self.lookups:
+            check.side_effect = lookup
+        await controls(self.pub, self.pub.read(), 2, "approve", body)
+        self.assertEqual(self.pub.read()["actor"], 2)
+        self.assertEqual(status.read(self.pub, body, self.time)["author"], "Анна")
+        await self.pub.tick(self.time)
+        self.bot.send_photo.assert_awaited_once()
 
     async def test_old_approval_retains_author_after_access_loss(self):
         body = await self.open()

@@ -7982,7 +7982,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         if summary is None:
             summary = await plan_screen_summary(registry, plan, run)
         text = schedule_plan.plan_text(
-            service_label(service), schedule_plan.visible_schedule(registry, plan), summary,
+            service_label(service), schedule_plan.visible_schedule(registry, plan, working=True), summary,
             context.timezone, **schedule_display_options(registry, service["id"]),
         )
         if notice:
@@ -8270,7 +8270,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
             key: user_link(person.get("telegram_id"), display_name(person))
             for key, person in by_key.items()
         }
-        shown = schedule_plan.visible_schedule(registry, plan)
+        shown = schedule_plan.visible_schedule(registry, plan, working=True)
         buttons = editor_task_buttons(fresh, shown, "ptask", day_index)
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
         if buttons:
@@ -8423,7 +8423,7 @@ def register(dispatcher: Dispatcher, context: Any) -> None:
         staged = {**plan, "slots": pending["working_slots"]}
         shown = schedule_plan.draft_display(staged, summary.people)
         resolve_aliases = shown["slots"] is not staged["slots"]
-        shown = schedule_plan.visible_schedule(registry, shown)
+        shown = schedule_plan.visible_schedule(registry, shown, working=True)
         accounts = {p["key"]: p.get("telegram_id") for p in summary.people}
         previous = pending.get("candidate_accounts", {})
         staged_keys = bulk_staged_keys(plan, staged["slots"], day)

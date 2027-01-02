@@ -691,9 +691,7 @@ class _EditorSnapshot:
         try:
             registry.require_active_service_editor(actor, service_id, connection=db)
         except PermissionError:
-            if not scoped or service_id != "assembly" or not db.execute(
-                "SELECT 1 FROM services WHERE id='assembly' AND enabled=1 AND archived=0"
-            ).fetchone():
+            if not scoped or service_id != "assembly":
                 raise
             self.scopes = assembly.allowed(db, actor)
             if not self.scopes:

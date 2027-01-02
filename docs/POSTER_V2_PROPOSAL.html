@@ -393,7 +393,9 @@ $('ok').onclick=()=>{
  historyLine(saved);refresh();demoDelivery()
 }
 $('cancel').onclick=()=>$('confirm').close()
-$('reset').onclick=()=>location.reload()
+$('reset').onclick=()=>{
+ if(!dirty||confirm('Обновить выпуск и сбросить несохранённые изменения?'))location.reload()
+}
 $('chooseUpload').onclick=()=>$('upload').click()
 $('upload').onchange=()=>set('selectedFile',$('upload').files[0]?.name||'')
 historyLine('Подготовлены две афиши','Бот reminder')
