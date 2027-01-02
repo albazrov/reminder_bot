@@ -408,3 +408,20 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         self.bot.assert_awaited_once()
         await self.plan.tick(self.now + timedelta(seconds=61))
         self.assertEqual(self.bot.await_count, 2)
+
+    async def test_manual_preflight_does_not_cancel_scheduled_retry(self):
+        self.c.update(max="-123")
+        await self.save()
+        self.client.send_message.side_effect = TimeoutError
+        self.resolve.side_effect = TimeoutError
+        await self.plan.tick(self.now)
+        await self.command("reading-resolve", dest="max", received=0)
+        self.fetch.side_effect = TimeoutError
+        await self.command("reading-retry")
+        self.fetch.side_effect = self.resolve.side_effect = None
+        await self.plan.tick(self.now + timedelta(seconds=59))
+        self.bot.assert_not_awaited()
+        await ReadingPlan(self.root, self.registry, self.bot).tick(self.now + timedelta(minutes=1))
+        self.bot.assert_awaited_once()
+        self.client.send_message.assert_awaited_once()
+        self.assertEqual(self.plan.read()["sent"]["2027-01-04"], dict(tg="sent", max="blocked"))

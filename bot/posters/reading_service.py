@@ -520,10 +520,11 @@ class ReadingPlan:
             previous = detail.get("attempt", 0) if detail.get("due") == scheduled else 0
             if due:
                 detail.update(due=scheduled, attempt=previous+1)
+                detail.pop("retryAt", None)
             else:
                 detail["manualAttempt"] = detail.get("manualAttempt", 0) + 1
             detail.update(recipient=c[dest], photos=c["photos"], preparing=bool(due))
-            for field in ("retryAt", "limited", "reason"):
+            for field in ("limited", "reason"):
                 detail.pop(field, None)
         self.store(state)
 
@@ -582,6 +583,8 @@ class ReadingPlan:
                 authorize(route)
                 run["phase"] = "sending"
                 detail.pop("preparing", None)
+                # A manual preflight must not consume a scheduled retry.
+                detail.pop("retryAt", None)
                 slot[dest] = "pending"
                 state["status"] = f'{key} · {rs.CHANNELS[dest]} · результат неизвестен, проверьте канал.'
                 self.store(state)

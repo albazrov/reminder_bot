@@ -515,8 +515,12 @@ $('rOK').onclick=async()=>{
  planReadingPoll()
  try{
    const data=await api(action,body)
-   stopReading()
-   readingDelivery(data)
+   const currentRelease=readingView.release
+   if(data.revision===readingView.revision&&data.release.week===currentRelease.week&&
+      data.release.serial>=currentRelease.serial){
+     stopReading()
+     readingDelivery(data)
+   }
  }catch(e){
    if(e.status&&e.status<500)text('rMessage',e.message)
    else{

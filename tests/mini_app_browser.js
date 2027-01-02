@@ -22,7 +22,7 @@ async function smoke() {
   ]}));
   let failRefresh = false, compareVersions = false, poll = null, serial = 0, pending, draft, archive;
   const marker = "Пример " + "текст".repeat(30);
-  let readingStage="scheduled", readingSends=0, holdPreview, newerReading, failReadingPoll=false;
+  let readingStage="scheduled", readingSends=0, holdPreview, holdRetry, newerReading, failReadingPoll=false;
   function fixture(endpoint, request) {
     if (endpoint.startsWith("posters?action=reading")) {
       const config=JSON.parse(request.body||'{}').config||{root:'/TEST/ПЛАН ЧТЕНИЯ/2027/png',tg:'-100123456789',max:'',day:6,time:'18:00',enabled:false,photos:false,
@@ -194,7 +194,8 @@ async function smoke() {
     if (failRefresh && endpoint === "editor-api") return {ok:false,status:503};
     if(endpoint==="posters?action=reading-status"&&failReadingPoll)throw Error('offline');
     const data = fixture(endpoint, request);
-    if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
+    if(endpoint==="posters?action=reading-retry"&&holdRetry)await holdRetry;
+    else if(endpoint==="posters?action=reading-send"||endpoint==="posters?action=reading-retry")
       throw Error('lost response');
     if(endpoint==="posters?action=reading-preview"&&holdPreview)await holdPreview;
     if(endpoint==="posters?action=reading-status"&&newerReading){
@@ -560,7 +561,20 @@ async function smoke() {
     reading('rOK').click();
     await settleReading('failed');
     check(readingSends===1&&reading('rNow').textContent.includes('Повторить'),'separate reading retry');
-    reading('rNow').click();reading('rOK').click();
+    reading('rNow').click();
+    if(width===395){
+      let release;
+      holdRetry=new Promise(resolve=>{release=resolve});
+      const command=reading('rOK').onclick();
+      newerReading={revision:2,week:'2027-01-04'};
+      await reading('rRefresh').onclick();
+      failReadingPoll=true;
+      release();
+      await command;
+      check(reading('rSave').disabled&&reading('rRelease').textContent===newerReading.week,'late command after newer settings');
+      failReadingPoll=false;
+      holdRetry=newerReading=null;
+    }else reading('rOK').click();
     await settleReading('sent');
     check(!reading('reading').textContent.includes('Не отправляйте повторно'),'confirmed send clears caution');
     check(readingSends===2&&reading('rNow').hidden,'confirmed reading delivery');
