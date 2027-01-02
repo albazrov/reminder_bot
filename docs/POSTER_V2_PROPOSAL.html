@@ -108,7 +108,7 @@ a{color:#087565;text-decoration:underline}
 <div class="destination" id="diskTarget"><svg viewBox="0 0 28 28" role="img" aria-label="Яндекс Диск"><circle cx="14" cy="14" r="14" fill="#fc3f1d"/><path fill="#fff" d="M19.2 23h-3.1V7.5h-1.6c-2.6 0-4 1.3-4 3.4 0 2.2 1 3.2 3.1 4.6l1.5 1-4.4 6.5H7l4.1-5.8C8.6 15.4 7.3 13.8 7.3 11c0-3.8 2.7-6 7.1-6h4.8Z"/></svg><div><b id="diskName"></b><small id="diskMode"></small></div></div>
 </div></div>
 <div class="note" id="notice"></div>
-<button id="save" class="primary">Сохранить настройки</button><button id="approve">Одобрить выпуск</button><button id="now">Отправить сейчас</button><button id="reset">Начать заново</button>
+<button id="save" class="primary">Сохранить настройки</button><button id="approve">Одобрить выпуск</button><button id="now">Отправить сейчас</button><button id="reset">Обновить выпуск</button>
 <div class="sep"><b>История выпуска</b><ol id="log"></ol></div>
 <small>Все действия моделируются локально. При перезагрузке настройки сбросятся.</small></article></aside></div>
 <dialog id="confirm" aria-labelledby="confirmTitle">
@@ -338,12 +338,45 @@ function refresh(){
  set('reviewPeriod',period+' 2027 г.')
  preview()
 }
-function change(){dirty=true;approved=false;refresh()}
+let demoRun=0,delivered=false
+function change(){demoRun++;delivered=false;set('now','Отправить сейчас');dirty=true;approved=false;refresh()}
+async function demoDelivery(){
+ const run=++demoRun
+ delivered=false
+ $('approve').hidden=true
+ $('now').disabled=true
+ const stages=['Ожидает публикации','Подготовка к отправке','Отправка выполняется','Отправка выполняется','Выпуск отправлен']
+ const chats=$('reviewChannel').textContent.split('\n'), files=$('reviewFiles').textContent.split('\n\n')
+ function recipients(id,names,format,result){
+   $(id).replaceChildren()
+   for(const name of names){
+     const line=el('small',result)
+     if(result.startsWith('✓'))line.style.color='#106548'
+     $(id).append(name,el('small',format),line)
+   }
+ }
+ for(let step=immediate?1:0;step<stages.length;step++){
+   if(run!==demoRun)return
+   set('status',stages[step])
+   set('notice','Демо · '+(approved?'Выпуск одобрен · Алексей · 20:28:27 мск. ':'')+
+       (step===0?$('publish').textContent:step===1?'Ожидаем ближайшего запуска планировщика.':stages[step]))
+   set('tgMode','');set('diskMode','')
+   recipients('tgName',chats,val('sendAs'),step>=3?'✓ Отправлено в 20:28:49':step===2?'Отправляется…':'Ожидает отправки')
+   recipients('diskName',files.map(f=>f.split('/').slice(-3).join(' / ')),'',step===4?'✓ Загружено в 20:28:58':step===3?'Отправляется…':'Ожидает отправки')
+   if(step===3&&on('tg'))historyLine('Отправлено в Telegram','Бот reminder')
+   if(step===4&&on('disk'))historyLine('Загружено на Диск','Бот reminder')
+   if(step<4)await new Promise(resolve=>setTimeout(resolve,1300))
+ }
+ delivered=true
+ $('approve').hidden=manual||$('mode').selectedIndex===1||on('paused')||approved||skipped
+ $('now').disabled=false
+ set('now','Отправить повторно')
+}
 root.querySelector('main').addEventListener('input',e=>{if(!e.target.closest('dialog')&&e.target.type!=='file')change()})
 $('save').onclick=()=>{dirty=false;saved='Настройки сохранены · '+new Date().toLocaleTimeString('ru',{timeZone:'Europe/Moscow'})+' мск';historyLine(saved);refresh()}
 function confirmSend(now){
  immediate=now
- set('confirmTitle',now?'Отправить афишу сейчас?':'Одобрить выпуск?')
+ set('confirmTitle',now?(delivered?'Отправить выпуск ещё раз всем получателям?':'Отправить афишу сейчас?'):'Одобрить выпуск?')
  set('reviewTime',now?'Сейчас':$('publish').textContent)
  $('choice').hidden=!now||manual||on('paused')||skipped
  $('choice').firstChild.textContent='Что сделать с отправкой '+$('publish').textContent+'?'
@@ -357,10 +390,12 @@ $('ok').onclick=()=>{
    if(!$('choice').hidden&&$('skip').selectedIndex)skipped=true
    saved='Демо · внеплановая отправка'+(skipped?', ближайшая пропущена':'')
  }else{approved=true;saved='Выпуск одобрен'}
- historyLine(saved);refresh()
+ historyLine(saved);refresh();demoDelivery()
 }
 $('cancel').onclick=()=>$('confirm').close()
-$('reset').onclick=()=>location.reload()
+$('reset').onclick=()=>{
+ if(!dirty||confirm('Обновить выпуск и сбросить несохранённые изменения?'))location.reload()
+}
 $('chooseUpload').onclick=()=>$('upload').click()
 $('upload').onchange=()=>set('selectedFile',$('upload').files[0]?.name||'')
 historyLine('Подготовлены две афиши','Бот reminder')

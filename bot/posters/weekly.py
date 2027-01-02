@@ -241,5 +241,5 @@ async def run():
 if __name__ == "__main__":
     try:
         asyncio.run(run())
-    except (aiohttp.ClientError, TimeoutError) as exc:
+    except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError) as exc:
         raise SystemExit("Ошибка сети: " + type(exc).__name__) from None

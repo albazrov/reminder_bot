@@ -261,16 +261,32 @@ def _note_lines(notes_by_day, day: str | None, *additional: str, emitted: set[st
     return [italic(", ".join(notes))] if notes else []
 
 
-def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None) -> dict:
+def _display_notes(registry, plan, notes, *, source_key=None, working=False):
+    if plan["service_id"] != "assembly" or not (
+        plan.get("programme_json") or working and plan.get("programme_draft_json")
+    ):
+        return notes
+    from .assembly import programme_notes
+    saved = json.loads(plan.get("programme_json") or "{}")
+    source = source_key or getattr(registry, "schedule_source_key", None)
+    days = saved.get("days", {}) if saved.get("source") == source else {}
+    changes = json.loads(plan.get("programme_draft_json") or "{}") if working else {}
+    shown = notes.copy()
+    programme_notes(shown, {**days, **changes}, days, display=True)
+    return shown
+
+
+def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None, inline_notes=True, working=False) -> dict:
     """Apply live display settings without changing saved assignments."""
     catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = disabled_schedule_tasks(catalog)
     result = {**plan, "schedule_labels": _schedule_labels(catalog)}
-    if plan["service_id"] == "assembly":
-        result["schedule_notes"] = (
-            _saved_schedule_notes(registry, plan["service_id"], connection=connection)
-            if notes_by_day is None else notes_by_day
-        )
+    if not inline_notes:
+        result["schedule_notes"] = {}
+    elif plan["service_id"] == "assembly":
+        if notes_by_day is None:
+            notes_by_day = _saved_schedule_notes(registry, plan["service_id"], connection=connection)
+        result["schedule_notes"] = _display_notes(registry, plan, notes_by_day, working=working)
     if not hidden:
         return result
 
@@ -3082,7 +3098,8 @@ def month_overview(
                 # The last published approval can still identify a former
                 # one-off after the person qualified and later left the roster.
                 plan = {**plan, "approved_one_off": _telegram_identities(plan, people)}
-            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
+            plan = visible_schedule(registry, plan, notes_by_day=notes_by_day, working=draft)
+            notes_by_day = plan.get("schedule_notes", notes_by_day)
             shown_tasks = plan["tasks"] if draft else plan.get("approved_tasks") or []
             ranged = len(shown_tasks) == 1 and "window" in shown_tasks[0]
             if not ranged:
@@ -3169,7 +3186,7 @@ def month_overview(
     return "\n".join(lines)
 
 
-def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude_source=None):
+def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude_source=None, by_issue=None):
     """Use only the current heads and their verified owners, including the last link of a swap."""
     from .personal_delivery import delivery_chains
 
@@ -3184,7 +3201,7 @@ def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude
         SELECT m.membership_id, IFNULL(r.event_date, a.starts_on) AS moment, h.kind,
                CASE WHEN r.replacement_id IS NULL THEN a.telegram_id
                     ELSE json_extract(r.source_json, '$.telegram_id') END,
-               CAST(u.external_id AS INTEGER)
+               CAST(u.external_id AS INTEGER), a.issue_id
         FROM plans p JOIN plan_heads h USING(plan_id)
         JOIN assignments a ON a.service_id=p.service_id AND a.version_id=h.version_id
         LEFT JOIN replacements r ON r.replacement_id=(
@@ -3205,12 +3222,14 @@ def membership_calendar(db, service_id: str, month: str, *, draft=False, exclude
                OR (r.replacement_id IS NOT NULL AND r.review_reason IS NULL))
     """, {"service": service_id, "month": month, "draft": draft, "last": last.isoformat(),
           "exclude": exclude_source})
-    for membership, raw, kind, saved, current in rows:
+    for membership, raw, kind, saved, current, issue in rows:
         if saved is not None and saved not in chains.get(current, (current,)):
             continue
         day = date.fromisoformat(raw)
         if first <= day <= last:
             dates.setdefault(membership, set()).add(day)
+            if by_issue is not None:
+                by_issue.setdefault((membership, issue), set()).add(raw)
         elif day < first and kind == "approved":
             previous[membership] = max(previous.get(membership, day), day)
     return dates, previous
@@ -3414,6 +3433,8 @@ def plan_png(
     service_id = plan["service_id"]
     notes_by_day = _saved_schedule_notes(registry, service_id, source_key=schedule_source_key)
 
+    notes_by_day = _display_notes(registry, plan, notes_by_day, source_key=schedule_source_key, working=working)
+
     def note_rows(moment: date, sunday: date, span: int):
         # Two Sunday blocks can share an actual assignment date.
         suffix = f" ({moment:%d.%m})" if moment != sunday else ""
@@ -3422,7 +3443,7 @@ def plan_png(
             yield [note, value or ""] if span == 2 else [" ".join(filter(None, (note, value)))]
 
     # PNG renders the same notes as individual cells, including for a range.
-    plan = visible_schedule(registry, plan, notes_by_day={})
+    plan = visible_schedule(registry, plan, inline_notes=False)
     year, month = map(int, plan["month"].split("-"))
     task_names = {task["name"] for task in registry.plan_tasks(service_id)}
     enabled_names = {normalized_name(name) for name in task_names}
@@ -4001,7 +4022,7 @@ def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False, p
 
 def _telegram_note_days(registry, plan, people, modes, *, draft):
     """Freeze each format's visible dates before the first Telegram send."""
-    shown = visible_schedule(registry, plan, notes_by_day={})
+    shown = visible_schedule(registry, plan, inline_notes=False)
     snapshot = _draft_as_approved(shown, people) if draft else shown
     actual = {event.event_date.isoformat() for event in plan_events(snapshot, people)}
     return {
@@ -4062,6 +4083,7 @@ def max_publication_payload(
         plan = registry.get_schedule_plan(service_id, month)
         if plan:
             plan = visible_schedule(registry, plan, notes_by_day=notes_by_day)
+            notes_by_day = plan.get("schedule_notes", notes_by_day)
         text = max_assignment_body(
             service_id, assignments, names,
             schedule_labels=_schedule_labels(registry.list_service_tasks(service_id)),
@@ -4408,6 +4430,8 @@ async def publish(
     правится — новая публикация, закреплённая. ValueError — публиковать
     некуда. В результате pinned=False — закрепить не удалось,
     unsent_notice — текст ответа с изменениями, который не ушёл."""
+    if not approved_only and plan.get("programme_draft_json"):
+        raise ValueError("Сначала утвердите мероприятия в редакторе графика.")
     extra_text = extra_text.strip() if approved_only else ""
     chat_id = _publication_chat(service)
     if not approved_only and isinstance(registry, ServiceRegistry):

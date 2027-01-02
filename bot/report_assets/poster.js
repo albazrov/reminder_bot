@@ -124,10 +124,10 @@ window.mountPoster = async (main,initData,admin)=>{
   const text=(id,value)=>{$(id).textContent=value;};
   let current,stored,wide=false,busy=false,dirty=false,sequence=0,timer;
   const indexed=["freq","day","owner","mode","formats"];
-  const api=async(action,body,offset,size,key)=>{
+  const api=async(action,body,offset,size,key,signal)=>{
     const upload=action==="upload";
     const response=await fetch("posters?action="+action+(upload?"&revision="+current.revision+"&offset="+offset+"&size="+size:""),{
-      method:"POST", headers:{...(key?{"X-Poster-Upload":key}:{}),"X-Telegram-Init-Data":initData,"Content-Type":upload?"application/octet-stream":"application/json"},
+      method:"POST", signal, headers:{...(key?{"X-Poster-Upload":key}:{}),"X-Telegram-Init-Data":initData,"Content-Type":upload?"application/octet-stream":"application/json"},
       body:upload?body:JSON.stringify(body)
     });
     const data=response.ok?await response.json():await response.json().catch(()=>({}));
@@ -362,11 +362,189 @@ function readingConfig(){
  return {root:val('rRoot').replace(/\/+$/,''),tg:val('rId'),max:val('rMax'),day:$('rDay').selectedIndex,
    time:val('rTime'),photos:on('rPhotos'),enabled:on('rEnabled'),rich,caption:rich.map(r=>r.text).join('')}
 }
+let readingUnconfirmed
+let readingTimer,readingPoll,readingBusy=false,readingChecking=false,readingClean='',readingView,readingCommand
+function stopReading(){
+ clearTimeout(readingTimer)
+ readingPoll?.abort()
+ readingPoll=null
+}
+function readingDirty(){
+ return readingState&&readingClean!==JSON.stringify(readingConfig())
+}
+function readingActions(){
+ const release=readingView?.release
+ if(!release)return
+ const locked=readingBusy||release.busy||readingDirty()||readingView.revision!==readingState.revision
+ $('rNow').hidden=!release.action
+ $('rNow').disabled=locked
+ $('rSave').disabled=readingBusy||release.busy||readingView.revision!==readingState.revision
+ $('checkReading').disabled=readingBusy||release.busy||readingChecking
+ text('rNow',release.action==='reading-retry'?'Повторить отправку':'Отправить сейчас')
+ for(const b of $('rRoutes').querySelectorAll('button'))b.disabled=locked
+}
+function readingDelivery(data){
+ const r=data.release
+ if(!r)return
+ if(readingView&&(readingView.release?.serial!==r.serial||readingView.revision!==data.revision||readingView.release?.week!==r.week)){
+   $('rTiles').replaceChildren()
+   text('rStatus','Нет просмотра')
+ }
+ readingView=data
+ text('rConnection','')
+ if(readingUnconfirmed&&!r.busy){
+   const {week,serial,routes,revision}=readingUnconfirmed
+   if(week!==r.week||revision!==data.revision||
+      (r.serial>serial&&routes.every(dest=>r.rows.some(row=>row.dest===dest&&row.state!=='pending')))){
+     readingUnconfirmed=null
+   }
+ }
+ text('rUncertain',readingUnconfirmed||r.rows.some(row=>row.state==='pending')?
+      'Проверьте результат в канале. Не отправляйте повторно.':'')
+ $('rDelivery').hidden=false
+ text('rRelease',data.period||r.week)
+ text('rPhase',readingBusy&&!r.busy?'Проверяем результат…':r.phase)
+ const files=data.checks||r.files
+ const names=['Светлый.png','Тёмный.png','Облака.png']
+ const checked=names.filter(name=>files[name]==='✓').length
+ text('rChecks','Яндекс Диск · Проверено '+checked+' из 3\n'+names.map(name=>name.slice(0,-4)+' · '+(files[name]||'Нет проверки')).join('\n'))
+ $('rRoutes').replaceChildren(...r.rows.map(row=>{
+   const box=el('div')
+   box.append(el('b',row.channel+' · '+row.label),el('small',[row.recipient,row.time,row.confirmed?row.confirmed+' из 3':''].filter(Boolean).join(' · ')))
+   if(row.reason)box.append(el('small',row.reason))
+   if(row.retryAt)box.append(el('small','Повтор · '+row.retryAt))
+   if(row.state==='pending'&&!row.locked){
+     const b=el('button','Проверить результат')
+     b.onclick=()=>confirmReading(row)
+     box.append(b)
+   }
+   return box
+ }))
+ text('rAttempt',r.attempt?'Последняя попытка · '+r.attempt:'')
+ text('rLast',r.last?'Последняя публикация · '+r.last:'')
+ text('rNext',data.config.enabled?'Следующий запуск по сохранённому расписанию · '+data.due:'Автопубликация выключена')
+ $('rHistory').replaceChildren(...r.history.map(h=>{
+   const li=el('li')
+   li.append(el('small',[h.time,h.week,h.channel,h.recipient,h.attempt?'Попытка '+h.attempt:''].filter(Boolean).join(' · ')),el('div',h.event))
+   return li
+ }))
+ if(!r.history.length)$('rHistory').append(el('li',data.status||'Публикаций пока нет.'))
+ readingActions()
+ if(readingCommand&&(readingCommand.body.serial!==r.serial||readingCommand.body.week!==r.week||
+    readingCommand.body.revision!==data.revision||r.busy))$('rConfirm').close()
+}
+function planReadingPoll(){
+ clearTimeout(readingTimer)
+ if(host.isConnected&&!document.hidden&&!$('reading').hidden&&readingState)
+   readingTimer=setTimeout(refreshReading,readingBusy||readingView?.release?.busy?3500:30000)
+}
+async function refreshReading(){
+ if(!readingState||!host.isConnected||document.hidden||$('reading').hidden||$('reading').inert)return
+ stopReading()
+ const controller=readingPoll=new AbortController()
+ const timeout=setTimeout(()=>controller.abort(),10000)
+ try{
+   const data=await api('reading-status',{},undefined,undefined,undefined,controller.signal)
+   if(controller!==readingPoll||!data.release)return
+   if(data.revision!==readingState.revision){
+     text('rMessage','Настройки изменились. Сверьте изменения и обновите страницу.')
+   }else if(!readingDirty()){
+     if(data.folder!==$('rPath').textContent){
+       clearReading()
+       readingPeriod=data.period||''
+       text('rPeriod',data.period||'Следующая неделя')
+       text('rPath',data.folder||'Проверьте год и папку')
+       readingSummary()
+     }
+     text('rDue',data.config.enabled?'Следующий запуск · '+data.due:'Автопубликация выключена')
+   }
+   if(data.folder===readingView?.folder&&data.revision===readingView.revision&&
+      data.release.serial===readingView.release?.serial&&!data.release.busy&&!readingView.release?.busy)
+     data.checks=readingView.checks
+   readingDelivery(data)
+ }catch(e){
+   if(readingPoll===controller)text('rConnection','Не удалось обновить статус. Проверьте соединение и историю.')
+ }finally{
+   clearTimeout(timeout)
+   if(controller===readingPoll){readingPoll=null;planReadingPoll()}
+ }
+}
+function confirmReading(row){
+ const data=readingView,r=data.release
+ if((!row&&!r.action)||readingBusy||r.busy||readingDirty()||data.revision!==readingState.revision)return
+ const action=row?'reading-resolve':r.action
+ const rows=row?[row]:r.rows.filter(item=>!item.locked&&!['sent','pending'].includes(item.state))
+ readingCommand={action,body:{revision:data.revision,week:r.week,serial:r.serial,confirm:true,dest:row?.dest,routes:rows.map(item=>item.dest)}}
+ text('rTitle',row?'Сверить результат с каналом':action==='reading-send'?'Отправить план сейчас?':'Повторить отправку?')
+ text('rWhen',data.period||r.week)
+ text('rSource',data.folder||'')
+ text('rDestinations',rows.map(item=>item.channel+' · '+item.recipient+' · '+
+   (data.config.photos?'Фото':item.dest==='max'?'Документы · осталось '+(3-item.confirmed):'Альбом из трёх PNG')).join('\n'))
+ caption($('rReviewCaption'),readingNodes,data.period||'{период}')
+ $('rCountLabel').hidden=!row
+ if(row){
+   const counts=row.dest==='max'&&!data.config.photos?[0,1,2,3].filter(n=>n>=row.confirmed):[0,3]
+   $('rCount').replaceChildren(new Option('Выберите результат',''),...counts.map(n=>new Option(n+' из 3',n)))
+ }
+ text('rCaution',row?'Сначала откройте канал и сверьте файлы по порядку. Повтор потребует отдельного подтверждения.':
+   'Проверим файлы и права. Уже доставленные файлы пропустим. Расписание сохранится.')
+ text('rOK',row?'Подтвердить сверку':action==='reading-send'?'Отправить сейчас':'Повторить')
+ $('rOK').disabled=!!row
+ $('rConfirm').showModal()
+}
+$('rCount').onchange=()=>{$('rOK').disabled=!$('rCount').value}
+$('rBack').onclick=()=>$('rConfirm').close()
+$('rConfirm').onclose=()=>{readingCommand=null}
+$('rNow').onclick=()=>confirmReading()
+$('rRefresh').onclick=refreshReading
+$('rOK').onclick=async()=>{
+ if(!readingCommand||readingBusy||!$('rConfirm').open)return
+ const {action,body}=readingCommand
+ if(action==='reading-resolve'){
+   if(!$('rCount').value)return
+   body.received=Number($('rCount').value)
+ }
+ $('rConfirm').close()
+ stopReading()
+ ++readingRequest
+ readingChecking=false
+ readingBusy=true
+ readingActions()
+ text('rPhase','Проверяем результат…')
+ text('rMessage','')
+ planReadingPoll()
+ const controller=new AbortController()
+ const timeout=setTimeout(()=>controller.abort(),45000)
+ try{
+   const data=await api(action,body,undefined,undefined,undefined,controller.signal)
+   const currentRelease=readingView.release
+   if(data.revision===readingView.revision&&data.release.week===currentRelease.week&&
+      data.release.serial>=currentRelease.serial){
+     stopReading()
+     readingDelivery(data)
+   }
+ }catch(e){
+   if(e.status&&e.status<500)text('rMessage',e.message)
+   else{
+     readingUnconfirmed=body
+     text('rUncertain','Проверяем результат. Не отправляйте повторно.')
+   }
+ }finally{
+   clearTimeout(timeout)
+   readingBusy=false
+   readingActions()
+   if(readingView)text('rPhase',readingView.release.phase)
+   await refreshReading()
+ }
+}
+
+
 function readingSummary(){
+ readingActions()
  const c=readingConfig()
  text('rSummary',[c.tg&&'Telegram · '+c.tg,c.max&&'MAX · '+c.max+(c.photos?'':' · 3 отдельных сообщения'),
   days[c.day]+' · '+c.time+' мск',c.photos?'Фото с предпросмотром':'3 PNG без сжатия',
-  c.enabled?'Еженедельно':'Автопубликация выключена',readingState?.status].filter(Boolean).join('\n'))
+  c.enabled?'Еженедельно':'Автопубликация выключена'].filter(Boolean).join('\n'))
  caption($('readingCaption'),readingNodes,'{период}')
  caption($('rPreview'),readingNodes,readingPeriod||'{период}')
 }
@@ -386,9 +564,12 @@ async function requestReading(action){
   readingReady(false)
   $('rRetry').hidden=true
  }
+ stopReading()
  const seq=++readingRequest
  const preview=action==='reading-preview'
+ readingChecking=preview
  if(preview){
+  planReadingPoll()
   $('rTiles').replaceChildren()
   text('rStatus','Нет проверки')
  }else $('reading').inert=true
@@ -397,6 +578,12 @@ async function requestReading(action){
  try{
   const result=await api(action,readingState?{revision:readingState.revision,config:readingConfig()}: {})
   if(seq!==readingRequest)return
+  if(preview&&result.release&&(result.revision!==readingView?.revision||
+     result.release.week!==readingView.release?.week||result.release.serial!==readingView.release?.serial||
+     readingView.release?.busy)){
+    if(result.revision===readingView?.revision)text('rMessage','Выпуск изменился. Проверьте файлы ещё раз.')
+    return
+  }
   const c=result.config
   if(!preview){
    readingState=result
@@ -405,12 +592,14 @@ async function requestReading(action){
    $('rEnabled').checked=c.enabled
    $(c.photos?'rPhotos':'rFiles').checked=true
    readingNodes=fromRuns(c.rich)
+   readingClean=JSON.stringify(readingConfig())
   }
   if(action!=='reading-save'||result.folder!==$('rPath').textContent)clearReading()
   readingPeriod=result.period
   text('rPeriod',result.period||'Следующая неделя')
   text('rPath',result.folder||'Проверьте год и папку')
-  text('rDue','Ближайший срок · '+result.due)
+  text('rDue',readingDirty()?'Предпросмотр без сохранения':c.enabled?'Следующий запуск · '+result.due:'Автопубликация выключена')
+  if(!preview||!readingDirty())readingDelivery(result)
   if(result.images){
    text('rStatus','3 из 3 PNG')
    result.images.forEach((src,i)=>{
@@ -423,14 +612,24 @@ async function requestReading(action){
   }
   readingSummary()
   text('rMessage',result.warning||(action==='reading-save'?'Настройки сохранены.':''))
-  if(action==='reading'){readingReady(true);void requestReading('reading-preview')}
+  if(action==='reading'){
+   readingReady(true);readingActions()
+   if(!result.release?.busy)void requestReading('reading-preview')
+  }
  }catch(e){
   if(seq===readingRequest){
    text('rMessage',e.message)
    if(!readingState)readingReady(false)
   }
  }
- finally{if(!preview)$('reading').inert=false;if(seq===readingRequest&&readingState)$('checkReading').disabled=false}
+ finally{
+  if(!preview)$('reading').inert=false
+  if(seq===readingRequest&&readingState){
+   readingChecking=false
+   readingActions()
+   planReadingPoll()
+  }
+ }
 }
 function switchPlan(plan){
  $('reading').hidden=!plan
@@ -438,6 +637,7 @@ function switchPlan(plan){
  $('rPlan').classList.toggle('active',plan)
  $('rSchedule').classList.toggle('active',!plan)
  $('rRetry').hidden=true
+ if(plan){stopTracking();refreshReading()}else{stopReading();resumeTracking()}
  if(plan&&!readingState&&!$('reading').inert)requestReading('reading')
 }
 $('rSchedule').onclick=()=>switchPlan(false)
@@ -445,7 +645,7 @@ $('rPlan').onclick=()=>switchPlan(true)
 $('rClose').onclick=()=>$('rPicture').close()
 $('reading').oninput=e=>{
  if(['rDay','rRoot','rTime'].includes(e.target.id)){
-  ++readingRequest;$('checkReading').disabled=false;clearReading();text('rDue','')
+  ++readingRequest;readingChecking=false;clearReading();text('rDue','');planReadingPoll()
  }
  text('rMessage','Изменения не сохранены.')
  readingSummary()
@@ -645,9 +845,9 @@ async function decodePair(data){
 function notice(msg,error=false){
  text("notice",msg);$("notice").classList.toggle("error",error)
 }
-function folderNames(paths){
+function folderNames(paths,index){
  const parents=[...new Set(paths.map(p=>p.slice(0,p.lastIndexOf('/'))))]
- return parents.map(path=>{
+ return (index===undefined?parents:[paths[index].slice(0,paths[index].lastIndexOf("/"))]).map(path=>{
    const parts=path.split('/').filter(Boolean)
    let n=2
    while(n<parts.length&&parents.some(other=>other!==path&&other.endsWith('/'+parts.slice(-n).join('/'))))n++
@@ -663,7 +863,193 @@ function deliveryState(c,tgError='',diskError=''){
 function lock(){
  for(const id of ["save","now","approve","retryWindow","ok"])$(id).disabled=true
 }
+// This local reminder never grants permission to resend. Store only a revision,
+// scoped to the viewer and this release, never Telegram credentials or error text.
+const dismissRepeat=el("button","Историю проверил · скрыть предупреждение")
+dismissRepeat.hidden=true
+$("releaseHistory").append(dismissRepeat)
+function repeatStorage(data,revision){
+ try{
+   const viewer=window.Telegram?.WebApp?.initDataUnsafe?.user?.id
+   const storage=viewer?localStorage:sessionStorage
+   const key=["poster-repeat",viewer||"session",data.start,data.at,data.fingerprint].join(":")
+   const saved=storage.getItem(key)
+   if(revision===undefined){
+     if(saved!==null&&/^\d+$/.test(saved)&&Number.isSafeInteger(+saved))return +saved
+   }else if(revision===null){
+     if(saved!==null&&+saved<=data.pendingRepeat?.revision)storage.removeItem(key)
+   }else storage.setItem(key,String(Math.max(revision,Number(saved)||0)))
+ }catch{} // Some WebViews disable browser storage. Retain the in-memory warning.
+}
+function clearRepeat(data){
+ repeatStorage(data,null)
+ delete data.pendingRepeat
+ dismissRepeat.hidden=true
+}
+dismissRepeat.onclick=()=>{
+ if(!current?.pendingRepeat||dirty||busy)return
+ clearRepeat(current)
+ displayDelivery(current,current.delivery)
+}
+let deliveryTimer,deliveryRequest
+function stopTracking(){
+ clearTimeout(deliveryTimer)
+ deliveryRequest?.abort()
+ deliveryRequest=null
+}
+function scheduleStatus(ms){
+ clearTimeout(deliveryTimer)
+ if(host.isConnected&&!document.hidden&&$("reading").hidden&&stored?.delivery)
+   deliveryTimer=setTimeout(()=>syncDelivery(),ms)
+}
+function historyRows(entries){
+ const rows=entries.map(entry=>{
+   const li=el("li")
+   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
+   li.append(entry.text)
+   return li
+ })
+ $("log").replaceChildren(...rows)
+}
+function displayDelivery(data,live){
+ const {phase,items,approved,author,approvedAt}=live
+ const c=data.config
+ const title={approval:"Ждёт одобрения",scheduled:"Ожидает публикации",preparing:"Подготовка к отправке",
+   superseded:"Путь занят новым выпуском",previous:"Доставлена другая версия",sending:"Отправка выполняется",done:"Выпуск отправлен",partial:"Частично доставлено",
+   failed:"Ошибка доставки",unknown:"Требуется проверка результата",manual:"Вручную",paused:"Пауза"}
+ const tg=[],disk=[]
+ for(const item of items){
+   const chat=item.kind==="tg",i=chat?tg.length:disk.length
+   const target=chat?data.labels[i]||"Telegram · получатель "+(i+1):folderNames(data.paths,i)
+   const mode=chat?((c.routes[i].sendAs??c.sendAs)?"Файл PNG без сжатия":"Фото с предпросмотром"):
+      item.format==="16x9"?"Слайд 16:9":"Афиша 1:1"
+   const box=el("span",target,"delivery-row")
+   const label={waiting:"Ожидает отправки",sending:"Отправляется…",failed:"Ошибка доставки",
+      superseded:"Выберите другой путь на Диске",previous:"Доставлена другая версия",unknown:"Проверьте результат",done:chat?"✓ Отправлено":item.verified?"✓ Проверено на Диске":"✓ Загружено"}[item.status]
+   box.append(el("small",mode),el("small",label+((item.status==="done"||item.status==="previous")&&item.time?" в "+item.time:""),"receipt "+item.status))
+   ;(chat?tg:disk).push(box)
+ }
+ $("tgName").replaceChildren(...tg)
+ $("diskName").replaceChildren(...disk)
+ text("diskMode","")
+ text("status",title[phase])
+ const failed=items.some(item=>item.status==="failed")
+ const automatic=phase==="sending"||phase==="preparing"
+ const problem=failed||phase==="unknown"||phase==="superseded"
+ const retryKeys=live.manualRetry&&failed?new Set(live.retryKeys):null
+ const chatError=data.errors.find((error,i)=>error&&(!retryKeys||retryKeys.has(items[i]?.key)))
+ const needsDisk=c.disk&&(!retryKeys||items.some(item=>item.kind==="disk"&&retryKeys.has(item.key)))
+ const ready=!data.warning&&!chatError&&!(needsDisk&&data.diskAvailable===false)
+ const summary=approved?["Выпуск одобрен",author,approvedAt].filter(Boolean).join(" · ")+". ":""
+ const detail=phase==="done"&&live.planned?
+   "Отправлено вручную. Плановая публикация "+data.publish+(approved||c.mode?" остаётся в расписании.":" ждёт одобрения."):
+   phase==="scheduled"?"Публикация "+data.publish:
+   phase==="preparing"?"Ожидаем ближайшего запуска планировщика.":
+   phase==="approval"&&live.planned&&live.requiresRepeat?"Ручная доставка уже была. Одобрение запустит оставшуюся плановую отправку.":
+   phase==="approval"&&live.due<=0?"После одобрения выпуск уйдёт при ближайшем запуске планировщика.":
+   phase==="superseded"?"В этой папке уже есть более новый выпуск. Выберите другой путь для файла.":
+   phase==="unknown"?"Проверьте результат в чате. Повтор для этого получателя заблокирован.":title[phase]
+ notice(data.warning||chatError||(!ready?"Проверьте подключение Диска.":summary+detail),problem||!ready)
+ dismissRepeat.hidden=true
+ if(data.pendingRepeat){
+   if(items.length&&items.every(item=>item.status==="done"&&item.receiptRevision>data.pendingRepeat.revision)){
+     clearRepeat(data)
+   }else if(phase==="done"){
+     text("status","Повтор не подтверждён")
+     notice(data.pendingRepeat.message,true)
+     dismissRepeat.hidden=false
+   }
+ }
+ data.approved=approved
+ data.retry=live.manualRetry&&failed
+ data.repeat=!data.retry&&(live.requiresRepeat??(phase==="done"||phase==="previous"))
+ const needsApproval=phase==="approval"||live.planned&&!approved&&!c.mode
+ $("approve").hidden=automatic||live.manualRetry&&failed||c.paused||c.freq===2||!failed&&!needsApproval
+ $("approve").disabled=!ready||$("approve").hidden
+ text("approve",failed?"Повторить неудачные":"Одобрить выпуск")
+ $("now").disabled=!ready||automatic||data.retryView||problem&&!data.retry
+ text("now",data.repeat?"Отправить повторно":data.retry?"Повторить неудачные отправки":"Отправить сейчас")
+ text("reset","Обновить выпуск")
+ $("retryWindow").disabled=false
+ $("ok").disabled=false
+ if($("confirm").open&&action!=="configure"&&(
+    (action==="approve"?$("approve"):$("now")).disabled||
+    action==="again"&&!data.retry||action==="now"&&(data.retry||data.repeat!==confirmedRepeat)
+ ))$("confirm").close()
+}
+function applyDelivery(data,live){
+ if(live.changed){
+   if(dirty){
+     if($("confirm").open)$("confirm").close()
+     conflict(Error("Настройки или содержание выпуска изменились. Обновите предпросмотр"))
+   }else{
+     if($("confirm").open)$("confirm").close()
+     lock()
+     text("status","Выпуск изменился")
+     notice("Изменились настройки, даты или содержание. Обновите предпросмотр.",true)
+     text("reset","Обновить выпуск")
+   }
+   return
+ }
+ const changed=live.revision!==data.revision
+ data.delivery=live
+ data.revision=live.revision
+ if(changed){data.history=live.history;historyRows(live.history)}
+ if(!dirty&&data===current){
+   displayDelivery(data,live)
+ }
+ const fast=["preparing","sending"].includes(live.phase)||(live.phase==="scheduled"||live.planned)&&live.due<60
+ scheduleStatus(fast?4000:live.phase==="scheduled"||live.planned?45000:live.phase==="done"?120000:15000)
+}
+async function syncDelivery(){
+ const data=dirty?stored:current
+ if(!data?.delivery||!host.isConnected||document.hidden||!$("reading").hidden)return false
+ stopTracking()
+ const controller=deliveryRequest=new AbortController()
+ const timeout=setTimeout(()=>controller.abort(),10000)
+ try{
+   const status=await api("delivery",{settingsRevision:data.delivery.settingsRevision,
+     start:data.start,at:data.at,retryView:data.retryView,stamp:data.stamp,fingerprint:data.fingerprint},
+     undefined,undefined,undefined,controller.signal)
+   if(deliveryRequest!==controller||!host.isConnected||data!==(dirty?stored:current))return false
+   applyDelivery(data,status)
+   return true
+ }catch(e){
+   if(deliveryRequest!==controller)return false
+   if(!dirty||e.status===403){
+     lock()
+     notice(e.status===403?"Нет доступа к выпуску.":"Проверяем состояние доставки. Не повторяйте отправку.",true)
+   }
+   if(e.status!==403)scheduleStatus(8000)
+   return false
+ }finally{
+   clearTimeout(timeout)
+   if(deliveryRequest===controller)deliveryRequest=null
+ }
+}
+function resumeTracking(){
+ if(document.hidden||!host.isConnected)stopReading();else if(!$('reading').hidden)refreshReading()
+ if(document.hidden||!host.isConnected)stopTracking()
+ else if(!busy)syncDelivery()
+}
+document.addEventListener("visibilitychange",resumeTracking)
+window.addEventListener("online",resumeTracking)
+window.addEventListener("pageshow",resumeTracking)
+window.addEventListener("pagehide",stopTracking)
+const detach=new MutationObserver(()=>{
+ if(host.isConnected)return
+ stopReading()
+ stopTracking()
+ document.removeEventListener("visibilitychange",resumeTracking)
+ window.removeEventListener("online",resumeTracking)
+ window.removeEventListener("pageshow",resumeTracking)
+ window.removeEventListener("pagehide",stopTracking)
+ detach.disconnect()
+})
+detach.observe(document.body,{childList:true,subtree:true})
+
 async function show(data,message){
+ stopTracking()
  const seq=sequence
  lock()
  if(!data.warning&&(!decoded||!data.imageKey||data.imageKey!==decodedKey)){
@@ -681,6 +1067,11 @@ async function show(data,message){
    }
  }
  current=data
+ dismissRepeat.hidden=true
+ if(data.delivery&&!dirty&&!data.pendingRepeat){
+   const revision=repeatStorage(data)
+   if(revision!==undefined)data.pendingRepeat={revision,message:"Результат повтора не подтверждён. Проверьте историю."}
+ }
  $("diskWarning").hidden=!data.config.disk||data.diskAvailable!==false
  const c=data.config,manual=c.freq===2
  calendar(data)
@@ -704,12 +1095,7 @@ async function show(data,message){
  $("diskTarget").hidden=$("reviewDisk").hidden=!c.disk
  text("paths",data.paths.join("\n\n"));text("reviewFiles",data.paths.join("\n\n"))
  text("reviewPeriod",data.period||"")
- $("log").replaceChildren()
- for(const entry of data.history||data.log.map(text=>({text}))){
-   const li=el("li")
-   if(entry.time)li.append(el("small",[entry.event,entry.time,entry.author].filter(Boolean).join(" · ")))
-   li.append(entry.text);$("log").append(li)
- }
+ historyRows(data.history||data.log.map(text=>({text})))
  const error=data.warning||data.errors.find(Boolean)
  const disconnected=c.disk&&data.diskAvailable===false
  const ready=!disconnected&&!error&&!dirty&&!data.legacy
@@ -729,7 +1115,9 @@ async function show(data,message){
  $("ok").disabled=busy
  notice(error||(disconnected&&!dirty&&!message?"Яндекс Диск не подключён. Для отправки только в Telegram снимите отметку Диска.":dirty?"Есть несохранённые изменения.":data.legacy?"Сохраните настройки, чтобы использовать новые действия.":
    data.uncertain?"Результат неизвестен. Проверьте чат.":data.retry||retry?"Часть получателей не получила афишу.":message||
-   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+   (c.paused?"Выпуск приостановлен.":manual?"Отправка только по вашей команде.":data.approved&&data.approvalAuthor?"Одобрено · "+data.approvalAuthor:data.approved||c.mode?"Выпуск запланирован.":"Для отправки нужно одобрение.")),!!error)
+ if(data.delivery&&!dirty)applyDelivery(data,data.delivery)
+ else if(dirty)scheduleStatus(15000)
 }
 function change(){
  if(busy)return
@@ -812,20 +1200,25 @@ async function load(message,seq=sequence){
  dirty=false;busy=false
  await show(data,message)
 }
-let action
+let action,confirmedRepeat,confirmedRevision
 function confirmAction(next){
+ confirmedRepeat=current.repeat
+ confirmedRevision=current.revision
  action=next
  const direct=next==="now"||next==="again"
  $("catchup").hidden=next!=="configure"||!current.askPreview
- $("catchChoice").selectedIndex=0
- text("catchInfo",current.prepare+" · "+val("owner")+(current.repeatPreview?" · Предпросмотр уже отправлялся. Вы получите его повторно.":""))
+ $("catchChoice").selectedIndex=current.stalePreview?1:0
+ text("catchInfo",current.prepare+" · "+val("owner")+(current.stalePreview?
+   " · Выпуск изменился. Старая кнопка одобрения перестанет работать. Чтобы одобрить в Telegram, запросите новый предпросмотр.":
+   current.repeatPreview?" · При сохранении без изменений прежняя кнопка или одобрение сохранятся.":""))
  text("confirmTitle",next==="configure"?(current.config.mode?"Включить автоматическую отправку?":"Сохранить настройки?"):next==="again"?"Повторить неудачные отправки?":
-   direct?"Отправить афишу сейчас?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
- text("reviewTime",direct?"Сейчас":current.retryView?"При ближайшей проверке":current.publish)
+   direct?(current.repeat?"Отправить выпуск ещё раз всем получателям?":"Отправить афишу сейчас?"):
+   current.delivery?.planned&&current.delivery.requiresRepeat&&!current.retryView?"Одобрить плановую отправку после ручной?":current.retryView?"Повторить неудачные отправки?":"Одобрить выпуск?")
+ text("reviewTime",direct?"Сейчас":current.retryView||current.delivery?.due<=0&&next==="approve"?"При ближайшей проверке":current.publish)
  $("choice").hidden=next!=="now"||!current.canSkip
  $("choice").firstChild.textContent="Что сделать с отправкой "+current.publish+"?"
  $("skip").selectedIndex=0
- text("ok",direct?"Отправить сейчас":next==="configure"?"Сохранить настройки":"Одобрить")
+ text("ok",direct?(current.repeat?"Подтвердить повтор":"Отправить сейчас"):next==="configure"?"Сохранить настройки":"Одобрить")
  $("reviewPaths").open=false
  $("confirm").showModal();$("details").scrollTop=0
 }
@@ -837,14 +1230,18 @@ async function sendAndTrack(command,body){
  for(let i=0;result.outcome==="running"&&i<300;i++){
    notice("Проверяем доставку. Повторно отправлять не нужно.")
    await new Promise(resolve=>setTimeout(resolve,1500))
+   if(!host.isConnected)return
+   if(current.delivery&&i%3===0)await syncDelivery()
    try{result=await api("progress",{operation})}catch(e){if(e.status<500)throw e;continue}
  }
+ if(result.outcome==="stale_repeat")return "stale_repeat"
  if(result.outcome==="partial")return "Часть отправок не подтверждена. Проверьте историю."
  if(result.outcome!=="done")throw Error("Результат не подтверждён. Не отправляйте повторно. Проверьте историю.")
  return "Доставка завершена. Результаты в истории выпуска."
 }
 async function submit(next){
  if(busy)return
+ stopTracking()
  busy=true;lock()
  $("confirm").close()
  root.querySelector(".grid").inert=true
@@ -852,17 +1249,50 @@ async function submit(next){
  try{
    const payload={config:current.config,revision:current.revision,fingerprint:current.fingerprint,
      sendPreview:next==="configure"&&current.askPreview&&$("catchChoice").selectedIndex===1,
-     automatic:next==="configure",confirm:next==="now",skip:next==="now"&&$("skip").selectedIndex===1}
+     automatic:next==="configure",confirm:next==="now",repeat:!!current.repeat,skip:next==="now"&&$("skip").selectedIndex===1}
    if(next==="approve"&&current.retryView)payload.retryStart=current.retryStart
    if(next==="now"||next==="again"){
+     if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
+       settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
+     if(!outcome)return
+     if(outcome==="stale_repeat"){
+       await syncDelivery()
+       notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)
+       return
+     }
+     clearRepeat(current)
+     if(current.delivery){await syncDelivery();return}
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
      return
    }
    await api(next,payload)
+   if(next==="approve"&&current.delivery&&!current.retryView){
+     notice("Выпуск одобрен. Проверяем доставку…")
+     await syncDelivery()
+     return
+   }
    await load(next==="configure"?"Настройки сохранены · "+new Date().toLocaleTimeString("ru-RU",
      {hour:"2-digit",minute:"2-digit",timeZone:"Europe/Moscow"})+" мск":next==="approve"?"Выпуск одобрен.":"Результаты отправки в истории выпуска.")
  }catch(e){
+   if(next!=="configure"&&current.delivery){
+     const wasApproved=current.delivery.approved
+     const previous=current.revision
+     const message=e.message+" Проверьте результат перед повтором."
+     if(next==="now"&&confirmedRepeat&&current.delivery){
+       current.pendingRepeat={revision:confirmedRevision,message}
+       repeatStorage(current,confirmedRevision)
+     }
+     if(await syncDelivery()&&!$("status").textContent.includes("изменился")){
+       // An earlier manual delivery says nothing about approval of the scheduled release.
+       if(next==="approve"){
+         if(wasApproved||!current.delivery.approved)notice(message,true)
+       }else if(current.revision===previous&&!["done","sending","preparing"].includes(current.delivery.phase)){
+         notice(message,true)
+       }
+     }
+     return
+   }
    if(e.field==="conflict")return conflict(e)
    if(next==="configure"){
      notice(e.message+" Проверьте настройки ещё раз.",true)
@@ -889,7 +1319,7 @@ $("retryWindow").onclick=async()=>{
 $("approve").onclick=()=>confirmAction("approve")
 $("cancel").onclick=()=>$("confirm").close()
 $("ok").onclick=()=>submit(action)
-$("reset").onclick=()=>location.reload()
+$("reset").onclick=()=>{if(!dirty||confirm("Отменить несохранённые изменения и обновить выпуск?"))location.reload()}
 $("addChat").onclick=()=>{addChat();change()}
 $("folderHelp").onclick=()=>{
  const hint=$("folderHint")

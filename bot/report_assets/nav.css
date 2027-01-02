@@ -363,3 +363,27 @@ body:has(dialog[open]){overflow:hidden}
 .template-sample button {background:transparent;border:0;padding:0}
 .template-sample .notice-link {min-height:0;color:#116451;text-decoration:underline;font:inherit}
 .notice-tokens {display:flex;flex-wrap:wrap;gap:6px}.notice-tokens button {max-width:100%;overflow-wrap:anywhere;font-size:14px}
+
+/* Weekly assembly and single-task views. */
+.mini-schedule .assembly-filter{width:100%;min-height:46px;background:#f2faf6;color:#105e4e;border:1px solid #add5c8;border-radius:12px;padding:8px 14px;border-right:12px solid transparent;outline:1px solid #add5c8;font-size:15px;font-weight:600;margin-bottom:10px}
+.mini-schedule #dates:has(+.assembly){position:sticky;top:0;background:#f1f6f3;padding:6px 0;z-index:2}
+.mini-schedule #dates button[aria-current]{background:#116354;color:white}
+.assembly section{scroll-margin:64px}
+.assembly section[aria-current]{outline:2px solid #116354;outline-offset:-1px}
+.mini-schedule .assembly .day{font-size:clamp(12px,3.2vw,15px);padding:6px 9px;gap:4px;flex-wrap:wrap}
+.mini-schedule .assembly .extra-service{padding:4px 7px;font-size:inherit;min-height:36px;border-radius:9px;color:#116354}
+.mini-schedule .assembly .slot:not(.multiple){grid-template-columns:46% minmax(0,1fr)}
+.mini-schedule .assembly .slot:not(.multiple) .role{grid-column:auto;white-space:normal;overflow-wrap:anywhere;display:flex;align-items:center;text-align:left;background:white;border:0;border-right:1px solid var(--line);border-radius:0;color:#116354;padding:7px;min-width:0;font-size:13px}
+.mini-schedule .assembly .slot:not(.multiple) .role:before{display:none}
+.mini-schedule .assembly .slot:not(.multiple)>div:nth-child(2){grid-column:auto}
+.mini-schedule .assembly .slot:not(.multiple) .person{padding:8px}
+.mini-schedule .assembly .vacancy-label{color:#994708;background:#fff0dd;padding:4px 7px}
+.mini-schedule .assembly .focused-task{display:grid;grid-template-columns:auto minmax(0,1fr);border-radius:10px}
+.mini-schedule .assembly .focused-task .slot:not(.multiple){grid-template-columns:1fr}
+.focused-task .actual-period{display:block;color:#49665c;font-size:13px}
+.focused-task .programme,.focused-task .error,.focused-task .warn{grid-column:1/-1}
+.programme-title{padding:5px 10px;background:#f5faf8;color:#49665c;font-size:13px}
+.programme-row{display:grid;grid-template-columns:46% minmax(0,1fr);align-items:center;padding:10px 6px;gap:4px;border-top:1px solid var(--line);font-size:14px;overflow-wrap:anywhere}
+.programme-item{padding:8px 10px;border:1px solid #bddcd0;border-radius:12px;margin-bottom:8px}
+.programme-item input:not([type=checkbox]),.programme-item select{display:block;width:100%;margin:6px 0}
+.suggestion,.mini-schedule .assembly .suggestion{color:#056641;background:#e1f4e9;border-radius:6px;padding:3px}

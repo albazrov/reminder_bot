@@ -89,6 +89,8 @@ class PlanInput:
     # Без явного режима действует прежнее правило назначения только внутри смены.
     dependency_modes: Mapping[str, str] = field(default_factory=dict)
     skipped: frozenset[tuple[date, str]] = frozenset()
+    # Закреплённые дни вне расчёта. У мероприятий без роли учитывается только день.
+    retained: Mapping[str, frozenset[tuple[date, str | None]]] = field(default_factory=dict)
     # Результаты дорогих проверок (вход неизменяем, значения стабильны);
     # replace() даёт новому входу пустой кэш.
     _cache: dict = field(
@@ -161,7 +163,24 @@ def _interval_cost(previous: date | None, weeks: Iterable[date]) -> int:
 
 
 def _limit(data: PlanInput, person: str) -> tuple[int, int | None]:
-    return data.limits.get(person, (0, None))
+    low, high = data.limits.get(person, (0, None))
+    if person not in data.retained:
+        return low, high
+    used = len(_retained_days(data, person))
+    return max(0, low - used), None if high is None else max(0, high - used)
+
+
+def _retained_days(data, person):
+    return {data.slot_dates.get((week, task, person), week)
+            for week, task in data.retained.get(person, ())}
+
+
+def _retained_counts(data, person, counts):
+    result = dict(counts or {})
+    for _, task in data.retained.get(person, ()):
+        if task is not None:
+            result[task] = result.get(task, 0) + 1
+    return result
 
 
 def _task_difficulty_increment(
@@ -1221,6 +1240,14 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
     duty_counts: dict[str, int] = {}
     task_counts: dict[str, dict[str, int]] = {}
     duty_choices: dict[date, str] = {}
+    retained_load = {p: len(_retained_days(data, p)) for p in data.retained}
+
+    def seed_retained():
+        for person, positions in data.retained.items():
+            task_counts[person] = _retained_counts(data, person, {})
+            served_weeks[person] = {week for week, _ in positions}
+
+    seed_retained()
 
     def assign_week(event_date: date, seats: list[str], *, required_pass: bool):
         seats = [task for task in seats if (event_date, task) not in data.skipped]
@@ -1290,8 +1317,14 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
                 0 if last.get(person) == event_date
                 else _gap_penalty(last.get(person), event_date)
             )
-            price = LOAD_WEIGHT * (2 * count + 1) + week_gap
-            if count == 0:
+            if person in data.retained:
+                weeks = served_weeks[person]
+                previous = data.last_served.get(person)
+                week_gap = (_interval_cost(previous, weeks | {event_date})
+                            - _interval_cost(previous, weeks))
+            total = count + retained_load.get(person, 0)
+            price = LOAD_WEIGHT * (2 * total + 1) + week_gap
+            if total == 0:
                 price += _rotation_penalty(data, person)
             if high is not None and count >= high:
                 price += ABOVE_MAX_WEIGHT
@@ -1304,7 +1337,7 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
             (token, seat): _task_difficulty_increment(
                 data, token_person[token], task,
                 task_counts.get(token_person[token], {}),
-                load.get(token_person[token], 0),
+                load.get(token_person[token], 0) + retained_load.get(token_person[token], 0),
             ) * scale
             for token in tokens
             for seat, task in enumerate(seats)
@@ -1414,6 +1447,7 @@ def _build_plan(data: PlanInput, *, prefilled: Plan | None = None) -> Plan:
         used_days.clear()
         served_weeks.clear()
         task_counts.clear()
+        seed_retained()
         last = dict(data.last_served)
         for (event_date, task), people in sorted(plan.slots.items()):
             for person in people:
@@ -1451,12 +1485,17 @@ def _person_cost(
     """Вклад человека: нагрузка², интервалы и повторы сложных задач."""
     ordered = sorted(set(dates))
     weeks = set(event_dates if event_dates is not None else ordered)
-    total = LOAD_WEIGHT * len(ordered) ** 2
+    load = len(ordered)
+    if person in data.retained:
+        load += len(_retained_days(data, person))
+        weeks.update(week for week, _ in data.retained[person])
+        task_counts = _retained_counts(data, person, task_counts)
+    total = LOAD_WEIGHT * load ** 2
     total += BELOW_MIN_WEIGHT * max(0, _limit(data, person)[0] - len(ordered))
     high = _limit(data, person)[1]
     if high is not None:
         total += ABOVE_MAX_WEIGHT * max(0, len(ordered) - high)
-    total += _task_difficulty_cost(data, person, task_counts, len(ordered))
+    total += _task_difficulty_cost(data, person, task_counts, load)
     if weeks:
         total += _rotation_penalty(data, person)
     if person in data.reluctant:
@@ -1506,10 +1545,14 @@ def repair_gaps(
     loads = plan.load()
     for person in sorted(data.free):
         high = _limit(data, person)[1]
+        fixed_count = len(fixed_days.get(person, ()))
+        if high is not None and person in data.retained:
+            # Partial seats are both retained and explicitly fixed for this repair.
+            high += len(_retained_days(data, person).intersection(fixed_days.get(person, ())))
         add(
             source, ("person", person),
             total if high is None else max(
-                0, max(high, loads.get(person, 0)) - len(fixed_days.get(person, ())),
+                0, max(high, loads.get(person, 0)) - fixed_count,
             ),
         )
         days = set()
