@@ -113,7 +113,8 @@ async def _deliver(publisher, state, prepared, actor, *, approved, manual):
             # Keep the latest confirmed manual result even if the global manual job
             # is replaced. This is separate from fulfilment of the scheduled slot.
             entry.setdefault("manual_success", {})[key] = dict(
-                version=version, time=stamp, before_due=manual.get("before_due", False),
+                version=version, time=stamp, revision=state["revision"] + 1,
+                before_due=manual.get("before_due", False),
                 verified=event == "Проверено без повторной загрузки")
         for target in targets:
             target.setdefault("revisions", {})[key] = state["revision"] + 1

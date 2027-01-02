@@ -1017,12 +1017,12 @@ async function submit(next){
      if(current.delivery)Object.assign(payload,{revision:confirmedRevision,start:current.start,at:current.at,
        settingsRevision:current.delivery.settingsRevision,stamp:current.stamp})
      const outcome=await sendAndTrack(next,payload)
-     delete current.pendingRepeat
      if(outcome==="stale_repeat"){
        await syncDelivery()
        notice("Повтор не выполнен. Сверьте получателей и подтвердите повтор заново.",true)
        return
      }
+     delete current.pendingRepeat
      if(current.delivery){await syncDelivery();return}
      try{await load(outcome)}catch{notice(outcome+" Обновите страницу для просмотра истории.");text("reset","Обновить выпуск")}
      return

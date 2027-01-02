@@ -651,6 +651,10 @@ async function smoke() {
       for(let i=0;i<80&&!ui("notice").textContent.includes("не подтверждён");i++)await settle();
       check(ui("notice").textContent.includes("не подтверждён"),"old receipt masks lost repeat");
       lostRepeat=false;
+      ui("now").click();ui("ok").click();await settle();
+      check(ui("notice").textContent.includes("Повтор не выполнен"),"stale response after lost request");
+      await resume();
+      check(ui("status").textContent==="Повтор не подтверждён","stale repeat cleared previous warning");
       live.revision++;
       await resume();
       check(ui("status").textContent==="Повтор не подтверждён","unrelated revision lost repeat warning");

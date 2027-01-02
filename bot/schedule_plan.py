@@ -276,12 +276,14 @@ def _display_notes(registry, plan, notes, *, source_key=None, working=False):
     return shown
 
 
-def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None) -> dict:
+def visible_schedule(registry, plan: dict, *, connection=None, notes_by_day=None, inline_notes=True) -> dict:
     """Apply live display settings without changing saved assignments."""
     catalog = registry.list_service_tasks(plan["service_id"], connection=connection)
     hidden = disabled_schedule_tasks(catalog)
     result = {**plan, "schedule_labels": _schedule_labels(catalog)}
-    if plan["service_id"] == "assembly":
+    if not inline_notes:
+        result["schedule_notes"] = {}
+    elif plan["service_id"] == "assembly":
         if notes_by_day is None:
             notes_by_day = _saved_schedule_notes(registry, plan["service_id"], connection=connection)
         result["schedule_notes"] = _display_notes(registry, plan, notes_by_day)
@@ -3441,7 +3443,7 @@ def plan_png(
             yield [note, value or ""] if span == 2 else [" ".join(filter(None, (note, value)))]
 
     # PNG renders the same notes as individual cells, including for a range.
-    plan = visible_schedule(registry, plan, notes_by_day={})
+    plan = visible_schedule(registry, plan, inline_notes=False)
     year, month = map(int, plan["month"].split("-"))
     task_names = {task["name"] for task in registry.plan_tasks(service_id)}
     enabled_names = {normalized_name(name) for name in task_names}
@@ -4020,7 +4022,7 @@ def schedule_note_days(plan, actual_days, *, draft=False, task_headings=False, p
 
 def _telegram_note_days(registry, plan, people, modes, *, draft):
     """Freeze each format's visible dates before the first Telegram send."""
-    shown = visible_schedule(registry, plan, notes_by_day={})
+    shown = visible_schedule(registry, plan, inline_notes=False)
     snapshot = _draft_as_approved(shown, people) if draft else shown
     actual = {event.event_date.isoformat() for event in plan_events(snapshot, people)}
     return {

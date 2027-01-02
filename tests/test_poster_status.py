@@ -210,6 +210,32 @@ class DeliveryStatus(unittest.IsolatedAsyncioTestCase):
             await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
         self.bot.send_photo.assert_awaited_once()
 
+    async def test_repeat_receipt_after_scheduled_time(self):
+        self.set_time(self.time.replace(hour=17))
+        state = self.pub.read()
+        state["config"]["disk"] = False
+        self.pub.store(state, "Telegram only", settings=True)
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=True))
+        before = self.pub.read()["revision"]
+        self.set_time(self.time.replace(hour=18))
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, repeat=True, skip=False))
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "done")
+        for item in live["items"]:
+            self.assertGreater(item["receiptRevision"], before)
+            self.assertEqual(item["time"], "18:28:27")
+        self.assertEqual(self.bot.send_photo.await_count, 2)
+
+    async def test_manual_receipt_without_scheduled_result(self):
+        self.set_time(self.time.replace(hour=18))
+        body = await self.open()
+        await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))
+        live = status.read(self.pub, body, self.time)
+        self.assertEqual(live["phase"], "approval")
+        for item in live["items"]:
+            self.assertGreater(item["receiptRevision"], body["revision"])
+
     async def test_disk_verification_keeps_manual_chat_receipt(self):
         body = await self.open()
         await controls(self.pub, self.pub.read(), 1, "now", dict(body, confirm=True, skip=False))

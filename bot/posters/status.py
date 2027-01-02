@@ -32,6 +32,10 @@ def snapshot(pub, state, release, version, now):
             manual_keys.add(key)
         ledger = manual if direct else receipts
         value = manual["results"][key] if direct else slot.get(key)
+        prior = receipts.get("manual_success", {}).get(key)
+        revision = ledger.get("revisions", {}).get(key, 0)
+        stamp = ledger.get("times", {}).get(key)
+        verified = ledger.get("verified", {}).get(key, False)
         if sending and active[2] == key:
             status = "sending"
         elif value == "pending" or key in pending or slot.get(key) == "pending":
@@ -43,19 +47,22 @@ def snapshot(pub, state, release, version, now):
         elif value:
             previous = not direct and receipts.get("versions", {}).get(key, version) != version
             status = "previous" if previous else "done"
-        elif key in receipts.get("manual_success", {}):
-            prior = receipts["manual_success"][key]
+        elif prior:
             if prior["before_due"]:
                 earlier.add(key)
             status = "done" if prior["version"] == version else "previous"
-            items.append(dict(key=key, kind=kind, format=fmt, status=status,
-                              time=prior["time"], verified=prior["verified"]))
-            return
         else:
             status = "waiting"
-        items.append(dict(key=key, kind=kind, format=fmt, status=status, time=ledger.get("times", {}).get(key),
-                          receiptRevision=ledger.get("revisions", {}).get(key, 0),
-                          verified=ledger.get("verified", {}).get(key, False)))
+        # A manual repeat may finish before the scheduled hour and be read after it.
+        # Keep the timestamp, verification flag and revision from the same success.
+        if prior and status in ("done", "previous") and (
+            not value or prior["version"] == version and prior.get("revision", 0) > revision
+        ):
+            stamp, verified = prior["time"], prior["verified"]
+            revision = prior.get("revision", 0)
+            status = "done" if prior["version"] == version else "previous"
+        items.append(dict(key=key, kind=kind, format=fmt, status=status, time=stamp,
+                          receiptRevision=revision, verified=verified))
 
     if c["tg"]:
         for row in c["routes"]:

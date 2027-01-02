@@ -144,6 +144,20 @@ class AssemblyTest(unittest.TestCase):
             self.assertEqual(self.state["scopes"], [ROLE])
             self.apply("save", 501, operations=[dict(op="remove", day=DAYS[0], task=ROLE, person="A")])
 
+    def test_range_png_renders_programme_once(self):
+        from unittest.mock import patch
+        self.apply("save", operations=[dict(op="programme", day=DAYS[0], task=assembly.MAIN,
+                                            items=[["Причастие", "Иван"]])])
+        self.apply("approve", acknowledged_warnings=self.state["warnings"])
+        plan = self.r.get_schedule_plan("assembly", MONTH)
+        plan["tasks"] = plan["approved_tasks"] = [dict(name=ROLE, needed=1, max=1, window=[-1, 0])]
+        plan["slots"] = plan["approved"] = {d: {ROLE: ["A"]} for d in DAYS}
+        with patch("bot.schedule_png.render_month_png") as render:
+            schedule_plan.plan_png(self.r, plan)
+        blocks = render.call_args.args[2]
+        self.assertEqual(str(blocks).count("Причастие"), 1, blocks)
+        self.assertIn("Иван", str(blocks))
+
     def test_programme(self):
         ops = [dict(op="programme", day=DAYS[0], task=assembly.MAIN, items=[["Причастие", ""]]),
                dict(op="programme", day=DAYS[1], task=assembly.SECOND, items=[["Членское", "Иван"], ["Молитва", ""]])]
