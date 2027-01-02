@@ -69,6 +69,8 @@ async function smoke() {
     }
     if (endpoint === "editor-api" && service === "assembly") {
       const day = month+"-03", role = "Ответственный по ХКЦ";
+      const revision=schedules.get(month)?.revision??1;
+      if(action!=="load"&&payload.version!=="v"+revision)throw Error("stale assembly version");
       if (action === "suggest") return {operations:[{op:"add",day,task:role,new_person:"A"}]};
       const dates = [day, month+"-10"];
       const {parts,slots} = structuredClone(schedules.get(month) || {
@@ -79,8 +81,8 @@ async function smoke() {
         if (op.op === "programme") parts[op.day][op.task] = op.items;
         if (op.op === "add") slots[op.day][op.task].push(op.new_person);
       }
-      if (action === "save") schedules.set(month,{parts,slots});
-      return {service:{name:"Собрание"}, month, version:"v1", status:"draft", dates,
+      if (action === "save") schedules.set(month,{parts,slots,revision:revision+1});
+      return {service:{name:"Собрание"}, month, version:"v"+(schedules.get(month)?.revision??1), status:"draft", dates,
         tasks:[{name:role,needed:1,max:1}, {name:"Архив",enabled:false,needed:0,max:1}], people:[{key:"A",name:"Анна",tasks:[role]}],
         programme:parts, guests:[], options:{"Дополнительные служения":["Причастие"],"Вторая часть":[]},
         slots,approved:{},days:{[day]:{[role]:"05.01"}},person_periods:{[day]:{[role]:{A:"05.01"}}},warnings:[],errors:[],issues:[],changes:[],grants:{}};
@@ -146,8 +148,12 @@ async function smoke() {
       if(lostRepeat&&endpoint.endsWith("progress"))return answer({outcome:"unknown"});
       if(endpoint.endsWith("dispatch"))return answer({outcome:"stale_repeat"});
       if(endpoint.endsWith("approve")){
+        const body=JSON.parse(request.body);
+        if(body.revision!==live.revision||body.fingerprint!==fixture("posters?action=settings").fingerprint)
+          throw Error("stale approval");
+        if(live.planned)return {ok:false,status:400,json:async()=>({error:"Нет прав в канале"})};
         Object.assign(live,{approved:true,author:"Иван",approvedAt:"20:28:27",phase:"preparing",revision:2});
-        return answer({saved:true});
+        throw Error("approval response lost");
       }
       if(endpoint.endsWith("delivery")){
         polls++;
@@ -733,6 +739,14 @@ async function smoke() {
       const resume=async()=>{frame.contentWindow.dispatchEvent(new Event("online"));await settle()};
       for(let i=0;i<60&&!ui("tgName").querySelector(".receipt");i++)await settle();
       check(!ui("approve").disabled&&ui("tgName").textContent.includes("PNG"),"live preview");
+      Object.assign(live,{phase:"done",planned:true,due:1200});
+      for(const item of live.items)item.status="done";
+      await resume();
+      ui("approve").click();ui("ok").click();await settle();
+      check(ui("notice").textContent.includes("Нет прав в канале")&&!ui("approve").disabled,"approval failure after manual send");
+      Object.assign(live,{phase:"approval",planned:false,due:-10});
+      for(const item of live.items)item.status="waiting";
+      await resume();
       ui("approve").click();ui("ok").click();await settle();
       check(ui("approve").hidden&&ui("now").disabled&&ui("notice").textContent.includes("20:28:27"),"approval receipt");
       Object.assign(live,{phase:"sending",revision:3,history:[{text:"Telegram получил файл"}]});
