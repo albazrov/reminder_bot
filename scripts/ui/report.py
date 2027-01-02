@@ -52,7 +52,11 @@ def scope(body):
 
 def measure(before, after, rules):
     channels = ImageChops.difference(before, after).split()
-    mask = ImageChops.lighter(ImageChops.lighter(*channels[:2]), channels[2]).point(lambda n: 255 if n > 1 else 0)
+    delta = ImageChops.lighter(ImageChops.lighter(*channels[:2]), channels[2])
+    mask = delta.point(lambda n: 255 if n > 1 else 0)
+    # Chromium can jitter a single anti-aliased pixel even for identical assets.
+    if mask.histogram()[255] == 1 and delta.getextrema()[1] <= 8:
+        mask = Image.new("L", delta.size)
     outside = mask.copy()
     hits = []
     for index, rule in rules:

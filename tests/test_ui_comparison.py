@@ -39,6 +39,16 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["unseen"], ["team | Подпись"])
         self.assertTrue((self.root / "diff/320-task.png").is_file())
 
+    def test_isolated_pixel_noise_only(self):
+        before = Image.new("RGB", (10, 10))
+        after = before.copy()
+        for delta, count in [(7, 0), (8, 0), (9, 1), (255, 1)]:
+            after.putpixel((1, 1), (0, 0, delta))
+            self.assertEqual(report.measure(before, after, [])[1], count)
+        after.putpixel((1, 1), (0, 0, 7))
+        after.putpixel((1, 2), (0, 0, 7))
+        self.assertEqual(report.measure(before, after, [])[1], 2)
+
     def test_multiple_areas_and_scope(self):
         body = "UI: task@320 10,10,1,1 | Имя\nUI: task@320 11,10,1,1 | Дата"
         self.assertEqual(report.compare(self.root, body)["rows"][0]["hits"], [0, 1])
